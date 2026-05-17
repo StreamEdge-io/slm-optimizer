@@ -27,7 +27,7 @@ Do not commit the evidence directory. It may contain cluster-specific node detai
 - [ ] Default local storage class configured for PV/PVC provisioning
   - Evidence: `kubectl get storageclass local-path` succeeds and `local-storage-smoke` completes.
 - [ ] kubeconfig generated, sanitized where needed, and documented for developer access
-  - Evidence: sanitized kubeconfig procedure in `docs/runbooks/k3s-toaster.md`; no kubeconfig is committed.
+  - Evidence: local admin kubeconfig procedure in `docs/runbooks/k3s-toaster.md`; the runbook documents that copied k3s kubeconfigs are not shareable, and no kubeconfig is committed.
 - [ ] Basic CPU pod and GPU smoke pod both schedule successfully
   - Evidence: `cpu-smoke` and `gpu-smoke` jobs complete in `toaster-validate.log`.
 - [ ] k3s service starts automatically on reboot and the recovery procedure is documented

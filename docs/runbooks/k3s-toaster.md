@@ -8,7 +8,7 @@ This runbook installs a single-node k3s cluster on the local `toaster` developme
 - Kubernetes distribution: k3s server, single node
 - GPU path: NVIDIA container runtime plus Kubernetes device plugin or GPU Operator
 - Default storage: k3s `local-path` storage class
-- Developer access: sanitized kubeconfig copied from the host
+- Developer access: local admin kubeconfig copied from the host
 
 ## Prerequisites
 
@@ -128,7 +128,7 @@ kubectl delete -f infra/k3s/smoke/cpu-job.yaml --ignore-not-found
 
 ## Developer kubeconfig
 
-Create a developer kubeconfig with host-local paths and credentials sanitized for sharing:
+Create a local developer admin kubeconfig with host-local paths:
 
 ```bash
 sudo install -m 0600 /etc/rancher/k3s/k3s.yaml /tmp/toaster-kubeconfig.yaml
@@ -136,12 +136,16 @@ sudo chown "$USER":"$USER" /tmp/toaster-kubeconfig.yaml
 sed -i 's#https://127.0.0.1:6443#https://toaster:6443#' /tmp/toaster-kubeconfig.yaml
 ```
 
-Do not commit kubeconfig files. Store the active local copy outside the repository and export it only in the shell that needs cluster access:
+This copy is not sanitized for sharing. k3s kubeconfig files can contain embedded `client-certificate-data`, `client-key-data`, or bearer tokens that grant cluster access. Do not commit kubeconfig files, paste them into tickets, or send them to other users.
+
+Store the active local copy outside the repository and export it only in the shell that needs cluster access:
 
 ```bash
 export KUBECONFIG=/path/to/toaster-kubeconfig.yaml
 kubectl get nodes
 ```
+
+If another developer needs access, create a separate least-privilege ServiceAccount and RBAC binding, then generate a kubeconfig for that identity. Do not copy `/etc/rancher/k3s/k3s.yaml` as a shareable credential.
 
 ## Reboot and recovery
 
