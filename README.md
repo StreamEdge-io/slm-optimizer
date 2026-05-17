@@ -5,3 +5,5 @@ SLM Platform: Optimizer — Closed-loop, parallelized architecture search and op
 
 - [k3s toaster installation](docs/runbooks/k3s-toaster.md)
 - [k3s toaster acceptance evidence](docs/runbooks/k3s-toaster-acceptance.md)
+- [Kubeflow Pipelines toaster](docs/runbooks/kfp-toaster.md)
+- [Kubeflow Pipelines toaster validation](docs/runbooks/kfp-toaster-validation.md)
