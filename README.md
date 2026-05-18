@@ -9,3 +9,9 @@ SLM Platform: Optimizer — Closed-loop, parallelized architecture search and op
 
 - [Project page](https://github.com/StreamEdge-io/slm-optimizer)
 - [Issues](https://github.com/StreamEdge-io/slm-optimizer/issues)
+
+## Runbooks
+
+- [k3s toaster installation](docs/runbooks/k3s-toaster.md)
+- [k3s toaster acceptance evidence](docs/runbooks/k3s-toaster-acceptance.md)
+- [GPU Operator toaster validation](docs/runbooks/gpu-operator-toaster.md)

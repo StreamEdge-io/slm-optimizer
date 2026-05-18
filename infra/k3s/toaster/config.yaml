@@ -1,0 +1,9 @@
+# Copy to /etc/rancher/k3s/config.yaml before installing k3s on toaster.
+# Keep this file free of host-specific secrets so it can be reviewed in git.
+write-kubeconfig-mode: "0640"
+disable:
+  - traefik
+node-label:
+  - "nvidia.com/gpu.present=true"
+kubelet-arg:
+  - "provider-id=k3s://toaster"
