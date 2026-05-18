@@ -25,6 +25,18 @@ This repository uses GitHub Projects, issues, and draft PRs as the operating sys
 - PR bodies must map the issue acceptance criteria to concrete validation evidence.
 - Do not amend and force-push unless the user explicitly asks for it. If review feedback requires changes, make a new commit on the branch.
 
+## Stacked Branches
+
+- Prefer non-stacked branches from `main`. Use a stacked branch only when the next issue is blocked on unmerged scaffolding or APIs from an earlier issue and waiting would halt useful progress.
+- Before creating a stacked branch, state why stacking is necessary and identify the parent branch or PR.
+- A stacked issue branch must still contain only that issue's work. Do not use stacking as a reason to batch unrelated acceptance criteria.
+- Name stacked branches with the same issue format: `issue/<number>-<short-kebab-title>`.
+- Open stacked PRs as draft PRs against their parent branch. Retarget the PR to `main` after the parent PR merges.
+- Add the `stacked` label to the issue and PR so the project dashboard can be filtered and reviewers can see that the work depends on another branch.
+- The PR body must include a visible badge line near the top: `Stacked: depends on #<parent-pr-number>`.
+- Do not move a stacked issue to `In review` until its draft PR exists and the `stacked` label has been applied.
+- After the parent PR merges, rebase or merge from `main`, retarget the stacked PR to `main`, remove the `stacked` label if it is no longer stacked, and update the PR body.
+
 ## Acceptance Criteria And Validation
 
 - Treat acceptance criteria as the definition of done.
