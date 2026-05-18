@@ -21,9 +21,24 @@ This repository uses GitHub Projects, issues, and draft PRs as the operating sys
 - Before creating a branch, check whether the issue already has a linked development branch. Reuse an existing linked branch instead of creating a duplicate.
 - Do not batch unrelated issue work into one branch or PR.
 - Prefer draft PRs until the user explicitly asks to mark them ready.
-- PR bodies must include `Closes #<issue-number>`.
+- PR bodies must put `Fixes #<issue-number>` on the first line and also include `Closes #<issue-number>`, `Refs #<issue-number>`, and the full issue URL for the associated issue.
+- PRs must be attached to their associated issue. After opening a PR, confirm the issue Development section or PR `closingIssuesReferences` shows the PR-to-issue link before moving the issue to `In review`.
+- If GitHub does not auto-link a stacked PR, retarget the PR to `main` for GitHub issue attachment, keep the stacked dependency clear in the PR callout, and re-check `closingIssuesReferences`. Add an explicit issue comment only if the PR still cannot be attached.
 - PR bodies must map the issue acceptance criteria to concrete validation evidence.
 - Do not amend and force-push unless the user explicitly asks for it. If review feedback requires changes, make a new commit on the branch.
+
+## Stacked Branches
+
+- Prefer non-stacked branches from `main`. Use a stacked branch only when the next issue is blocked on unmerged scaffolding or APIs from an earlier issue and waiting would halt useful progress.
+- Before creating a stacked branch, state why stacking is necessary and identify the parent branch or PR.
+- A stacked issue branch must still contain only that issue's work. Do not use stacking as a reason to batch unrelated acceptance criteria.
+- Name stacked branches with the same issue format: `issue/<number>-<short-kebab-title>`.
+- Prefer opening stacked PRs as draft PRs against their parent branch for focused review. If GitHub does not attach the PR to the issue, retarget the PR to `main` and preserve the parent dependency in the stacked callout and safe merge order.
+- Add the `stacked` label to the issue and PR so the project dashboard can be filtered and reviewers can see that the work depends on another branch.
+- The PR body must include a clear stacked-callout block near the top with the parent PR, parent branch, current base branch, and an explicit warning not to merge before the parent PR. If the base is `main` for issue attachment, say so and tell reviewers to review after the parent merges or compare manually against the parent branch.
+- The PR body must include a `Safe Merge Order` section: merge the parent first, update the stacked branch from `main`, re-run validation, confirm issue attachment still works, remove the `stacked` label if it is no longer stacked, and merge only when the diff against `main` contains only the child issue's work.
+- Do not move a stacked issue to `In review` until its draft PR exists and the `stacked` label has been applied.
+- After the parent PR merges, rebase or merge from `main`, retarget the stacked PR to `main`, remove the `stacked` label if it is no longer stacked, and update the PR body.
 
 ## Acceptance Criteria And Validation
 
@@ -45,12 +60,22 @@ This repository uses GitHub Projects, issues, and draft PRs as the operating sys
 - Do not commit kubeconfigs, tokens, decoded secrets, or evidence directories.
 - When reading cluster secrets for local access, name the Kubernetes Secret and key that stores the value.
 
+## Secrets And Credentials
+
+- Never commit secrets in cleartext. This includes GitHub tokens, cloud keys, kubeconfigs, database passwords, API keys, bearer tokens, private keys, cookies, `.env` files, decoded Kubernetes Secrets, and generated evidence containing credentials.
+- Use placeholders such as `<REDACTED>`, environment variable names, Kubernetes Secret names and keys, or documented secret creation commands instead of real values.
+- Before staging or committing, inspect the diff for credential-shaped values with `git diff --staged` and targeted searches for common secret markers such as `token`, `password`, `secret`, `api_key`, `authorization`, `private key`, `kubeconfig`, and `BEGIN`.
+- If a secret scanner is available, run it before pushing credential-adjacent changes. Prefer repo-provided scanners or common tools such as `gitleaks` when installed.
+- Do not paste user-provided tokens or passwords into committed files, PR bodies, issue comments, runbooks, or logs. Refer to the secret by storage location, for example `Secret/mlflow-postgresql.auth.password`.
+- If a secret is accidentally staged, unstage it and replace it with a placeholder before committing. If a secret is committed or pushed, stop work, notify the user, rotate the credential, and remove the secret from history only with explicit approval.
+
 ## GitHub And Project Hygiene
 
 - Authenticate GitHub CLI before queue, status, branch, PR, or project operations.
 - Prefer GitHub CLI or the GitHub connector for issue, PR, and project state.
 - Keep issue project status accurate as work progresses.
 - Confirm branch linkage after creating or checking out an issue branch.
+- Confirm PR linkage after opening a PR or draft PR. For stacked PRs, verify `closingIssuesReferences` after any base-branch change.
 - After pushing, confirm the remote branch and PR exist.
 - At handoff, report issue number, PR number, branch, validation summary, and current project status.
 
