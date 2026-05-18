@@ -17,6 +17,11 @@ lora = [
     "peft>=0.11",
     "transformers>=4.40",
 ]
+export = [
+    "onnx>=1.16",
+    "onnxruntime>=1.17",
+    "torch>=2.2",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]

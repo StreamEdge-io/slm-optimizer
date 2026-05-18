@@ -55,6 +55,18 @@ from .lora import (
     save_lora_adapter,
     train_lora_adapter,
 )
+from .export import (
+    EquivalenceResult,
+    ExportConfig,
+    ExportFormat,
+    ExportMetadata,
+    ExportResult,
+    export_optimized_model,
+    export_script_arguments,
+    unsupported_export_error,
+    validate_export_equivalence,
+    validate_onnxruntime_equivalence,
+)
 
 __all__ = [
     "ArtifactConvention",
@@ -62,6 +74,11 @@ __all__ = [
     "CalibrationDataset",
     "DeterministicTrial",
     "DistillationExample",
+    "EquivalenceResult",
+    "ExportConfig",
+    "ExportFormat",
+    "ExportMetadata",
+    "ExportResult",
     "FrozenTeacher",
     "KDConfig",
     "KDLossConfig",
@@ -92,6 +109,8 @@ __all__ = [
     "compute_pareto_front",
     "create_peft_lora_config",
     "create_optuna_study",
+    "export_optimized_model",
+    "export_script_arguments",
     "export_pareto_dashboard_records",
     "inject_lora_adapter",
     "inject_peft_lora_adapter",
@@ -104,4 +123,7 @@ __all__ = [
     "sample_search_space",
     "select_loss_config",
     "train_lora_adapter",
+    "unsupported_export_error",
+    "validate_export_equivalence",
+    "validate_onnxruntime_equivalence",
 ]
