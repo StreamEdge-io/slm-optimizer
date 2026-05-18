@@ -59,6 +59,15 @@ This repository uses GitHub Projects, issues, and draft PRs as the operating sys
 - Do not commit kubeconfigs, tokens, decoded secrets, or evidence directories.
 - When reading cluster secrets for local access, name the Kubernetes Secret and key that stores the value.
 
+## Secrets And Credentials
+
+- Never commit secrets in cleartext. This includes GitHub tokens, cloud keys, kubeconfigs, database passwords, API keys, bearer tokens, private keys, cookies, `.env` files, decoded Kubernetes Secrets, and generated evidence containing credentials.
+- Use placeholders such as `<REDACTED>`, environment variable names, Kubernetes Secret names and keys, or documented secret creation commands instead of real values.
+- Before staging or committing, inspect the diff for credential-shaped values with `git diff --staged` and targeted searches for common secret markers such as `token`, `password`, `secret`, `api_key`, `authorization`, `private key`, `kubeconfig`, and `BEGIN`.
+- If a secret scanner is available, run it before pushing credential-adjacent changes. Prefer repo-provided scanners or common tools such as `gitleaks` when installed.
+- Do not paste user-provided tokens or passwords into committed files, PR bodies, issue comments, runbooks, or logs. Refer to the secret by storage location, for example `Secret/mlflow-postgresql.auth.password`.
+- If a secret is accidentally staged, unstage it and replace it with a placeholder before committing. If a secret is committed or pushed, stop work, notify the user, rotate the credential, and remove the secret from history only with explicit approval.
+
 ## GitHub And Project Hygiene
 
 - Authenticate GitHub CLI before queue, status, branch, PR, or project operations.
