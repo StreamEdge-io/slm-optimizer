@@ -5,6 +5,7 @@ namespace="${K3S_KFP_NAMESPACE:-kubeflow}"
 evidence_dir="${K3S_KFP_EVIDENCE_DIR:-}"
 submit_job="${K3S_KFP_SUBMIT_JOB:-kfp-hello-world-submit}"
 verify_job="${K3S_KFP_VERIFY_JOB:-kfp-hello-world-verify}"
+validator_label="streamedge.io/validator=kfp-toaster"
 
 if [[ -z "${KUBECONFIG:-}" && -f "$HOME/.kube/config" ]]; then
   export KUBECONFIG="$HOME/.kube/config"
@@ -53,14 +54,14 @@ run kubectl rollout status deployment -n "$namespace" seaweedfs --timeout=600s
 run kubectl rollout status deployment -n "$namespace" workflow-controller --timeout=600s
 
 run kubectl delete job -n "$namespace" "$submit_job" "$verify_job" --ignore-not-found=true
-run kubectl delete workflow -n "$namespace" -l pipeline/runid --ignore-not-found=true
+run kubectl delete workflow -n "$namespace" -l "$validator_label" --ignore-not-found=true
 
-cat <<'EOF' | kubectl apply -f -
+cat <<EOF | kubectl apply -f -
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: kfp-hello-world-submit
-  namespace: kubeflow
+  name: $submit_job
+  namespace: $namespace
 spec:
   backoffLimit: 0
   template:
@@ -94,7 +95,7 @@ spec:
 
               package_path = "/tmp/issue-53-hello-world.yaml"
               compiler.Compiler().compile(pipeline_func=pipeline, package_path=package_path)
-              client = kfp.Client(host="http://ml-pipeline.kubeflow.svc.cluster.local:8888")
+              client = kfp.Client(host="http://ml-pipeline.$namespace.svc.cluster.local:8888")
               experiment = client.create_experiment(name="issue-53-validation")
               run = client.create_run_from_pipeline_package(
                   pipeline_file=package_path,
@@ -136,6 +137,7 @@ if [[ -z "$workflow" ]]; then
   exit 1
 fi
 echo "Captured Argo Workflow: $workflow"
+run kubectl label workflow -n "$namespace" "$workflow" "$validator_label" --overwrite
 
 patch_file="$(mktemp)"
 kubectl get workflow -n "$namespace" "$workflow" -o json | python3 -c '
@@ -200,7 +202,7 @@ spec:
               import os
               import kfp
 
-              client = kfp.Client(host="http://ml-pipeline.kubeflow.svc.cluster.local:8888")
+              client = kfp.Client(host="http://ml-pipeline.$namespace.svc.cluster.local:8888")
               run = client.get_run(run_id=os.environ["RUN_ID"])
               print(f"VERIFIED_RUN_ID={run.run_id}", flush=True)
               print(f"VERIFIED_STATE={run.state}", flush=True)
