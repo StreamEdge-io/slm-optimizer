@@ -50,12 +50,12 @@ run kubectl get svc -n "$namespace"
 
 run kubectl delete job -n "$namespace" "$smoke_job" "$verify_job" --ignore-not-found=true
 
-cat <<'EOF' | kubectl apply -f -
+cat <<EOF | kubectl apply -f -
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: mlflow-smoke-run
-  namespace: mlflow
+  name: $smoke_job
+  namespace: $namespace
 spec:
   backoffLimit: 0
   template:
@@ -93,9 +93,9 @@ spec:
               PY
           env:
             - name: MLFLOW_TRACKING_URI
-              value: http://mlflow.mlflow.svc.cluster.local:5000
+              value: http://mlflow.$namespace.svc.cluster.local:5000
             - name: MLFLOW_S3_ENDPOINT_URL
-              value: http://minio.mlflow.svc.cluster.local:9000
+              value: http://minio.$namespace.svc.cluster.local:9000
             - name: AWS_ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef:
@@ -168,9 +168,9 @@ spec:
             - name: RUN_ID
               value: "$run_id"
             - name: MLFLOW_TRACKING_URI
-              value: http://mlflow.mlflow.svc.cluster.local:5000
+              value: http://mlflow.$namespace.svc.cluster.local:5000
             - name: MLFLOW_S3_ENDPOINT_URL
-              value: http://minio.mlflow.svc.cluster.local:9000
+              value: http://minio.$namespace.svc.cluster.local:9000
             - name: AWS_ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef:
