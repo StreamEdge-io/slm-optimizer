@@ -22,6 +22,7 @@ This repository uses GitHub Projects, issues, and draft PRs as the operating sys
 - Do not batch unrelated issue work into one branch or PR.
 - Prefer draft PRs until the user explicitly asks to mark them ready.
 - PR bodies must include `Closes #<issue-number>`.
+- PRs must be attached to their associated issue. After opening a PR, confirm the issue Development section shows the PR; if GitHub does not auto-link it, add an explicit issue comment linking the PR and explaining any stacked-branch context.
 - PR bodies must map the issue acceptance criteria to concrete validation evidence.
 - Do not amend and force-push unless the user explicitly asks for it. If review feedback requires changes, make a new commit on the branch.
 
@@ -64,6 +65,7 @@ This repository uses GitHub Projects, issues, and draft PRs as the operating sys
 - Prefer GitHub CLI or the GitHub connector for issue, PR, and project state.
 - Keep issue project status accurate as work progresses.
 - Confirm branch linkage after creating or checking out an issue branch.
+- Confirm PR linkage after opening a PR or draft PR.
 - After pushing, confirm the remote branch and PR exist.
 - At handoff, report issue number, PR number, branch, validation summary, and current project status.
 
