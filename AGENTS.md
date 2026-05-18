@@ -40,6 +40,10 @@ This repository uses GitHub Projects, issues, and draft PRs as the operating sys
 - Do not move a stacked issue to `In review` until its draft PR exists and the `stacked` label has been applied.
 - After the parent PR merges, rebase or merge from `main`, retarget the stacked PR to `main`, remove the `stacked` label if it is no longer stacked, and update the PR body.
 
+- PR bodies must include `Closes #<issue-number>`.
+- PR bodies must map the issue acceptance criteria to concrete validation evidence.
+- Do not amend and force-push unless the user explicitly asks for it. If review feedback requires changes, make a new commit on the branch.
+
 ## Acceptance Criteria And Validation
 
 - Treat acceptance criteria as the definition of done.
