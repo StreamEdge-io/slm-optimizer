@@ -1,0 +1,30 @@
+initContainer:
+  - name: set-inotify-limits
+    image: docker.io/busybox:1.36
+    imagePullPolicy: IfNotPresent
+    command:
+      - sh
+      - -c
+      - sysctl -w fs.inotify.max_user_instances=1024 fs.inotify.max_user_watches=1048576
+    securityContext:
+      privileged: true
+
+config:
+  clients:
+    - url: http://loki-gateway.monitoring.svc.cluster.local/loki/api/v1/push
+  snippets:
+    extraRelabelConfigs:
+      - action: keep
+        source_labels:
+          - __meta_kubernetes_namespace
+        regex: gpu-operator|monitoring|default
+      - source_labels:
+          - __meta_kubernetes_pod_node_name
+        target_label: node
+
+resources:
+  requests:
+    cpu: 25m
+    memory: 64Mi
+  limits:
+    memory: 256Mi

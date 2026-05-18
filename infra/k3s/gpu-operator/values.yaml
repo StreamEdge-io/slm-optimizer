@@ -1,0 +1,21 @@
+# Values used for the toaster k3s GPU Operator install.
+# The host already owns the NVIDIA driver and container runtime configuration.
+driver:
+  enabled: false
+
+toolkit:
+  enabled: false
+
+operator:
+  runtimeClass: nvidia
+
+mig:
+  strategy: none
+
+migManager:
+  enabled: false
+
+dcgmExporter:
+  enabled: true
+  serviceMonitor:
+    enabled: false
