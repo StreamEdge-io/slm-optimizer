@@ -15,6 +15,7 @@ SLM Platform: Optimizer — Closed-loop, parallelized architecture search and op
 - [k3s toaster installation](docs/runbooks/k3s-toaster.md)
 - [k3s toaster acceptance evidence](docs/runbooks/k3s-toaster-acceptance.md)
 - [Structured pruning](docs/runbooks/structured-pruning.md)
+- [Knowledge distillation](docs/runbooks/knowledge-distillation.md)
 - [Loki toaster log aggregation](docs/runbooks/loki-toaster.md)
 - [Node exporter dashboard toaster validation](docs/runbooks/node-exporter-dashboard-toaster.md)
 - [kube-prometheus-stack toaster deployment](docs/runbooks/kube-prometheus-stack-toaster.md)

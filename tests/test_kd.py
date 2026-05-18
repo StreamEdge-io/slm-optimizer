@@ -1,0 +1,144 @@
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from slm_optimizer.optimization import (
+    DistillationExample,
+    FrozenTeacher,
+    KDConfig,
+    KDLossConfig,
+    LinearStudent,
+    PruningMetadata,
+    build_pytorchjob_manifest,
+    run_distillation,
+    select_loss_config,
+)
+
+
+def pruning_metadata(regime="width-only", width_ratio=0.2):
+    return PruningMetadata(
+        regime=regime,
+        calibration_dataset="pile",
+        precision="bf16",
+        fp8_excluded=True,
+        depth_pruned_layers=(),
+        width_pruning_target="ffn_only",
+        width_pruning_ratio=width_ratio,
+        parameter_count_before=100,
+        parameter_count_after=80,
+        sparsity=0.2,
+        checkpoint_size_bytes=160,
+        pre_kd_metrics={"tinybench_score": 0.5},
+        artifact_uri="s3://mlflow/artifacts/slm-optimizer/run/pruning/pruned-model",
+    )
+
+
+def examples():
+    return (
+        DistillationExample(features=(1.0, 0.0), label=0),
+        DistillationExample(features=(0.9, 0.1), label=0),
+        DistillationExample(features=(0.0, 1.0), label=1),
+        DistillationExample(features=(0.1, 0.9), label=1),
+    )
+
+
+def teacher():
+    return FrozenTeacher(
+        logits_by_example=(
+            (4.0, -2.0),
+            (3.0, -1.0),
+            (-2.0, 4.0),
+            (-1.0, 3.0),
+        )
+    )
+
+
+class KnowledgeDistillationTests(unittest.TestCase):
+    def test_regime_gated_loss_selection(self):
+        self.assertEqual(select_loss_config(pruning_metadata("width-only", 0.2)), KDLossConfig.LOGIT_ONLY)
+        self.assertEqual(select_loss_config(pruning_metadata("depth-only", 0.0)), KDLossConfig.COMPOUND_KD)
+        self.assertEqual(select_loss_config(pruning_metadata("joint", 0.3)), KDLossConfig.FLEX_KD)
+        self.assertEqual(select_loss_config(pruning_metadata("width-only", 0.2), low_data=True), KDLossConfig.LRC)
+
+    def test_teacher_is_frozen_student_updates_and_loss_decreases(self):
+        frozen_teacher = teacher()
+        before_teacher = frozen_teacher.logits_by_example
+        student = LinearStudent.zeros(feature_count=2, class_count=2)
+
+        result = run_distillation(
+            frozen_teacher,
+            student,
+            examples(),
+            KDConfig(kd_temperature=2.0, kd_alpha=1.0, learning_rate=0.4, epochs=12, target_quality=0.95),
+            pruning_metadata("width-only", 0.2),
+        )
+
+        self.assertEqual(frozen_teacher.logits_by_example, before_teacher)
+        self.assertTrue(result.metadata.teacher_frozen)
+        self.assertLess(result.loss_curve[-1], result.loss_curve[0])
+        self.assertGreaterEqual(result.quality_curve[-1], 0.95)
+        self.assertNotEqual(result.student.weights, LinearStudent.zeros(2, 2).weights)
+
+    def test_compound_kd_records_quality_gap_when_threshold_not_met(self):
+        result = run_distillation(
+            teacher(),
+            LinearStudent.zeros(feature_count=2, class_count=2),
+            examples(),
+            KDConfig(kd_temperature=2.0, kd_alpha=0.2, learning_rate=0.01, epochs=1, target_quality=1.0),
+            pruning_metadata("depth-only", 0.0),
+        )
+
+        self.assertEqual(result.metadata.loss_config, "compound_kd")
+        self.assertGreaterEqual(result.metadata.quality_gap, 0.0)
+        self.assertIn("kd_loss_final", result.metadata.mlflow_metrics())
+        self.assertIn("benchmark_score", result.metadata.optuna_report())
+
+    def test_feature_flagged_lrc_and_self_data_options(self):
+        with self.assertRaises(ValueError):
+            run_distillation(
+                teacher(),
+                LinearStudent.zeros(2, 2),
+                examples(),
+                KDConfig(kd_loss_config=KDLossConfig.LRC),
+                pruning_metadata("width-only", 0.2),
+            )
+
+        result = run_distillation(
+            teacher(),
+            LinearStudent.zeros(2, 2),
+            examples(),
+            KDConfig(kd_loss_config=KDLossConfig.LRC, enable_lrc=True, epochs=2),
+            pruning_metadata("width-only", 0.2),
+        )
+
+        self.assertEqual(result.metadata.loss_config, "lrc")
+
+    def test_flex_kd_path_runs_for_joint_pruning(self):
+        result = run_distillation(
+            teacher(),
+            LinearStudent.zeros(2, 2),
+            examples(),
+            KDConfig(kd_temperature=2.0, kd_alpha=0.2, epochs=3),
+            pruning_metadata("joint", 0.3),
+        )
+
+        self.assertEqual(result.metadata.loss_config, "flex_kd")
+
+    def test_pytorchjob_manifest_targets_k3s_gpu_queue(self):
+        manifest = build_pytorchjob_manifest(
+            name="kd-smoke",
+            image="registry.local/slm-optimizer:dev",
+            command=("python", "-m", "slm_optimizer.optimization.kd"),
+        )
+
+        self.assertEqual(manifest["kind"], "PyTorchJob")
+        self.assertEqual(manifest["metadata"]["namespace"], "slm-training")
+        self.assertEqual(manifest["metadata"]["labels"]["kueue.x-k8s.io/queue-name"], "kfp-training")
+        container = manifest["spec"]["pytorchReplicaSpecs"]["Master"]["template"]["spec"]["containers"][0]
+        self.assertEqual(container["resources"]["limits"]["nvidia.com/gpu"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
