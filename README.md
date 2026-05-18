@@ -20,3 +20,4 @@ SLM Platform: Optimizer — Closed-loop, parallelized architecture search and op
 - [kube-prometheus-stack toaster deployment](docs/runbooks/kube-prometheus-stack-toaster.md)
 - [GPU Operator toaster validation](docs/runbooks/gpu-operator-toaster.md)
 - [DCGM Exporter ServiceMonitor toaster validation](docs/runbooks/dcgm-servicemonitor-toaster.md)
+- [MLflow stack toaster](docs/runbooks/mlflow-stack-toaster.md)
