@@ -33,7 +33,8 @@ This repository uses GitHub Projects, issues, and draft PRs as the operating sys
 - Name stacked branches with the same issue format: `issue/<number>-<short-kebab-title>`.
 - Open stacked PRs as draft PRs against their parent branch. Retarget the PR to `main` after the parent PR merges.
 - Add the `stacked` label to the issue and PR so the project dashboard can be filtered and reviewers can see that the work depends on another branch.
-- The PR body must include a visible badge line near the top: `Stacked: depends on #<parent-pr-number>`.
+- The PR body must include a clear stacked-callout block near the top with the parent PR, parent branch, current base branch, and an explicit warning not to merge before the parent PR.
+- The PR body must include a `Safe Merge Order` section: merge the parent first, update the stacked branch from `main`, retarget the PR to `main`, re-run validation, remove the `stacked` label if it is no longer stacked, and merge only when the diff against `main` contains only the child issue's work.
 - Do not move a stacked issue to `In review` until its draft PR exists and the `stacked` label has been applied.
 - After the parent PR merges, rebase or merge from `main`, retarget the stacked PR to `main`, remove the `stacked` label if it is no longer stacked, and update the PR body.
 
