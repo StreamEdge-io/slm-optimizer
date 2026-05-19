@@ -62,7 +62,7 @@ trap 'kill "$mlflow_pid" >/dev/null 2>&1 || true; rm -f "$mlflow_log"' EXIT
 
 wait_for_url "http://127.0.0.1:$mlflow_port/health" "MLflow"
 
-export PYTHONPATH="${PYTHONPATH:-src}"
+export PYTHONPATH="src${PYTHONPATH:+:$PYTHONPATH}"
 run python3 -m slm_optimizer.optimization.qwen_quality_search \
   --run-id "$run_id" \
   --output-dir "$output_dir" \
