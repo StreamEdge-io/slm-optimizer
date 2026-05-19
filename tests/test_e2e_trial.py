@@ -124,7 +124,24 @@ class E2ETrialTests(unittest.TestCase):
         mlflow.log_params.assert_called()
         mlflow.log_artifact.assert_any_call(str(Path(directory) / "validation-report.json"), artifact_path="reports")
         mlflow.tracking.MlflowClient.return_value.download_artifacts.assert_called_once()
+        logged_params = mlflow.log_params.call_args.args[0]
+        logged_metrics = mlflow.log_metrics.call_args.args[0]
+        logged_tags = mlflow.set_tags.call_args.args[0]
+        self.assertEqual(logged_params["schema.version"], "v5")
+        self.assertEqual(logged_params["pruning.width_ratio"], "0.35")
+        self.assertEqual(logged_params["kd.temperature"], "2.0")
+        self.assertEqual(logged_params["lm_eval.policy"], "pareto_only")
+        self.assertIn("objective.benchmark_score", logged_metrics)
+        self.assertIn("objective.latency_p95", logged_metrics)
+        self.assertIn("vllm.ttft_p95", logged_metrics)
+        self.assertEqual(logged_metrics["lm_eval.finalist_logged"], 1.0)
+        self.assertEqual(logged_tags["slm.schema.version"], "v5")
+        self.assertEqual(logged_tags["slm.base_model"], "local-linear-teacher")
+        self.assertIn("slm.artifact.exported_model", logged_tags)
         self.assertEqual(report.mlflow["tracking"]["run_id"], "mlflow-run-1")
+        self.assertEqual(report.mlflow["tracking"]["schema_version"], "v5")
+        self.assertEqual(report.mlflow["tracking"]["verified_objective_metric"], "objective.benchmark_score")
+        self.assertEqual(report.mlflow["tracking"]["verified_lineage_tag"], "slm.artifact.exported_model")
         self.assertEqual(report.mlflow["tracking"]["verified_report_artifact"], "validation-report.json")
         self.assertEqual(payload["mlflow"]["tracking"]["run_id"], "mlflow-run-1")
 
