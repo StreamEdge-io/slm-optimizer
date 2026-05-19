@@ -73,6 +73,7 @@ class QwenCandidateQualityResult:
     loss_regression: float
     depth_layers: tuple[int, ...]
     width_keep_ratio: float
+    width_targets: tuple[str, ...]
     masks_applied: int
     masks_restored: bool
     mlflow: Mapping[str, object] = field(default_factory=dict)
@@ -86,6 +87,7 @@ class QwenCandidateQualityResult:
             "loss_regression": self.loss_regression,
             "depth_layers": list(self.depth_layers),
             "width_keep_ratio": self.width_keep_ratio,
+            "width_targets": list(self.width_targets),
             "masks_applied": self.masks_applied,
             "masks_restored": self.masks_restored,
             "mlflow": dict(self.mlflow),
@@ -210,6 +212,7 @@ def run_qwen_quality_search(config: QwenQualitySearchConfig | None = None) -> Qw
                 loss_regression=round(loss_regression, 6),
                 depth_layers=candidate.depth_layers,
                 width_keep_ratio=candidate.width_keep_ratio,
+                width_targets=candidate.width_targets,
                 masks_applied=masks.count,
                 masks_restored=masks.restored,
                 mlflow=mlflow_payload,
