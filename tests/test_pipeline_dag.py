@@ -84,6 +84,8 @@ class PipelineDAGTests(unittest.TestCase):
         self.assertEqual(result.stages, ("prune", "tinybenchmarks_gate"))
         self.assertIn("tinybenchmarks_gate_below_threshold", result.failure_modes)
         self.assertIn("tinybenchmarks.irt_corrected_score", result.metrics)
+        self.assertGreater(result.latency_p95, 0.0)
+        self.assertEqual(result.metrics["objective.latency_p95"], result.latency_p95)
 
     def test_vllm_prometheus_metrics_are_parsed_for_objective_logging(self):
         metrics = parse_vllm_prometheus_metrics(
