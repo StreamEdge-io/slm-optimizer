@@ -111,6 +111,35 @@ class PipelineDAGTests(unittest.TestCase):
         self.assertGreater(values[0], 0.0)
         self.assertGreater(values[1], 0.0)
 
+    def test_pipeline_trial_enables_sampled_lrc_loss_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            params = sample_search_space(DeterministicTrial(3))
+            self.assertEqual(params["kd_loss_config"], "lrc")
+
+            result = run_pipeline_trial(
+                params,
+                PipelineTrialConfig(run_id="lrc-loss-config", output_dir=Path(directory)),
+                pareto_candidate=True,
+            )
+
+        self.assertIn("kd", result.stages)
+        self.assertNotIn("unsupported_kd_loss_config", result.failure_modes)
+        self.assertIn("kd_loss_final", result.metrics)
+
+    def test_pipeline_trial_records_unsupported_kd_loss_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            params = sample_search_space(DeterministicTrial(0))
+            params["kd_loss_config"] = "unsupported"
+
+            result = run_pipeline_trial(
+                params,
+                PipelineTrialConfig(run_id="unsupported-loss-config", output_dir=Path(directory)),
+            )
+
+        self.assertEqual(result.stages, ("prune", "tinybenchmarks_gate", "kd"))
+        self.assertFalse(result.pareto_candidate)
+        self.assertIn("unsupported_kd_loss_config", result.failure_modes)
+
     def test_smoke_search_runs_three_pipeline_trials_for_pareto_candidates(self):
         with tempfile.TemporaryDirectory() as directory:
             results = run_pipeline_smoke_search(PipelineTrialConfig(run_id="search", output_dir=Path(directory)))
