@@ -1,0 +1,65 @@
+# Qwen quality search
+
+Issue #136 introduces the Epic 8 two-phase quality-search path for `Qwen/Qwen2-1.5B`.
+
+The implementation loads the base model once from the local Hugging Face cache, keeps it resident on the selected device, applies temporary pruning masks through removable PyTorch hooks, evaluates heldout next-token loss/perplexity, restores the masks, and logs one MLflow run per accepted candidate.
+
+## Local CUDA Smoke
+
+Run on toaster with the local Hugging Face cache:
+
+```bash
+PYTHONPATH=src python3 -m slm_optimizer.optimization.qwen_quality_search \
+  --run-id issue-136-live-smoke-defaults \
+  --output-dir /tmp/slm-optimizer-issue-136-live-smoke-defaults \
+  --device cuda
+```
+
+Observed issue #136 smoke:
+
+- Model loaded: `Qwen/Qwen2-1.5B`
+- `local_files_only=true`
+- Device: `cuda`
+- Base heldout loss: `5.277078`
+- Base perplexity: `195.79695`
+- Candidate `depth0-width995`: accepted, heldout loss `5.25057`, loss regression `-0.005023`, masks applied `196`, masks restored `true`
+- Candidate `depth0-width99`: accepted, heldout loss `5.280432`, loss regression `0.000636`, masks applied `196`, masks restored `true`
+- Accepted candidates: `2`
+- Failure modes: none
+
+## MLflow Smoke
+
+Run with toaster MLflow port-forwarding:
+
+```bash
+SLM_QWEN_SEARCH_RUN_ID=issue-136-mlflow-smoke \
+SLM_QWEN_SEARCH_OUTPUT_DIR=/tmp/slm-optimizer-issue-136-mlflow-smoke \
+SLM_QWEN_SEARCH_EXPERIMENT=issue-136-qwen-quality-search \
+scripts/k3s/run-qwen-quality-search-toaster.sh
+```
+
+Observed MLflow evidence:
+
+- Experiment: `issue-136-qwen-quality-search`
+- Candidate `depth0-width995` MLflow run: `87c5e24921b044ad9b563ed7dfe66c36`
+- Candidate `depth0-width99` MLflow run: `dd83f020018b44bb9f1ea4f05f4fa19b`
+- Each accepted candidate logged params, quality metrics, pruning mask count, lineage tags, and candidate artifact URI.
+
+## k3s Job Path
+
+The cluster Job manifest is:
+
+```bash
+kubectl apply -f infra/k3s/orchestrator/qwen-quality-search-job.yaml
+```
+
+The manifest uses:
+
+- namespace `slm-training`
+- label `kueue.x-k8s.io/queue-name=kfp-training`
+- `runtimeClassName: nvidia`
+- `nodeSelector: nvidia.com/gpu.present=true`
+- resource limit `nvidia.com/gpu: 1`
+- in-cluster MLflow service URL `http://mlflow.mlflow.svc.cluster.local:5000`
+
+The manifest expects an image named `slm-optimizer:local` that contains this repository plus the `hf` and `tracking` optional dependencies. Until that runtime image is built, the host-level toaster command above is the live GPU validation path and the Kubernetes manifest is server-dry-run validated.
