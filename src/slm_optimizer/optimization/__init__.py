@@ -99,6 +99,12 @@ from .qwen_candidate_materialization import (
     QwenCandidateMaterializationReport,
     materialize_qwen_candidates,
 )
+from .qwen_candidate_benchmark import (
+    QwenCandidateBenchmarkConfig,
+    QwenCandidateBenchmarkReport,
+    QwenCandidateBenchmarkResult,
+    benchmark_qwen_candidates,
+)
 
 __all__ = [
     "ArtifactConvention",
@@ -140,6 +146,9 @@ __all__ = [
     "PruningPlan",
     "QwenCandidateQualityResult",
     "QwenCandidateArtifactManifest",
+    "QwenCandidateBenchmarkConfig",
+    "QwenCandidateBenchmarkReport",
+    "QwenCandidateBenchmarkResult",
     "QwenCandidateMaterializationConfig",
     "QwenCandidateMaterializationReport",
     "QwenPruningMaskSpec",
@@ -157,6 +166,7 @@ __all__ = [
     "build_optuna_pipeline_objective",
     "build_pytorchjob_manifest",
     "build_v5_pipeline_dag",
+    "benchmark_qwen_candidates",
     "compute_pareto_front",
     "compile_pipeline_dag",
     "create_peft_lora_config",
