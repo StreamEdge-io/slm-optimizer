@@ -24,6 +24,7 @@ SLM Platform: Optimizer — Closed-loop, parallelized architecture search and op
 - [Pod startup latency dashboard](docs/runbooks/pod-startup-latency-dashboard.md)
 - [Kubeflow Pipelines toaster](docs/runbooks/kfp-toaster.md)
 - [Kubeflow Pipelines toaster validation](docs/runbooks/kfp-toaster-validation.md)
+- [KubeRay toaster](docs/runbooks/kuberay-toaster.md)
 - [Kueue toaster queues](docs/runbooks/kueue-toaster.md)
 - [Loki toaster log aggregation](docs/runbooks/loki-toaster.md)
 - [Node exporter dashboard toaster validation](docs/runbooks/node-exporter-dashboard-toaster.md)

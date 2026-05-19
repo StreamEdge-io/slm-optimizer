@@ -1,0 +1,55 @@
+apiVersion: ray.io/v1
+kind: RayCluster
+metadata:
+  name: slm-ray-smoke
+  namespace: slm-training
+  labels:
+    app.kubernetes.io/name: slm-ray-smoke
+    app.kubernetes.io/part-of: slm-optimizer
+spec:
+  rayVersion: "2.9.0"
+  headGroupSpec:
+    rayStartParams:
+      dashboard-host: "0.0.0.0"
+    template:
+      spec:
+        containers:
+          - name: ray-head
+            image: rayproject/ray:2.9.0-py310
+            imagePullPolicy: IfNotPresent
+            ports:
+              - name: gcs
+                containerPort: 6379
+              - name: dashboard
+                containerPort: 8265
+              - name: client
+                containerPort: 10001
+            resources:
+              requests:
+                cpu: "500m"
+                memory: 1Gi
+              limits:
+                memory: 2Gi
+  workerGroupSpecs:
+    - groupName: gpu-workers
+      replicas: 1
+      minReplicas: 1
+      maxReplicas: 1
+      rayStartParams: {}
+      template:
+        spec:
+          runtimeClassName: nvidia
+          nodeSelector:
+            nvidia.com/gpu.present: "true"
+          containers:
+            - name: ray-worker
+              image: rayproject/ray:2.9.0-py310
+              imagePullPolicy: IfNotPresent
+              resources:
+                requests:
+                  cpu: "1"
+                  memory: 2Gi
+                  nvidia.com/gpu: "1"
+                limits:
+                  memory: 4Gi
+                  nvidia.com/gpu: "1"
