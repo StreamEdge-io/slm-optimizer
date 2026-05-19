@@ -41,6 +41,14 @@ The validation script creates an MLflow run in experiment `issue-52-validation` 
 
 The script captures the run ID and artifact URI from the MLflow client, then downloads `sample-artifact.txt` by run ID to prove artifact resolution through MLflow and MinIO.
 
+## Optimizer Trial Logging
+
+The e2e optimizer runner supports real MLflow tracking when `--mlflow-tracking-uri` is provided. The toaster helper script `scripts/k3s/run-e2e-mlflow-trial-toaster.sh` runs the deterministic optimization trial locally while port-forwarding the in-cluster MLflow and MinIO services.
+
+The run logs optimizer params, metrics, lineage tags, `validation-report.json`, and the exported model artifact when export dependencies are installed. Runtime MinIO credentials are read from `Secret/mlflow-stack-secrets` and are not printed.
+
+The logged schema is intentionally limited to the issue 4.4 integration surface. Issue 4.5 expands this into the full v5 schema for pruning variables, KD variables, vLLM TTFT/ITL/TPS metrics, model lineage, Pareto candidates, finalist lm-eval scores, and model registry versioning.
+
 ## Restart Validation
 
 The validation script restarts:

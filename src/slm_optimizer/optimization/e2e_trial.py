@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +27,10 @@ class E2ETrialConfig:
     tinybench_threshold: float = 0.45
     target_sparsity: float = 0.40
     source_artifact_uri: str = DEFAULT_SOURCE_ARTIFACT_URI
+    mlflow_tracking_uri: str | None = None
+    mlflow_experiment_name: str = "slm-optimizer"
+    mlflow_run_name: str | None = None
+    mlflow_log_artifacts: bool = True
 
 
 @dataclass(frozen=True)
@@ -96,8 +101,7 @@ def run_e2e_trial(config: E2ETrialConfig | None = None) -> E2ETrialReport:
             export_path=None,
             failure_modes=("tinybenchmarks_gate_below_threshold",),
         )
-        _write_report(output_dir, report)
-        return report
+        return _finalize_report(output_dir, report, trial_config)
 
     stages.append("kd")
     kd_result = run_distillation(
@@ -198,8 +202,7 @@ def run_e2e_trial(config: E2ETrialConfig | None = None) -> E2ETrialReport:
         export_path=export_path,
         failure_modes=tuple(failure_modes),
     )
-    _write_report(output_dir, report)
-    return report
+    return _finalize_report(output_dir, report, trial_config)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -207,12 +210,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--run-id", default="local-e2e")
     parser.add_argument("--output-dir", type=Path, default=Path("/tmp/slm-optimizer-e2e"))
     parser.add_argument("--tinybench-threshold", type=float, default=0.45)
+    parser.add_argument("--mlflow-tracking-uri")
+    parser.add_argument("--mlflow-experiment-name", default="slm-optimizer")
+    parser.add_argument("--mlflow-run-name")
+    parser.add_argument("--no-mlflow-artifacts", action="store_true")
     args = parser.parse_args(argv)
     report = run_e2e_trial(
         E2ETrialConfig(
             run_id=args.run_id,
             output_dir=args.output_dir,
             tinybench_threshold=args.tinybench_threshold,
+            mlflow_tracking_uri=args.mlflow_tracking_uri,
+            mlflow_experiment_name=args.mlflow_experiment_name,
+            mlflow_run_name=args.mlflow_run_name,
+            mlflow_log_artifacts=not args.no_mlflow_artifacts,
         )
     )
     print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
@@ -268,6 +279,83 @@ def _mlflow_payload(
             "export": artifacts.get("exported_model"),
         },
     }
+
+
+def _finalize_report(output_dir: Path, report: E2ETrialReport, config: E2ETrialConfig) -> E2ETrialReport:
+    _write_report(output_dir, report)
+    if not config.mlflow_tracking_uri:
+        return report
+
+    tracking_payload = _log_report_to_mlflow(output_dir, report, config)
+    updated_report = E2ETrialReport(
+        run_id=report.run_id,
+        stages=report.stages,
+        early_stopped=report.early_stopped,
+        wall_clock_seconds=report.wall_clock_seconds,
+        sparsity=report.sparsity,
+        benchmark_score=report.benchmark_score,
+        latency_p95=report.latency_p95,
+        optuna_values=report.optuna_values,
+        mlflow={**report.mlflow, "tracking": tracking_payload},
+        export_path=report.export_path,
+        failure_modes=report.failure_modes,
+    )
+    _write_report(output_dir, updated_report)
+    return updated_report
+
+
+def _log_report_to_mlflow(output_dir: Path, report: E2ETrialReport, config: E2ETrialConfig) -> dict[str, object]:
+    try:
+        import mlflow
+    except ImportError as exc:  # pragma: no cover - exercised by callers without optional deps
+        raise RuntimeError("install the tracking optional dependencies to log to MLflow") from exc
+
+    mlflow.set_tracking_uri(config.mlflow_tracking_uri)
+    mlflow.set_experiment(config.mlflow_experiment_name)
+    with mlflow.start_run(run_name=config.mlflow_run_name or report.run_id) as run:
+        mlflow.log_params({key: str(value) for key, value in report.mlflow["params"].items()})
+        mlflow.log_metrics({key: float(value) for key, value in report.mlflow["metrics"].items()})
+        mlflow.log_param("run_id", report.run_id)
+        mlflow.log_param("stage_order", ",".join(report.stages))
+        mlflow.log_metric("wall_clock_seconds", report.wall_clock_seconds)
+        mlflow.log_metric("early_stopped", 1.0 if report.early_stopped else 0.0)
+        mlflow.log_metric("failure_mode_count", float(len(report.failure_modes)))
+        mlflow.set_tags(
+            {
+                "slm.run_id": report.run_id,
+                "slm.stage_order": ",".join(report.stages),
+                "slm.lineage.pruning": str(report.mlflow["lineage"].get("pruning") or ""),
+                "slm.lineage.kd": str(report.mlflow["lineage"].get("kd") or ""),
+                "slm.lineage.export": str(report.mlflow["lineage"].get("export") or ""),
+                "slm.pareto_candidate": "true" if report.optuna_values else "false",
+            }
+        )
+
+        if config.mlflow_log_artifacts:
+            report_path = output_dir / "validation-report.json"
+            if report_path.exists():
+                mlflow.log_artifact(str(report_path), artifact_path="reports")
+            if report.export_path and Path(report.export_path).exists():
+                mlflow.log_artifact(report.export_path, artifact_path="exports")
+
+        verified_report_artifact = ""
+        if config.mlflow_log_artifacts:
+            client = mlflow.tracking.MlflowClient()
+            with tempfile.TemporaryDirectory() as directory:
+                downloaded = client.download_artifacts(
+                    run.info.run_id,
+                    "reports/validation-report.json",
+                    directory,
+                )
+                verified_report_artifact = str(Path(downloaded).name)
+
+        return {
+            "tracking_uri": str(config.mlflow_tracking_uri),
+            "experiment_name": config.mlflow_experiment_name,
+            "run_id": run.info.run_id,
+            "artifact_uri": run.info.artifact_uri,
+            "verified_report_artifact": verified_report_artifact,
+        }
 
 
 def _write_report(output_dir: Path, report: E2ETrialReport) -> None:
