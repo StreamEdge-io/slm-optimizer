@@ -139,6 +139,8 @@ class PipelineDAGTests(unittest.TestCase):
         self.assertEqual(result.stages, ("prune", "tinybenchmarks_gate", "kd"))
         self.assertFalse(result.pareto_candidate)
         self.assertIn("unsupported_kd_loss_config", result.failure_modes)
+        self.assertGreater(result.latency_p95, 0.0)
+        self.assertEqual(result.optuna_values, (result.benchmark_score, result.latency_p95))
 
     def test_smoke_search_runs_three_pipeline_trials_for_pareto_candidates(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -15,6 +15,9 @@ from .nas import DeterministicTrial, SearchSpaceConfig, sample_search_space
 from .pruning import CalibrationDataset, LayerSpec, PruningConfig, apply_pruning
 
 
+FAILED_TRIAL_LATENCY_P95 = 999999.0
+
+
 @dataclass(frozen=True)
 class ComponentIO:
     name: str
@@ -221,7 +224,7 @@ def run_pipeline_trial(
             stages=tuple(stages),
             params=dict(params),
             benchmark_score=corrected_score,
-            latency_p95=0.0,
+            latency_p95=FAILED_TRIAL_LATENCY_P95,
             pareto_candidate=False,
             full_lm_eval_ran=False,
             artifacts={"pruned_model": pruning_plan.metadata.artifact_uri},
