@@ -78,15 +78,15 @@ K3S_KFP_TRIGGER_EVIDENCE_DIR=/tmp/slm-optimizer-kfp-trigger-evidence-73 \
 scripts/k3s/validate-kfp-trigger-toaster.sh
 ```
 
-The validation applies the CronJob manifest, creates a manual trigger Job, confirms a KFP run was submitted, creates a second Job with the same payload to prove dedupe behavior, and verifies the submitted run through the KFP API.
+The validation applies the CronJob manifest, creates a manual trigger Job, confirms a KFP run was submitted, verifies the created Argo workflow contains the optimization DAG stages, creates a second Job with the same payload to prove dedupe behavior, and verifies the submitted run through the KFP API.
 
 Observed toaster evidence for issue 4.14:
 
 - `CronJob/slm-optimizer-trigger` was applied in namespace `kubeflow` with a six-hour schedule.
-- Manual trigger Job completed and submitted KFP run `4f3090bd-152f-4025-93f3-a0d19c492a00`.
+- Manual trigger Job completed and submitted KFP run `11817bc5-cbe6-4c9c-83eb-bedeea5c9780`.
 - Trigger payload was `{"base_model_id": "Qwen/Qwen2-1.5B", "kd_loss_config": "logit_only", "trial_count": "3", "width_pruning_max": "0.35"}`.
 - Trigger logs included `PIPELINE_STAGES=prune,tinybenchmarks_gate,kd,vllm_benchmark,quality_benchmark,export`.
 - Payload hash was `c4211962de13733e176582ddfd9077fe15215b6e8cab0fdb488c45f8daeab6d0`.
 - Duplicate trigger Job logged `DEDUPED={"age_seconds": 15, "dedupe_window_seconds": 900, "payload_hash": "c4211962de13733e176582ddfd9077fe15215b6e8cab0fdb488c45f8daeab6d0"}`.
-- KFP API verification returned `VERIFIED_RUN_ID=4f3090bd-152f-4025-93f3-a0d19c492a00` and `VERIFIED_STATE=RUNNING`.
-- Argo workflow `slm-optimizer-triggered-pipeline-rdjr4` was `Running` and included templates for `prune`, `tinybenchmarks-gate`, `kd`, `vllm-benchmark`, `quality-benchmark`, and `export`.
+- KFP API verification returned `VERIFIED_RUN_ID=11817bc5-cbe6-4c9c-83eb-bedeea5c9780` and `VERIFIED_STATE=RUNNING`.
+- Argo workflow `slm-optimizer-triggered-pipeline-89xjb` was `Running` and included templates for `prune`, `tinybenchmarks-gate`, `kd`, `vllm-benchmark`, `quality-benchmark`, and `export`; the validation script derived this from workflow metadata instead of trusting the trigger log line.

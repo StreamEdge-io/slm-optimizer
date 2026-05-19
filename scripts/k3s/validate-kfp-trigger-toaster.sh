@@ -6,6 +6,7 @@ manifest="${K3S_KFP_TRIGGER_MANIFEST:-infra/k3s/orchestrator/kfp-optimization-tr
 job_name="${K3S_KFP_TRIGGER_JOB:-slm-optimizer-trigger-manual}"
 dedupe_job_name="${K3S_KFP_TRIGGER_DEDUPE_JOB:-slm-optimizer-trigger-dedupe}"
 evidence_dir="${K3S_KFP_TRIGGER_EVIDENCE_DIR:-}"
+expected_workflow_stages=(export kd prune quality-benchmark tinybenchmarks-gate vllm-benchmark)
 
 if [[ -z "${KUBECONFIG:-}" && -f "$HOME/.kube/config" ]]; then
   export KUBECONFIG="$HOME/.kube/config"
@@ -39,12 +40,31 @@ if [[ -z "$run_id" || -z "$payload_hash" ]]; then
   echo "Failed to capture KFP trigger run ID or payload hash" >&2
   exit 1
 fi
-if ! printf '%s\n' "$trigger_logs" | grep -q '^PIPELINE_STAGES=prune,tinybenchmarks_gate,kd,vllm_benchmark,quality_benchmark,export$'; then
-  echo "Expected trigger to submit the optimization pipeline stage chain" >&2
-  exit 1
-fi
 echo "Captured trigger run ID: $run_id"
 echo "Captured payload hash: $payload_hash"
+workflow_stages=""
+for _ in {1..60}; do
+  workflow_json="$(kubectl get workflows.argoproj.io -n "$namespace" -l "pipeline/runid=$run_id" -o json 2>/dev/null || true)"
+  if [[ -n "$workflow_json" ]]; then
+    workflow_stages="$(
+      printf '%s\n' "$workflow_json" \
+        | jq -r '.items[].spec.templates[]? | select(.dag.tasks != null) | .dag.tasks[].name' \
+        | sort -u \
+        | tr '\n' ' '
+    )"
+  fi
+  if [[ -n "$workflow_stages" ]]; then
+    break
+  fi
+  sleep 2
+done
+for stage in "${expected_workflow_stages[@]}"; do
+  if [[ " $workflow_stages " != *" $stage "* ]]; then
+    echo "Expected workflow for KFP run $run_id to include stage '$stage'; observed: $workflow_stages" >&2
+    exit 1
+  fi
+done
+echo "Validated workflow stages: $workflow_stages"
 
 run kubectl create job -n "$namespace" "$dedupe_job_name" --from=cronjob/slm-optimizer-trigger
 run kubectl wait -n "$namespace" --for=condition=complete "job/$dedupe_job_name" --timeout=900s
