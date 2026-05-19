@@ -85,6 +85,33 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(result.metadata.mlflow_params()["lora_merged"], "true")
         self.assertGreater(result.metadata.mlflow_metrics()["export_artifact_size_bytes"], 0.0)
 
+    def test_onnx_export_honors_sequence_only_dynamic_axes(self):
+        try:
+            import onnx
+            import onnxruntime  # noqa: F401
+        except ModuleNotFoundError as exc:
+            self.skipTest(f"ONNX export dependencies are not installed: {exc.name}")
+
+        with tempfile.TemporaryDirectory() as directory:
+            result = export_optimized_model(
+                model(),
+                ExportConfig(
+                    model_id="student-small",
+                    run_id="run-59",
+                    source_artifact_uri="s3://mlflow/artifacts/slm-optimizer/run/kd/student-checkpoint",
+                    output_dir=Path(directory),
+                    export_format=ExportFormat.ONNX,
+                    dynamic_batch=False,
+                    dynamic_sequence=True,
+                ),
+                sample_inputs=((1.0, 0.0),),
+            )
+            exported = onnx.load(str(result.path))
+
+        dims = exported.graph.input[0].type.tensor_type.shape.dim
+        self.assertEqual(dims[0].dim_value, 1)
+        self.assertEqual(dims[1].dim_param, "sequence")
+
     def test_torchscript_export_is_produced_when_requested(self):
         try:
             import torch  # noqa: F401
@@ -182,15 +209,22 @@ class ExportTests(unittest.TestCase):
             def run(self, output_names, inputs):
                 return [mock.Mock(tolist=lambda: [[1.1, -0.45]])]
 
+        captured = {}
+        class CapturingSession(FakeSession):
+            def run(self, output_names, inputs):
+                captured["inputs"] = inputs
+                return [mock.Mock(tolist=lambda: [[1.1, -0.45]])]
+
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
             sys.modules,
-            {"onnxruntime": mock.Mock(InferenceSession=FakeSession), "torch": None},
+            {"onnxruntime": mock.Mock(InferenceSession=CapturingSession), "numpy": None, "torch": None},
         ):
             path = Path(directory) / "model.onnx"
             path.write_bytes(b"real onnx bytes")
             result = validate_onnxruntime_equivalence(model(), path, ((1.0, 0.0),), tolerance=1e-5)
 
         self.assertTrue(result.passed)
+        self.assertEqual(captured["inputs"]["features"], [[1.0, 0.0]])
 
     def test_unsupported_export_failure_is_structured_metadata(self):
         metadata = unsupported_export_error("custom-arch", ExportFormat.ONNX, "unsupported operator aten::custom")

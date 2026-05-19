@@ -253,7 +253,7 @@ def _export_onnx(
     torch = _require_torch()
     module = _torch_linear_module(model)
     module.eval()
-    dynamic_axes = _dynamic_axes(config) if config.dynamic_batch else None
+    dynamic_axes = _dynamic_axes(config) if config.dynamic_batch or config.dynamic_sequence else None
     with torch.no_grad():
         torch.onnx.export(
             module,
@@ -316,8 +316,8 @@ def _torch_sample_inputs(sample_inputs: Sequence[Sequence[float]]):
 def _onnxruntime_sample_inputs(sample_inputs: Sequence[Sequence[float]]):
     try:
         import numpy
-    except ModuleNotFoundError as exc:
-        raise RuntimeError("install the export optional dependencies to run onnxruntime validation") from exc
+    except ModuleNotFoundError:
+        return [[float(value) for value in row] for row in sample_inputs]
     return numpy.asarray(sample_inputs, dtype=numpy.float32)
 
 
