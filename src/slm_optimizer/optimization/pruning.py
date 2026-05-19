@@ -132,6 +132,7 @@ class PruningMetadata:
     checkpoint_size_bytes: int
     pre_kd_metrics: Mapping[str, float]
     artifact_uri: str
+    layer_selection_strategy: str = "activation_norm"
 
     def mlflow_metrics(self) -> dict[str, float]:
         metrics = {
@@ -149,6 +150,7 @@ class PruningMetadata:
             "calibration_dataset": self.calibration_dataset,
             "precision": self.precision,
             "fp8_excluded": str(self.fp8_excluded).lower(),
+            "layer_selection_strategy": self.layer_selection_strategy,
             "width_pruning_target": self.width_pruning_target,
             "width_pruning_ratio": str(self.width_pruning_ratio),
             "depth_pruned_layers": ",".join(self.depth_pruned_layers),
@@ -215,6 +217,7 @@ def apply_pruning(
         checkpoint_size_bytes=after_params * checkpoint_bytes_per_parameter,
         pre_kd_metrics=pre_kd_metrics or {},
         artifact_uri=artifact_uri,
+        layer_selection_strategy=config.layer_selection_strategy,
     )
     return PruningPlan(depth_mask=depth_mask, width_masks=width_masks, metadata=metadata, scheduler_trace=scheduler_trace)
 

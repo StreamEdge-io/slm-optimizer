@@ -138,6 +138,7 @@ class E2ETrialTests(unittest.TestCase):
         logged_metrics = mlflow.log_metrics.call_args.args[0]
         logged_tags = mlflow.set_tags.call_args.args[0]
         self.assertEqual(logged_params["schema.version"], "v5")
+        self.assertEqual(logged_params["pruning.selection_strategy"], "activation_norm")
         self.assertEqual(logged_params["pruning.width_ratio"], "0.35")
         self.assertEqual(logged_params["kd.temperature"], "2.0")
         self.assertEqual(logged_params["lm_eval.policy"], "pareto_only")

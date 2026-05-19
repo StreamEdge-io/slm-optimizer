@@ -762,7 +762,7 @@ def _v5_mlflow_schema_payload(report: E2ETrialReport, config: E2ETrialConfig) ->
         "params": {
             "schema.version": "v5",
             "pruning.depth_count": str(len(str(params.get("depth_pruned_layers", "")).split(",")) if params.get("depth_pruned_layers") else 0),
-            "pruning.selection_strategy": "saliency",
+            "pruning.selection_strategy": str(params.get("layer_selection_strategy", "")),
             "pruning.width_ratio": str(params.get("width_pruning_ratio", "")),
             "pruning.target": str(params.get("width_pruning_target", "")),
             "pruning.calibration_dataset": str(params.get("calibration_dataset", "")),
