@@ -220,6 +220,27 @@ def run_pipeline_trial(
         return result
 
     stages.append("kd")
+    try:
+        kd_loss_config = KDLossConfig(str(params.get("kd_loss_config", "logit_only")))
+    except ValueError:
+        result = PipelineTrialResult(
+            run_id=trial_config.run_id,
+            stages=tuple(stages),
+            params=dict(params),
+            benchmark_score=corrected_score,
+            latency_p95=FAILED_TRIAL_LATENCY_P95,
+            pareto_candidate=False,
+            full_lm_eval_ran=False,
+            artifacts={"pruned_model": pruning_plan.metadata.artifact_uri},
+            metrics={
+                **pruning_plan.metadata.mlflow_metrics(),
+                "tinybenchmarks.irt_corrected_score": corrected_score,
+            },
+            failure_modes=("unsupported_kd_loss_config",),
+        )
+        _write_trial_result(output_dir, result)
+        return result
+
     kd_result = run_distillation(
         _teacher(),
         LinearStudent.zeros(feature_count=2, class_count=2),
@@ -227,7 +248,8 @@ def run_pipeline_trial(
         KDConfig(
             kd_temperature=float(params.get("kd_temperature", 2.0)),
             kd_alpha=float(params.get("kd_alpha", 1.0)),
-            kd_loss_config=KDLossConfig(str(params.get("kd_loss_config", "logit_only"))),
+            kd_loss_config=kd_loss_config,
+            enable_lrc=kd_loss_config == KDLossConfig.LRC,
             learning_rate=0.4,
             epochs=12,
             run_id=trial_config.run_id,
