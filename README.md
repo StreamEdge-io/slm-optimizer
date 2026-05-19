@@ -17,6 +17,7 @@ SLM Platform: Optimizer — Closed-loop, parallelized architecture search and op
 - [Structured pruning](docs/runbooks/structured-pruning.md)
 - [Knowledge distillation](docs/runbooks/knowledge-distillation.md)
 - [Optuna multi-objective NAS](docs/runbooks/optuna-nas.md)
+- [LoRA fine-tuning adapters](docs/runbooks/lora-adapters.md)
 - [Pod startup latency dashboard](docs/runbooks/pod-startup-latency-dashboard.md)
 - [Kubeflow Pipelines toaster](docs/runbooks/kfp-toaster.md)
 - [Kubeflow Pipelines toaster validation](docs/runbooks/kfp-toaster-validation.md)
