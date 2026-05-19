@@ -136,6 +136,7 @@ class QwenQualitySearchTests(unittest.TestCase):
         self.assertFalse(report.candidates[1].accepted)
         self.assertTrue(all(candidate.masks_restored for candidate in report.candidates))
         self.assertEqual(payload["accepted_count"], 1)
+        self.assertEqual(payload["candidates"][0]["width_targets"], ["self_attn", "mlp"])
 
     def test_accepted_candidate_creates_mlflow_run_when_tracking_is_configured(self):
         mlflow = mock.MagicMock()
