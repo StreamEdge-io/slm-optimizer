@@ -238,7 +238,7 @@ def apply_qwen_pruning_masks(torch: Any, model: Any, spec: QwenPruningMaskSpec, 
 
     spec.validate()
     handles: list[Any] = []
-    layer_pattern = re.compile(r"(?:^|\\.)layers\\.(\\d+)$")
+    layer_pattern = re.compile(r"(?:^|\.)layers\.(\d+)$")
     depth_layers = set(spec.depth_layers)
 
     for name, module in model.named_modules():

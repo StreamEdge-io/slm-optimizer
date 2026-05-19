@@ -196,18 +196,18 @@ def _candidate_params(
 ) -> dict[str, str]:
     pruning = dict(materialization.get("pruning", {}))
     return {
-        "schema.version": "qwen-soak-tracking-v1",
+        "soak.schema.version": "qwen-soak-tracking-v1",
         "candidate_id": candidate_id,
-        "base_model_id": str(parts.get("base_model_id", "")),
-        "quality_run_id": str(parts.get("quality_run_id", "")),
-        "materialization_run_id": str(parts.get("materialization_run_id", "")),
-        "benchmark_run_id": str(parts.get("benchmark_run_id", "")),
-        "artifact_uri": artifact_uri,
+        "soak.base_model_id": str(parts.get("base_model_id", "")),
+        "soak.quality_run_id": str(parts.get("quality_run_id", "")),
+        "soak.materialization_run_id": str(parts.get("materialization_run_id", "")),
+        "soak.benchmark_run_id": str(parts.get("benchmark_run_id", "")),
+        "soak.artifact_uri": artifact_uri,
         "depth_layers": ",".join(str(index) for index in quality.get("depth_layers", pruning.get("depth_layers", ()))),
         "width_keep_ratio": str(quality.get("width_keep_ratio", pruning.get("width_keep_ratio", ""))),
-        "candidate_dir": str(benchmark.get("candidate_dir") or materialization.get("candidate_dir", "")),
-        "candidate_rank": str(benchmark.get("rank", "")),
-        "failure_modes": "|".join(str(mode) for mode in benchmark.get("failure_modes", ())),
+        "soak.candidate_dir": str(benchmark.get("candidate_dir") or materialization.get("candidate_dir", "")),
+        "soak.candidate_rank": str(benchmark.get("rank", "")),
+        "soak.failure_modes": "|".join(str(mode) for mode in benchmark.get("failure_modes", ())),
     }
 
 
@@ -265,7 +265,7 @@ def _write_aggregate_artifacts(
             writer.writerow(
                 {
                     "candidate_id": record.candidate_id,
-                    "rank": record.params.get("candidate_rank", ""),
+                    "rank": record.params.get("soak.candidate_rank", ""),
                     "heldout_loss": record.metrics.get("quality.heldout_loss", 0.0),
                     "loss_regression": record.metrics.get("quality.loss_regression", 0.0),
                     "latency_p95": record.metrics.get("benchmark.latency_p95_seconds", 0.0),
@@ -285,7 +285,7 @@ def _write_aggregate_artifacts(
     }
     (aggregate_dir / "soak-summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
     failures = [
-        {"candidate_id": record.candidate_id, "failure_modes": record.params.get("failure_modes", "")}
+        {"candidate_id": record.candidate_id, "failure_modes": record.params.get("soak.failure_modes", "")}
         for record in records
         if not record.metrics.get("candidate.benchmark_passed", 0.0)
     ]

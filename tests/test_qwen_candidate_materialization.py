@@ -31,7 +31,7 @@ class FakeModel:
     load_kwargs = {}
 
     def __init__(self):
-        self.config = types.SimpleNamespace(num_hidden_layers=4)
+        self.config = types.SimpleNamespace(num_hidden_layers=4, layer_types=["full_attention"] * 4)
         self.model = types.SimpleNamespace(layers=["layer-0", "layer-1", "layer-2", "layer-3"])
 
     @classmethod
@@ -41,7 +41,13 @@ class FakeModel:
 
     def save_pretrained(self, path):
         Path(path, "config.json").write_text(
-            json.dumps({"model_type": "qwen2", "num_hidden_layers": self.config.num_hidden_layers}),
+            json.dumps(
+                {
+                    "model_type": "qwen2",
+                    "num_hidden_layers": self.config.num_hidden_layers,
+                    "layer_types": self.config.layer_types,
+                }
+            ),
             encoding="utf-8",
         )
         Path(path, "model.safetensors").write_bytes(b"fake-weights")
@@ -113,6 +119,7 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
         self.assertEqual(report.materialized_count, 1)
         self.assertEqual(report.skipped_count, 0)
         self.assertEqual(config["num_hidden_layers"], 3)
+        self.assertEqual(len(config["layer_types"]), 3)
         self.assertTrue(file_checks["weights"])
         self.assertTrue(file_checks["tokenizer"])
         self.assertTrue(file_checks["metadata"])
