@@ -18,10 +18,18 @@ SLM Platform: Optimizer — Closed-loop, parallelized architecture search and op
 - [Knowledge distillation](docs/runbooks/knowledge-distillation.md)
 - [Optuna multi-objective NAS](docs/runbooks/optuna-nas.md)
 - [LoRA fine-tuning adapters](docs/runbooks/lora-adapters.md)
+<<<<<<< issue-60-e2e-optimization-trial
 - [Optimized model export](docs/runbooks/optimized-model-export.md)
 - [End-to-end optimization trial](docs/runbooks/e2e-optimization-trial.md)
+=======
+- [Pod startup latency dashboard](docs/runbooks/pod-startup-latency-dashboard.md)
+- [Kubeflow Pipelines toaster](docs/runbooks/kfp-toaster.md)
+- [Kubeflow Pipelines toaster validation](docs/runbooks/kfp-toaster-validation.md)
+- [Kueue toaster queues](docs/runbooks/kueue-toaster.md)
+>>>>>>> main
 - [Loki toaster log aggregation](docs/runbooks/loki-toaster.md)
 - [Node exporter dashboard toaster validation](docs/runbooks/node-exporter-dashboard-toaster.md)
 - [kube-prometheus-stack toaster deployment](docs/runbooks/kube-prometheus-stack-toaster.md)
 - [GPU Operator toaster validation](docs/runbooks/gpu-operator-toaster.md)
 - [DCGM Exporter ServiceMonitor toaster validation](docs/runbooks/dcgm-servicemonitor-toaster.md)
+- [MLflow stack toaster](docs/runbooks/mlflow-stack-toaster.md)
