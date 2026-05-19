@@ -1,0 +1,208 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: slm-optimizer-trigger-defaults
+  namespace: kubeflow
+data:
+  BASE_MODEL_ID: Qwen/Qwen2-1.5B
+  WIDTH_PRUNING_MAX: "0.35"
+  KD_LOSS_CONFIG: logit_only
+  TRIAL_COUNT: "3"
+  DEDUPE_WINDOW_SECONDS: "900"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: slm-optimizer-trigger-state
+  namespace: kubeflow
+data: {}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: slm-optimizer-trigger-state
+  namespace: kubeflow
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    resourceNames:
+      - slm-optimizer-trigger-state
+    verbs:
+      - get
+      - patch
+      - update
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: slm-optimizer-trigger-state
+  namespace: kubeflow
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: slm-optimizer-trigger-state
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-runner
+    namespace: kubeflow
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: slm-optimizer-trigger
+  namespace: kubeflow
+  labels:
+    app.kubernetes.io/name: slm-optimizer-trigger
+    app.kubernetes.io/part-of: slm-optimizer
+spec:
+  schedule: "0 */6 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: slm-optimizer-trigger
+            app.kubernetes.io/part-of: slm-optimizer
+        spec:
+          restartPolicy: Never
+          serviceAccountName: pipeline-runner
+          containers:
+            - name: trigger
+              image: python:3.11-slim
+              imagePullPolicy: IfNotPresent
+              command:
+                - sh
+                - -c
+                - |-
+                  pip install --no-cache-dir kfp==2.15.0 kubernetes==30.1.0 &&
+                  cat >/tmp/slm_optimizer_trigger.py <<'PY'
+                  import hashlib
+                  import json
+                  import os
+                  import time
+
+                  import kfp
+                  from kfp import compiler, dsl
+                  from kubernetes import client as k8s_client
+                  from kubernetes import config as k8s_config
+
+                  namespace = os.environ["POD_NAMESPACE"]
+                  payload = {
+                      "base_model_id": os.environ["BASE_MODEL_ID"],
+                      "width_pruning_max": os.environ["WIDTH_PRUNING_MAX"],
+                      "kd_loss_config": os.environ["KD_LOSS_CONFIG"],
+                      "trial_count": os.environ["TRIAL_COUNT"],
+                  }
+                  payload_json = json.dumps(payload, sort_keys=True)
+                  payload_hash = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
+                  now = int(time.time())
+                  dedupe_window = int(os.environ["DEDUPE_WINDOW_SECONDS"])
+
+                  k8s_config.load_incluster_config()
+                  api = k8s_client.CoreV1Api()
+                  state = api.read_namespaced_config_map("slm-optimizer-trigger-state", namespace)
+                  data = state.data or {}
+                  last_hash = data.get("last_payload_hash", "")
+                  last_ts = int(data.get("last_trigger_unix", "0") or "0")
+                  if last_hash == payload_hash and now - last_ts < dedupe_window:
+                      print(
+                          "DEDUPED="
+                          + json.dumps(
+                              {
+                                  "payload_hash": payload_hash,
+                                  "age_seconds": now - last_ts,
+                                  "dedupe_window_seconds": dedupe_window,
+                              },
+                              sort_keys=True,
+                          ),
+                          flush=True,
+                      )
+                      raise SystemExit(0)
+
+                  @dsl.component(base_image="python:3.11-slim")
+                  def record_trigger(base_model_id: str, width_pruning_max: str, kd_loss_config: str, trial_count: str):
+                      print(
+                          {
+                              "base_model_id": base_model_id,
+                              "width_pruning_max": width_pruning_max,
+                              "kd_loss_config": kd_loss_config,
+                              "trial_count": trial_count,
+                          }
+                      )
+
+                  @dsl.pipeline(name="slm-optimizer-triggered-pipeline")
+                  def pipeline(base_model_id: str, width_pruning_max: str, kd_loss_config: str, trial_count: str):
+                      record_trigger(
+                          base_model_id=base_model_id,
+                          width_pruning_max=width_pruning_max,
+                          kd_loss_config=kd_loss_config,
+                          trial_count=trial_count,
+                      )
+
+                  package_path = "/tmp/slm-optimizer-triggered-pipeline.yaml"
+                  compiler.Compiler().compile(pipeline_func=pipeline, package_path=package_path)
+                  kfp_client = kfp.Client(host=os.environ["KFP_ENDPOINT"])
+                  experiment = kfp_client.create_experiment(name=os.environ["KFP_EXPERIMENT_NAME"])
+                  run = kfp_client.create_run_from_pipeline_package(
+                      pipeline_file=package_path,
+                      arguments=payload,
+                      run_name=f"slm-optimizer-trigger-{payload_hash[:12]}-{now}",
+                      experiment_id=experiment.experiment_id,
+                  )
+
+                  api.patch_namespaced_config_map(
+                      "slm-optimizer-trigger-state",
+                      namespace,
+                      k8s_client.V1ConfigMap(
+                          data={
+                              "last_payload_hash": payload_hash,
+                              "last_trigger_unix": str(now),
+                              "last_run_id": run.run_id,
+                          }
+                      ),
+                  )
+                  print("RUN_ID=" + run.run_id, flush=True)
+                  print("TRIGGER_PAYLOAD=" + payload_json, flush=True)
+                  print("PAYLOAD_HASH=" + payload_hash, flush=True)
+                  PY
+                  python /tmp/slm_optimizer_trigger.py
+              env:
+                - name: POD_NAMESPACE
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.namespace
+                - name: KFP_ENDPOINT
+                  value: http://ml-pipeline.kubeflow.svc.cluster.local:8888
+                - name: KFP_EXPERIMENT_NAME
+                  value: slm-optimizer-triggers
+                - name: BASE_MODEL_ID
+                  valueFrom:
+                    configMapKeyRef:
+                      name: slm-optimizer-trigger-defaults
+                      key: BASE_MODEL_ID
+                - name: WIDTH_PRUNING_MAX
+                  valueFrom:
+                    configMapKeyRef:
+                      name: slm-optimizer-trigger-defaults
+                      key: WIDTH_PRUNING_MAX
+                - name: KD_LOSS_CONFIG
+                  valueFrom:
+                    configMapKeyRef:
+                      name: slm-optimizer-trigger-defaults
+                      key: KD_LOSS_CONFIG
+                - name: TRIAL_COUNT
+                  valueFrom:
+                    configMapKeyRef:
+                      name: slm-optimizer-trigger-defaults
+                      key: TRIAL_COUNT
+                - name: DEDUPE_WINDOW_SECONDS
+                  valueFrom:
+                    configMapKeyRef:
+                      name: slm-optimizer-trigger-defaults
+                      key: DEDUPE_WINDOW_SECONDS
