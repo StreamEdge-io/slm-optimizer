@@ -10,7 +10,7 @@ This repository uses GitHub Projects, issues, and draft PRs as the operating sys
 - If a Ready item is an epic, do not create an implementation branch for the epic itself. Expand it into its open non-epic sub-issues and work those in roadmap order.
 - For epics that are `In progress`, move associated backlog sub-issues to `Ready` before continuing implementation work.
 - Move the selected work issue to `In progress` before implementation begins.
-- After opening a PR or draft PR, move the issue from `In progress` to `In review`.
+- After opening a PR or draft PR, move the issue from `In progress` to `In review` only after confirming the issue shows the associated PR in its Development section, the PR reports the issue in `closingIssuesReferences`, or an explicit issue comment links the PR when GitHub cannot create a formal attachment.
 - Leave epics branchless unless the user explicitly asks for epic-level documentation or metadata work.
 
 ## Branching And PRs
@@ -25,6 +25,7 @@ This repository uses GitHub Projects, issues, and draft PRs as the operating sys
 - PRs must be attached to their associated issue. After opening a PR, confirm the issue Development section shows the PR; if GitHub does not auto-link it, add an explicit issue comment linking the PR and explaining any stacked-branch context.
 - PR bodies must put `Fixes #<issue-number>` on the first line and also include `Closes #<issue-number>`, `Refs #<issue-number>`, and the full issue URL for the associated issue.
 - PRs must be attached to their associated issue. After opening a PR, confirm the issue Development section or PR `closingIssuesReferences` shows the PR-to-issue link before moving the issue to `In review`.
+- No issue may remain in `In review` without a discoverable PR association. If `closingIssuesReferences` is empty, verify the issue has a top-level comment that names and links the PR, then record that fallback in the handoff.
 - If GitHub does not auto-link a stacked PR, retarget the PR to `main` for GitHub issue attachment, keep the stacked dependency clear in the PR callout, and re-check `closingIssuesReferences`. Add an explicit issue comment only if the PR still cannot be attached.
 - PR bodies must map the issue acceptance criteria to concrete validation evidence.
 - Do not amend and force-push unless the user explicitly asks for it. If review feedback requires changes, make a new commit on the branch.
@@ -90,6 +91,7 @@ This repository uses GitHub Projects, issues, and draft PRs as the operating sys
 - Confirm branch linkage after creating or checking out an issue branch.
 - Confirm PR linkage after opening a PR or draft PR.
 - Confirm PR linkage after opening a PR or draft PR. For stacked PRs, verify `closingIssuesReferences` after any base-branch change.
+- Before moving any issue to `In review` or leaving it there at handoff, audit every `In review` issue you touched and confirm each has either a GitHub PR attachment, a non-empty PR `closingIssuesReferences` entry, or an explicit issue comment linking the PR.
 - After pushing, confirm the remote branch and PR exist.
 - At handoff, report issue number, PR number, branch, validation summary, and current project status.
 
