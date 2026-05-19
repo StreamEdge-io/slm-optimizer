@@ -8,7 +8,11 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from slm_optimizer.optimization.e2e_trial import E2ETrialConfig, run_e2e_trial
+from slm_optimizer.optimization.e2e_trial import (
+    E2ETrialConfig,
+    build_qwen_e2e_pytorchjob_manifest,
+    run_e2e_trial,
+)
 
 
 class E2ETrialTests(unittest.TestCase):
@@ -44,12 +48,18 @@ class E2ETrialTests(unittest.TestCase):
             report = run_e2e_trial(
                 E2ETrialConfig(run_id="early-stop", output_dir=Path(directory), tinybench_threshold=0.99)
             )
+            payload = json.loads((Path(directory) / "validation-report.json").read_text(encoding="utf-8"))
 
         self.assertTrue(report.early_stopped)
         self.assertEqual(report.stages, ("prune", "tinybenchmarks_gate"))
         self.assertIsNone(report.optuna_values)
         self.assertIn("tinybenchmarks_gate_below_threshold", report.failure_modes)
         self.assertIn("pre_kd_tinybench_score", report.mlflow["metrics"])
+        self.assertIn("pruned_model", report.mlflow["artifacts"])
+        self.assertEqual(report.mlflow["lineage"]["pruning"], report.mlflow["artifacts"]["pruned_model"])
+        self.assertIsNone(report.mlflow["lineage"]["kd"])
+        self.assertIsNone(report.mlflow["lineage"]["export"])
+        self.assertEqual(payload["mlflow"]["lineage"]["pruning"], report.mlflow["artifacts"]["pruned_model"])
 
     def test_mlflow_payload_contains_metrics_artifacts_hyperparams_and_lineage(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -144,6 +154,80 @@ class E2ETrialTests(unittest.TestCase):
         self.assertEqual(report.mlflow["tracking"]["verified_lineage_tag"], "slm.artifact.exported_model")
         self.assertEqual(report.mlflow["tracking"]["verified_report_artifact"], "validation-report.json")
         self.assertEqual(payload["mlflow"]["tracking"]["run_id"], "mlflow-run-1")
+    def test_qwen_real_model_path_requires_skip_lora_without_training_data(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.e2e_trial._require_hf_runtime"
+        ) as require_runtime:
+            report = run_e2e_trial(
+                E2ETrialConfig(
+                    run_id="qwen-lora-required",
+                    output_dir=Path(directory),
+                    model_id="Qwen/Qwen2-1.5B",
+                    local_files_only=True,
+                    device="cuda",
+                    skip_lora=False,
+                )
+            )
+            payload = json.loads((Path(directory) / "validation-report.json").read_text(encoding="utf-8"))
+
+        require_runtime.assert_not_called()
+        self.assertIn("lora_skip_required_without_training_data", report.failure_modes)
+        self.assertFalse(report.lora["lora_skipped"])
+        self.assertEqual(payload["model_id"], "Qwen/Qwen2-1.5B")
+
+    def test_qwen_real_model_path_records_hf_dependency_failure(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.e2e_trial._require_hf_runtime",
+            side_effect=RuntimeError("huggingface-hub>=0.34.0,<1.0 is required"),
+        ):
+            report = run_e2e_trial(
+                E2ETrialConfig(
+                    run_id="qwen-missing-runtime",
+                    output_dir=Path(directory),
+                    model_id="Qwen/Qwen2-1.5B",
+                    local_files_only=True,
+                    device="cuda",
+                    skip_lora=True,
+                    iterations=50,
+                )
+            )
+
+        self.assertEqual(report.stages, ("load_model",))
+        self.assertIn("hf_runtime_unavailable", report.failure_modes[0])
+        self.assertTrue(report.lora["lora_skipped"])
+        self.assertEqual(report.lora["lora_skip_reason"], "no_training_data")
+        self.assertEqual(report.iterations, 50)
+
+    def test_qwen_e2e_pytorchjob_manifest_targets_k3s_gpu_queue(self):
+        manifest = build_qwen_e2e_pytorchjob_manifest(iterations=50)
+        container = manifest["spec"]["pytorchReplicaSpecs"]["Master"]["template"]["spec"]["containers"][0]
+
+        self.assertEqual(manifest["kind"], "PyTorchJob")
+        self.assertEqual(manifest["metadata"]["namespace"], "slm-training")
+        self.assertEqual(manifest["metadata"]["labels"]["kueue.x-k8s.io/queue-name"], "kfp-training")
+        self.assertEqual(manifest["spec"]["pytorchReplicaSpecs"]["Master"]["template"]["spec"]["runtimeClassName"], "nvidia")
+        self.assertEqual(container["resources"]["limits"]["nvidia.com/gpu"], 1)
+        self.assertIn("Qwen/Qwen2-1.5B", container["command"])
+        self.assertIn("--skip-lora", container["command"])
+        self.assertEqual(container["command"][-1], "50")
+
+    def test_qwen_failure_report_does_not_claim_checkpoint_artifact(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.e2e_trial._require_hf_runtime",
+            side_effect=RuntimeError("missing hf runtime"),
+        ):
+            report = run_e2e_trial(
+                E2ETrialConfig(
+                    run_id="qwen-no-checkpoint",
+                    output_dir=Path(directory),
+                    model_id="Qwen/Qwen2-1.5B",
+                    local_files_only=True,
+                    device="cuda",
+                    skip_lora=True,
+                )
+            )
+
+        self.assertIsNone(report.export_path)
 
 
 if __name__ == "__main__":

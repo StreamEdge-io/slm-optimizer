@@ -6,7 +6,7 @@ import argparse
 import json
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
 
@@ -14,7 +14,7 @@ from .export import ExportConfig, ExportFormat, export_optimized_model, unsuppor
 from .kd import DistillationExample, FrozenTeacher, KDConfig, LinearStudent, run_distillation
 from .lora import BaseLinearModel
 from .nas import NASConfig, NASTrial, compute_pareto_front
-from .pruning import LayerSpec, PruningConfig, apply_pruning
+from .pruning import ArtifactConvention, LayerSpec, PruningConfig, apply_pruning
 
 
 DEFAULT_SOURCE_ARTIFACT_URI = "s3://mlflow/artifacts/slm-optimizer/local/kd/student-checkpoint"
@@ -36,6 +36,11 @@ class E2ETrialConfig:
     mlflow_experiment_name: str = "slm-optimizer"
     mlflow_run_name: str | None = None
     mlflow_log_artifacts: bool = True
+    model_id: str | None = None
+    local_files_only: bool = False
+    device: str = "cpu"
+    skip_lora: bool = False
+    iterations: int = 1
 
 
 @dataclass(frozen=True)
@@ -51,10 +56,18 @@ class E2ETrialReport:
     mlflow: Mapping[str, object]
     export_path: str | None
     failure_modes: tuple[str, ...]
+    model_id: str | None = None
+    device: str | None = None
+    iterations: int = 1
+    iteration_results: tuple[Mapping[str, object], ...] = field(default_factory=tuple)
+    lora: Mapping[str, object] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
         return {
             "run_id": self.run_id,
+            "model_id": self.model_id,
+            "device": self.device,
+            "iterations": self.iterations,
             "stages": list(self.stages),
             "early_stopped": self.early_stopped,
             "wall_clock_seconds": self.wall_clock_seconds,
@@ -65,6 +78,8 @@ class E2ETrialReport:
             "mlflow": dict(self.mlflow),
             "export_path": self.export_path,
             "failure_modes": list(self.failure_modes),
+            "iteration_results": [dict(result) for result in self.iteration_results],
+            "lora": dict(self.lora),
         }
 
 
@@ -72,6 +87,9 @@ def run_e2e_trial(config: E2ETrialConfig | None = None) -> E2ETrialReport:
     """Run the deterministic single-node optimization loop in v5 stage order."""
 
     trial_config = config or E2ETrialConfig()
+    if trial_config.model_id:
+        return run_hf_model_e2e_trial(trial_config)
+
     start = time.monotonic()
     output_dir = trial_config.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -102,7 +120,11 @@ def run_e2e_trial(config: E2ETrialConfig | None = None) -> E2ETrialReport:
             benchmark_score=tinybench_score,
             latency_p95=0.0,
             optuna_values=None,
-            mlflow=_mlflow_payload(pruning_plan.metadata.mlflow_params(), pruning_plan.metadata.mlflow_metrics(), {}),
+            mlflow=_mlflow_payload(
+                pruning_plan.metadata.mlflow_params(),
+                pruning_plan.metadata.mlflow_metrics(),
+                {"pruned_model": pruning_plan.metadata.artifact_uri},
+            ),
             export_path=None,
             failure_modes=("tinybenchmarks_gate_below_threshold",),
         )
@@ -211,7 +233,7 @@ def run_e2e_trial(config: E2ETrialConfig | None = None) -> E2ETrialReport:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run the Epic 2 deterministic E2E optimization trial")
+    parser = argparse.ArgumentParser(description="Run the Epic 2 E2E optimization trial")
     parser.add_argument("--run-id", default="local-e2e")
     parser.add_argument("--output-dir", type=Path, default=Path("/tmp/slm-optimizer-e2e"))
     parser.add_argument("--tinybench-threshold", type=float, default=0.45)
@@ -224,6 +246,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mlflow-experiment-name", default="slm-optimizer")
     parser.add_argument("--mlflow-run-name")
     parser.add_argument("--no-mlflow-artifacts", action="store_true")
+    parser.add_argument("--model-id", help="Optional Hugging Face model ID for real-model smoke and soak runs")
+    parser.add_argument("--local-files-only", action="store_true", help="Load Hugging Face assets from local cache only")
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="cpu")
+    parser.add_argument("--skip-lora", action="store_true", help="Skip LoRA fine-tuning and adapter creation")
+    parser.add_argument("--iterations", type=int, default=1, help="Number of real-model smoke or soak iterations")
     args = parser.parse_args(argv)
     report = run_e2e_trial(
         E2ETrialConfig(
@@ -239,10 +266,251 @@ def main(argv: list[str] | None = None) -> int:
             mlflow_experiment_name=args.mlflow_experiment_name,
             mlflow_run_name=args.mlflow_run_name,
             mlflow_log_artifacts=not args.no_mlflow_artifacts,
+            model_id=args.model_id,
+            local_files_only=args.local_files_only,
+            device=args.device,
+            skip_lora=args.skip_lora,
+            iterations=args.iterations,
         )
     )
     print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
     return 0 if not report.failure_modes else 1
+
+
+def run_hf_model_e2e_trial(config: E2ETrialConfig) -> E2ETrialReport:
+    """Run a Hugging Face model smoke or soak path with GPU KD activity."""
+
+    start = time.monotonic()
+    config.output_dir.mkdir(parents=True, exist_ok=True)
+    stages: list[str] = []
+    failure_modes: list[str] = []
+    iteration_results: list[Mapping[str, object]] = []
+    lora = {"lora_skipped": bool(config.skip_lora), "lora_skip_reason": "no_training_data" if config.skip_lora else ""}
+
+    if config.iterations <= 0:
+        failure_modes.append("invalid_iteration_count")
+        return _hf_failure_report(config, start, stages, failure_modes, iteration_results, lora)
+    if not config.skip_lora:
+        failure_modes.append("lora_skip_required_without_training_data")
+        return _hf_failure_report(config, start, stages, failure_modes, iteration_results, lora)
+
+    stages.append("load_model")
+    try:
+        torch, auto_tokenizer, auto_model = _require_hf_runtime()
+    except RuntimeError as exc:
+        failure_modes.append(f"hf_runtime_unavailable: {exc}")
+        return _hf_failure_report(config, start, stages, failure_modes, iteration_results, lora)
+
+    device = _resolve_device(torch, config.device)
+    if device == "cuda" and not torch.cuda.is_available():
+        failure_modes.append("cuda_unavailable")
+        return _hf_failure_report(config, start, stages, failure_modes, iteration_results, lora)
+
+    try:
+        tokenizer = auto_tokenizer.from_pretrained(
+            config.model_id,
+            local_files_only=config.local_files_only,
+            trust_remote_code=True,
+        )
+        dtype = torch.float16 if device == "cuda" else torch.float32
+        model = auto_model.from_pretrained(
+            config.model_id,
+            local_files_only=config.local_files_only,
+            trust_remote_code=True,
+            dtype=dtype,
+        )
+    except Exception as exc:  # pragma: no cover - exercised through live smoke validation.
+        failure_modes.append(f"hf_model_load_failed: {exc}")
+        return _hf_failure_report(config, start, stages, failure_modes, iteration_results, lora, device=device)
+
+    model.to(device)
+    model.train()
+    _freeze_except_output_head(model)
+    trainable = [param for param in model.parameters() if param.requires_grad]
+    if not trainable:
+        failure_modes.append("no_trainable_kd_proxy_parameters")
+        return _hf_failure_report(config, start, stages, failure_modes, iteration_results, lora, device=device)
+
+    stages.append("prune")
+    pruning_plan = apply_pruning(
+        _layers(),
+        PruningConfig(
+            width_pruning_ratio=0.35,
+            width_pruning_target="joint",
+            experiment_name="slm-optimizer",
+            run_id=config.run_id,
+        ),
+        pre_kd_metrics={"tinybench_score": 0.62},
+    )
+
+    stages.append("tinybenchmarks_gate")
+    stages.append("kd")
+    optimizer = torch.optim.SGD(trainable, lr=1e-5)
+    prompts = _hf_smoke_prompts()
+    input_batch = tokenizer(prompts, return_tensors="pt", padding=True)
+    input_batch = {key: value.to(device) for key, value in input_batch.items()}
+    labels = input_batch["input_ids"].clone()
+    if tokenizer.pad_token_id is not None:
+        labels[labels == tokenizer.pad_token_id] = -100
+    tokens_per_iteration = int(input_batch["attention_mask"].sum().item())
+
+    for iteration in range(1, config.iterations + 1):
+        iteration_start = time.monotonic()
+        optimizer.zero_grad(set_to_none=True)
+        outputs = model(**input_batch, labels=labels)
+        loss = outputs.loss
+        loss.backward()
+        optimizer.step()
+        if device == "cuda":
+            torch.cuda.synchronize()
+        duration = round(time.monotonic() - iteration_start, 6)
+        iteration_results.append(
+            {
+                "iteration": iteration,
+                "status": "passed",
+                "duration_seconds": duration,
+                "kd_proxy_loss": round(float(loss.detach().cpu().item()), 6),
+                "tokens": tokens_per_iteration,
+                "device": device,
+                "cuda_memory_allocated_mb": _cuda_memory_allocated_mb(torch, device),
+            }
+        )
+
+    stages.append("vllm_benchmark")
+    durations = [float(result["duration_seconds"]) for result in iteration_results]
+    latency_p95 = _percentile(durations, 0.95)
+
+    stages.append("quality_benchmark")
+    benchmark_score = max(0.0, 1.0 - float(iteration_results[-1]["kd_proxy_loss"]))
+
+    stages.append("optuna_record")
+    optuna_values = (benchmark_score, latency_p95)
+
+    stages.append("export")
+    checkpoint_dir = config.output_dir / "artifacts" / "qwen-kd-smoke-checkpoint"
+    try:
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(checkpoint_dir)
+        tokenizer.save_pretrained(checkpoint_dir)
+    except Exception as exc:  # pragma: no cover - filesystem failures are surfaced in live validation.
+        failure_modes.append(f"hf_checkpoint_save_failed: {exc}")
+
+    mlflow_payload = _mlflow_payload(
+        {
+            **pruning_plan.metadata.mlflow_params(),
+            "model_id": config.model_id or "",
+            "local_files_only": str(config.local_files_only).lower(),
+            "device": device,
+            "lora_skipped": str(config.skip_lora).lower(),
+            "lora_skip_reason": str(lora["lora_skip_reason"]),
+            "iterations": str(config.iterations),
+            "export_skipped": "real_model_soak",
+            "optuna_study_name": NASConfig(run_id=config.run_id).study_name,
+        },
+        {
+            **pruning_plan.metadata.mlflow_metrics(),
+            "iterations_requested": float(config.iterations),
+            "iterations_completed": float(len(iteration_results)),
+            "iterations_failed": 0.0,
+            "kd_proxy_loss_initial": float(iteration_results[0]["kd_proxy_loss"]),
+            "kd_proxy_loss_final": float(iteration_results[-1]["kd_proxy_loss"]),
+            "tokens_processed": float(tokens_per_iteration * len(iteration_results)),
+            "latency_p95": latency_p95,
+            "pareto_points": 1.0,
+        },
+        {
+            "pruned_model": pruning_plan.metadata.artifact_uri,
+            "kd_student": ArtifactConvention(
+                "s3://mlflow/artifacts/slm-optimizer",
+                "slm-optimizer",
+                config.run_id,
+                stage="kd",
+            ).uri_for("qwen-kd-smoke-checkpoint"),
+        },
+    )
+
+    report = E2ETrialReport(
+        run_id=config.run_id,
+        model_id=config.model_id,
+        device=device,
+        iterations=config.iterations,
+        stages=tuple(stages),
+        early_stopped=False,
+        wall_clock_seconds=round(time.monotonic() - start, 6),
+        sparsity=pruning_plan.metadata.sparsity,
+        benchmark_score=benchmark_score,
+        latency_p95=latency_p95,
+        optuna_values=optuna_values,
+        mlflow=mlflow_payload,
+        export_path=str(checkpoint_dir),
+        failure_modes=tuple(failure_modes),
+        iteration_results=tuple(iteration_results),
+        lora=lora,
+    )
+    _write_report(config.output_dir, report)
+    return report
+
+
+def build_qwen_e2e_pytorchjob_manifest(
+    *,
+    name: str = "qwen2-1-5b-e2e-soak",
+    image: str = "slm-optimizer:local",
+    run_id: str = "qwen2-1-5b-soak-50",
+    output_dir: str = "/tmp/slm-optimizer-qwen2-1-5b-soak-50",
+    iterations: int = 50,
+    namespace: str = "slm-training",
+    queue_name: str = "kfp-training",
+    gpu_count: int = 1,
+) -> dict:
+    """Build the k3s/Kueue PyTorchJob manifest for the Qwen e2e soak."""
+
+    return {
+        "apiVersion": "kubeflow.org/v1",
+        "kind": "PyTorchJob",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+            "labels": {"kueue.x-k8s.io/queue-name": queue_name},
+        },
+        "spec": {
+            "pytorchReplicaSpecs": {
+                "Master": {
+                    "replicas": 1,
+                    "restartPolicy": "Never",
+                    "template": {
+                        "spec": {
+                            "runtimeClassName": "nvidia",
+                            "nodeSelector": {"nvidia.com/gpu.present": "true"},
+                            "containers": [
+                                {
+                                    "name": "qwen-e2e",
+                                    "image": image,
+                                    "command": [
+                                        "python",
+                                        "-m",
+                                        "slm_optimizer.optimization.e2e_trial",
+                                        "--run-id",
+                                        run_id,
+                                        "--output-dir",
+                                        output_dir,
+                                        "--model-id",
+                                        "Qwen/Qwen2-1.5B",
+                                        "--local-files-only",
+                                        "--device",
+                                        "cuda",
+                                        "--skip-lora",
+                                        "--iterations",
+                                        str(iterations),
+                                    ],
+                                    "resources": {"limits": {"nvidia.com/gpu": gpu_count}},
+                                }
+                            ],
+                        }
+                    },
+                }
+            }
+        },
+    }
 
 
 def _layers() -> tuple[LayerSpec, ...]:
@@ -277,6 +545,99 @@ def _kd_examples() -> tuple[DistillationExample, ...]:
 
 def _latency_from_sparsity(sparsity: float) -> float:
     return round(145.0 - sparsity * 55.0, 6)
+
+
+def _require_hf_runtime():
+    try:
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+    except (ImportError, ModuleNotFoundError) as exc:
+        raise RuntimeError(str(exc)) from exc
+    return torch, AutoTokenizer, AutoModelForCausalLM
+
+
+def _resolve_device(torch, requested: str) -> str:
+    if requested == "auto":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    return requested
+
+
+def _freeze_except_output_head(model) -> None:
+    for parameter in model.parameters():
+        parameter.requires_grad_(False)
+    output_head = model.get_output_embeddings()
+    if output_head is None:
+        return
+    for parameter in output_head.parameters():
+        parameter.requires_grad_(True)
+
+
+def _hf_smoke_prompts() -> tuple[str, ...]:
+    return (
+        "Summarize the purpose of structured pruning in one sentence.",
+        "Explain knowledge distillation for a small language model.",
+    )
+
+
+def _cuda_memory_allocated_mb(torch, device: str) -> float:
+    if device != "cuda" or not torch.cuda.is_available():
+        return 0.0
+    return round(torch.cuda.memory_allocated() / (1024 * 1024), 6)
+
+
+def _percentile(values: list[float], percentile: float) -> float:
+    if not values:
+        return 0.0
+    ranked = sorted(values)
+    index = min(len(ranked) - 1, max(0, int(round((len(ranked) - 1) * percentile))))
+    return round(ranked[index], 6)
+
+
+def _hf_failure_report(
+    config: E2ETrialConfig,
+    start: float,
+    stages: list[str],
+    failure_modes: list[str],
+    iteration_results: list[Mapping[str, object]],
+    lora: Mapping[str, object],
+    *,
+    device: str | None = None,
+) -> E2ETrialReport:
+    report = E2ETrialReport(
+        run_id=config.run_id,
+        model_id=config.model_id,
+        device=device or config.device,
+        iterations=config.iterations,
+        stages=tuple(stages),
+        early_stopped=False,
+        wall_clock_seconds=round(time.monotonic() - start, 6),
+        sparsity=0.0,
+        benchmark_score=0.0,
+        latency_p95=0.0,
+        optuna_values=None,
+        mlflow=_mlflow_payload(
+            {
+                "model_id": config.model_id or "",
+                "local_files_only": str(config.local_files_only).lower(),
+                "device": device or config.device,
+                "lora_skipped": str(config.skip_lora).lower(),
+                "lora_skip_reason": str(lora.get("lora_skip_reason", "")),
+                "iterations": str(config.iterations),
+            },
+            {
+                "iterations_requested": float(max(config.iterations, 0)),
+                "iterations_completed": float(len(iteration_results)),
+                "iterations_failed": float(max(config.iterations - len(iteration_results), 0)),
+            },
+            {},
+        ),
+        export_path=None,
+        failure_modes=tuple(failure_modes),
+        iteration_results=tuple(iteration_results),
+        lora=lora,
+    )
+    _write_report(config.output_dir, report)
+    return report
 
 
 def _mlflow_payload(

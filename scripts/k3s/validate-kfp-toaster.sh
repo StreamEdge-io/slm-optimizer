@@ -86,21 +86,21 @@ spec:
 
               @dsl.component(base_image="python:3.11-slim")
               def hello_world():
-                  message = "hello from issue 53"
+                  message = "hello from issue 67"
                   print(message)
 
-              @dsl.pipeline(name="issue-53-hello-world")
+              @dsl.pipeline(name="issue-67-hello-world")
               def pipeline():
                   hello_world()
 
-              package_path = "/tmp/issue-53-hello-world.yaml"
+              package_path = "/tmp/issue-67-hello-world.yaml"
               compiler.Compiler().compile(pipeline_func=pipeline, package_path=package_path)
               client = kfp.Client(host="http://ml-pipeline.$namespace.svc.cluster.local:8888")
-              experiment = client.create_experiment(name="issue-53-validation")
+              experiment = client.create_experiment(name="issue-67-validation")
               run = client.create_run_from_pipeline_package(
                   pipeline_file=package_path,
                   arguments={},
-                  run_name=f"issue-53-hello-world-{int(time.time())}",
+                  run_name=f"issue-67-hello-world-{int(time.time())}",
                   experiment_id=experiment.experiment_id,
               )
 

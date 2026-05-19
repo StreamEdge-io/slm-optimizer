@@ -20,6 +20,11 @@ lora = [
     "peft>=0.11",
     "transformers>=4.40",
 ]
+hf = [
+    "huggingface-hub>=0.34,<1.0",
+    "torch>=2.2",
+    "transformers>=4.57",
+]
 export = [
     "onnx>=1.16",
     "onnxruntime>=1.17",

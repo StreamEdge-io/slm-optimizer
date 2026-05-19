@@ -52,3 +52,5 @@ The script compiles a KFP v2 hello-world pipeline with the KFP SDK, submits it t
 ## Queue Access
 
 The validation submitter uses the `pipeline-runner` service account in namespace `kubeflow`. Later GPU pipeline components can target the existing Kueue LocalQueue `kubeflow/kfp-training` by setting the `kueue.x-k8s.io/queue-name` label on generated Jobs.
+
+KFP is used as the orchestration layer only. The primary Pareto search path remains Optuna NSGA-II calling the optimization DAG as a Python objective; Katib pipeline-as-trial integration is intentionally not used.
