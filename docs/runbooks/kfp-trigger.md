@@ -29,7 +29,15 @@ The trigger logs structured lines suitable for Loki/Grafana follow-up:
 ```text
 RUN_ID=<kfp-run-id>
 TRIGGER_PAYLOAD={"base_model_id": "...", "kd_loss_config": "...", "trial_count": "...", "width_pruning_max": "..."}
+PIPELINE_STAGES=prune,tinybenchmarks_gate,kd,vllm_benchmark,quality_benchmark,export
 PAYLOAD_HASH=<sha256>
+```
+
+The submitted KFP package contains the optimization stage chain instead of a trigger-only no-op task:
+
+```text
+prune -> tinybenchmarks_gate -> kd -> vllm_benchmark
+   \-> quality_benchmark -> export
 ```
 
 ## Payload Overrides
@@ -70,13 +78,15 @@ K3S_KFP_TRIGGER_EVIDENCE_DIR=/tmp/slm-optimizer-kfp-trigger-evidence-73 \
 scripts/k3s/validate-kfp-trigger-toaster.sh
 ```
 
-The validation applies the CronJob manifest, creates a manual trigger Job, confirms a KFP run was submitted, creates a second Job with the same payload to prove dedupe behavior, and verifies the submitted run through the KFP API.
+The validation applies the CronJob manifest, creates a manual trigger Job, confirms a KFP run was submitted, verifies the created Argo workflow contains the optimization DAG stages, creates a second Job with the same payload to prove dedupe behavior, and verifies the submitted run through the KFP API.
 
-Observed toaster evidence:
+Observed toaster evidence for issue 4.14:
 
 - `CronJob/slm-optimizer-trigger` was applied in namespace `kubeflow` with a six-hour schedule.
-- Manual trigger Job completed and submitted KFP run `2b9d7917-4050-4ae8-8a83-b1bb5118eeba`.
+- Manual trigger Job completed and submitted KFP run `11817bc5-cbe6-4c9c-83eb-bedeea5c9780`.
 - Trigger payload was `{"base_model_id": "Qwen/Qwen2-1.5B", "kd_loss_config": "logit_only", "trial_count": "3", "width_pruning_max": "0.35"}`.
+- Trigger logs included `PIPELINE_STAGES=prune,tinybenchmarks_gate,kd,vllm_benchmark,quality_benchmark,export`.
 - Payload hash was `c4211962de13733e176582ddfd9077fe15215b6e8cab0fdb488c45f8daeab6d0`.
-- Duplicate trigger Job logged `DEDUPED={"age_seconds": 13, "dedupe_window_seconds": 900, "payload_hash": "c4211962de13733e176582ddfd9077fe15215b6e8cab0fdb488c45f8daeab6d0"}`.
-- KFP API verification returned `VERIFIED_RUN_ID=2b9d7917-4050-4ae8-8a83-b1bb5118eeba` and `VERIFIED_STATE=RUNNING`.
+- Duplicate trigger Job logged `DEDUPED={"age_seconds": 15, "dedupe_window_seconds": 900, "payload_hash": "c4211962de13733e176582ddfd9077fe15215b6e8cab0fdb488c45f8daeab6d0"}`.
+- KFP API verification returned `VERIFIED_RUN_ID=11817bc5-cbe6-4c9c-83eb-bedeea5c9780` and `VERIFIED_STATE=RUNNING`.
+- Argo workflow `slm-optimizer-triggered-pipeline-89xjb` was `Running` and included templates for `prune`, `tinybenchmarks-gate`, `kd`, `vllm-benchmark`, `quality-benchmark`, and `export`; the validation script derived this from workflow metadata instead of trusting the trigger log line.
