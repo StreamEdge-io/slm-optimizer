@@ -38,6 +38,15 @@ loki_query() {
   curl -fsS --get "http://127.0.0.1:13100/loki/api/v1/query_range" --data-urlencode "query=$query" --data-urlencode "limit=10"
 }
 
+write_evidence() {
+  local filename="$1"
+  if [[ -n "$evidence_dir" ]]; then
+    tee "$evidence_dir/$filename"
+  else
+    cat
+  fi
+}
+
 if [[ -n "$evidence_dir" ]]; then
   mkdir -p "$evidence_dir"
   exec > >(tee "$evidence_dir/qwen-optimization-dashboard-validate.log") 2>&1
@@ -64,19 +73,19 @@ wait_for_url "http://127.0.0.1:13000/api/health" "Grafana"
 wait_for_url "http://127.0.0.1:13100/loki/api/v1/status/buildinfo" "Loki"
 
 echo "Prometheus DCGM GPU utilization query:"
-prom_query "DCGM_FI_DEV_GPU_UTIL" | tee "${evidence_dir:+$evidence_dir/prometheus-dcgm-gpu-util.json}"
+prom_query "DCGM_FI_DEV_GPU_UTIL" | write_evidence "prometheus-dcgm-gpu-util.json"
 
 echo "Prometheus DCGM framebuffer query:"
-prom_query "DCGM_FI_DEV_FB_USED" | tee "${evidence_dir:+$evidence_dir/prometheus-dcgm-fb-used.json}"
+prom_query "DCGM_FI_DEV_FB_USED" | write_evidence "prometheus-dcgm-fb-used.json"
 
 echo "Prometheus pod phase query:"
-prom_query "sum by (phase) (kube_pod_status_phase{namespace=\"slm-training\"})" | tee "${evidence_dir:+$evidence_dir/prometheus-pod-phase.json}"
+prom_query "sum by (phase) (kube_pod_status_phase{namespace=\"slm-training\"})" | write_evidence "prometheus-pod-phase.json"
 
 echo "Prometheus Kueue query:"
-prom_query "kueue_admitted_workloads" | tee "${evidence_dir:+$evidence_dir/prometheus-kueue-admitted.json}"
+prom_query "kueue_admitted_workloads" | write_evidence "prometheus-kueue-admitted.json"
 
 echo "Loki Qwen stage query:"
-loki_query '{namespace="slm-training"} |~ "quality_search|qwen_materialization|qwen_candidate_benchmark|qwen_soak"' | tee "${evidence_dir:+$evidence_dir/loki-qwen-stage.json}"
+loki_query '{namespace="slm-training"} |~ "quality_search|qwen_materialization|qwen_candidate_benchmark|qwen_soak"' | write_evidence "loki-qwen-stage.json"
 
 grafana_user="$(kubectl -n "$monitoring_namespace" get secret kube-prometheus-stack-grafana -o jsonpath='{.data.admin-user}' | base64 -d)"
 grafana_password="$(kubectl -n "$monitoring_namespace" get secret kube-prometheus-stack-grafana -o jsonpath='{.data.admin-password}' | base64 -d)"
@@ -96,5 +105,5 @@ if ! printf '%s' "$dashboard_json" | grep -q '"uid":"qwen-optimization-health"';
   exit 1
 fi
 
-echo "$dashboard_json" | tee "${evidence_dir:+$evidence_dir/grafana-qwen-dashboard.json}" >/dev/null
+echo "$dashboard_json" | write_evidence "grafana-qwen-dashboard.json" >/dev/null
 echo "Grafana dashboard loaded: qwen-optimization-health"
