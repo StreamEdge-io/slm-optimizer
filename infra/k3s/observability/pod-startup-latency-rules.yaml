@@ -1,0 +1,39 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: slm-pod-startup-latency
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: slm.pod-startup-latency
+      rules:
+        - record: slm:pod_created_to_scheduled_seconds
+          expr: |
+            (
+              max by (namespace, pod, uid) (kube_pod_status_scheduled_time)
+              -
+              max by (namespace, pod, uid) (kube_pod_created)
+            )
+            * on (namespace, pod) group_left (workload, workload_type)
+              max by (namespace, pod, workload, workload_type) (namespace_workload_pod:kube_pod_owner:relabel)
+        - record: slm:pod_scheduled_to_ready_seconds
+          expr: |
+            (
+              max by (namespace, pod, uid) (kube_pod_status_ready_time)
+              -
+              max by (namespace, pod, uid) (kube_pod_status_scheduled_time)
+            )
+            * on (namespace, pod) group_left (workload, workload_type)
+              max by (namespace, pod, workload, workload_type) (namespace_workload_pod:kube_pod_owner:relabel)
+        - record: slm:container_scheduled_to_ready_seconds
+          expr: |
+            (
+              max by (namespace, pod, uid, container) (kube_pod_status_container_ready_time)
+              -
+              on (namespace, pod, uid) group_left
+                max by (namespace, pod, uid) (kube_pod_status_scheduled_time)
+            )
+            * on (namespace, pod) group_left (workload, workload_type)
+              max by (namespace, pod, workload, workload_type) (namespace_workload_pod:kube_pod_owner:relabel)
