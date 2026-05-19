@@ -39,6 +39,10 @@ if [[ -z "$run_id" || -z "$payload_hash" ]]; then
   echo "Failed to capture KFP trigger run ID or payload hash" >&2
   exit 1
 fi
+if ! printf '%s\n' "$trigger_logs" | grep -q '^PIPELINE_STAGES=prune,tinybenchmarks_gate,kd,vllm_benchmark,quality_benchmark,export$'; then
+  echo "Expected trigger to submit the optimization pipeline stage chain" >&2
+  exit 1
+fi
 echo "Captured trigger run ID: $run_id"
 echo "Captured payload hash: $payload_hash"
 

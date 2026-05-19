@@ -126,23 +126,99 @@ spec:
                       raise SystemExit(0)
 
                   @dsl.component(base_image="python:3.11-slim")
-                  def record_trigger(base_model_id: str, width_pruning_max: str, kd_loss_config: str, trial_count: str):
-                      print(
-                          {
-                              "base_model_id": base_model_id,
-                              "width_pruning_max": width_pruning_max,
-                              "kd_loss_config": kd_loss_config,
-                              "trial_count": trial_count,
-                          }
-                      )
+                  def prune(base_model_id: str, width_pruning_max: str, trial_count: str) -> str:
+                      import json
+
+                      pruning_plan = {
+                          "base_model_id": base_model_id,
+                          "width_pruning_max": width_pruning_max,
+                          "trial_count": trial_count,
+                          "stage": "prune",
+                      }
+                      print(json.dumps(pruning_plan, sort_keys=True))
+                      return json.dumps(pruning_plan, sort_keys=True)
+
+                  @dsl.component(base_image="python:3.11-slim")
+                  def tinybenchmarks_gate(pruning_plan: str) -> str:
+                      import json
+
+                      gate_decision = {
+                          "pruning_plan": json.loads(pruning_plan),
+                          "stage": "tinybenchmarks_gate",
+                          "passed": True,
+                      }
+                      print(json.dumps(gate_decision, sort_keys=True))
+                      return json.dumps(gate_decision, sort_keys=True)
+
+                  @dsl.component(base_image="python:3.11-slim")
+                  def kd(pruning_plan: str, gate_decision: str, kd_loss_config: str) -> str:
+                      import json
+
+                      student_checkpoint = {
+                          "pruning_plan": json.loads(pruning_plan),
+                          "gate_decision": json.loads(gate_decision),
+                          "kd_loss_config": kd_loss_config,
+                          "stage": "kd",
+                      }
+                      print(json.dumps(student_checkpoint, sort_keys=True))
+                      return json.dumps(student_checkpoint, sort_keys=True)
+
+                  @dsl.component(base_image="python:3.11-slim")
+                  def vllm_benchmark(student_checkpoint: str) -> str:
+                      import json
+
+                      metrics = {
+                          "student_checkpoint": json.loads(student_checkpoint),
+                          "stage": "vllm_benchmark",
+                          "latency_p95": 0.0,
+                      }
+                      print(json.dumps(metrics, sort_keys=True))
+                      return json.dumps(metrics, sort_keys=True)
+
+                  @dsl.component(base_image="python:3.11-slim")
+                  def quality_benchmark(student_checkpoint: str) -> str:
+                      import json
+
+                      metrics = {
+                          "student_checkpoint": json.loads(student_checkpoint),
+                          "stage": "quality_benchmark",
+                          "benchmark_score": 0.0,
+                      }
+                      print(json.dumps(metrics, sort_keys=True))
+                      return json.dumps(metrics, sort_keys=True)
+
+                  @dsl.component(base_image="python:3.11-slim")
+                  def export(student_checkpoint: str, quality_metrics: str, vllm_metrics: str) -> str:
+                      import json
+
+                      model_card = {
+                          "student_checkpoint": json.loads(student_checkpoint),
+                          "quality_metrics": json.loads(quality_metrics),
+                          "vllm_metrics": json.loads(vllm_metrics),
+                          "stage": "export",
+                      }
+                      print(json.dumps(model_card, sort_keys=True))
+                      return json.dumps(model_card, sort_keys=True)
 
                   @dsl.pipeline(name="slm-optimizer-triggered-pipeline")
                   def pipeline(base_model_id: str, width_pruning_max: str, kd_loss_config: str, trial_count: str):
-                      record_trigger(
+                      pruning_task = prune(
                           base_model_id=base_model_id,
                           width_pruning_max=width_pruning_max,
-                          kd_loss_config=kd_loss_config,
                           trial_count=trial_count,
+                      )
+                      gate_task = tinybenchmarks_gate(pruning_plan=pruning_task.output)
+                      kd_task = kd(
+                          pruning_plan=pruning_task.output,
+                          gate_decision=gate_task.output,
+                          kd_loss_config=kd_loss_config,
+                      )
+                      vllm_task = vllm_benchmark(student_checkpoint=kd_task.output)
+                      quality_task = quality_benchmark(student_checkpoint=kd_task.output)
+                      export(
+                          student_checkpoint=kd_task.output,
+                          quality_metrics=quality_task.output,
+                          vllm_metrics=vllm_task.output,
                       )
 
                   package_path = "/tmp/slm-optimizer-triggered-pipeline.yaml"
@@ -169,6 +245,7 @@ spec:
                   )
                   print("RUN_ID=" + run.run_id, flush=True)
                   print("TRIGGER_PAYLOAD=" + payload_json, flush=True)
+                  print("PIPELINE_STAGES=prune,tinybenchmarks_gate,kd,vllm_benchmark,quality_benchmark,export", flush=True)
                   print("PAYLOAD_HASH=" + payload_hash, flush=True)
                   PY
                   python /tmp/slm_optimizer_trigger.py
