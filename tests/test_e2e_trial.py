@@ -61,6 +61,22 @@ class E2ETrialTests(unittest.TestCase):
         self.assertIn("latency_p95", mlflow["metrics"])
         self.assertIn("exported_model", mlflow["artifacts"])
         self.assertIn("optuna_study_name", mlflow["params"])
+        self.assertEqual(mlflow["params"]["source_artifact_uri"], mlflow["artifacts"]["kd_student"])
+        self.assertIn("/lineage/kd/student-checkpoint", mlflow["params"]["source_artifact_uri"])
+
+    def test_manual_export_source_artifact_override_is_preserved(self):
+        override = "s3://mlflow/artifacts/slm-optimizer/manual/kd/student-checkpoint"
+        with tempfile.TemporaryDirectory() as directory:
+            report = run_e2e_trial(
+                E2ETrialConfig(
+                    run_id="override",
+                    output_dir=Path(directory),
+                    source_artifact_uri=override,
+                )
+            )
+
+        self.assertEqual(report.mlflow["params"]["source_artifact_uri"], override)
+        self.assertNotEqual(report.mlflow["params"]["source_artifact_uri"], report.mlflow["artifacts"]["kd_student"])
 
 
 if __name__ == "__main__":

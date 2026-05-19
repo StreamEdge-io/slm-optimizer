@@ -16,13 +16,16 @@ from .nas import NASConfig, NASTrial, compute_pareto_front
 from .pruning import LayerSpec, PruningConfig, apply_pruning
 
 
+DEFAULT_SOURCE_ARTIFACT_URI = "s3://mlflow/artifacts/slm-optimizer/local/kd/student-checkpoint"
+
+
 @dataclass(frozen=True)
 class E2ETrialConfig:
     run_id: str = "local-e2e"
     output_dir: Path = Path("/tmp/slm-optimizer-e2e")
     tinybench_threshold: float = 0.45
     target_sparsity: float = 0.40
-    source_artifact_uri: str = "s3://mlflow/artifacts/slm-optimizer/local/kd/student-checkpoint"
+    source_artifact_uri: str = DEFAULT_SOURCE_ARTIFACT_URI
 
 
 @dataclass(frozen=True)
@@ -129,12 +132,17 @@ def run_e2e_trial(config: E2ETrialConfig | None = None) -> E2ETrialReport:
         weights=tuple(tuple(row) for row in kd_result.student.weights),
         bias=tuple(kd_result.student.bias),
     )
+    export_source_artifact_uri = (
+        kd_result.metadata.artifact_uri
+        if trial_config.source_artifact_uri == DEFAULT_SOURCE_ARTIFACT_URI
+        else trial_config.source_artifact_uri
+    )
     export_result = export_optimized_model(
         export_model,
         ExportConfig(
             model_id="optimized-student",
             run_id=trial_config.run_id,
-            source_artifact_uri=trial_config.source_artifact_uri,
+            source_artifact_uri=export_source_artifact_uri,
             output_dir=output_dir / "artifacts",
             export_format=ExportFormat.ONNX,
             pruning_regime=pruning_plan.metadata.regime,
