@@ -90,8 +90,12 @@ class PipelineDAGTests(unittest.TestCase):
     def test_vllm_prometheus_metrics_are_parsed_for_objective_logging(self):
         metrics = parse_vllm_prometheus_metrics(
             """
-            vllm:request_prefill_time_seconds_bucket{le="0.5"} 0.42
-            vllm:time_per_output_token_seconds_bucket{le="0.05"} 0.012
+            vllm:request_prefill_time_seconds_bucket{le="0.1"} 0.10
+            vllm:request_prefill_time_seconds_bucket{engine="0",le="0.5",model_name="Qwen/Qwen2-1.5B"} 0.42
+            vllm:request_prefill_time_seconds_bucket{le="1.0"} 1.00
+            vllm:time_per_output_token_seconds_bucket{le="0.01"} 0.006
+            vllm:time_per_output_token_seconds_bucket{engine="0",le="0.05",model_name="Qwen/Qwen2-1.5B"} 0.012
+            vllm:time_per_output_token_seconds_bucket{le="0.1"} 0.090
             vllm:generation_tokens_total 128.0
             vllm:num_requests_waiting 3
             """
