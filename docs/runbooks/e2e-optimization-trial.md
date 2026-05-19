@@ -34,9 +34,47 @@ If the tinyBenchmarks gate fails, the runner stops before KD and records the pru
 
 ## k3s GPU Path
 
-The current implementation is deterministic and dependency-light so it can be run locally or inside the future k3s training image. The k3s execution path should package the repository image and run the same module command in a GPU-enabled PyTorchJob using the existing `slm-training` namespace, Kueue queue, `runtimeClassName=nvidia`, and `nvidia.com/gpu: 1` conventions from the KD and LoRA manifests.
+The default implementation is deterministic and dependency-light so it can be run locally or inside the future k3s training image. For real-model smoke and soak validation, pass a Hugging Face `--model-id`. The Qwen path uses the existing `slm-training` namespace, Kueue queue, `runtimeClassName=nvidia`, and `nvidia.com/gpu: 1` conventions from the KD and LoRA manifests.
 
 The report records wall-clock time and failure modes so the same command can document whether a k3s GPU run completed without OOM. For the local smoke path, failure modes are limited to acceptance-gate and export-validation failures.
+
+## Qwen GPU Smoke And Soak
+
+Issue #111 validates `Qwen/Qwen2-1.5B` from the local Hugging Face cache. Install the Hugging Face optional dependencies in the runtime image or environment:
+
+```bash
+python -m pip install -e '.[hf]'
+```
+
+Run one successful GPU pass before starting a soak loop:
+
+```bash
+PYTHONPATH=src python -m slm_optimizer.optimization.e2e_trial \
+  --run-id qwen2-1-5b-single \
+  --output-dir /tmp/slm-optimizer-qwen2-1-5b-single \
+  --model-id Qwen/Qwen2-1.5B \
+  --local-files-only \
+  --device cuda \
+  --skip-lora \
+  --iterations 1
+```
+
+After the single run succeeds, run the 50-iteration soak:
+
+```bash
+PYTHONPATH=src python -m slm_optimizer.optimization.e2e_trial \
+  --run-id qwen2-1-5b-soak-50 \
+  --output-dir /tmp/slm-optimizer-qwen2-1-5b-soak-50 \
+  --model-id Qwen/Qwen2-1.5B \
+  --local-files-only \
+  --device cuda \
+  --skip-lora \
+  --iterations 50
+```
+
+The Qwen path intentionally skips LoRA because training data is not available. It records `lora_skipped=true`, `lora_skip_reason=no_training_data`, per-iteration duration, KD proxy loss, token counts, CUDA memory allocation, and aggregate pass/fail metrics. Watch the `Toaster DCGM GPU Metrics`, `Toaster Node Exporter Baseline`, and pod startup latency dashboards while the k3s PyTorchJob is running.
+
+The PyTorchJob deployment path requires the Kubeflow Training Operator CRD and a runtime image that contains this repository plus the `hf` optional dependencies. If the cluster reports `the server doesn't have a resource type "pytorchjobs"`, install the Training Operator before applying the generated manifest. If no `slm-optimizer` runtime image exists yet, use the SSH host command above for GPU validation and treat image packaging as the remaining deployment blocker.
 
 ## Optimization Outputs
 
