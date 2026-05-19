@@ -21,6 +21,8 @@ This repository uses GitHub Projects, issues, and draft PRs as the operating sys
 - Before creating a branch, check whether the issue already has a linked development branch. Reuse an existing linked branch instead of creating a duplicate.
 - Do not batch unrelated issue work into one branch or PR.
 - Prefer draft PRs until the user explicitly asks to mark them ready.
+- PR bodies must include `Closes #<issue-number>`.
+- PRs must be attached to their associated issue. After opening a PR, confirm the issue Development section shows the PR; if GitHub does not auto-link it, add an explicit issue comment linking the PR and explaining any stacked-branch context.
 - PR bodies must put `Fixes #<issue-number>` on the first line and also include `Closes #<issue-number>`, `Refs #<issue-number>`, and the full issue URL for the associated issue.
 - PRs must be attached to their associated issue. After opening a PR, confirm the issue Development section or PR `closingIssuesReferences` shows the PR-to-issue link before moving the issue to `In review`.
 - If GitHub does not auto-link a stacked PR, retarget the PR to `main` for GitHub issue attachment, keep the stacked dependency clear in the PR callout, and re-check `closingIssuesReferences`. Add an explicit issue comment only if the PR still cannot be attached.
@@ -33,6 +35,13 @@ This repository uses GitHub Projects, issues, and draft PRs as the operating sys
 - Before creating a stacked branch, state why stacking is necessary and identify the parent branch or PR.
 - A stacked issue branch must still contain only that issue's work. Do not use stacking as a reason to batch unrelated acceptance criteria.
 - Name stacked branches with the same issue format: `issue/<number>-<short-kebab-title>`.
+- Open stacked PRs as draft PRs against their parent branch. Retarget the PR to `main` after the parent PR merges.
+- Add the `stacked` label to the issue and PR so the project dashboard can be filtered and reviewers can see that the work depends on another branch.
+- The PR body must include a clear stacked-callout block near the top with the parent PR, parent branch, current base branch, and an explicit warning not to merge before the parent PR.
+- The PR body must include a `Safe Merge Order` section: merge the parent first, update the stacked branch from `main`, retarget the PR to `main`, re-run validation, remove the `stacked` label if it is no longer stacked, and merge only when the diff against `main` contains only the child issue's work.
+- Do not move a stacked issue to `In review` until its draft PR exists and the `stacked` label has been applied.
+- After the parent PR merges, rebase or merge from `main`, retarget the stacked PR to `main`, remove the `stacked` label if it is no longer stacked, and update the PR body.
+
 - Prefer opening stacked PRs as draft PRs against their parent branch for focused review. If GitHub does not attach the PR to the issue, retarget the PR to `main` and preserve the parent dependency in the stacked callout and safe merge order.
 - Add the `stacked` label to the issue and PR so the project dashboard can be filtered and reviewers can see that the work depends on another branch.
 - The PR body must include a clear stacked-callout block near the top with the parent PR, parent branch, current base branch, and an explicit warning not to merge before the parent PR. If the base is `main` for issue attachment, say so and tell reviewers to review after the parent merges or compare manually against the parent branch.
@@ -79,6 +88,7 @@ This repository uses GitHub Projects, issues, and draft PRs as the operating sys
 - Prefer GitHub CLI or the GitHub connector for issue, PR, and project state.
 - Keep issue project status accurate as work progresses.
 - Confirm branch linkage after creating or checking out an issue branch.
+- Confirm PR linkage after opening a PR or draft PR.
 - Confirm PR linkage after opening a PR or draft PR. For stacked PRs, verify `closingIssuesReferences` after any base-branch change.
 - After pushing, confirm the remote branch and PR exist.
 - At handoff, report issue number, PR number, branch, validation summary, and current project status.
