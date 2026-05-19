@@ -160,6 +160,24 @@ class E2ETrialTests(unittest.TestCase):
         self.assertIn("--skip-lora", container["command"])
         self.assertEqual(container["command"][-1], "50")
 
+    def test_qwen_failure_report_does_not_claim_checkpoint_artifact(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.e2e_trial._require_hf_runtime",
+            side_effect=RuntimeError("missing hf runtime"),
+        ):
+            report = run_e2e_trial(
+                E2ETrialConfig(
+                    run_id="qwen-no-checkpoint",
+                    output_dir=Path(directory),
+                    model_id="Qwen/Qwen2-1.5B",
+                    local_files_only=True,
+                    device="cuda",
+                    skip_lora=True,
+                )
+            )
+
+        self.assertIsNone(report.export_path)
+
 
 if __name__ == "__main__":
     unittest.main()

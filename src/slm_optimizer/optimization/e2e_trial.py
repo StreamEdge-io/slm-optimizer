@@ -361,6 +361,14 @@ def run_hf_model_e2e_trial(config: E2ETrialConfig) -> E2ETrialReport:
     optuna_values = (benchmark_score, latency_p95)
 
     stages.append("export")
+    checkpoint_dir = config.output_dir / "artifacts" / "qwen-kd-smoke-checkpoint"
+    try:
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(checkpoint_dir)
+        tokenizer.save_pretrained(checkpoint_dir)
+    except Exception as exc:  # pragma: no cover - filesystem failures are surfaced in live validation.
+        failure_modes.append(f"hf_checkpoint_save_failed: {exc}")
+
     mlflow_payload = _mlflow_payload(
         {
             **pruning_plan.metadata.mlflow_params(),
@@ -408,7 +416,7 @@ def run_hf_model_e2e_trial(config: E2ETrialConfig) -> E2ETrialReport:
         latency_p95=latency_p95,
         optuna_values=optuna_values,
         mlflow=mlflow_payload,
-        export_path=None,
+        export_path=str(checkpoint_dir),
         failure_modes=tuple(failure_modes),
         iteration_results=tuple(iteration_results),
         lora=lora,
