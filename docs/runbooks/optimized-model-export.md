@@ -24,13 +24,13 @@ Issue #59 introduces the export path for optimized artifacts after pruning, KD, 
 - `<model_id>.onnx` for ONNX export
 - `<model_id>.pt` for TorchScript export
 
-The local smoke implementation writes a deterministic JSON surrogate so tests can validate export metadata and equivalence without requiring PyTorch, ONNX, or GPU runtime dependencies. Production export callers should install the optional dependencies:
+The exporter writes real runtime artifacts. TorchScript export traces a small PyTorch module and saves a loadable `.pt` file. ONNX export uses `torch.onnx.export` and writes a loadable `.onnx` file. Export callers should install the optional dependencies:
 
 ```bash
 python -m pip install '.[export]'
 ```
 
-`validate_onnxruntime_equivalence()` imports `onnxruntime` lazily and preserves the same validation contract used by the local smoke path.
+`validate_onnxruntime_equivalence()` imports `onnxruntime` lazily, opens the exported model with `onnxruntime.InferenceSession`, and compares runtime logits against the source model within the configured tolerance.
 
 ## Dynamic Shapes
 
@@ -39,7 +39,7 @@ ONNX exports record dynamic axes when enabled:
 - axis `0`: `batch`
 - axis `1`: `sequence`
 
-The same axes are recorded for `input_ids` and `logits` in export metadata so downstream serving and evaluation jobs can reason about dynamic batch and sequence support.
+The `features` input records batch and sequence axes when enabled. The `logits` output records dynamic batch because this smoke model emits class logits rather than token-position logits.
 
 ## Metadata And Lineage
 

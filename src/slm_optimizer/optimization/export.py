@@ -8,6 +8,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Mapping, Sequence
 
+import numpy
+
 from .lora import BaseLinearModel
 from .pruning import ArtifactConvention
 
@@ -95,7 +97,7 @@ def export_optimized_model(
     *,
     sample_inputs: Sequence[Sequence[float]],
 ) -> ExportResult:
-    """Export a lightweight optimized model artifact plus MLflow metadata."""
+    """Export an optimized model artifact plus MLflow metadata."""
 
     _validate_config(config)
     if not sample_inputs:
@@ -104,10 +106,13 @@ def export_optimized_model(
     extension = "onnx" if config.export_format == ExportFormat.ONNX else "pt"
     export_path = config.output_dir / f"{config.model_id}.{extension}"
 
-    payload = _model_payload(model, config)
-    export_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    if config.export_format == ExportFormat.ONNX:
+        _export_onnx(model, config, export_path, sample_inputs)
+        equivalence = validate_onnxruntime_equivalence(model, export_path, sample_inputs, tolerance=config.tolerance)
+    else:
+        _export_torchscript(model, export_path, sample_inputs)
+        equivalence = validate_export_equivalence(model, export_path, sample_inputs, tolerance=config.tolerance)
 
-    equivalence = validate_export_equivalence(model, export_path, sample_inputs, tolerance=config.tolerance)
     artifact_uri = ArtifactConvention(
         config.artifact_root,
         config.experiment_name,
@@ -141,44 +146,44 @@ def validate_export_equivalence(
     *,
     tolerance: float = 1e-5,
 ) -> EquivalenceResult:
-    """Validate exported outputs against the source model.
+    """Validate exported TorchScript outputs against the source model."""
 
-    The local smoke path reads the exported JSON surrogate. Production callers can
-    use the same tolerance and metadata contract around real onnxruntime checks.
-    """
-
-    payload = json.loads(export_path.read_text(encoding="utf-8"))
-    exported = BaseLinearModel(
-        weights=tuple(tuple(float(value) for value in row) for row in payload["weights"]),
-        bias=tuple(float(value) for value in payload["bias"]),
-        modules=tuple(payload.get("modules", ())),
-    )
-    max_abs_diff = 0.0
-    for features in sample_inputs:
-        source_logits = model.logits(features)
-        exported_logits = exported.logits(features)
-        for source, candidate in zip(source_logits, exported_logits):
-            max_abs_diff = max(max_abs_diff, abs(source - candidate))
+    if export_path.suffix == ".onnx":
+        return validate_onnxruntime_equivalence(model, export_path, sample_inputs, tolerance=tolerance)
+    exported = _load_torchscript_model(export_path)
+    max_abs_diff = _max_abs_diff(model, _torchscript_logits(exported, sample_inputs), sample_inputs)
     return EquivalenceResult(
         passed=max_abs_diff <= tolerance,
         max_abs_diff=max_abs_diff,
         tolerance=tolerance,
-        runtime="onnxruntime-compatible-json-smoke",
+        runtime="torchscript",
     )
 
 
-def validate_onnxruntime_equivalence(*args, **kwargs):
-    """Placeholder for production ONNX Runtime validation.
-
-    This function imports onnxruntime lazily so local unit tests do not require
-    GPU or ONNX runtime dependencies.
-    """
+def validate_onnxruntime_equivalence(
+    model: BaseLinearModel,
+    export_path: Path,
+    sample_inputs: Sequence[Sequence[float]],
+    *,
+    tolerance: float = 1e-5,
+) -> EquivalenceResult:
+    """Validate exported ONNX outputs with ONNX Runtime."""
 
     try:
-        import onnxruntime  # noqa: F401
+        import onnxruntime
     except ModuleNotFoundError as exc:
         raise RuntimeError("install the export optional dependencies to run onnxruntime validation") from exc
-    return validate_export_equivalence(*args, **kwargs)
+
+    session = onnxruntime.InferenceSession(str(export_path), providers=["CPUExecutionProvider"])
+    input_name = session.get_inputs()[0].name
+    outputs = session.run(None, {input_name: _onnxruntime_sample_inputs(sample_inputs)})[0]
+    max_abs_diff = _max_abs_diff(model, outputs.tolist(), sample_inputs)
+    return EquivalenceResult(
+        passed=max_abs_diff <= tolerance,
+        max_abs_diff=max_abs_diff,
+        tolerance=tolerance,
+        runtime="onnxruntime",
+    )
 
 
 def export_script_arguments(config: ExportConfig) -> dict[str, object]:
@@ -231,24 +236,108 @@ def _validate_config(config: ExportConfig) -> None:
 
 
 def _dynamic_axes(config: ExportConfig) -> dict[str, dict[int, str]]:
-    axes: dict[int, str] = {}
+    input_axes: dict[int, str] = {}
+    output_axes: dict[int, str] = {}
     if config.dynamic_batch:
-        axes[0] = "batch"
+        input_axes[0] = "batch"
+        output_axes[0] = "batch"
     if config.dynamic_sequence:
-        axes[1] = "sequence"
-    return {"input_ids": axes, "logits": dict(axes)}
+        input_axes[1] = "sequence"
+    return {"features": input_axes, "logits": output_axes}
 
 
-def _model_payload(model: BaseLinearModel, config: ExportConfig) -> dict[str, object]:
-    return {
-        "model_id": config.model_id,
-        "format": config.export_format.value,
-        "opset_or_version": config.opset_or_version,
-        "dynamic_axes": _dynamic_axes(config),
-        "weights": [list(row) for row in model.weights],
-        "bias": list(model.bias),
-        "modules": list(model.modules),
-    }
+def _export_onnx(
+    model: BaseLinearModel,
+    config: ExportConfig,
+    export_path: Path,
+    sample_inputs: Sequence[Sequence[float]],
+) -> None:
+    torch = _require_torch()
+    module = _torch_linear_module(model)
+    module.eval()
+    dynamic_axes = _dynamic_axes(config) if config.dynamic_batch or config.dynamic_sequence else None
+    with torch.no_grad():
+        torch.onnx.export(
+            module,
+            _torch_sample_inputs(sample_inputs[:1]),
+            str(export_path),
+            input_names=["features"],
+            output_names=["logits"],
+            dynamic_axes=dynamic_axes,
+            opset_version=config.opset_or_version,
+            dynamo=False,
+        )
+
+
+def _export_torchscript(model: BaseLinearModel, export_path: Path, sample_inputs: Sequence[Sequence[float]]) -> None:
+    torch = _require_torch()
+    module = _torch_linear_module(model)
+    module.eval()
+    with torch.no_grad():
+        traced = torch.jit.trace(module, _torch_sample_inputs(sample_inputs[:1]))
+        traced.save(str(export_path))
+
+
+def _load_torchscript_model(export_path: Path):
+    torch = _require_torch()
+    loaded = torch.jit.load(str(export_path), map_location="cpu")
+    loaded.eval()
+    return loaded
+
+
+def _torch_linear_module(model: BaseLinearModel):
+    torch = _require_torch()
+
+    class LinearModule(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            weights = torch.tensor(model.weights, dtype=torch.float32)
+            bias = torch.tensor(model.bias, dtype=torch.float32)
+            self.linear = torch.nn.Linear(weights.shape[1], weights.shape[0])
+            with torch.no_grad():
+                self.linear.weight.copy_(weights)
+                self.linear.bias.copy_(bias)
+
+        def forward(self, features):
+            return self.linear(features)
+
+    return LinearModule()
+
+
+def _torchscript_logits(exported, sample_inputs: Sequence[Sequence[float]]) -> list[list[float]]:
+    torch = _require_torch()
+    with torch.no_grad():
+        return exported(_torch_sample_inputs(sample_inputs)).detach().cpu().tolist()
+
+
+def _torch_sample_inputs(sample_inputs: Sequence[Sequence[float]]):
+    torch = _require_torch()
+    return torch.tensor(sample_inputs, dtype=torch.float32)
+
+
+def _onnxruntime_sample_inputs(sample_inputs: Sequence[Sequence[float]]):
+    return numpy.asarray(sample_inputs, dtype=numpy.float32)
+
+
+def _max_abs_diff(
+    model: BaseLinearModel,
+    exported_logits_batch: Sequence[Sequence[float]],
+    sample_inputs: Sequence[Sequence[float]],
+) -> float:
+    max_abs_diff = 0.0
+    for features, exported_logits in zip(sample_inputs, exported_logits_batch):
+        source_logits = model.logits(features)
+        for source, candidate in zip(source_logits, exported_logits):
+            max_abs_diff = max(max_abs_diff, abs(source - candidate))
+    return max_abs_diff
+
+
+def _require_torch():
+    try:
+        import torch
+    except ModuleNotFoundError as exc:
+        raise RuntimeError("install the export optional dependencies to export runtime artifacts") from exc
+    return torch
 
 
 def _metadata_payload(metadata: ExportMetadata) -> dict[str, object]:
