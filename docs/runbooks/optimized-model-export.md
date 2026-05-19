@@ -37,7 +37,9 @@ python -m pip install '.[export]'
 ONNX exports record dynamic axes when enabled:
 
 - axis `0`: `batch`
-The same batch axis is recorded for `features` and `logits` in export metadata so downstream serving and evaluation jobs can reason about dynamic batch support.
+- axis `1`: `sequence`
+
+The same axes are recorded for `features` and `logits` in export metadata so downstream serving and evaluation jobs can reason about dynamic batch and sequence support.
 
 ## Metadata And Lineage
 

@@ -79,6 +79,7 @@ class ExportTests(unittest.TestCase):
         self.assertTrue(result.metadata.validation_passed)
         self.assertLessEqual(result.metadata.max_abs_diff, 1e-5)
         self.assertEqual(metadata["dynamic_axes"]["features"]["0"], "batch")
+        self.assertEqual(metadata["dynamic_axes"]["features"]["1"], "sequence")
         self.assertEqual(result.metadata.mlflow_params()["pruning_regime"], "joint")
         self.assertEqual(result.metadata.mlflow_params()["kd_config"], "flex_kd")
         self.assertEqual(result.metadata.mlflow_params()["lora_merged"], "true")
@@ -166,6 +167,30 @@ class ExportTests(unittest.TestCase):
 
         self.assertTrue(result.passed)
         self.assertEqual(result.runtime, "onnxruntime")
+
+    def test_onnxruntime_validation_does_not_require_torch(self):
+        class FakeInput:
+            name = "features"
+
+        class FakeSession:
+            def __init__(self, path, providers):
+                pass
+
+            def get_inputs(self):
+                return [FakeInput()]
+
+            def run(self, output_names, inputs):
+                return [mock.Mock(tolist=lambda: [[1.1, -0.45]])]
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
+            sys.modules,
+            {"onnxruntime": mock.Mock(InferenceSession=FakeSession), "torch": None},
+        ):
+            path = Path(directory) / "model.onnx"
+            path.write_bytes(b"real onnx bytes")
+            result = validate_onnxruntime_equivalence(model(), path, ((1.0, 0.0),), tolerance=1e-5)
+
+        self.assertTrue(result.passed)
 
     def test_unsupported_export_failure_is_structured_metadata(self):
         metadata = unsupported_export_error("custom-arch", ExportFormat.ONNX, "unsupported operator aten::custom")

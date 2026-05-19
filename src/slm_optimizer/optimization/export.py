@@ -174,7 +174,7 @@ def validate_onnxruntime_equivalence(
 
     session = onnxruntime.InferenceSession(str(export_path), providers=["CPUExecutionProvider"])
     input_name = session.get_inputs()[0].name
-    outputs = session.run(None, {input_name: _numpy_sample_inputs(sample_inputs)})[0]
+    outputs = session.run(None, {input_name: _onnxruntime_sample_inputs(sample_inputs)})[0]
     max_abs_diff = _max_abs_diff(model, outputs.tolist(), sample_inputs)
     return EquivalenceResult(
         passed=max_abs_diff <= tolerance,
@@ -237,6 +237,8 @@ def _dynamic_axes(config: ExportConfig) -> dict[str, dict[int, str]]:
     axes: dict[int, str] = {}
     if config.dynamic_batch:
         axes[0] = "batch"
+    if config.dynamic_sequence:
+        axes[1] = "sequence"
     return {"features": axes, "logits": dict(axes)}
 
 
@@ -309,8 +311,12 @@ def _torch_sample_inputs(sample_inputs: Sequence[Sequence[float]]):
     return torch.tensor(sample_inputs, dtype=torch.float32)
 
 
-def _numpy_sample_inputs(sample_inputs: Sequence[Sequence[float]]):
-    return _torch_sample_inputs(sample_inputs).detach().cpu().numpy()
+def _onnxruntime_sample_inputs(sample_inputs: Sequence[Sequence[float]]):
+    try:
+        import numpy
+    except ModuleNotFoundError as exc:
+        raise RuntimeError("install the export optional dependencies to run onnxruntime validation") from exc
+    return numpy.asarray(sample_inputs, dtype=numpy.float32)
 
 
 def _max_abs_diff(
