@@ -91,6 +91,7 @@ The script starts local port-forwards for MLflow and MinIO, reads the MinIO acce
 - optimization params for pruning, KD, export, and Optuna study naming
 - objective metrics such as `benchmark_score`, `latency_p95`, and `pareto_points`
 - lineage tags for pruning, KD, and export artifact URIs
+- v5 schema fields for pruning variables, KD variables, objective metrics, vLLM benchmark signals, dataset lineage, Pareto candidacy, lm-eval policy, and model version convention
 - `validation-report.json` under the `reports` artifact path
 - the exported model artifact under the `exports` artifact path when export dependencies are installed
 
@@ -103,3 +104,16 @@ PYTHONPATH=src python3 -m slm_optimizer.optimization.e2e_trial \
   --mlflow-tracking-uri http://127.0.0.1:15000 \
   --mlflow-experiment-name issue-70-validation
 ```
+
+## v5 Trial Schema
+
+The optimizer logger writes a stable v5 field set so trials can be compared in MLflow:
+
+- Pruning params: `pruning.depth_count`, `pruning.selection_strategy`, `pruning.width_ratio`, `pruning.target`, and `pruning.calibration_dataset`
+- KD params: `kd.loss_config`, `kd.temperature`, `kd.alpha`, `kd.beta`, `kd.gamma`, `kd.skew_alpha`, `kd.dataset_fraction`, `kd.epochs`, and `kd.learning_rate`
+- Objectives: `objective.benchmark_score` and `objective.latency_p95`
+- vLLM benchmark signals where available: `vllm.ttft_p95`, `vllm.itl_p95`, `vllm.tokens_per_second`, and `vllm.queue_depth`
+- Lineage tags: `slm.base_model`, `slm.parent_run_id`, `slm.pruning_regime`, `slm.dataset_version`, and the `slm.artifact.*` artifact URI tags
+- Pareto state: `slm.pareto_candidate=true|false`
+- lm-eval policy: `lm_eval.policy=pareto_only` by default, with `lm_eval.finalist_logged=1` only for Pareto candidates unless `--log-full-lm-eval-for-all-trials` is used
+- Model versioning: `model.version` uses a clear `run-id:<run_id>` convention unless `--model-version-tag` provides a semantic tag

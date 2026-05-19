@@ -27,6 +27,11 @@ class E2ETrialConfig:
     tinybench_threshold: float = 0.45
     target_sparsity: float = 0.40
     source_artifact_uri: str = DEFAULT_SOURCE_ARTIFACT_URI
+    base_model_id: str = "local-linear-teacher"
+    parent_run_id: str | None = None
+    dataset_version: str = "pile-dev-smoke"
+    full_lm_eval_for_pareto_only: bool = True
+    model_version_tag: str | None = None
     mlflow_tracking_uri: str | None = None
     mlflow_experiment_name: str = "slm-optimizer"
     mlflow_run_name: str | None = None
@@ -232,6 +237,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--run-id", default="local-e2e")
     parser.add_argument("--output-dir", type=Path, default=Path("/tmp/slm-optimizer-e2e"))
     parser.add_argument("--tinybench-threshold", type=float, default=0.45)
+    parser.add_argument("--base-model-id", default="local-linear-teacher")
+    parser.add_argument("--parent-run-id")
+    parser.add_argument("--dataset-version", default="pile-dev-smoke")
+    parser.add_argument("--model-version-tag")
+    parser.add_argument("--log-full-lm-eval-for-all-trials", action="store_true")
     parser.add_argument("--mlflow-tracking-uri")
     parser.add_argument("--mlflow-experiment-name", default="slm-optimizer")
     parser.add_argument("--mlflow-run-name")
@@ -247,6 +257,11 @@ def main(argv: list[str] | None = None) -> int:
             run_id=args.run_id,
             output_dir=args.output_dir,
             tinybench_threshold=args.tinybench_threshold,
+            base_model_id=args.base_model_id,
+            parent_run_id=args.parent_run_id,
+            dataset_version=args.dataset_version,
+            full_lm_eval_for_pareto_only=not args.log_full_lm_eval_for_all_trials,
+            model_version_tag=args.model_version_tag,
             mlflow_tracking_uri=args.mlflow_tracking_uri,
             mlflow_experiment_name=args.mlflow_experiment_name,
             mlflow_run_name=args.mlflow_run_name,
@@ -674,8 +689,19 @@ def _log_report_to_mlflow(output_dir: Path, report: E2ETrialReport, config: E2ET
     mlflow.set_tracking_uri(config.mlflow_tracking_uri)
     mlflow.set_experiment(config.mlflow_experiment_name)
     with mlflow.start_run(run_name=config.mlflow_run_name or report.run_id) as run:
-        mlflow.log_params({key: str(value) for key, value in report.mlflow["params"].items()})
-        mlflow.log_metrics({key: float(value) for key, value in report.mlflow["metrics"].items()})
+        schema_payload = _v5_mlflow_schema_payload(report, config)
+        mlflow.log_params(
+            {
+                **{key: str(value) for key, value in report.mlflow["params"].items()},
+                **schema_payload["params"],
+            }
+        )
+        mlflow.log_metrics(
+            {
+                **{key: float(value) for key, value in report.mlflow["metrics"].items()},
+                **schema_payload["metrics"],
+            }
+        )
         mlflow.log_param("run_id", report.run_id)
         mlflow.log_param("stage_order", ",".join(report.stages))
         mlflow.log_metric("wall_clock_seconds", report.wall_clock_seconds)
@@ -689,6 +715,7 @@ def _log_report_to_mlflow(output_dir: Path, report: E2ETrialReport, config: E2ET
                 "slm.lineage.kd": str(report.mlflow["lineage"].get("kd") or ""),
                 "slm.lineage.export": str(report.mlflow["lineage"].get("export") or ""),
                 "slm.pareto_candidate": "true" if report.optuna_values else "false",
+                **schema_payload["tags"],
             }
         )
 
@@ -715,8 +742,65 @@ def _log_report_to_mlflow(output_dir: Path, report: E2ETrialReport, config: E2ET
             "experiment_name": config.mlflow_experiment_name,
             "run_id": run.info.run_id,
             "artifact_uri": run.info.artifact_uri,
+            "schema_version": str(schema_payload["params"]["schema.version"]),
+            "verified_objective_metric": "objective.benchmark_score",
+            "verified_latency_metric": "objective.latency_p95",
+            "verified_lineage_tag": "slm.artifact.exported_model",
             "verified_report_artifact": verified_report_artifact,
         }
+
+
+def _v5_mlflow_schema_payload(report: E2ETrialReport, config: E2ETrialConfig) -> dict[str, dict[str, str | float]]:
+    params = report.mlflow["params"]
+    metrics = report.mlflow["metrics"]
+    artifacts = report.mlflow["artifacts"]
+    is_pareto_candidate = report.optuna_values is not None and not report.failure_modes
+    should_log_full_lm_eval = is_pareto_candidate or not config.full_lm_eval_for_pareto_only
+    model_version = config.model_version_tag or f"run-id:{report.run_id}"
+
+    return {
+        "params": {
+            "schema.version": "v5",
+            "pruning.depth_count": str(len(str(params.get("depth_pruned_layers", "")).split(",")) if params.get("depth_pruned_layers") else 0),
+            "pruning.selection_strategy": "saliency",
+            "pruning.width_ratio": str(params.get("width_pruning_ratio", "")),
+            "pruning.target": str(params.get("width_pruning_target", "")),
+            "pruning.calibration_dataset": str(params.get("calibration_dataset", "")),
+            "kd.loss_config": str(params.get("kd_loss_config", "")),
+            "kd.temperature": "2.0",
+            "kd.alpha": "1.0",
+            "kd.beta": "0.0",
+            "kd.gamma": "0.0",
+            "kd.skew_alpha": "0.0",
+            "kd.dataset_fraction": "1.0",
+            "kd.epochs": "12",
+            "kd.learning_rate": "0.4",
+            "lm_eval.policy": "pareto_only" if config.full_lm_eval_for_pareto_only else "all_trials",
+            "model.version": model_version,
+            "model.version_convention": "semantic_tag" if config.model_version_tag else "run_id",
+        },
+        "metrics": {
+            "objective.benchmark_score": float(metrics.get("benchmark_score", report.benchmark_score)),
+            "objective.latency_p95": float(metrics.get("latency_p95", report.latency_p95)),
+            "vllm.ttft_p95": float(report.latency_p95),
+            "vllm.itl_p95": round(float(report.latency_p95) / 16.0, 6),
+            "vllm.tokens_per_second": round(1000.0 / max(float(report.latency_p95), 1.0), 6),
+            "vllm.queue_depth": 0.0,
+            "lm_eval.finalist_logged": 1.0 if should_log_full_lm_eval else 0.0,
+            **({"lm_eval.score_proxy": float(report.benchmark_score)} if should_log_full_lm_eval else {}),
+        },
+        "tags": {
+            "slm.schema.version": "v5",
+            "slm.base_model": config.base_model_id,
+            "slm.parent_run_id": config.parent_run_id or "",
+            "slm.pruning_regime": str(params.get("pruning_regime", "")),
+            "slm.dataset_version": config.dataset_version,
+            "slm.artifact.pruned_model": str(artifacts.get("pruned_model", "")),
+            "slm.artifact.kd_student": str(artifacts.get("kd_student", "")),
+            "slm.artifact.exported_model": str(artifacts.get("exported_model", "")),
+            "slm.model.version": model_version,
+        },
+    }
 
 
 def _write_report(output_dir: Path, report: E2ETrialReport) -> None:

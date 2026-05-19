@@ -47,7 +47,7 @@ The e2e optimizer runner supports real MLflow tracking when `--mlflow-tracking-u
 
 The run logs optimizer params, metrics, lineage tags, `validation-report.json`, and the exported model artifact when export dependencies are installed. Runtime MinIO credentials are read from `Secret/mlflow-stack-secrets` and are not printed.
 
-The logged schema is intentionally limited to the issue 4.4 integration surface. Issue 4.5 expands this into the full v5 schema for pruning variables, KD variables, vLLM TTFT/ITL/TPS metrics, model lineage, Pareto candidates, finalist lm-eval scores, and model registry versioning.
+Issue 4.5 expands this into the full v5 schema for pruning variables, KD variables, vLLM TTFT/ITL/TPS metrics, model lineage, Pareto candidates, finalist lm-eval scores, and model version conventions. The schema is documented in `docs/runbooks/mlflow-stack-toaster.md`.
 
 ## Restart Validation
 
