@@ -351,8 +351,8 @@ def run_pipeline_smoke_search(
 def parse_vllm_prometheus_metrics(metrics_text: str) -> VLLMBenchmarkMetrics:
     values = _parse_prometheus_values(metrics_text)
     return VLLMBenchmarkMetrics(
-        ttft_p95=round(values.get("vllm:request_prefill_time_seconds_bucket", 0.0) * 1000.0, 6),
-        itl_p95=round(values.get("vllm:time_per_output_token_seconds_bucket", 0.0) * 1000.0, 6),
+        ttft_p95=round(_prometheus_value(values, "vllm:request_prefill_time_seconds_bucket", le="0.5") * 1000.0, 6),
+        itl_p95=round(_prometheus_value(values, "vllm:time_per_output_token_seconds_bucket", le="0.05") * 1000.0, 6),
         tokens_per_second=values.get("vllm:generation_tokens_total", 0.0),
         queue_depth=values.get("vllm:num_requests_waiting", 0.0),
     )
@@ -385,12 +385,22 @@ def _parse_prometheus_values(metrics_text: str) -> dict[str, float]:
         if not line or line.startswith("#"):
             continue
         name_and_labels, _, raw_value = line.partition(" ")
-        metric_name = name_and_labels.split("{", 1)[0]
         try:
-            values[metric_name] = float(raw_value)
+            parsed_value = float(raw_value)
         except ValueError:
             continue
+        values[name_and_labels] = parsed_value
+        if "{" not in name_and_labels:
+            values[name_and_labels.split("{", 1)[0]] = parsed_value
     return values
+
+
+def _prometheus_value(values: Mapping[str, float], metric_name: str, *, le: str | None = None) -> float:
+    if le is not None:
+        labelled_name = f'{metric_name}{{le="{le}"}}'
+        if labelled_name in values:
+            return values[labelled_name]
+    return values.get(metric_name, 0.0)
 
 
 def _latency_from_trial(params: Mapping[str, object]) -> float:
