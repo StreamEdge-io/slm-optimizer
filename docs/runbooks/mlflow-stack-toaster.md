@@ -71,3 +71,35 @@ K3S_MLFLOW_EVIDENCE_DIR=/tmp/slm-optimizer-mlflow-evidence \
 ```
 
 The script creates an MLflow run, logs params, metrics, and a sample artifact, restarts PostgreSQL, MinIO, and MLflow, and then retrieves the artifact by run ID.
+
+## Log An Optimizer Trial
+
+Install the optional tracking dependencies in the Python environment that runs the optimizer:
+
+```bash
+python3 -m pip install -e '.[tracking]'
+```
+
+Run the deterministic optimizer trial against the toaster MLflow stack:
+
+```bash
+scripts/k3s/run-e2e-mlflow-trial-toaster.sh
+```
+
+The script starts local port-forwards for MLflow and MinIO, reads the MinIO access keys from `Secret/mlflow-stack-secrets`, and exports them only to the child Python process. It does not print the decoded credentials. The resulting MLflow run is created in experiment `issue-70-validation` by default and includes:
+
+- optimization params for pruning, KD, export, and Optuna study naming
+- objective metrics such as `benchmark_score`, `latency_p95`, and `pareto_points`
+- lineage tags for pruning, KD, and export artifact URIs
+- `validation-report.json` under the `reports` artifact path
+- the exported model artifact under the `exports` artifact path when export dependencies are installed
+
+The e2e runner can also be called directly when the tracking URI and S3 artifact endpoint are already configured:
+
+```bash
+PYTHONPATH=src python3 -m slm_optimizer.optimization.e2e_trial \
+  --run-id issue-70-mlflow-e2e \
+  --output-dir /tmp/slm-optimizer-issue-70-mlflow-e2e \
+  --mlflow-tracking-uri http://127.0.0.1:15000 \
+  --mlflow-experiment-name issue-70-validation
+```

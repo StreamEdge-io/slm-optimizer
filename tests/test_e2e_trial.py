@@ -1,6 +1,7 @@
 import json
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -103,6 +104,39 @@ class E2ETrialTests(unittest.TestCase):
         self.assertEqual(payload["export_path"], None)
         self.assertEqual(report.mlflow["metrics"]["export_validation_passed"], 0.0)
 
+    def test_optional_mlflow_tracking_logs_run_and_updates_report(self):
+        mlflow = mock.MagicMock()
+        active_run = types.SimpleNamespace(
+            info=types.SimpleNamespace(
+                run_id="mlflow-run-1",
+                artifact_uri="s3://mlflow-artifacts/1/mlflow-run-1/artifacts",
+            )
+        )
+        mlflow.start_run.return_value.__enter__.return_value = active_run
+        mlflow.tracking.MlflowClient.return_value.download_artifacts.return_value = (
+            "/tmp/downloaded/validation-report.json"
+        )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(sys.modules, {"mlflow": mlflow}):
+            report = run_e2e_trial(
+                E2ETrialConfig(
+                    run_id="tracked",
+                    output_dir=Path(directory),
+                    mlflow_tracking_uri="http://mlflow.example:5000",
+                    mlflow_experiment_name="issue-70-validation",
+                )
+            )
+            payload = json.loads((Path(directory) / "validation-report.json").read_text(encoding="utf-8"))
+
+        mlflow.set_tracking_uri.assert_called_once_with("http://mlflow.example:5000")
+        mlflow.set_experiment.assert_called_once_with("issue-70-validation")
+        mlflow.log_metrics.assert_called()
+        mlflow.log_params.assert_called()
+        mlflow.log_artifact.assert_any_call(str(Path(directory) / "validation-report.json"), artifact_path="reports")
+        mlflow.tracking.MlflowClient.return_value.download_artifacts.assert_called_once()
+        self.assertEqual(report.mlflow["tracking"]["run_id"], "mlflow-run-1")
+        self.assertEqual(report.mlflow["tracking"]["verified_report_artifact"], "validation-report.json")
+        self.assertEqual(payload["mlflow"]["tracking"]["run_id"], "mlflow-run-1")
     def test_qwen_real_model_path_requires_skip_lora_without_training_data(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch(
             "slm_optimizer.optimization.e2e_trial._require_hf_runtime"
