@@ -92,7 +92,11 @@ def run_e2e_trial(config: E2ETrialConfig | None = None) -> E2ETrialReport:
             benchmark_score=tinybench_score,
             latency_p95=0.0,
             optuna_values=None,
-            mlflow=_mlflow_payload(pruning_plan.metadata.mlflow_params(), pruning_plan.metadata.mlflow_metrics(), {}),
+            mlflow=_mlflow_payload(
+                pruning_plan.metadata.mlflow_params(),
+                pruning_plan.metadata.mlflow_metrics(),
+                {"pruned_model": pruning_plan.metadata.artifact_uri},
+            ),
             export_path=None,
             failure_modes=("tinybenchmarks_gate_below_threshold",),
         )

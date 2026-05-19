@@ -43,12 +43,18 @@ class E2ETrialTests(unittest.TestCase):
             report = run_e2e_trial(
                 E2ETrialConfig(run_id="early-stop", output_dir=Path(directory), tinybench_threshold=0.99)
             )
+            payload = json.loads((Path(directory) / "validation-report.json").read_text(encoding="utf-8"))
 
         self.assertTrue(report.early_stopped)
         self.assertEqual(report.stages, ("prune", "tinybenchmarks_gate"))
         self.assertIsNone(report.optuna_values)
         self.assertIn("tinybenchmarks_gate_below_threshold", report.failure_modes)
         self.assertIn("pre_kd_tinybench_score", report.mlflow["metrics"])
+        self.assertIn("pruned_model", report.mlflow["artifacts"])
+        self.assertEqual(report.mlflow["lineage"]["pruning"], report.mlflow["artifacts"]["pruned_model"])
+        self.assertIsNone(report.mlflow["lineage"]["kd"])
+        self.assertIsNone(report.mlflow["lineage"]["export"])
+        self.assertEqual(payload["mlflow"]["lineage"]["pruning"], report.mlflow["artifacts"]["pruned_model"])
 
     def test_mlflow_payload_contains_metrics_artifacts_hyperparams_and_lineage(self):
         with tempfile.TemporaryDirectory() as directory:
