@@ -93,6 +93,12 @@ from .qwen_quality_search import (
     apply_qwen_pruning_masks,
     run_qwen_quality_search,
 )
+from .qwen_candidate_materialization import (
+    QwenCandidateArtifactManifest,
+    QwenCandidateMaterializationConfig,
+    QwenCandidateMaterializationReport,
+    materialize_qwen_candidates,
+)
 
 __all__ = [
     "ArtifactConvention",
@@ -133,6 +139,9 @@ __all__ = [
     "PruningMetadata",
     "PruningPlan",
     "QwenCandidateQualityResult",
+    "QwenCandidateArtifactManifest",
+    "QwenCandidateMaterializationConfig",
+    "QwenCandidateMaterializationReport",
     "QwenPruningMaskSpec",
     "QwenQualitySearchConfig",
     "QwenQualitySearchReport",
@@ -159,6 +168,7 @@ __all__ = [
     "inject_peft_lora_adapter",
     "load_lora_adapter",
     "merge_lora_adapter",
+    "materialize_qwen_candidates",
     "optuna_objective",
     "parse_vllm_prometheus_metrics",
     "run_distillation",
