@@ -1,6 +1,6 @@
 # Kubeflow Pipelines toaster validation notes
 
-Validation for issue #53 is performed by `scripts/k3s/validate-kfp-toaster.sh`.
+Validation for issue #67 is performed by `scripts/k3s/validate-kfp-toaster.sh`.
 
 ## Deployment
 
@@ -25,13 +25,13 @@ The dev deployment includes persistent metadata and artifact backing services:
 
 ## Pipeline Validation
 
-The validation script compiles a KFP v2 hello-world pipeline with SDK `kfp==2.15.0`, submits it to `ml-pipeline.kubeflow.svc.cluster.local:8888`, waits for the run to reach `SUCCEEDED`, and captures the run ID.
+The validation script compiles a KFP v2 hello-world pipeline with SDK `kfp==2.15.0`, submits it to `ml-pipeline.kubeflow.svc.cluster.local:8888`, waits for the run to reach `SUCCEEDED`, and captures the run ID. The pipeline is submitted as an ordinary KFP run; Katib pipeline-as-trial integration is not used. Optuna remains the primary Pareto-search driver and calls the optimization DAG as a Python callable.
 
-The latest validation run captured:
+The issue 67 validation run captured:
 
 ```text
-RUN_ID=e434c6c9-b78a-4254-a4ce-fbdfdb7e48c1
-WORKFLOW=issue-53-hello-world-nccz6
+RUN_ID=8db0cee2-d413-4298-8dc6-71ddbb90607d
+WORKFLOW=issue-67-hello-world-r7k9h
 WORKFLOW_STATE=Succeeded
 ```
 
@@ -39,10 +39,10 @@ WORKFLOW_STATE=Succeeded
 
 The validation script restarts `deployment/ml-pipeline`, waits for rollout, and verifies the captured run ID still resolves with state `SUCCEEDED`.
 
-The latest validation run verified:
+The issue 67 restart validation verified:
 
 ```text
-VERIFIED_RUN_ID=e434c6c9-b78a-4254-a4ce-fbdfdb7e48c1
+VERIFIED_RUN_ID=8db0cee2-d413-4298-8dc6-71ddbb90607d
 VERIFIED_STATE=SUCCEEDED
 ```
 
@@ -57,5 +57,15 @@ http://127.0.0.1:18080
 The validation log is available on toaster at:
 
 ```text
-/tmp/slm-optimizer-kfp-evidence-53/kfp-validate.log
+/tmp/slm-optimizer-kfp-evidence-67/kfp-validate.log
 ```
+
+## Kueue Compatibility
+
+KFP component pods run in namespace `kubeflow` with the `pipeline-runner` service account. GPU stages can submit generated Kubernetes Jobs or Training Operator jobs into Kueue-compatible namespaces and apply the queue label:
+
+```text
+kueue.x-k8s.io/queue-name=kfp-training
+```
+
+The KFP deployment itself does not use Katib pipeline-as-trial behavior. Optuna submits trials and receives `(benchmark_score, latency_p95)` objective values from the Python callable path.
