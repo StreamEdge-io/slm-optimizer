@@ -217,14 +217,14 @@ class ExportTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
             sys.modules,
-            {"onnxruntime": mock.Mock(InferenceSession=CapturingSession), "numpy": None, "torch": None},
+            {"onnxruntime": mock.Mock(InferenceSession=CapturingSession), "torch": None},
         ):
             path = Path(directory) / "model.onnx"
             path.write_bytes(b"real onnx bytes")
             result = validate_onnxruntime_equivalence(model(), path, ((1.0, 0.0),), tolerance=1e-5)
 
         self.assertTrue(result.passed)
-        self.assertEqual(captured["inputs"]["features"], [[1.0, 0.0]])
+        self.assertEqual(captured["inputs"]["features"].tolist(), [[1.0, 0.0]])
 
     def test_unsupported_export_failure_is_structured_metadata(self):
         metadata = unsupported_export_error("custom-arch", ExportFormat.ONNX, "unsupported operator aten::custom")

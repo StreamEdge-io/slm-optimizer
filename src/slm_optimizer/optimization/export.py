@@ -8,6 +8,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Mapping, Sequence
 
+import numpy
+
 from .lora import BaseLinearModel
 from .pruning import ArtifactConvention
 
@@ -314,10 +316,6 @@ def _torch_sample_inputs(sample_inputs: Sequence[Sequence[float]]):
 
 
 def _onnxruntime_sample_inputs(sample_inputs: Sequence[Sequence[float]]):
-    try:
-        import numpy
-    except ModuleNotFoundError:
-        return [[float(value) for value in row] for row in sample_inputs]
     return numpy.asarray(sample_inputs, dtype=numpy.float32)
 
 
