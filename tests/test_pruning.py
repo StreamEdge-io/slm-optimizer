@@ -121,6 +121,7 @@ class PruningTests(unittest.TestCase):
         self.assertTrue(plan.metadata.fp8_excluded)
         self.assertEqual(plan.metadata.mlflow_metrics()["pre_kd_tinybench_score"], 0.52)
         self.assertEqual(plan.metadata.mlflow_params()["precision"], "bf16")
+        self.assertEqual(plan.metadata.mlflow_params()["layer_selection_strategy"], "activation_norm")
 
     def test_invalid_edge_configurations_raise(self):
         with self.assertRaises(ValueError):
