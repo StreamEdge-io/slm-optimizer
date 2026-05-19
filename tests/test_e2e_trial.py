@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -77,6 +78,20 @@ class E2ETrialTests(unittest.TestCase):
 
         self.assertEqual(report.mlflow["params"]["source_artifact_uri"], override)
         self.assertNotEqual(report.mlflow["params"]["source_artifact_uri"], report.mlflow["artifacts"]["kd_student"])
+
+    def test_missing_export_runtime_is_recorded_as_failure_mode(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.e2e_trial.export_optimized_model",
+            side_effect=RuntimeError("install the export optional dependencies to export runtime artifacts"),
+        ):
+            report = run_e2e_trial(E2ETrialConfig(run_id="missing-export-runtime", output_dir=Path(directory)))
+            payload = json.loads((Path(directory) / "validation-report.json").read_text(encoding="utf-8"))
+
+        self.assertIn("export_runtime_unavailable", report.failure_modes)
+        self.assertIn("export_validation_failed", report.failure_modes)
+        self.assertIsNone(report.export_path)
+        self.assertEqual(payload["export_path"], None)
+        self.assertEqual(report.mlflow["metrics"]["export_validation_passed"], 0.0)
 
 
 if __name__ == "__main__":

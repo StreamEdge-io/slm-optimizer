@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
-from .export import ExportConfig, ExportFormat, export_optimized_model
+from .export import ExportConfig, ExportFormat, export_optimized_model, unsupported_export_error
 from .kd import DistillationExample, FrozenTeacher, KDConfig, LinearStudent, run_distillation
 from .lora import BaseLinearModel
 from .nas import NASConfig, NASTrial, compute_pareto_front
@@ -137,44 +137,51 @@ def run_e2e_trial(config: E2ETrialConfig | None = None) -> E2ETrialReport:
         if trial_config.source_artifact_uri == DEFAULT_SOURCE_ARTIFACT_URI
         else trial_config.source_artifact_uri
     )
-    export_result = export_optimized_model(
-        export_model,
-        ExportConfig(
-            model_id="optimized-student",
-            run_id=trial_config.run_id,
-            source_artifact_uri=export_source_artifact_uri,
-            output_dir=output_dir / "artifacts",
-            export_format=ExportFormat.ONNX,
-            pruning_regime=pruning_plan.metadata.regime,
-            kd_config=kd_result.metadata.loss_config,
-            lora_merged=False,
-        ),
-        sample_inputs=tuple(example.features for example in _kd_examples()),
-    )
+    try:
+        export_result = export_optimized_model(
+            export_model,
+            ExportConfig(
+                model_id="optimized-student",
+                run_id=trial_config.run_id,
+                source_artifact_uri=export_source_artifact_uri,
+                output_dir=output_dir / "artifacts",
+                export_format=ExportFormat.ONNX,
+                pruning_regime=pruning_plan.metadata.regime,
+                kd_config=kd_result.metadata.loss_config,
+                lora_merged=False,
+            ),
+            sample_inputs=tuple(example.features for example in _kd_examples()),
+        )
+        export_metadata = export_result.metadata
+        export_path = str(export_result.path)
+    except RuntimeError as exc:
+        export_metadata = unsupported_export_error("optimized-student", ExportFormat.ONNX, str(exc))
+        export_path = None
+        failure_modes.append("export_runtime_unavailable")
 
     if pruning_plan.metadata.sparsity < trial_config.target_sparsity:
         failure_modes.append("target_sparsity_not_met")
-    if not export_result.metadata.validation_passed:
+    if not export_metadata.validation_passed:
         failure_modes.append("export_validation_failed")
 
     mlflow_payload = _mlflow_payload(
         {
             **pruning_plan.metadata.mlflow_params(),
             **kd_result.metadata.mlflow_params(),
-            **export_result.metadata.mlflow_params(),
+            **export_metadata.mlflow_params(),
             "optuna_study_name": NASConfig(run_id=trial_config.run_id).study_name,
         },
         {
             **pruning_plan.metadata.mlflow_metrics(),
             **kd_result.metadata.mlflow_metrics(),
-            **export_result.metadata.mlflow_metrics(),
+            **export_metadata.mlflow_metrics(),
             "latency_p95": latency_p95,
             "pareto_points": float(len(pareto_front)),
         },
         {
             "pruned_model": pruning_plan.metadata.artifact_uri,
             "kd_student": kd_result.metadata.artifact_uri,
-            "exported_model": export_result.metadata.artifact_uri,
+            "exported_model": export_metadata.artifact_uri,
         },
     )
 
@@ -188,7 +195,7 @@ def run_e2e_trial(config: E2ETrialConfig | None = None) -> E2ETrialReport:
         latency_p95=latency_p95,
         optuna_values=optuna_values,
         mlflow=mlflow_payload,
-        export_path=str(export_result.path),
+        export_path=export_path,
         failure_modes=tuple(failure_modes),
     )
     _write_report(output_dir, report)
