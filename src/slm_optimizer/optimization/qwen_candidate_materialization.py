@@ -208,7 +208,7 @@ def _materialize_one_candidate(
     candidate_id = str(candidate["candidate_id"])
     width_keep_ratio = float(candidate["width_keep_ratio"])
     depth_layers = tuple(int(index) for index in candidate.get("depth_layers", ()))
-    width_targets = tuple(str(target) for target in candidate.get("width_targets", ("self_attn", "mlp")))
+    width_targets = _candidate_width_targets(candidate, width_keep_ratio)
     if width_keep_ratio < 1.0 and not config.allow_width_dense_fallback:
         raise ValueError(
             "width-pruned candidates require --allow-width-dense-fallback until structural width compaction is implemented"
@@ -308,6 +308,18 @@ def _materialize_one_candidate(
         )
         _write_candidate_metadata(candidate_dir, manifest)
     return manifest
+
+
+def _candidate_width_targets(candidate: Mapping[str, object], width_keep_ratio: float) -> tuple[str, ...]:
+    raw_targets = candidate.get("width_targets")
+    if raw_targets is None:
+        if width_keep_ratio < 1.0:
+            raise ValueError("width-pruned candidates require width_targets metadata from quality search")
+        return ("self_attn", "mlp")
+    width_targets = tuple(str(target) for target in raw_targets)
+    if not width_targets:
+        raise ValueError("width_targets cannot be empty")
+    return width_targets
 
 
 def _write_candidate_metadata(candidate_dir: Path, manifest: QwenCandidateArtifactManifest) -> None:
