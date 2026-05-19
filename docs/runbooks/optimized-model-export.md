@@ -39,7 +39,7 @@ ONNX exports record dynamic axes when enabled:
 - axis `0`: `batch`
 - axis `1`: `sequence`
 
-The same axes are recorded for `features` and `logits` in export metadata so downstream serving and evaluation jobs can reason about dynamic batch and sequence support.
+The `features` input records batch and sequence axes when enabled. The `logits` output records dynamic batch because this smoke model emits class logits rather than token-position logits.
 
 ## Metadata And Lineage
 

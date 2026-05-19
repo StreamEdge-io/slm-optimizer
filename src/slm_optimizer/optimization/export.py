@@ -234,12 +234,14 @@ def _validate_config(config: ExportConfig) -> None:
 
 
 def _dynamic_axes(config: ExportConfig) -> dict[str, dict[int, str]]:
-    axes: dict[int, str] = {}
+    input_axes: dict[int, str] = {}
+    output_axes: dict[int, str] = {}
     if config.dynamic_batch:
-        axes[0] = "batch"
+        input_axes[0] = "batch"
+        output_axes[0] = "batch"
     if config.dynamic_sequence:
-        axes[1] = "sequence"
-    return {"features": axes, "logits": dict(axes)}
+        input_axes[1] = "sequence"
+    return {"features": input_axes, "logits": output_axes}
 
 
 def _export_onnx(
