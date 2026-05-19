@@ -400,7 +400,26 @@ def _prometheus_value(values: Mapping[str, float], metric_name: str, *, le: str 
         labelled_name = f'{metric_name}{{le="{le}"}}'
         if labelled_name in values:
             return values[labelled_name]
+        for sample_name, sample_value in values.items():
+            if not sample_name.startswith(f"{metric_name}{{"):
+                continue
+            labels = _prometheus_labels(sample_name)
+            if labels.get("le") == le:
+                return sample_value
     return values.get(metric_name, 0.0)
+
+
+def _prometheus_labels(sample_name: str) -> dict[str, str]:
+    if "{" not in sample_name or not sample_name.endswith("}"):
+        return {}
+    raw_labels = sample_name.split("{", 1)[1][:-1]
+    labels: dict[str, str] = {}
+    for raw_label in raw_labels.split(","):
+        key, separator, value = raw_label.partition("=")
+        if not separator:
+            continue
+        labels[key.strip()] = value.strip().strip('"')
+    return labels
 
 
 def _latency_from_trial(params: Mapping[str, object]) -> float:
