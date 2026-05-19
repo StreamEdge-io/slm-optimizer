@@ -47,7 +47,18 @@ class FakeModel:
         Path(path, "model.safetensors").write_bytes(b"fake-weights")
 
 
-def write_quality_report(path: Path, *, width_keep_ratio: float = 1.0) -> None:
+def write_quality_report(path: Path, *, width_keep_ratio: float = 1.0, include_width_targets: bool = True) -> None:
+    accepted_candidate = {
+        "candidate_id": "depth1",
+        "accepted": True,
+        "heldout_loss": 5.1,
+        "perplexity": 164.021907,
+        "loss_regression": 0.02,
+        "depth_layers": [1],
+        "width_keep_ratio": width_keep_ratio,
+    }
+    if include_width_targets:
+        accepted_candidate["width_targets"] = ["self_attn", "mlp"]
     path.write_text(
         json.dumps(
             {
@@ -57,16 +68,7 @@ def write_quality_report(path: Path, *, width_keep_ratio: float = 1.0) -> None:
                 "base_perplexity": 148.413159,
                 "max_loss_regression": 0.05,
                 "candidates": [
-                    {
-                        "candidate_id": "depth1",
-                        "accepted": True,
-                        "heldout_loss": 5.1,
-                        "perplexity": 164.021907,
-                        "loss_regression": 0.02,
-                        "depth_layers": [1],
-                        "width_keep_ratio": width_keep_ratio,
-                        "width_targets": ["self_attn", "mlp"],
-                    },
+                    accepted_candidate,
                     {
                         "candidate_id": "rejected",
                         "accepted": False,
@@ -142,6 +144,27 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
         self.assertEqual(report.materialized_count, 0)
         self.assertEqual(report.skipped_count, 1)
         self.assertIn("width-pruned candidates", report.skipped_candidates[0]["reason"])
+
+    def test_width_pruned_candidates_require_target_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report_path = Path(directory) / "quality-report.json"
+            output_dir = Path(directory) / "candidates"
+            write_quality_report(report_path, width_keep_ratio=0.95, include_width_targets=False)
+
+            report = materialize_qwen_candidates(
+                QwenCandidateMaterializationConfig(
+                    run_id="materialize-137",
+                    quality_report_path=report_path,
+                    output_dir=output_dir,
+                    allow_width_dense_fallback=True,
+                ),
+                tokenizer_cls=FakeTokenizer,
+                model_cls=FakeModel,
+            )
+
+        self.assertEqual(report.materialized_count, 0)
+        self.assertEqual(report.skipped_count, 1)
+        self.assertIn("width_targets metadata", report.skipped_candidates[0]["reason"])
 
     def test_manifest_exposes_mlflow_lineage_payload_and_logs_artifact(self):
         mlflow = mock.MagicMock()
