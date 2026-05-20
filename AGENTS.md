@@ -9,6 +9,7 @@ This repository uses GitHub Projects, issues, and draft PRs as the operating sys
 - Sort Ready work by roadmap prefix in the title, then issue number.
 - If a Ready item is an epic, do not create an implementation branch for the epic itself. Expand it into its open non-epic sub-issues and work those in roadmap order.
 - For epics that are `In progress`, move associated backlog sub-issues to `Ready` before continuing implementation work.
+- When creating a sub-issue for an epic, attach it to the epic using GitHub's sub-issue relationship immediately after creation. Do not rely only on issue-body links or checklists.
 - Move the selected work issue to `In progress` before implementation begins.
 - After opening a PR or draft PR, move the issue from `In progress` to `In review`.
 - Leave epics branchless unless the user explicitly asks for epic-level documentation or metadata work.
