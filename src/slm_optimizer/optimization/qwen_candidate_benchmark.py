@@ -1,0 +1,474 @@
+"""Benchmark materialized Qwen candidates for latency and throughput."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+
+DEFAULT_BENCHMARK_PROMPTS = (
+    "Summarize how pruning affects transformer inference latency.",
+    "Explain why heldout perplexity is useful during model optimization.",
+)
+
+
+@dataclass(frozen=True)
+class QwenCandidateBenchmarkConfig:
+    run_id: str
+    materialization_report_path: Path
+    output_dir: Path
+    device: str = "cuda"
+    prompts: tuple[str, ...] = DEFAULT_BENCHMARK_PROMPTS
+    max_new_tokens: int = 16
+    warmup_iterations: int = 1
+    benchmark_iterations: int = 3
+    local_files_only: bool = True
+    mlflow_tracking_uri: str | None = None
+    mlflow_experiment_name: str = "qwen-candidate-benchmark"
+
+
+@dataclass(frozen=True)
+class QwenCandidateBenchmarkResult:
+    candidate_id: str
+    candidate_dir: str
+    artifact_uri: str
+    passed_quality_gate: bool
+    benchmark_passed: bool
+    latency_p50_seconds: float
+    latency_p95_seconds: float
+    tokens_per_second: float
+    gpu_memory_allocated_mb: float
+    gpu_memory_peak_mb: float
+    load_time_seconds: float
+    quality: Mapping[str, object]
+    rank: int | None = None
+    mlflow: Mapping[str, object] = field(default_factory=dict)
+    failure_modes: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "candidate_id": self.candidate_id,
+            "candidate_dir": self.candidate_dir,
+            "artifact_uri": self.artifact_uri,
+            "passed_quality_gate": self.passed_quality_gate,
+            "benchmark_passed": self.benchmark_passed,
+            "latency_p50_seconds": self.latency_p50_seconds,
+            "latency_p95_seconds": self.latency_p95_seconds,
+            "tokens_per_second": self.tokens_per_second,
+            "gpu_memory_allocated_mb": self.gpu_memory_allocated_mb,
+            "gpu_memory_peak_mb": self.gpu_memory_peak_mb,
+            "load_time_seconds": self.load_time_seconds,
+            "quality": dict(self.quality),
+            "rank": self.rank,
+            "mlflow": dict(self.mlflow),
+            "failure_modes": list(self.failure_modes),
+        }
+
+
+@dataclass(frozen=True)
+class QwenCandidateBenchmarkReport:
+    run_id: str
+    materialization_run_id: str
+    benchmarked_count: int
+    failed_count: int
+    skipped_count: int
+    wall_clock_seconds: float
+    candidates: tuple[QwenCandidateBenchmarkResult, ...]
+    skipped_candidates: tuple[Mapping[str, object], ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": "qwen-candidate-benchmark-report-v1",
+            "run_id": self.run_id,
+            "materialization_run_id": self.materialization_run_id,
+            "benchmarked_count": self.benchmarked_count,
+            "failed_count": self.failed_count,
+            "skipped_count": self.skipped_count,
+            "wall_clock_seconds": self.wall_clock_seconds,
+            "candidates": [candidate.to_dict() for candidate in self.candidates],
+            "skipped_candidates": [dict(candidate) for candidate in self.skipped_candidates],
+        }
+
+
+def benchmark_qwen_candidates(
+    config: QwenCandidateBenchmarkConfig,
+    *,
+    tokenizer_cls: Any | None = None,
+    model_cls: Any | None = None,
+    torch_module: Any | None = None,
+) -> QwenCandidateBenchmarkReport:
+    """Benchmark materialized candidates and write a ranked trade-off report."""
+
+    _validate_config(config)
+    start = time.monotonic()
+    config.output_dir.mkdir(parents=True, exist_ok=True)
+    materialization_report = json.loads(config.materialization_report_path.read_text(encoding="utf-8"))
+    tokenizer_runtime, model_runtime, torch_runtime = _resolve_runtime(tokenizer_cls, model_cls, torch_module)
+    candidates, skipped = _eligible_candidates(materialization_report)
+    results: list[QwenCandidateBenchmarkResult] = []
+
+    for candidate in candidates:
+        result = _benchmark_one_candidate(
+            config,
+            candidate,
+            tokenizer_cls=tokenizer_runtime,
+            model_cls=model_runtime,
+            torch=torch_runtime,
+        )
+        results.append(result)
+
+    ranked = _rank_candidates(results)
+    report = QwenCandidateBenchmarkReport(
+        run_id=config.run_id,
+        materialization_run_id=str(materialization_report["run_id"]),
+        benchmarked_count=sum(1 for result in ranked if result.benchmark_passed),
+        failed_count=sum(1 for result in ranked if not result.benchmark_passed),
+        skipped_count=len(skipped),
+        wall_clock_seconds=round(time.monotonic() - start, 6),
+        candidates=tuple(ranked),
+        skipped_candidates=tuple(skipped),
+    )
+    _write_reports(config.output_dir, report)
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Benchmark materialized Qwen candidates")
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--materialization-report-path", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="cuda")
+    parser.add_argument("--max-new-tokens", type=int, default=16)
+    parser.add_argument("--warmup-iterations", type=int, default=1)
+    parser.add_argument("--benchmark-iterations", type=int, default=3)
+    parser.add_argument("--allow-downloads", action="store_true")
+    parser.add_argument("--mlflow-tracking-uri")
+    parser.add_argument("--mlflow-experiment-name", default="qwen-candidate-benchmark")
+    args = parser.parse_args(argv)
+    report = benchmark_qwen_candidates(
+        QwenCandidateBenchmarkConfig(
+            run_id=args.run_id,
+            materialization_report_path=args.materialization_report_path,
+            output_dir=args.output_dir,
+            device=args.device,
+            max_new_tokens=args.max_new_tokens,
+            warmup_iterations=args.warmup_iterations,
+            benchmark_iterations=args.benchmark_iterations,
+            local_files_only=not args.allow_downloads,
+            mlflow_tracking_uri=args.mlflow_tracking_uri,
+            mlflow_experiment_name=args.mlflow_experiment_name,
+        )
+    )
+    print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+    return 0 if report.failed_count == 0 else 1
+
+
+def _benchmark_one_candidate(
+    config: QwenCandidateBenchmarkConfig,
+    candidate: Mapping[str, object],
+    *,
+    tokenizer_cls: Any,
+    model_cls: Any,
+    torch: Any,
+) -> QwenCandidateBenchmarkResult:
+    candidate_id = str(candidate["candidate_id"])
+    candidate_dir = str(candidate["candidate_dir"])
+    artifact_uri = str(candidate["artifact_uri"])
+    quality = dict(candidate.get("quality", {}))
+    load_start = time.monotonic()
+    try:
+        device = _resolve_device(torch, config.device)
+        if device == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("cuda_unavailable")
+        tokenizer = tokenizer_cls.from_pretrained(candidate_dir, local_files_only=config.local_files_only)
+        model = model_cls.from_pretrained(candidate_dir, local_files_only=config.local_files_only)
+        model.to(device)
+        model.eval()
+        load_time = time.monotonic() - load_start
+        latencies, generated_tokens = _run_generate_benchmark(torch, model, tokenizer, config, device)
+        memory_allocated, memory_peak = _gpu_memory_mb(torch, device)
+        result = QwenCandidateBenchmarkResult(
+            candidate_id=candidate_id,
+            candidate_dir=candidate_dir,
+            artifact_uri=artifact_uri,
+            passed_quality_gate=True,
+            benchmark_passed=True,
+            latency_p50_seconds=round(_percentile(latencies, 50), 6),
+            latency_p95_seconds=round(_percentile(latencies, 95), 6),
+            tokens_per_second=round(generated_tokens / sum(latencies), 6) if sum(latencies) else 0.0,
+            gpu_memory_allocated_mb=round(memory_allocated, 6),
+            gpu_memory_peak_mb=round(memory_peak, 6),
+            load_time_seconds=round(load_time, 6),
+            quality=quality,
+        )
+    except Exception as exc:  # pragma: no cover - exercised with fake failure paths
+        result = QwenCandidateBenchmarkResult(
+            candidate_id=candidate_id,
+            candidate_dir=candidate_dir,
+            artifact_uri=artifact_uri,
+            passed_quality_gate=True,
+            benchmark_passed=False,
+            latency_p50_seconds=0.0,
+            latency_p95_seconds=0.0,
+            tokens_per_second=0.0,
+            gpu_memory_allocated_mb=0.0,
+            gpu_memory_peak_mb=0.0,
+            load_time_seconds=round(time.monotonic() - load_start, 6),
+            quality=quality,
+            failure_modes=(str(exc),),
+        )
+    mlflow_payload = _log_benchmark_metrics(config, result, candidate)
+    if mlflow_payload:
+        result = QwenCandidateBenchmarkResult(
+            candidate_id=result.candidate_id,
+            candidate_dir=result.candidate_dir,
+            artifact_uri=result.artifact_uri,
+            passed_quality_gate=result.passed_quality_gate,
+            benchmark_passed=result.benchmark_passed,
+            latency_p50_seconds=result.latency_p50_seconds,
+            latency_p95_seconds=result.latency_p95_seconds,
+            tokens_per_second=result.tokens_per_second,
+            gpu_memory_allocated_mb=result.gpu_memory_allocated_mb,
+            gpu_memory_peak_mb=result.gpu_memory_peak_mb,
+            load_time_seconds=result.load_time_seconds,
+            quality=result.quality,
+            rank=result.rank,
+            mlflow=mlflow_payload,
+            failure_modes=result.failure_modes,
+        )
+    return result
+
+
+def _run_generate_benchmark(
+    torch: Any,
+    model: Any,
+    tokenizer: Any,
+    config: QwenCandidateBenchmarkConfig,
+    device: str,
+) -> tuple[list[float], int]:
+    if device == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    batch = tokenizer(tuple(config.prompts), return_tensors="pt", padding=True)
+    batch = {key: value.to(device) for key, value in batch.items()}
+    for _ in range(config.warmup_iterations):
+        with torch.no_grad():
+            model.generate(**batch, max_new_tokens=config.max_new_tokens)
+        _synchronize(torch, device)
+    latencies: list[float] = []
+    generated_tokens = 0
+    for _ in range(config.benchmark_iterations):
+        started = time.perf_counter()
+        with torch.no_grad():
+            outputs = model.generate(**batch, max_new_tokens=config.max_new_tokens)
+        _synchronize(torch, device)
+        elapsed = time.perf_counter() - started
+        latencies.append(elapsed)
+        generated_tokens += _generated_token_count(outputs, batch["input_ids"])
+    return latencies, generated_tokens
+
+
+def _eligible_candidates(report: Mapping[str, object]) -> tuple[list[Mapping[str, object]], list[Mapping[str, object]]]:
+    candidates: list[Mapping[str, object]] = []
+    skipped: list[Mapping[str, object]] = []
+    for candidate in report.get("candidates", ()):
+        validation = dict(candidate.get("validation", {}))
+        if not validation.get("accepted", False):
+            skipped.append({"candidate_id": candidate.get("candidate_id"), "reason": "quality_gate_failed"})
+            continue
+        if not validation.get("required_files_present", False):
+            skipped.append({"candidate_id": candidate.get("candidate_id"), "reason": "candidate_artifact_incomplete"})
+            continue
+        candidates.append(candidate)
+    return candidates, skipped
+
+
+def _rank_candidates(results: Sequence[QwenCandidateBenchmarkResult]) -> list[QwenCandidateBenchmarkResult]:
+    ordered = sorted(
+        results,
+        key=lambda result: (
+            not result.benchmark_passed,
+            float(dict(result.quality).get("loss_regression", 1.0)),
+            result.latency_p95_seconds or float("inf"),
+            -result.tokens_per_second,
+        ),
+    )
+    ranked: list[QwenCandidateBenchmarkResult] = []
+    for index, result in enumerate(ordered, start=1):
+        rank = index if result.benchmark_passed else None
+        ranked.append(
+            QwenCandidateBenchmarkResult(
+                candidate_id=result.candidate_id,
+                candidate_dir=result.candidate_dir,
+                artifact_uri=result.artifact_uri,
+                passed_quality_gate=result.passed_quality_gate,
+                benchmark_passed=result.benchmark_passed,
+                latency_p50_seconds=result.latency_p50_seconds,
+                latency_p95_seconds=result.latency_p95_seconds,
+                tokens_per_second=result.tokens_per_second,
+                gpu_memory_allocated_mb=result.gpu_memory_allocated_mb,
+                gpu_memory_peak_mb=result.gpu_memory_peak_mb,
+                load_time_seconds=result.load_time_seconds,
+                quality=result.quality,
+                rank=rank,
+                mlflow=result.mlflow,
+                failure_modes=result.failure_modes,
+            )
+        )
+    return ranked
+
+
+def _write_reports(output_dir: Path, report: QwenCandidateBenchmarkReport) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    payload = report.to_dict()
+    (output_dir / "qwen-candidate-benchmark-report.json").write_text(
+        json.dumps(payload, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    rows = [
+        "rank,candidate_id,heldout_loss,loss_regression,latency_p50_seconds,latency_p95_seconds,"
+        "tokens_per_second,gpu_memory_peak_mb,load_time_seconds,artifact_uri,benchmark_passed,failure_modes"
+    ]
+    for candidate in report.candidates:
+        quality = dict(candidate.quality)
+        rows.append(
+            ",".join(
+                (
+                    "" if candidate.rank is None else str(candidate.rank),
+                    candidate.candidate_id,
+                    str(quality.get("heldout_loss", "")),
+                    str(quality.get("loss_regression", "")),
+                    str(candidate.latency_p50_seconds),
+                    str(candidate.latency_p95_seconds),
+                    str(candidate.tokens_per_second),
+                    str(candidate.gpu_memory_peak_mb),
+                    str(candidate.load_time_seconds),
+                    candidate.artifact_uri,
+                    str(candidate.benchmark_passed).lower(),
+                    "|".join(candidate.failure_modes),
+                )
+            )
+        )
+    (output_dir / "qwen-candidate-tradeoff-table.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+
+def _log_benchmark_metrics(
+    config: QwenCandidateBenchmarkConfig,
+    result: QwenCandidateBenchmarkResult,
+    candidate: Mapping[str, object],
+) -> Mapping[str, object]:
+    if not config.mlflow_tracking_uri:
+        return {
+            "tracking_enabled": False,
+            "artifact_uri": result.artifact_uri,
+            "candidate_run_id": dict(candidate.get("mlflow", {})).get("run_id"),
+        }
+    try:
+        import mlflow
+    except ImportError as exc:  # pragma: no cover - optional dependency surface
+        raise RuntimeError("install tracking optional dependencies to log Qwen benchmark metrics") from exc
+    candidate_run_id = dict(candidate.get("mlflow", {})).get("run_id")
+    mlflow.set_tracking_uri(config.mlflow_tracking_uri)
+    mlflow.set_experiment(config.mlflow_experiment_name)
+    with mlflow.start_run(run_id=candidate_run_id, run_name=f"{config.run_id}-{result.candidate_id}") as run:
+        mlflow.log_params(
+            {
+                "benchmark.run_id": config.run_id,
+                "benchmark.candidate_id": result.candidate_id,
+                "benchmark.artifact_uri": result.artifact_uri,
+            }
+        )
+        mlflow.log_metrics(
+            {
+                "benchmark.latency_p50_seconds": result.latency_p50_seconds,
+                "benchmark.latency_p95_seconds": result.latency_p95_seconds,
+                "benchmark.tokens_per_second": result.tokens_per_second,
+                "benchmark.gpu_memory_allocated_mb": result.gpu_memory_allocated_mb,
+                "benchmark.gpu_memory_peak_mb": result.gpu_memory_peak_mb,
+                "benchmark.load_time_seconds": result.load_time_seconds,
+                "benchmark.passed": float(result.benchmark_passed),
+            }
+        )
+        mlflow.set_tags(
+            {
+                "slm.stage": "qwen_candidate_benchmark",
+                "slm.candidate_id": result.candidate_id,
+                "slm.artifact.candidate": result.artifact_uri,
+            }
+        )
+        return {
+            "tracking_enabled": True,
+            "tracking_uri": config.mlflow_tracking_uri,
+            "experiment_name": config.mlflow_experiment_name,
+            "run_id": run.info.run_id,
+            "artifact_uri": result.artifact_uri,
+        }
+
+
+def _resolve_runtime(tokenizer_cls: Any | None, model_cls: Any | None, torch_module: Any | None) -> tuple[Any, Any, Any]:
+    if tokenizer_cls is not None and model_cls is not None and torch_module is not None:
+        return tokenizer_cls, model_cls, torch_module
+    try:
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+    except (ImportError, ModuleNotFoundError) as exc:
+        raise RuntimeError("install torch and transformers to benchmark Qwen candidates") from exc
+    return tokenizer_cls or AutoTokenizer, model_cls or AutoModelForCausalLM, torch_module or torch
+
+
+def _resolve_device(torch: Any, requested: str) -> str:
+    if requested == "auto":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    return requested
+
+
+def _gpu_memory_mb(torch: Any, device: str) -> tuple[float, float]:
+    if device != "cuda":
+        return 0.0, 0.0
+    return torch.cuda.memory_allocated() / 1048576.0, torch.cuda.max_memory_allocated() / 1048576.0
+
+
+def _synchronize(torch: Any, device: str) -> None:
+    if device == "cuda":
+        torch.cuda.synchronize()
+
+
+def _generated_token_count(outputs: Any, input_ids: Any) -> int:
+    output_tokens = int(outputs.shape[-1]) if hasattr(outputs, "shape") else len(outputs[0])
+    input_tokens = int(input_ids.shape[-1]) if hasattr(input_ids, "shape") else len(input_ids[0])
+    batch_size = int(outputs.shape[0]) if hasattr(outputs, "shape") and len(outputs.shape) > 1 else len(outputs)
+    return max(0, output_tokens - input_tokens) * batch_size
+
+
+def _percentile(values: Sequence[float], percentile: int) -> float:
+    if not values:
+        return 0.0
+    if len(values) == 1:
+        return values[0]
+    if percentile == 50:
+        return statistics.median(values)
+    ordered = sorted(values)
+    index = (len(ordered) - 1) * percentile / 100
+    lower = int(index)
+    upper = min(lower + 1, len(ordered) - 1)
+    fraction = index - lower
+    return ordered[lower] * (1 - fraction) + ordered[upper] * fraction
+
+
+def _validate_config(config: QwenCandidateBenchmarkConfig) -> None:
+    if config.max_new_tokens <= 0:
+        raise ValueError("max_new_tokens must be positive")
+    if config.warmup_iterations < 0:
+        raise ValueError("warmup_iterations must be non-negative")
+    if config.benchmark_iterations <= 0:
+        raise ValueError("benchmark_iterations must be positive")
+    if not config.prompts:
+        raise ValueError("prompts cannot be empty")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

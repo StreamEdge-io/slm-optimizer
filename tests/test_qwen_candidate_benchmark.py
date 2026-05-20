@@ -1,0 +1,200 @@
+import json
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from slm_optimizer.optimization.qwen_candidate_benchmark import (
+    QwenCandidateBenchmarkConfig,
+    benchmark_qwen_candidates,
+)
+
+
+class FakeTensor:
+    def __init__(self, rows=1, columns=4):
+        self.shape = (rows, columns)
+
+    def to(self, device):
+        return self
+
+
+class FakeTokenizer:
+    @classmethod
+    def from_pretrained(cls, candidate_dir, **kwargs):
+        return cls()
+
+    def __call__(self, prompts, return_tensors, padding):
+        return {"input_ids": FakeTensor(rows=len(prompts), columns=4)}
+
+
+class FakeModel:
+    load_calls = []
+
+    @classmethod
+    def from_pretrained(cls, candidate_dir, **kwargs):
+        cls.load_calls.append(candidate_dir)
+        return cls()
+
+    def to(self, device):
+        return self
+
+    def eval(self):
+        return self
+
+    def generate(self, **kwargs):
+        return FakeTensor(rows=2, columns=10)
+
+
+class FailingModel(FakeModel):
+    @classmethod
+    def from_pretrained(cls, candidate_dir, **kwargs):
+        raise RuntimeError("load_failed")
+
+
+class FakeNoGrad:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        return None
+
+
+class FakeCuda:
+    def is_available(self):
+        return True
+
+    def reset_peak_memory_stats(self):
+        return None
+
+    def synchronize(self):
+        return None
+
+    def memory_allocated(self):
+        return 64 * 1048576
+
+    def max_memory_allocated(self):
+        return 128 * 1048576
+
+
+class FakeTorch:
+    cuda = FakeCuda()
+
+    def no_grad(self):
+        return FakeNoGrad()
+
+
+def write_materialization_report(path: Path) -> None:
+    path.write_text(
+        json.dumps(
+            {
+                "run_id": "materialize-run-138",
+                "candidates": [
+                    {
+                        "candidate_id": "fast",
+                        "candidate_dir": "/tmp/fast",
+                        "artifact_uri": "s3://mlflow/artifacts/fast",
+                        "quality": {"heldout_loss": 5.0, "loss_regression": 0.01, "perplexity": 148.4},
+                        "validation": {"accepted": True, "required_files_present": True},
+                        "mlflow": {"run_id": "candidate-run-fast"},
+                    },
+                    {
+                        "candidate_id": "incomplete",
+                        "candidate_dir": "/tmp/incomplete",
+                        "artifact_uri": "s3://mlflow/artifacts/incomplete",
+                        "quality": {"heldout_loss": 5.5, "loss_regression": 0.10, "perplexity": 244.7},
+                        "validation": {"accepted": True, "required_files_present": False},
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+class QwenCandidateBenchmarkTests(unittest.TestCase):
+    def test_benchmarks_only_materialized_quality_passing_candidates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report_path = Path(directory) / "materialization.json"
+            output_dir = Path(directory) / "benchmark"
+            write_materialization_report(report_path)
+
+            report = benchmark_qwen_candidates(
+                QwenCandidateBenchmarkConfig(
+                    run_id="benchmark-138",
+                    materialization_report_path=report_path,
+                    output_dir=output_dir,
+                    benchmark_iterations=2,
+                    warmup_iterations=1,
+                ),
+                tokenizer_cls=FakeTokenizer,
+                model_cls=FakeModel,
+                torch_module=FakeTorch(),
+            )
+            payload = json.loads((output_dir / "qwen-candidate-benchmark-report.json").read_text(encoding="utf-8"))
+            table = (output_dir / "qwen-candidate-tradeoff-table.csv").read_text(encoding="utf-8")
+
+        self.assertEqual(report.benchmarked_count, 1)
+        self.assertEqual(report.skipped_count, 1)
+        self.assertEqual(report.candidates[0].candidate_id, "fast")
+        self.assertEqual(report.candidates[0].rank, 1)
+        self.assertGreater(report.candidates[0].tokens_per_second, 0.0)
+        self.assertEqual(report.candidates[0].gpu_memory_peak_mb, 128.0)
+        self.assertEqual(payload["candidates"][0]["artifact_uri"], "s3://mlflow/artifacts/fast")
+        self.assertIn("candidate_id", table)
+        self.assertIn("fast", table)
+        self.assertEqual(FakeModel.load_calls[-1], "/tmp/fast")
+
+    def test_records_failure_modes_when_benchmarking_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report_path = Path(directory) / "materialization.json"
+            write_materialization_report(report_path)
+
+            report = benchmark_qwen_candidates(
+                QwenCandidateBenchmarkConfig(
+                    run_id="benchmark-138",
+                    materialization_report_path=report_path,
+                    output_dir=Path(directory) / "benchmark",
+                ),
+                tokenizer_cls=FakeTokenizer,
+                model_cls=FailingModel,
+                torch_module=FakeTorch(),
+            )
+
+        self.assertEqual(report.failed_count, 1)
+        self.assertFalse(report.candidates[0].benchmark_passed)
+        self.assertIn("load_failed", report.candidates[0].failure_modes[0])
+
+    def test_logs_metrics_to_candidate_mlflow_run_when_available(self):
+        mlflow = mock.MagicMock()
+        active_run = types.SimpleNamespace(info=types.SimpleNamespace(run_id="candidate-run-fast"))
+        mlflow.start_run.return_value.__enter__.return_value = active_run
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(sys.modules, {"mlflow": mlflow}):
+            report_path = Path(directory) / "materialization.json"
+            write_materialization_report(report_path)
+
+            report = benchmark_qwen_candidates(
+                QwenCandidateBenchmarkConfig(
+                    run_id="benchmark-138",
+                    materialization_report_path=report_path,
+                    output_dir=Path(directory) / "benchmark",
+                    mlflow_tracking_uri="http://mlflow.example:5000",
+                ),
+                tokenizer_cls=FakeTokenizer,
+                model_cls=FakeModel,
+                torch_module=FakeTorch(),
+            )
+
+        self.assertEqual(report.candidates[0].mlflow["run_id"], "candidate-run-fast")
+        mlflow.start_run.assert_called()
+        self.assertEqual(mlflow.start_run.call_args.kwargs["run_id"], "candidate-run-fast")
+        logged_metrics = mlflow.log_metrics.call_args.args[0]
+        self.assertIn("benchmark.latency_p95_seconds", logged_metrics)
+        self.assertIn("benchmark.tokens_per_second", logged_metrics)
+
+
+if __name__ == "__main__":
+    unittest.main()
