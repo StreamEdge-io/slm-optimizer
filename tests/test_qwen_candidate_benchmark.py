@@ -23,8 +23,12 @@ class FakeTensor:
 
 
 class FakeTokenizer:
+    load_kwargs = {}
+    pad_token_id = 99
+
     @classmethod
     def from_pretrained(cls, candidate_dir, **kwargs):
+        cls.load_kwargs = dict(kwargs)
         return cls()
 
     def __call__(self, prompts, return_tensors, padding):
@@ -147,6 +151,7 @@ class QwenCandidateBenchmarkTests(unittest.TestCase):
         self.assertIn("candidate_id", table)
         self.assertIn("fast", table)
         self.assertEqual(FakeModel.load_calls[-1], "/tmp/fast")
+        self.assertTrue(FakeTokenizer.load_kwargs["fix_mistral_regex"])
 
     def test_records_failure_modes_when_benchmarking_fails(self):
         with tempfile.TemporaryDirectory() as directory:

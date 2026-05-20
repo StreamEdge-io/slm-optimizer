@@ -185,7 +185,9 @@ def _benchmark_one_candidate(
         device = _resolve_device(torch, config.device)
         if device == "cuda" and not torch.cuda.is_available():
             raise RuntimeError("cuda_unavailable")
-        tokenizer = tokenizer_cls.from_pretrained(candidate_dir, local_files_only=config.local_files_only)
+        tokenizer = _load_tokenizer(tokenizer_cls, candidate_dir, config.local_files_only)
+        if hasattr(tokenizer, "padding_side"):
+            tokenizer.padding_side = "left"
         model = model_cls.from_pretrained(candidate_dir, local_files_only=config.local_files_only)
         model.to(device)
         model.eval()
@@ -257,19 +259,38 @@ def _run_generate_benchmark(
     batch = {key: value.to(device) for key, value in batch.items()}
     for _ in range(config.warmup_iterations):
         with torch.no_grad():
-            model.generate(**batch, max_new_tokens=config.max_new_tokens)
+            model.generate(**batch, max_new_tokens=config.max_new_tokens, **_generation_kwargs(tokenizer))
         _synchronize(torch, device)
     latencies: list[float] = []
     generated_tokens = 0
     for _ in range(config.benchmark_iterations):
         started = time.perf_counter()
         with torch.no_grad():
-            outputs = model.generate(**batch, max_new_tokens=config.max_new_tokens)
+            outputs = model.generate(**batch, max_new_tokens=config.max_new_tokens, **_generation_kwargs(tokenizer))
         _synchronize(torch, device)
         elapsed = time.perf_counter() - started
         latencies.append(elapsed)
         generated_tokens += _generated_token_count(outputs, batch["input_ids"])
     return latencies, generated_tokens
+
+
+def _load_tokenizer(tokenizer_cls: Any, candidate_dir: str, local_files_only: bool) -> Any:
+    kwargs = {"local_files_only": local_files_only, "fix_mistral_regex": True}
+    try:
+        return tokenizer_cls.from_pretrained(candidate_dir, **kwargs)
+    except TypeError:
+        kwargs.pop("fix_mistral_regex")
+        return tokenizer_cls.from_pretrained(candidate_dir, **kwargs)
+
+
+def _generation_kwargs(tokenizer: Any) -> dict[str, int]:
+    pad_token_id = getattr(tokenizer, "pad_token_id", None)
+    eos_token_id = getattr(tokenizer, "eos_token_id", None)
+    if pad_token_id is not None:
+        return {"pad_token_id": int(pad_token_id)}
+    if eos_token_id is not None:
+        return {"pad_token_id": int(eos_token_id)}
+    return {}
 
 
 def _eligible_candidates(report: Mapping[str, object]) -> tuple[list[Mapping[str, object]], list[Mapping[str, object]]]:
