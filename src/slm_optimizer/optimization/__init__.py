@@ -105,6 +105,13 @@ from .qwen_candidate_benchmark import (
     QwenCandidateBenchmarkResult,
     benchmark_qwen_candidates,
 )
+from .qwen_soak_tracking import (
+    QwenSoakCandidateRecord,
+    QwenSoakTrackingConfig,
+    QwenSoakTrackingPayload,
+    build_qwen_soak_tracking_payload,
+    log_qwen_soak_to_mlflow,
+)
 
 __all__ = [
     "ArtifactConvention",
@@ -154,6 +161,9 @@ __all__ = [
     "QwenPruningMaskSpec",
     "QwenQualitySearchConfig",
     "QwenQualitySearchReport",
+    "QwenSoakCandidateRecord",
+    "QwenSoakTrackingConfig",
+    "QwenSoakTrackingPayload",
     "SearchSpaceConfig",
     "SparsityScheduler",
     "TinyBenchmarksCalibration",
@@ -165,6 +175,7 @@ __all__ = [
     "build_lora_pytorchjob_manifest",
     "build_optuna_pipeline_objective",
     "build_pytorchjob_manifest",
+    "build_qwen_soak_tracking_payload",
     "build_v5_pipeline_dag",
     "benchmark_qwen_candidates",
     "compute_pareto_front",
@@ -177,6 +188,7 @@ __all__ = [
     "inject_lora_adapter",
     "inject_peft_lora_adapter",
     "load_lora_adapter",
+    "log_qwen_soak_to_mlflow",
     "merge_lora_adapter",
     "materialize_qwen_candidates",
     "optuna_objective",
