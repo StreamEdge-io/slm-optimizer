@@ -11,6 +11,7 @@ tasks="${SLM_QWEN_TINYBENCH_TASKS:-tinyBenchmarks}"
 device="${SLM_QWEN_MULTI_DEVICE:-cuda}"
 benchmark_iterations="${SLM_QWEN_BENCHMARK_ITERATIONS:-3}"
 benchmark_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
+materialization_policy="${SLM_QWEN_MATERIALIZATION_POLICY:-lean}"
 tinybench_limit="${SLM_QWEN_TINYBENCH_LIMIT:-}"
 namespace="${K3S_MLFLOW_NAMESPACE:-mlflow}"
 secret_name="${K3S_MLFLOW_SECRET_NAME:-mlflow-stack-secrets}"
@@ -21,7 +22,7 @@ usage() {
   cat <<USAGE
 Usage: scripts/k3s/run-qwen-multi-objective-toaster.sh
 
-Run Qwen/Qwen2-1.5B per-trial multi-objective optimization on toaster.
+Run Qwen/Qwen2-1.5B multi-objective optimization on toaster.
 
 Environment:
   SLM_QWEN_MULTI_RUN_ID              Run ID. Default: issue-142-qwen-multi-objective
@@ -33,6 +34,7 @@ Environment:
   SLM_QWEN_TINYBENCH_TASKS           tinyBenchmarks task group/list. Default: tinyBenchmarks
   SLM_QWEN_TINYBENCH_LIMIT           Optional lm-eval limit for quick smoke.
   SLM_QWEN_BENCHMARK_ITERATIONS      Latency benchmark iterations. Default: 3
+  SLM_QWEN_MATERIALIZATION_POLICY    lean or per-trial. Default: lean
   SLM_QWEN_INSTALL_BENCHMARK_DEPS    Set to 1 to install optional deps with pip if missing.
 USAGE
 }
@@ -117,6 +119,7 @@ args=(
   --tinybenchmarks-tasks "$tasks"
   --benchmark-iterations "$benchmark_iterations"
   --benchmark-max-new-tokens "$benchmark_tokens"
+  --materialization-policy "$materialization_policy"
   --mlflow-tracking-uri "http://127.0.0.1:$mlflow_port"
   --mlflow-experiment-name "$experiment"
 )
