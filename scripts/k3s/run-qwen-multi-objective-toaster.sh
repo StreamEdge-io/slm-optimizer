@@ -12,6 +12,7 @@ device="${SLM_QWEN_MULTI_DEVICE:-cuda}"
 benchmark_iterations="${SLM_QWEN_BENCHMARK_ITERATIONS:-3}"
 benchmark_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
 materialization_policy="${SLM_QWEN_MATERIALIZATION_POLICY:-lean}"
+finalist_top_k="${SLM_QWEN_FINALIST_TOP_K:-3}"
 tinybench_limit="${SLM_QWEN_TINYBENCH_LIMIT:-}"
 namespace="${K3S_MLFLOW_NAMESPACE:-mlflow}"
 secret_name="${K3S_MLFLOW_SECRET_NAME:-mlflow-stack-secrets}"
@@ -35,6 +36,7 @@ Environment:
   SLM_QWEN_TINYBENCH_LIMIT           Optional lm-eval limit for quick smoke.
   SLM_QWEN_BENCHMARK_ITERATIONS      Latency benchmark iterations. Default: 3
   SLM_QWEN_MATERIALIZATION_POLICY    lean or per-trial. Default: lean
+  SLM_QWEN_FINALIST_TOP_K            Additional top quality finalists. Default: 3
   SLM_QWEN_INSTALL_BENCHMARK_DEPS    Set to 1 to install optional deps with pip if missing.
 USAGE
 }
@@ -120,6 +122,7 @@ args=(
   --benchmark-iterations "$benchmark_iterations"
   --benchmark-max-new-tokens "$benchmark_tokens"
   --materialization-policy "$materialization_policy"
+  --finalist-top-k "$finalist_top_k"
   --mlflow-tracking-uri "http://127.0.0.1:$mlflow_port"
   --mlflow-experiment-name "$experiment"
 )

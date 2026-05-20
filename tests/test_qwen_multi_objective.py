@@ -145,6 +145,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(report.completed_count, 1)
         self.assertIsNone(report.trials[0].artifact_uri)
         self.assertEqual(report.trials[0].materialization_policy, MATERIALIZATION_POLICY_LEAN)
+        self.assertFalse(report.trials[0].materialized)
+        self.assertIn("pruning", report.trials[0].recipe)
+        self.assertEqual(report.trials[0].recipe["base_model_id"], "Qwen/Qwen2-1.5B")
         self.assertEqual(report.trials[0].metrics["materialization.skipped_per_trial"], 1.0)
 
     def test_failed_trial_records_dominated_objectives(self):
@@ -201,7 +204,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     state="COMPLETE",
                     pareto_candidate=False,
                     materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    finalist_candidate=False,
+                    materialized=True,
                     artifact_uri="s3://candidate",
+                    recipe={"candidate_id": "trial-0"},
                     metrics={},
                     failure_modes=(),
                 )
@@ -222,6 +228,94 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(kwargs["directions"], ["maximize", "minimize"])
         self.assertEqual(fake_study.objectives, [(0.8, 0.5)])
         self.assertEqual(report.completed_count, 1)
+
+    def test_finalists_include_pareto_and_top_quality_candidates(self):
+        trial_results = [
+            types.SimpleNamespace(
+                trial_number=0,
+                candidate_id="slow-good",
+                params={"depth_layer": 20},
+                benchmark_score=0.9,
+                latency_p95_seconds=10.0,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                finalist_candidate=False,
+                materialized=False,
+                artifact_uri=None,
+                recipe={"candidate_id": "slow-good"},
+                metrics={"quality.proxy_score": 0.9},
+                failure_modes=(),
+            ),
+            types.SimpleNamespace(
+                trial_number=1,
+                candidate_id="fast-ok",
+                params={"depth_layer": 21},
+                benchmark_score=0.8,
+                latency_p95_seconds=1.0,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                finalist_candidate=False,
+                materialized=False,
+                artifact_uri=None,
+                recipe={"candidate_id": "fast-ok"},
+                metrics={"quality.proxy_score": 0.8},
+                failure_modes=(),
+            ),
+            types.SimpleNamespace(
+                trial_number=2,
+                candidate_id="dominated",
+                params={"depth_layer": 22},
+                benchmark_score=0.7,
+                latency_p95_seconds=9.0,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                finalist_candidate=False,
+                materialized=False,
+                artifact_uri=None,
+                recipe={"candidate_id": "dominated"},
+                metrics={"quality.proxy_score": 0.7},
+                failure_modes=(),
+            ),
+        ]
+
+        class FakeSampler:
+            def __init__(self, population_size, seed):
+                self.population_size = population_size
+                self.seed = seed
+
+        class FakeStudy:
+            def optimize(self, objective, n_trials):
+                for number in range(n_trials):
+                    trial = FakeTrial()
+                    trial.number = number
+                    objective(trial)
+
+        fake_optuna = types.SimpleNamespace(
+            samplers=types.SimpleNamespace(NSGAIISampler=FakeSampler),
+            create_study=mock.MagicMock(return_value=FakeStudy()),
+        )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(sys.modules, {"optuna": fake_optuna}), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_trial",
+            side_effect=trial_results,
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="multi",
+                    output_dir=Path(directory),
+                    trial_count=3,
+                    finalist_top_k=1,
+                    use_optuna=True,
+                )
+            )
+
+        finalists = {trial.candidate_id for trial in report.trials if trial.finalist_candidate}
+        self.assertEqual(finalists, {"slow-good", "fast-ok"})
+        self.assertFalse(next(trial for trial in report.trials if trial.candidate_id == "dominated").materialized)
+        self.assertEqual(report.finalist_top_k, 1)
 
     def test_cli_materialization_policy_defaults_from_environment(self):
         with mock.patch.dict("os.environ", {"SLM_QWEN_MATERIALIZATION_POLICY": MATERIALIZATION_POLICY_PER_TRIAL}), mock.patch(

@@ -52,6 +52,7 @@ class QwenMultiObjectiveConfig:
     tinybenchmarks_batch_size: str = "auto"
     benchmark_iterations: int = 3
     benchmark_max_new_tokens: int = 16
+    finalist_top_k: int = 3
     artifact_root: str = "s3://mlflow/artifacts/slm-optimizer"
     mlflow_tracking_uri: str | None = None
     mlflow_experiment_name: str = "qwen-multi-objective"
@@ -68,7 +69,10 @@ class QwenMultiObjectiveTrialResult:
     state: str
     pareto_candidate: bool
     materialization_policy: str
+    finalist_candidate: bool = False
+    materialized: bool = False
     artifact_uri: str | None = None
+    recipe: Mapping[str, object] = field(default_factory=dict)
     metrics: Mapping[str, float] = field(default_factory=dict)
     failure_modes: tuple[str, ...] = ()
 
@@ -82,7 +86,10 @@ class QwenMultiObjectiveTrialResult:
             "state": self.state,
             "pareto_candidate": self.pareto_candidate,
             "materialization_policy": self.materialization_policy,
+            "finalist_candidate": self.finalist_candidate,
+            "materialized": self.materialized,
             "artifact_uri": self.artifact_uri,
+            "recipe": dict(self.recipe),
             "metrics": dict(self.metrics),
             "failure_modes": list(self.failure_modes),
         }
@@ -99,6 +106,7 @@ class QwenMultiObjectiveReport:
     pareto_count: int
     wall_clock_seconds: float
     materialization_policy: str
+    finalist_top_k: int
     trials: tuple[QwenMultiObjectiveTrialResult, ...]
 
     def to_dict(self) -> dict[str, object]:
@@ -113,6 +121,7 @@ class QwenMultiObjectiveReport:
             "pareto_count": self.pareto_count,
             "wall_clock_seconds": self.wall_clock_seconds,
             "materialization_policy": self.materialization_policy,
+            "finalist_top_k": self.finalist_top_k,
             "trials": [trial.to_dict() for trial in self.trials],
         }
 
@@ -158,6 +167,7 @@ def run_qwen_multi_objective_optimization(
         )
     )
     pareto_numbers = {point.trial_number for point in pareto_front}
+    finalist_numbers = _select_finalist_trial_numbers(trial_results, pareto_numbers, run_config.finalist_top_k)
     ranked = tuple(
         QwenMultiObjectiveTrialResult(
             trial_number=result.trial_number,
@@ -168,7 +178,10 @@ def run_qwen_multi_objective_optimization(
             state=result.state,
             pareto_candidate=result.trial_number in pareto_numbers,
             materialization_policy=result.materialization_policy,
+            finalist_candidate=result.trial_number in finalist_numbers,
+            materialized=result.materialized,
             artifact_uri=result.artifact_uri,
+            recipe=result.recipe,
             metrics=result.metrics,
             failure_modes=result.failure_modes,
         )
@@ -191,6 +204,7 @@ def run_qwen_multi_objective_optimization(
         pareto_count=len(pareto_front),
         wall_clock_seconds=round(time.monotonic() - start, 6),
         materialization_policy=run_config.materialization_policy,
+        finalist_top_k=run_config.finalist_top_k,
         trials=ranked,
     )
     _write_reports(run_config.output_dir, report, pareto_front)
@@ -215,6 +229,7 @@ def run_qwen_multi_objective_trial(
     failure_modes: list[str] = []
     artifact_uri: str | None = None
     metrics: dict[str, float] = {}
+    recipe = _candidate_recipe(candidate_id, params, config)
 
     try:
         quality_report = run_qwen_quality_search(
@@ -282,7 +297,10 @@ def run_qwen_multi_objective_trial(
                 state="COMPLETE",
                 pareto_candidate=False,
                 materialization_policy=config.materialization_policy,
+                finalist_candidate=False,
+                materialized=False,
                 artifact_uri=None,
+                recipe=recipe,
                 metrics=metrics,
             )
 
@@ -358,7 +376,10 @@ def run_qwen_multi_objective_trial(
             state="COMPLETE",
             pareto_candidate=False,
             materialization_policy=config.materialization_policy,
+            finalist_candidate=False,
+            materialized=True,
             artifact_uri=artifact_uri,
+            recipe=recipe,
             metrics=metrics,
         )
     except Exception as exc:
@@ -374,7 +395,10 @@ def run_qwen_multi_objective_trial(
             state="FAIL",
             pareto_candidate=False,
             materialization_policy=config.materialization_policy,
+            finalist_candidate=False,
+            materialized=artifact_uri is not None,
             artifact_uri=artifact_uri,
+            recipe=recipe,
             metrics=metrics,
             failure_modes=tuple(failure_modes),
         )
@@ -439,6 +463,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tinybenchmarks-limit", type=int)
     parser.add_argument("--benchmark-iterations", type=int, default=3)
     parser.add_argument("--benchmark-max-new-tokens", type=int, default=16)
+    parser.add_argument("--finalist-top-k", type=int, default=int(os.environ.get("SLM_QWEN_FINALIST_TOP_K", "3")))
     parser.add_argument("--mlflow-tracking-uri")
     parser.add_argument("--mlflow-experiment-name", default="qwen-multi-objective")
     parser.add_argument(
@@ -462,6 +487,7 @@ def main(argv: list[str] | None = None) -> int:
             tinybenchmarks_limit=args.tinybenchmarks_limit,
             benchmark_iterations=args.benchmark_iterations,
             benchmark_max_new_tokens=args.benchmark_max_new_tokens,
+            finalist_top_k=args.finalist_top_k,
             mlflow_tracking_uri=args.mlflow_tracking_uri,
             mlflow_experiment_name=args.mlflow_experiment_name,
             materialization_policy=args.materialization_policy,
@@ -495,6 +521,7 @@ def _log_trial_to_mlflow(
                 "base_model_id": config.model_id,
                 "tinybenchmarks.tasks": ",".join(config.tinybenchmarks_tasks),
                 "materialization_policy": config.materialization_policy,
+                "finalist_top_k": str(config.finalist_top_k),
                 **{f"trial.{key}": str(value) for key, value in params.items()},
             }
         )
@@ -532,6 +559,8 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "state",
                 "pareto_candidate",
                 "materialization_policy",
+                "finalist_candidate",
+                "materialized",
                 "benchmark_score",
                 "latency_p95_seconds",
                 "artifact_uri",
@@ -547,6 +576,8 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "state": trial.state,
                     "pareto_candidate": trial.pareto_candidate,
                     "materialization_policy": trial.materialization_policy,
+                    "finalist_candidate": trial.finalist_candidate,
+                    "materialized": trial.materialized,
                     "benchmark_score": trial.benchmark_score,
                     "latency_p95_seconds": trial.latency_p95_seconds,
                     "artifact_uri": trial.artifact_uri or "",
@@ -559,6 +590,8 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
             "candidate_id": trial.candidate_id,
             "pareto_candidate": trial.pareto_candidate,
             "materialization_policy": trial.materialization_policy,
+            "finalist_candidate": trial.finalist_candidate,
+            "materialized": trial.materialized,
             "benchmark_score": trial.benchmark_score,
             "latency_p95_seconds": trial.latency_p95_seconds,
             "artifact_uri": trial.artifact_uri,
@@ -574,6 +607,8 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
             "trial_number": trial.trial_number,
             "candidate_id": trial.candidate_id,
             "benchmark_score": trial.benchmark_score,
+            "finalist_candidate": trial.finalist_candidate,
+            "materialized": trial.materialized,
             "tinybenchmarks_metrics": {
                 key: value for key, value in trial.metrics.items() if key.startswith("tinybenchmarks.")
             },
@@ -593,10 +628,58 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("tinybenchmarks_tasks cannot be empty")
     if config.benchmark_iterations <= 0:
         raise ValueError("benchmark_iterations must be positive")
+    if config.finalist_top_k < 0:
+        raise ValueError("finalist_top_k cannot be negative")
     if config.search_space.depth_layer_min > config.search_space.depth_layer_max:
         raise ValueError("depth_layer_min cannot exceed depth_layer_max")
     if config.materialization_policy not in MATERIALIZATION_POLICIES:
         raise ValueError(f"materialization_policy must be one of {', '.join(MATERIALIZATION_POLICIES)}")
+
+
+def _candidate_recipe(candidate_id: str, params: Mapping[str, object], config: QwenMultiObjectiveConfig) -> dict[str, object]:
+    return {
+        "schema_version": "qwen-candidate-recipe-v1",
+        "candidate_id": candidate_id,
+        "base_model_id": config.model_id,
+        "local_files_only": config.local_files_only,
+        "materialization_policy": config.materialization_policy,
+        "pruning": {
+            "depth_layers": [int(params["depth_layer"])],
+            "width_keep_ratio": float(params["width_keep_ratio"]),
+            "width_targets": [str(target) for target in params["width_targets"]],
+        },
+        "quality_gate": {
+            "max_loss_regression": config.max_loss_regression,
+        },
+    }
+
+
+def _select_finalist_trial_numbers(
+    trial_results: Sequence[QwenMultiObjectiveTrialResult],
+    pareto_numbers: set[int],
+    finalist_top_k: int,
+) -> set[int]:
+    finalist_numbers = set(pareto_numbers)
+    if finalist_top_k == 0:
+        return finalist_numbers
+    quality_ranked = sorted(
+        (trial for trial in trial_results if trial.state == "COMPLETE"),
+        key=lambda trial: (
+            -_quality_score(trial),
+            trial.latency_p95_seconds,
+            trial.trial_number,
+        ),
+    )
+    finalist_numbers.update(trial.trial_number for trial in quality_ranked[:finalist_top_k])
+    return finalist_numbers
+
+
+def _quality_score(trial: QwenMultiObjectiveTrialResult) -> float:
+    if "tinybenchmarks.composite_score" in trial.metrics:
+        return float(trial.metrics["tinybenchmarks.composite_score"])
+    if "quality.proxy_score" in trial.metrics:
+        return float(trial.metrics["quality.proxy_score"])
+    return float(trial.benchmark_score)
 
 
 if __name__ == "__main__":
