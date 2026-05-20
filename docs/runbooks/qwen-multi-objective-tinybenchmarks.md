@@ -1,6 +1,7 @@
 # Qwen multi-objective tinyBenchmarks optimization
 
 Issue #142 implements the Epic 8 per-trial multi-objective mode for `Qwen/Qwen2-1.5B`.
+Issue #155 adds an explicit materialization policy. The default policy is now `lean`; use `per-trial` only when a run intentionally needs the legacy behavior that materializes every trial.
 
 The objective tuple is:
 
@@ -22,8 +23,15 @@ PYTHONPATH=src python3 -m slm_optimizer.optimization.qwen_multi_objective \
   --trial-count 2 \
   --tinybenchmarks-tasks tinyBenchmarks \
   --benchmark-iterations 3 \
+  --materialization-policy lean \
   --mlflow-tracking-uri http://127.0.0.1:15000 \
   --mlflow-experiment-name issue-142-qwen-multi-objective
+```
+
+For compatibility testing of the original per-trial path, set:
+
+```bash
+--materialization-policy per-trial
 ```
 
 ## Toaster command
@@ -31,10 +39,18 @@ PYTHONPATH=src python3 -m slm_optimizer.optimization.qwen_multi_objective \
 ```bash
 SLM_QWEN_MULTI_TRIALS=2 \
 SLM_QWEN_TINYBENCH_TASKS=tinyBenchmarks \
+SLM_QWEN_MATERIALIZATION_POLICY=lean \
 scripts/k3s/run-qwen-multi-objective-toaster.sh
 ```
 
 The toaster script starts local MLflow and MinIO port-forwards, reads MinIO credentials from `Secret/mlflow-stack-secrets`, and does not print decoded credentials.
+
+`SLM_QWEN_MATERIALIZATION_POLICY` accepts `lean` or `per-trial`. If the variable is unset, the script uses `lean`.
+
+## Materialization policies
+
+- `lean`: default. Trials run quality search and record recipe/quality metadata without calling candidate materialization for every trial. Trial records have no retained model artifact URI until later finalist materialization work handles selected candidates. In this mode, tinyBenchmarks and deployable latency are not claimed for each trial.
+- `per-trial`: compatibility/debug mode. Every accepted trial is materialized, evaluated with tinyBenchmarks, and latency benchmarked before the objective returns. This mode can consume substantial disk and should not be used for long toaster runs unless that behavior is intentional.
 
 Do not set `SLM_QWEN_TINYBENCH_LIMIT` for tinyBenchmarks tasks. The IRT aggregation requires the full selected item set.
 
@@ -60,10 +76,16 @@ Alternatively, set `SLM_QWEN_INSTALL_BENCHMARK_DEPS=1` for the toaster script to
 - `qwen-multi-objective-trials.csv`
 - `qwen-pareto-front.json`
 - `qwen-ranked-tradeoff-table.json`
-- per-trial quality, materialization, tinyBenchmarks, and latency benchmark reports
+- lean mode: per-trial quality reports and recipe/metric records
+- per-trial mode: per-trial quality, materialization, tinyBenchmarks, and latency benchmark reports
 
 ## MLflow metrics
 
+- `materialization.policy.lean`
+- `materialization.policy.per_trial`
+- `materialization.skipped_per_trial`
+- `materialization.retained_artifact`
+- `quality.proxy_score`
 - `objective.benchmark_score`
 - `objective.latency_p95_seconds`
 - `tinybenchmarks.composite_score`
