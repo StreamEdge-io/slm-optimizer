@@ -4,6 +4,7 @@ Issue #142 implements the Epic 8 per-trial multi-objective mode for `Qwen/Qwen2-
 Issue #155 adds an explicit materialization policy. The default policy is now `lean`; use `per-trial` only when a run intentionally needs the legacy behavior that materializes every trial.
 Issue #156 adds structured trial recipes and finalist metadata so recipe-only trials can be inspected and materialized later.
 Issue #157 changes lean mode to materialize retained artifacts only after search completes and only for selected finalists.
+Issue #158 adds default latency calibration. Calibration benchmarks all finalists first and then representative non-finalists up to the configured calibration count.
 
 The objective tuple is:
 
@@ -27,6 +28,7 @@ PYTHONPATH=src python3 -m slm_optimizer.optimization.qwen_multi_objective \
   --benchmark-iterations 3 \
   --materialization-policy lean \
   --finalist-top-k 3 \
+  --latency-calibration-count 3 \
   --mlflow-tracking-uri http://127.0.0.1:15000 \
   --mlflow-experiment-name issue-142-qwen-multi-objective
 ```
@@ -44,6 +46,7 @@ SLM_QWEN_MULTI_TRIALS=2 \
 SLM_QWEN_TINYBENCH_TASKS=tinyBenchmarks \
 SLM_QWEN_MATERIALIZATION_POLICY=lean \
 SLM_QWEN_FINALIST_TOP_K=3 \
+SLM_QWEN_LATENCY_CALIBRATION_COUNT=3 \
 scripts/k3s/run-qwen-multi-objective-toaster.sh
 ```
 
@@ -51,11 +54,24 @@ The toaster script starts local MLflow and MinIO port-forwards, reads MinIO cred
 
 `SLM_QWEN_MATERIALIZATION_POLICY` accepts `lean` or `per-trial`. If the variable is unset, the script uses `lean`.
 `SLM_QWEN_FINALIST_TOP_K` controls how many additional top-quality candidates are marked as finalists beyond the Pareto set. The default is `3`.
+`SLM_QWEN_LATENCY_CALIBRATION_COUNT` controls the default calibration sample count. The default is `3`.
+Set `SLM_QWEN_DISABLE_LATENCY_CALIBRATION=1` or pass `--disable-latency-calibration` to disable non-finalist calibration.
 
 ## Materialization policies
 
 - `lean`: default. Trials run quality search and record recipe/quality metadata without calling candidate materialization for every trial. After search and finalist selection complete, only finalist trials are materialized, evaluated with tinyBenchmarks, and benchmarked for deployable latency. Non-finalist trials keep recipe and metric data with an empty artifact URI.
 - `per-trial`: compatibility/debug mode. Every accepted trial is materialized, evaluated with tinyBenchmarks, and latency benchmarked before the objective returns. This mode can consume substantial disk and should not be used for long toaster runs unless that behavior is intentional.
+
+## Latency calibration
+
+Latency calibration is enabled by default in lean mode. The calibration sample includes all finalists first, then representative complete non-finalists until `latency_calibration_count` is reached. Calibration materializes and benchmarks one candidate at a time. Finalist model artifacts are retained; non-finalist calibration model artifacts are deleted after benchmarking while their reports and metrics remain available.
+
+Reports distinguish search/proxy latency from deployment latency with these fields:
+
+- `search_proxy_latency_p95_seconds`
+- `deployment_latency_p95_seconds`
+
+Calibration metrics include proxy error seconds, proxy error percent, and proxy rank correlation when at least two calibrated samples are available.
 
 Do not set `SLM_QWEN_TINYBENCH_LIMIT` for tinyBenchmarks tasks. The IRT aggregation requires the full selected item set.
 
@@ -98,6 +114,11 @@ Each trial record includes:
 - `materialization.skipped_per_trial`
 - `materialization.finalist_retained`
 - `materialization.retained_artifact`
+- `latency.search_proxy_p95_seconds`
+- `latency.deployment_p95_seconds`
+- `latency.calibration.proxy_error_seconds`
+- `latency.calibration.proxy_error_percent`
+- `latency.calibration.proxy_rank_correlation`
 - `quality.proxy_score`
 - `objective.benchmark_score`
 - `objective.latency_p95_seconds`

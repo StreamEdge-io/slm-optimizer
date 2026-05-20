@@ -6,6 +6,7 @@ import argparse
 import csv
 import json
 import os
+import shutil
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -53,6 +54,8 @@ class QwenMultiObjectiveConfig:
     benchmark_iterations: int = 3
     benchmark_max_new_tokens: int = 16
     finalist_top_k: int = 3
+    latency_calibration_enabled: bool = True
+    latency_calibration_count: int = 3
     artifact_root: str = "s3://mlflow/artifacts/slm-optimizer"
     mlflow_tracking_uri: str | None = None
     mlflow_experiment_name: str = "qwen-multi-objective"
@@ -107,6 +110,8 @@ class QwenMultiObjectiveReport:
     wall_clock_seconds: float
     materialization_policy: str
     finalist_top_k: int
+    latency_calibration_enabled: bool
+    latency_calibration_count: int
     trials: tuple[QwenMultiObjectiveTrialResult, ...]
 
     def to_dict(self) -> dict[str, object]:
@@ -122,6 +127,8 @@ class QwenMultiObjectiveReport:
             "wall_clock_seconds": self.wall_clock_seconds,
             "materialization_policy": self.materialization_policy,
             "finalist_top_k": self.finalist_top_k,
+            "latency_calibration_enabled": self.latency_calibration_enabled,
+            "latency_calibration_count": self.latency_calibration_count,
             "trials": [trial.to_dict() for trial in self.trials],
         }
 
@@ -171,6 +178,8 @@ def run_qwen_multi_objective_optimization(
         wall_clock_seconds=round(time.monotonic() - start, 6),
         materialization_policy=run_config.materialization_policy,
         finalist_top_k=run_config.finalist_top_k,
+        latency_calibration_enabled=run_config.latency_calibration_enabled,
+        latency_calibration_count=run_config.latency_calibration_count,
         trials=ranked,
     )
     _write_reports(run_config.output_dir, report, pareto_front)
@@ -293,10 +302,12 @@ def run_qwen_multi_objective_trial(
 
         if config.materialization_policy == MATERIALIZATION_POLICY_LEAN:
             quality_proxy_score = max(0.0, 1.0 - float(accepted_candidate.loss_regression))
+            search_proxy_latency = float(getattr(quality_report, "wall_clock_seconds", FAILED_TRIAL_LATENCY_P95_SECONDS))
             metrics.update(
                 {
                     "objective.benchmark_score": quality_proxy_score,
-                    "objective.latency_p95_seconds": FAILED_TRIAL_LATENCY_P95_SECONDS,
+                    "objective.latency_p95_seconds": search_proxy_latency,
+                    "latency.search_proxy_p95_seconds": search_proxy_latency,
                     "quality.proxy_score": quality_proxy_score,
                     "materialization.skipped_per_trial": 1.0,
                     "materialization.retained_artifact": 0.0,
@@ -308,7 +319,7 @@ def run_qwen_multi_objective_trial(
                 candidate_id=candidate_id,
                 params=dict(params),
                 benchmark_score=quality_proxy_score,
-                latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+                latency_p95_seconds=search_proxy_latency,
                 state="COMPLETE",
                 pareto_candidate=False,
                 materialization_policy=config.materialization_policy,
@@ -374,6 +385,8 @@ def run_qwen_multi_objective_trial(
             {
                 "objective.benchmark_score": tinybench_report.benchmark_score,
                 "objective.latency_p95_seconds": benchmark.latency_p95_seconds,
+                "latency.search_proxy_p95_seconds": benchmark.latency_p95_seconds,
+                "latency.deployment_p95_seconds": benchmark.latency_p95_seconds,
                 "benchmark.latency_p95_seconds": benchmark.latency_p95_seconds,
                 "benchmark.tokens_per_second": benchmark.tokens_per_second,
                 "quality.loss_regression": float(dict(benchmark.quality).get("loss_regression", 0.0)),
@@ -424,32 +437,46 @@ def _materialize_lean_finalists(
     ranked: Sequence[QwenMultiObjectiveTrialResult],
     tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
 ) -> tuple[QwenMultiObjectiveTrialResult, ...]:
-    materialized: list[QwenMultiObjectiveTrialResult] = []
+    sample_numbers = _latency_calibration_sample_numbers(ranked, config.latency_calibration_count)
+    calibrated: list[QwenMultiObjectiveTrialResult] = []
     for result in ranked:
-        if not result.finalist_candidate or result.state != "COMPLETE":
-            materialized.append(result)
+        should_calibrate = result.finalist_candidate or (
+            config.latency_calibration_enabled and result.trial_number in sample_numbers
+        )
+        if not should_calibrate or result.state != "COMPLETE":
+            calibrated.append(result)
             continue
-        materialized.append(_materialize_lean_finalist(config, result, tinybenchmarks_runner))
-    return tuple(materialized)
+        calibrated.append(
+            _materialize_lean_calibration_candidate(
+                config,
+                result,
+                tinybenchmarks_runner,
+                retain_artifact=result.finalist_candidate,
+            )
+        )
+    return _add_latency_calibration_metrics(tuple(calibrated), enabled=config.latency_calibration_enabled)
 
 
-def _materialize_lean_finalist(
+def _materialize_lean_calibration_candidate(
     config: QwenMultiObjectiveConfig,
     result: QwenMultiObjectiveTrialResult,
     tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
+    *,
+    retain_artifact: bool,
 ) -> QwenMultiObjectiveTrialResult:
     trial_root = config.output_dir / f"trial-{result.trial_number:04d}"
     quality_dir = trial_root / "quality"
-    materialization_dir = trial_root / "finalist-materialization"
-    tinybench_dir = trial_root / "finalist-tinybenchmarks"
-    benchmark_dir = trial_root / "finalist-benchmark"
+    stage = "finalist" if retain_artifact else "calibration"
+    materialization_dir = trial_root / f"{stage}-materialization"
+    tinybench_dir = trial_root / f"{stage}-tinybenchmarks"
+    benchmark_dir = trial_root / f"{stage}-benchmark"
     artifact_uri: str | None = None
     metrics = dict(result.metrics)
     failure_modes = list(result.failure_modes)
     try:
         materialization_report = materialize_qwen_candidates(
             QwenCandidateMaterializationConfig(
-                run_id=f"{config.run_id}-{result.candidate_id}-finalist",
+                run_id=f"{config.run_id}-{result.candidate_id}-{stage}",
                 quality_report_path=quality_dir / "qwen-quality-search-report.json",
                 output_dir=materialization_dir,
                 model_id=config.model_id,
@@ -468,7 +495,7 @@ def _materialize_lean_finalist(
 
         tinybench_report = tinybenchmarks_runner(
             TinyBenchmarksConfig(
-                run_id=f"{config.run_id}-{result.candidate_id}-finalist",
+                run_id=f"{config.run_id}-{result.candidate_id}-{stage}",
                 model_path=str(candidate_manifest.candidate_dir),
                 output_dir=tinybench_dir,
                 tasks=config.tinybenchmarks_tasks,
@@ -483,7 +510,7 @@ def _materialize_lean_finalist(
 
         benchmark_report = benchmark_qwen_candidates(
             QwenCandidateBenchmarkConfig(
-                run_id=f"{config.run_id}-{result.candidate_id}-finalist",
+                run_id=f"{config.run_id}-{result.candidate_id}-{stage}",
                 materialization_report_path=materialization_dir / "qwen-candidate-materialization-report.json",
                 output_dir=benchmark_dir,
                 device=config.device,
@@ -502,18 +529,23 @@ def _materialize_lean_finalist(
             {
                 "objective.benchmark_score": tinybench_report.benchmark_score,
                 "objective.latency_p95_seconds": benchmark.latency_p95_seconds,
+                "latency.deployment_p95_seconds": benchmark.latency_p95_seconds,
                 "benchmark.latency_p95_seconds": benchmark.latency_p95_seconds,
                 "benchmark.tokens_per_second": benchmark.tokens_per_second,
                 "quality.loss_regression": float(dict(benchmark.quality).get("loss_regression", metrics.get("quality.loss_regression", 0.0))),
-                "materialization.finalist_retained": 1.0,
-                "materialization.retained_artifact": 1.0,
+                "materialization.finalist_retained": 1.0 if retain_artifact else 0.0,
+                "materialization.retained_artifact": 1.0 if retain_artifact else 0.0,
+                "latency.calibration_sample": 1.0,
             }
         )
+        if not retain_artifact:
+            artifact_uri = None
+            shutil.rmtree(materialization_dir, ignore_errors=True)
         return replace(
             result,
             benchmark_score=tinybench_report.benchmark_score,
             latency_p95_seconds=benchmark.latency_p95_seconds,
-            materialized=True,
+            materialized=retain_artifact,
             artifact_uri=artifact_uri,
             metrics=metrics,
         )
@@ -523,8 +555,11 @@ def _materialize_lean_finalist(
             {
                 "materialization.finalist_retained": 0.0,
                 "materialization.retained_artifact": 0.0,
+                "latency.calibration_sample": 1.0,
             }
         )
+        if not retain_artifact:
+            shutil.rmtree(materialization_dir, ignore_errors=True)
         return replace(
             result,
             state="FAIL",
@@ -596,6 +631,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--benchmark-iterations", type=int, default=3)
     parser.add_argument("--benchmark-max-new-tokens", type=int, default=16)
     parser.add_argument("--finalist-top-k", type=int, default=int(os.environ.get("SLM_QWEN_FINALIST_TOP_K", "3")))
+    parser.add_argument("--disable-latency-calibration", action="store_true")
+    parser.add_argument(
+        "--latency-calibration-count",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_LATENCY_CALIBRATION_COUNT", "3")),
+    )
     parser.add_argument("--mlflow-tracking-uri")
     parser.add_argument("--mlflow-experiment-name", default="qwen-multi-objective")
     parser.add_argument(
@@ -620,6 +661,8 @@ def main(argv: list[str] | None = None) -> int:
             benchmark_iterations=args.benchmark_iterations,
             benchmark_max_new_tokens=args.benchmark_max_new_tokens,
             finalist_top_k=args.finalist_top_k,
+            latency_calibration_enabled=not args.disable_latency_calibration,
+            latency_calibration_count=args.latency_calibration_count,
             mlflow_tracking_uri=args.mlflow_tracking_uri,
             mlflow_experiment_name=args.mlflow_experiment_name,
             materialization_policy=args.materialization_policy,
@@ -695,6 +738,8 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "materialized",
                 "benchmark_score",
                 "latency_p95_seconds",
+                "search_proxy_latency_p95_seconds",
+                "deployment_latency_p95_seconds",
                 "artifact_uri",
                 "failure_modes",
             ),
@@ -712,6 +757,8 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "materialized": trial.materialized,
                     "benchmark_score": trial.benchmark_score,
                     "latency_p95_seconds": trial.latency_p95_seconds,
+                    "search_proxy_latency_p95_seconds": trial.metrics.get("latency.search_proxy_p95_seconds", ""),
+                    "deployment_latency_p95_seconds": trial.metrics.get("latency.deployment_p95_seconds", ""),
                     "artifact_uri": trial.artifact_uri or "",
                     "failure_modes": "|".join(trial.failure_modes),
                 }
@@ -726,6 +773,8 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
             "materialized": trial.materialized,
             "benchmark_score": trial.benchmark_score,
             "latency_p95_seconds": trial.latency_p95_seconds,
+            "search_proxy_latency_p95_seconds": trial.metrics.get("latency.search_proxy_p95_seconds"),
+            "deployment_latency_p95_seconds": trial.metrics.get("latency.deployment_p95_seconds"),
             "artifact_uri": trial.artifact_uri,
         }
         for index, trial in enumerate(report.trials, start=1)
@@ -762,6 +811,8 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("benchmark_iterations must be positive")
     if config.finalist_top_k < 0:
         raise ValueError("finalist_top_k cannot be negative")
+    if config.latency_calibration_count < 0:
+        raise ValueError("latency_calibration_count cannot be negative")
     if config.search_space.depth_layer_min > config.search_space.depth_layer_max:
         raise ValueError("depth_layer_min cannot exceed depth_layer_max")
     if config.materialization_policy not in MATERIALIZATION_POLICIES:
@@ -812,6 +863,77 @@ def _quality_score(trial: QwenMultiObjectiveTrialResult) -> float:
     if "quality.proxy_score" in trial.metrics:
         return float(trial.metrics["quality.proxy_score"])
     return float(trial.benchmark_score)
+
+
+def _latency_calibration_sample_numbers(
+    ranked: Sequence[QwenMultiObjectiveTrialResult],
+    calibration_count: int,
+) -> set[int]:
+    finalists = [trial for trial in ranked if trial.finalist_candidate]
+    samples = {trial.trial_number for trial in finalists}
+    if calibration_count <= len(samples):
+        return samples
+    non_finalists = [trial for trial in ranked if not trial.finalist_candidate and trial.state == "COMPLETE"]
+    samples.update(trial.trial_number for trial in non_finalists[: max(0, calibration_count - len(samples))])
+    return samples
+
+
+def _add_latency_calibration_metrics(
+    trials: Sequence[QwenMultiObjectiveTrialResult],
+    *,
+    enabled: bool,
+) -> tuple[QwenMultiObjectiveTrialResult, ...]:
+    if not enabled:
+        return tuple(trials)
+    calibrated = [trial for trial in trials if "latency.deployment_p95_seconds" in trial.metrics]
+    correlation = _rank_correlation(
+        [float(trial.metrics.get("latency.search_proxy_p95_seconds", trial.latency_p95_seconds)) for trial in calibrated],
+        [float(trial.metrics["latency.deployment_p95_seconds"]) for trial in calibrated],
+    )
+    updated: list[QwenMultiObjectiveTrialResult] = []
+    for trial in trials:
+        metrics = dict(trial.metrics)
+        if "latency.deployment_p95_seconds" in metrics:
+            proxy_latency = float(metrics.get("latency.search_proxy_p95_seconds", trial.latency_p95_seconds))
+            deployment_latency = float(metrics["latency.deployment_p95_seconds"])
+            error_seconds = deployment_latency - proxy_latency
+            metrics["latency.calibration.proxy_error_seconds"] = error_seconds
+            if proxy_latency:
+                metrics["latency.calibration.proxy_error_percent"] = error_seconds / proxy_latency * 100.0
+            if correlation is not None:
+                metrics["latency.calibration.proxy_rank_correlation"] = correlation
+        updated.append(replace(trial, metrics=metrics))
+    return tuple(updated)
+
+
+def _rank_correlation(left: Sequence[float], right: Sequence[float]) -> float | None:
+    if len(left) < 2 or len(right) < 2 or len(left) != len(right):
+        return None
+    left_ranks = _average_ranks(left)
+    right_ranks = _average_ranks(right)
+    left_mean = sum(left_ranks) / len(left_ranks)
+    right_mean = sum(right_ranks) / len(right_ranks)
+    numerator = sum((x - left_mean) * (y - right_mean) for x, y in zip(left_ranks, right_ranks))
+    left_denominator = sum((x - left_mean) ** 2 for x in left_ranks)
+    right_denominator = sum((y - right_mean) ** 2 for y in right_ranks)
+    if left_denominator == 0.0 or right_denominator == 0.0:
+        return None
+    return numerator / (left_denominator * right_denominator) ** 0.5
+
+
+def _average_ranks(values: Sequence[float]) -> list[float]:
+    ordered = sorted(enumerate(values), key=lambda item: item[1])
+    ranks = [0.0 for _ in values]
+    index = 0
+    while index < len(ordered):
+        next_index = index + 1
+        while next_index < len(ordered) and ordered[next_index][1] == ordered[index][1]:
+            next_index += 1
+        average_rank = (index + 1 + next_index) / 2.0
+        for original_index, _ in ordered[index:next_index]:
+            ranks[original_index] = average_rank
+        index = next_index
+    return ranks
 
 
 if __name__ == "__main__":

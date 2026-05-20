@@ -112,6 +112,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             types.SimpleNamespace(
                 failure_modes=(),
                 accepted_count=1,
+                wall_clock_seconds=0.1 + loss_regression,
                 candidates=(
                     types.SimpleNamespace(
                         accepted=True,
@@ -159,6 +160,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     device="cpu",
                     trial_count=3,
                     finalist_top_k=1,
+                    latency_calibration_enabled=False,
                     use_optuna=False,
                 ),
                 tinybenchmarks_runner=fake_tinybenchmarks,
@@ -180,6 +182,97 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("pruning", non_finalists[0].recipe)
         self.assertEqual(non_finalists[0].recipe["base_model_id"], "Qwen/Qwen2-1.5B")
         self.assertEqual(non_finalists[0].metrics["materialization.skipped_per_trial"], 1.0)
+
+    def test_latency_calibration_defaults_to_finalists_then_non_finalists_and_cleans_artifacts(self):
+        quality_results = [
+            types.SimpleNamespace(
+                failure_modes=(),
+                accepted_count=1,
+                wall_clock_seconds=0.1 + loss_regression,
+                candidates=(
+                    types.SimpleNamespace(
+                        accepted=True,
+                        loss_regression=loss_regression,
+                        heldout_loss=1.0 + loss_regression,
+                        perplexity=2.8,
+                    ),
+                ),
+            )
+            for loss_regression in (0.01, 0.02, 0.03)
+        ]
+        materialization_dirs = []
+
+        def fake_materialize(config):
+            materialization_dirs.append(config.output_dir)
+            candidate_dir = config.output_dir / "candidate"
+            candidate_dir.mkdir(parents=True)
+            manifest = types.SimpleNamespace(candidate_dir=candidate_dir, artifact_uri=f"s3://{config.run_id}")
+            return types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
+
+        def fake_tinybenchmarks(config):
+            return TinyBenchmarksReport(
+                run_id=config.run_id,
+                model_path=config.model_path,
+                tasks=config.tasks,
+                benchmark_score=0.8,
+                task_scores=(TinyBenchmarksTaskScore(task="tinyMMLU", score=0.8, metrics={"acc,none": 0.8}),),
+                raw_results_path=str(config.output_dir / "raw.json"),
+            )
+
+        benchmark_results = [
+            types.SimpleNamespace(
+                failed_count=0,
+                candidates=(
+                    types.SimpleNamespace(
+                        latency_p95_seconds=latency,
+                        tokens_per_second=100.0,
+                        quality={"loss_regression": 0.01},
+                    ),
+                ),
+            )
+            for latency in (0.25, 0.4)
+        ]
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+            side_effect=quality_results,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            side_effect=fake_materialize,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+            side_effect=benchmark_results,
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="multi",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=3,
+                    finalist_top_k=1,
+                    latency_calibration_count=2,
+                    use_optuna=False,
+                ),
+                tinybenchmarks_runner=fake_tinybenchmarks,
+            )
+            finalist_dirs = [path for path in materialization_dirs if path.name == "finalist-materialization"]
+            calibration_dirs = [path for path in materialization_dirs if path.name == "calibration-materialization"]
+            finalist_dir_exists = finalist_dirs[0].exists()
+            calibration_dir_exists = calibration_dirs[0].exists()
+
+        calibrated = [trial for trial in report.trials if "latency.deployment_p95_seconds" in trial.metrics]
+        finalists = [trial for trial in report.trials if trial.finalist_candidate]
+        non_finalist_calibrated = [trial for trial in calibrated if not trial.finalist_candidate]
+        self.assertEqual(len(calibrated), 2)
+        self.assertEqual(len(finalists), 1)
+        self.assertEqual(len(non_finalist_calibrated), 1)
+        self.assertTrue(finalists[0].materialized)
+        self.assertFalse(non_finalist_calibrated[0].materialized)
+        self.assertIsNone(non_finalist_calibrated[0].artifact_uri)
+        self.assertIn("latency.calibration.proxy_error_seconds", finalists[0].metrics)
+        self.assertIn("latency.calibration.proxy_rank_correlation", finalists[0].metrics)
+        self.assertTrue(finalist_dir_exists)
+        self.assertFalse(calibration_dir_exists)
 
     def test_failed_trial_records_dominated_objectives(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch(
@@ -359,6 +452,25 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         config = run_mock.call_args.args[0]
         self.assertEqual(config.materialization_policy, MATERIALIZATION_POLICY_PER_TRIAL)
+
+    def test_cli_latency_calibration_can_be_disabled_and_count_configured(self):
+        with mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(
+                [
+                    "--run-id",
+                    "calibration",
+                    "--deterministic-smoke",
+                    "--disable-latency-calibration",
+                    "--latency-calibration-count",
+                    "5",
+                ]
+            )
+
+        self.assertEqual(exit_code, 0)
+        config = run_mock.call_args.args[0]
+        self.assertFalse(config.latency_calibration_enabled)
+        self.assertEqual(config.latency_calibration_count, 5)
 
 
 if __name__ == "__main__":
