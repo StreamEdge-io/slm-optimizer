@@ -105,7 +105,7 @@ class QwenSoakTrackingTests(unittest.TestCase):
         self.assertEqual(payload.mlflow_experiment_name, "qwen-soak-139")
         self.assertEqual(candidate.existing_mlflow_run_id, "candidate-run-a")
         self.assertEqual(candidate.params["candidate_id"], "candidate-a")
-        self.assertEqual(candidate.params["artifact_uri"], "s3://mlflow/artifacts/candidate-a")
+        self.assertEqual(candidate.params["soak.artifact_uri"], "s3://mlflow/artifacts/candidate-a")
         self.assertEqual(candidate.metrics["benchmark.latency_p95_seconds"], 0.2)
         self.assertEqual(candidate.metrics["benchmark.gpu_memory_peak_mb"], 2048.0)
         self.assertEqual(candidate.metrics["candidate.rank"], 1.0)

@@ -389,6 +389,9 @@ def _apply_depth_materialization(model: Any, depth_layers: Sequence[int]) -> tup
     _set_qwen_layers(model, kept_layers)
     if hasattr(model, "config"):
         setattr(model.config, "num_hidden_layers", len(kept_layers))
+        layer_types = getattr(model.config, "layer_types", None)
+        if layer_types is not None:
+            setattr(model.config, "layer_types", [layer_type for index, layer_type in enumerate(layer_types) if index not in removed])
     return original_count, len(kept_layers)
 
 
