@@ -1,0 +1,323 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-qwen-optimization
+  namespace: monitoring
+  labels:
+    grafana_dashboard: "1"
+data:
+  qwen-optimization-dashboard.json: |-
+    {
+      "annotations": {
+        "list": []
+      },
+      "editable": true,
+      "fiscalYearStartMonth": 0,
+      "graphTooltip": 0,
+      "id": null,
+      "links": [
+        {
+          "title": "MLflow",
+          "type": "link",
+          "url": "http://127.0.0.1:15000"
+        }
+      ],
+      "panels": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 0
+          },
+          "id": 1,
+          "targets": [
+            {
+              "expr": "{namespace=\"slm-training\"} |= \"quality.heldout_loss\" | json",
+              "refId": "A"
+            }
+          ],
+          "title": "Model Quality: Heldout Loss And Perplexity",
+          "type": "logs"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 0
+          },
+          "id": 2,
+          "targets": [
+            {
+              "expr": "sum(count_over_time({namespace=\"slm-training\"} |= \"candidate_id\" |= \"benchmark.passed\" [5m]))",
+              "refId": "A"
+            }
+          ],
+          "title": "Candidate Count And Pass/Fail Rate",
+          "type": "stat"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 8
+          },
+          "id": 3,
+          "targets": [
+            {
+              "expr": "{namespace=\"slm-training\"} |= \"quality.loss_regression\" | json",
+              "refId": "A"
+            }
+          ],
+          "title": "Best And Current Loss Regression",
+          "type": "logs"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 8
+          },
+          "id": 4,
+          "targets": [
+            {
+              "expr": "{namespace=\"slm-training\"} |= \"benchmark.latency_p95_seconds\" | json",
+              "refId": "A"
+            }
+          ],
+          "title": "Latency p95 And Throughput",
+          "type": "logs"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 16
+          },
+          "id": 5,
+          "targets": [
+            {
+              "expr": "DCGM_FI_DEV_GPU_UTIL",
+              "legendFormat": "{{namespace}}/{{pod}} GPU {{gpu}}",
+              "refId": "A"
+            }
+          ],
+          "title": "GPU Utilization",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "bytes"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 16
+          },
+          "id": 6,
+          "targets": [
+            {
+              "expr": "DCGM_FI_DEV_FB_USED * 1024 * 1024",
+              "legendFormat": "{{namespace}}/{{pod}} GPU {{gpu}}",
+              "refId": "A"
+            }
+          ],
+          "title": "GPU Framebuffer Memory",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 0,
+            "y": 24
+          },
+          "id": 7,
+          "targets": [
+            {
+              "expr": "sum by (phase) (kube_pod_status_phase{namespace=\"slm-training\"})",
+              "legendFormat": "{{phase}}",
+              "refId": "A"
+            }
+          ],
+          "title": "Pod Phase",
+          "type": "bargauge"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 8,
+            "y": 24
+          },
+          "id": 8,
+          "targets": [
+            {
+              "expr": "time() - kube_job_status_start_time{namespace=\"slm-training\", job_name=~\"qwen.*|.*qwen.*\"}",
+              "legendFormat": "{{job_name}}",
+              "refId": "A"
+            }
+          ],
+          "title": "Job Duration",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 16,
+            "y": 24
+          },
+          "id": 9,
+          "targets": [
+            {
+              "expr": "sum by (queue_name) (kueue_admitted_workloads{cluster_queue=~\".*\"})",
+              "legendFormat": "{{queue_name}}",
+              "refId": "A"
+            }
+          ],
+          "title": "Kueue Admission State",
+          "type": "stat"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 32
+          },
+          "id": 10,
+          "targets": [
+            {
+              "expr": "{namespace=\"slm-training\"} |~ \"quality_search|qwen_materialization|qwen_candidate_benchmark|qwen_soak\"",
+              "refId": "A"
+            }
+          ],
+          "title": "Pipeline Stage Progress",
+          "type": "logs"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 32
+          },
+          "id": 11,
+          "targets": [
+            {
+              "expr": "{namespace=\"slm-training\"} |~ \"failure_modes|Traceback|ERROR|cuda_unavailable|qwen_load_failed\"",
+              "refId": "A"
+            }
+          ],
+          "title": "Failures",
+          "type": "logs"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 24,
+            "x": 0,
+            "y": 40
+          },
+          "id": 12,
+          "targets": [
+            {
+              "expr": "{namespace=\"slm-training\"} |= \"mlflow\" | json",
+              "refId": "A"
+            }
+          ],
+          "title": "MLflow Run Links And Artifact URIs",
+          "type": "logs"
+        }
+      ],
+      "refresh": "30s",
+      "schemaVersion": 42,
+      "tags": [
+        "qwen",
+        "optimization",
+        "mlflow",
+        "dcgm",
+        "loki",
+        "toaster"
+      ],
+      "templating": {
+        "list": []
+      },
+      "time": {
+        "from": "now-6h",
+        "to": "now"
+      },
+      "timezone": "browser",
+      "title": "Qwen Optimization Progress And Health",
+      "uid": "qwen-optimization-health",
+      "version": 1
+    }
