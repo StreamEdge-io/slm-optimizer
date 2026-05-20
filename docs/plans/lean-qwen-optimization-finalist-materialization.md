@@ -54,6 +54,8 @@ Lean optimization should retain only finalist model artifacts. Non-finalist tria
 
 The implementation should add a default free-disk guard of `50 GiB` through `SLM_QWEN_MIN_FREE_DISK_GB=50`, fail early with a clear diagnostic when storage is below threshold, and clean temporary materialization directories on success and failure.
 
+Previous toaster optimization tests may have left materialized model artifacts behind. [#163](https://github.com/StreamEdge-io/slm-optimizer/issues/163) tracks the operational cleanup of those prior artifacts, including inventory, safe deletion, disk evidence, and runbook updates.
+
 ## Issue Breakdown
 
 - [#155 10.1 Add lean Qwen optimization materialization policy](https://github.com/StreamEdge-io/slm-optimizer/issues/155)
@@ -63,6 +65,7 @@ The implementation should add a default free-disk guard of `50 GiB` through `SLM
 - [#159 10.5 Add disk-pressure guards and cleanup](https://github.com/StreamEdge-io/slm-optimizer/issues/159)
 - [#160 10.6 Update MLflow reports and observability for lean optimization](https://github.com/StreamEdge-io/slm-optimizer/issues/160)
 - [#161 10.7 Add external S3-compatible artifact storage support](https://github.com/StreamEdge-io/slm-optimizer/issues/161)
+- [#163 10.8 Clean up materialized models from previous toaster optimization tests](https://github.com/StreamEdge-io/slm-optimizer/issues/163)
 
 ## Documentation Expectations
 
