@@ -246,6 +246,15 @@ def _benchmark_one_candidate(
     return result
 
 
+def _load_tokenizer(tokenizer_cls: Any, candidate_dir: str, local_files_only: bool) -> Any:
+    kwargs = {"local_files_only": local_files_only, "fix_mistral_regex": True}
+    try:
+        return tokenizer_cls.from_pretrained(candidate_dir, **kwargs)
+    except TypeError:
+        kwargs.pop("fix_mistral_regex")
+        return tokenizer_cls.from_pretrained(candidate_dir, **kwargs)
+
+
 def _run_generate_benchmark(
     torch: Any,
     model: Any,
@@ -272,16 +281,6 @@ def _run_generate_benchmark(
         latencies.append(elapsed)
         generated_tokens += _generated_token_count(outputs, batch["input_ids"])
     return latencies, generated_tokens
-
-
-def _load_tokenizer(tokenizer_cls: Any, candidate_dir: str, local_files_only: bool) -> Any:
-    kwargs = {"local_files_only": local_files_only, "fix_mistral_regex": True}
-    try:
-        return tokenizer_cls.from_pretrained(candidate_dir, **kwargs)
-    except TypeError:
-        kwargs.pop("fix_mistral_regex")
-        return tokenizer_cls.from_pretrained(candidate_dir, **kwargs)
-
 
 def _generation_kwargs(tokenizer: Any) -> dict[str, int]:
     pad_token_id = getattr(tokenizer, "pad_token_id", None)

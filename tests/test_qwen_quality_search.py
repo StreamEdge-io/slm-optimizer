@@ -169,6 +169,10 @@ class QwenQualitySearchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, mock.patch(
             "slm_optimizer.optimization.qwen_quality_search._require_hf_runtime",
             return_value=(torch, TinyTokenizer, TinyQwen),
+        ), mock.patch.object(
+            torch.cuda,
+            "is_available",
+            return_value=False,
         ):
             report = run_qwen_quality_search(
                 QwenQualitySearchConfig(run_id="cuda-missing", output_dir=Path(directory), device="cuda")
