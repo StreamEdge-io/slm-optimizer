@@ -26,6 +26,7 @@ SLM Platform: Optimizer — Closed-loop, parallelized architecture search and op
 - [Qwen soak MLflow tracking](docs/runbooks/qwen-soak-mlflow-tracking.md)
 - [Qwen optimization dashboard](docs/runbooks/qwen-optimization-dashboard.md)
 - [Qwen optimization soak](docs/runbooks/qwen-optimization-soak.md)
+- [Qwen multi-objective tinyBenchmarks optimization](docs/runbooks/qwen-multi-objective-tinybenchmarks.md)
 - [Pipeline DAG](docs/runbooks/pipeline-dag.md)
 - [Optimized model export](docs/runbooks/optimized-model-export.md)
 - [Pod startup latency dashboard](docs/runbooks/pod-startup-latency-dashboard.md)

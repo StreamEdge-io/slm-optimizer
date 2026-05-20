@@ -1,0 +1,531 @@
+"""Per-trial multi-objective Qwen optimization with tinyBenchmarks."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Mapping, Sequence
+
+from .nas import DeterministicTrial, NASTrial, TrialState, compute_pareto_front
+from .qwen_candidate_benchmark import QwenCandidateBenchmarkConfig, benchmark_qwen_candidates
+from .qwen_candidate_materialization import QwenCandidateMaterializationConfig, materialize_qwen_candidates
+from .qwen_quality_search import DEFAULT_QWEN_MODEL_ID, QwenPruningMaskSpec, QwenQualitySearchConfig, run_qwen_quality_search
+from .qwen_tinybenchmarks import DEFAULT_TINYBENCHMARK_TASKS, TinyBenchmarksConfig, TinyBenchmarksReport, run_tinybenchmarks
+
+
+FAILED_TRIAL_LATENCY_P95_SECONDS = 999999.0
+
+
+@dataclass(frozen=True)
+class QwenMultiObjectiveSearchSpace:
+    """Qwen pruning variables sampled by one Optuna trial."""
+
+    depth_layer_min: int = 20
+    depth_layer_max: int = 26
+    width_keep_ratios: tuple[float, ...] = (1.0,)
+    width_targets: tuple[str, ...] = ("self_attn", "mlp")
+
+
+@dataclass(frozen=True)
+class QwenMultiObjectiveConfig:
+    run_id: str = "qwen-multi-objective"
+    output_dir: Path = Path("/tmp/slm-optimizer-qwen-multi-objective")
+    model_id: str = DEFAULT_QWEN_MODEL_ID
+    local_files_only: bool = True
+    device: str = "cuda"
+    trial_count: int = 2
+    study_name: str = "qwen-multi-objective"
+    optuna_storage_url: str | None = None
+    use_optuna: bool = True
+    search_space: QwenMultiObjectiveSearchSpace = QwenMultiObjectiveSearchSpace()
+    max_loss_regression: float = 0.05
+    tinybenchmarks_tasks: tuple[str, ...] = DEFAULT_TINYBENCHMARK_TASKS
+    tinybenchmarks_limit: int | None = None
+    tinybenchmarks_batch_size: str = "auto"
+    benchmark_iterations: int = 3
+    benchmark_max_new_tokens: int = 16
+    artifact_root: str = "s3://mlflow/artifacts/slm-optimizer"
+    mlflow_tracking_uri: str | None = None
+    mlflow_experiment_name: str = "qwen-multi-objective"
+
+
+@dataclass(frozen=True)
+class QwenMultiObjectiveTrialResult:
+    trial_number: int
+    candidate_id: str
+    params: Mapping[str, object]
+    benchmark_score: float
+    latency_p95_seconds: float
+    state: str
+    pareto_candidate: bool
+    artifact_uri: str | None = None
+    metrics: Mapping[str, float] = field(default_factory=dict)
+    failure_modes: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "trial_number": self.trial_number,
+            "candidate_id": self.candidate_id,
+            "params": dict(self.params),
+            "benchmark_score": self.benchmark_score,
+            "latency_p95_seconds": self.latency_p95_seconds,
+            "state": self.state,
+            "pareto_candidate": self.pareto_candidate,
+            "artifact_uri": self.artifact_uri,
+            "metrics": dict(self.metrics),
+            "failure_modes": list(self.failure_modes),
+        }
+
+
+@dataclass(frozen=True)
+class QwenMultiObjectiveReport:
+    run_id: str
+    study_name: str
+    directions: tuple[str, str]
+    trial_count: int
+    completed_count: int
+    failed_count: int
+    pareto_count: int
+    wall_clock_seconds: float
+    trials: tuple[QwenMultiObjectiveTrialResult, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": "qwen-multi-objective-report-v1",
+            "run_id": self.run_id,
+            "study_name": self.study_name,
+            "directions": list(self.directions),
+            "trial_count": self.trial_count,
+            "completed_count": self.completed_count,
+            "failed_count": self.failed_count,
+            "pareto_count": self.pareto_count,
+            "wall_clock_seconds": self.wall_clock_seconds,
+            "trials": [trial.to_dict() for trial in self.trials],
+        }
+
+
+def run_qwen_multi_objective_optimization(
+    config: QwenMultiObjectiveConfig | None = None,
+    *,
+    tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport] = run_tinybenchmarks,
+) -> QwenMultiObjectiveReport:
+    """Run per-trial Qwen optimization and write aggregate Pareto artifacts."""
+
+    run_config = config or QwenMultiObjectiveConfig()
+    _validate_config(run_config)
+    start = time.monotonic()
+    run_config.output_dir.mkdir(parents=True, exist_ok=True)
+    trial_results: list[QwenMultiObjectiveTrialResult] = []
+
+    if run_config.use_optuna:
+        _run_optuna_trials(run_config, trial_results, tinybenchmarks_runner)
+    else:
+        for trial_number in range(run_config.trial_count):
+            trial = DeterministicTrial(trial_number)
+            params = sample_qwen_multi_objective_params(trial, run_config.search_space)
+            result = run_qwen_multi_objective_trial(
+                trial_number,
+                params,
+                run_config,
+                tinybenchmarks_runner=tinybenchmarks_runner,
+            )
+            trial_results.append(result)
+
+    pareto_front = compute_pareto_front(
+        tuple(
+            NASTrial(
+                number=result.trial_number,
+                params=dict(result.params),
+                benchmark_score=result.benchmark_score,
+                latency_p95=result.latency_p95_seconds,
+                state=TrialState.COMPLETE if result.state == "COMPLETE" else TrialState.FAIL,
+                error=";".join(result.failure_modes) if result.failure_modes else None,
+            )
+            for result in trial_results
+        )
+    )
+    pareto_numbers = {point.trial_number for point in pareto_front}
+    ranked = tuple(
+        QwenMultiObjectiveTrialResult(
+            trial_number=result.trial_number,
+            candidate_id=result.candidate_id,
+            params=result.params,
+            benchmark_score=result.benchmark_score,
+            latency_p95_seconds=result.latency_p95_seconds,
+            state=result.state,
+            pareto_candidate=result.trial_number in pareto_numbers,
+            artifact_uri=result.artifact_uri,
+            metrics=result.metrics,
+            failure_modes=result.failure_modes,
+        )
+        for result in sorted(
+            trial_results,
+            key=lambda item: (
+                item.trial_number not in pareto_numbers,
+                -item.benchmark_score,
+                item.latency_p95_seconds,
+            ),
+        )
+    )
+    report = QwenMultiObjectiveReport(
+        run_id=run_config.run_id,
+        study_name=run_config.study_name,
+        directions=("maximize", "minimize"),
+        trial_count=len(ranked),
+        completed_count=sum(1 for result in ranked if result.state == "COMPLETE"),
+        failed_count=sum(1 for result in ranked if result.state != "COMPLETE"),
+        pareto_count=len(pareto_front),
+        wall_clock_seconds=round(time.monotonic() - start, 6),
+        trials=ranked,
+    )
+    _write_reports(run_config.output_dir, report, pareto_front)
+    return report
+
+
+def run_qwen_multi_objective_trial(
+    trial_number: int,
+    params: Mapping[str, object],
+    config: QwenMultiObjectiveConfig,
+    *,
+    tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport] = run_tinybenchmarks,
+) -> QwenMultiObjectiveTrialResult:
+    """Run one materialized Qwen candidate through tinyBenchmarks and latency benchmarking."""
+
+    candidate_id = f"trial-{trial_number:04d}-depth{params['depth_layer']}-width{str(params['width_keep_ratio']).replace('.', '')}"
+    trial_root = config.output_dir / f"trial-{trial_number:04d}"
+    quality_dir = trial_root / "quality"
+    materialization_dir = trial_root / "materialization"
+    tinybench_dir = trial_root / "tinybenchmarks"
+    benchmark_dir = trial_root / "benchmark"
+    failure_modes: list[str] = []
+    artifact_uri: str | None = None
+    metrics: dict[str, float] = {}
+
+    try:
+        quality_report = run_qwen_quality_search(
+            QwenQualitySearchConfig(
+                run_id=f"{config.run_id}-{candidate_id}",
+                output_dir=quality_dir,
+                model_id=config.model_id,
+                local_files_only=config.local_files_only,
+                device=config.device,
+                max_loss_regression=config.max_loss_regression,
+                candidates=(
+                    QwenPruningMaskSpec(
+                        candidate_id=candidate_id,
+                        depth_layers=(int(params["depth_layer"]),),
+                        width_keep_ratio=float(params["width_keep_ratio"]),
+                        width_targets=tuple(str(target) for target in params["width_targets"]),
+                    ),
+                ),
+                mlflow_tracking_uri=config.mlflow_tracking_uri,
+                mlflow_experiment_name=config.mlflow_experiment_name,
+                artifact_root=config.artifact_root,
+            )
+        )
+        if quality_report.failure_modes:
+            raise RuntimeError(";".join(quality_report.failure_modes))
+        if quality_report.accepted_count == 0:
+            raise RuntimeError("quality_gate_rejected")
+
+        materialization_report = materialize_qwen_candidates(
+            QwenCandidateMaterializationConfig(
+                run_id=f"{config.run_id}-{candidate_id}",
+                quality_report_path=quality_dir / "qwen-quality-search-report.json",
+                output_dir=materialization_dir,
+                model_id=config.model_id,
+                local_files_only=config.local_files_only,
+                artifact_root=config.artifact_root,
+                experiment_name=config.mlflow_experiment_name,
+                mlflow_tracking_uri=config.mlflow_tracking_uri,
+                mlflow_experiment_name=config.mlflow_experiment_name,
+            )
+        )
+        if materialization_report.materialized_count == 0:
+            reasons = ",".join(str(item.get("reason", "unknown")) for item in materialization_report.skipped_candidates)
+            raise RuntimeError(f"materialization_failed: {reasons}")
+        candidate_manifest = materialization_report.candidates[0]
+        artifact_uri = candidate_manifest.artifact_uri
+
+        tinybench_report = tinybenchmarks_runner(
+            TinyBenchmarksConfig(
+                run_id=f"{config.run_id}-{candidate_id}",
+                model_path=str(candidate_manifest.candidate_dir),
+                output_dir=tinybench_dir,
+                tasks=config.tinybenchmarks_tasks,
+                device=config.device,
+                batch_size=config.tinybenchmarks_batch_size,
+                local_files_only=config.local_files_only,
+                limit=config.tinybenchmarks_limit,
+            )
+        )
+        if tinybench_report.failure_modes:
+            raise RuntimeError(";".join(tinybench_report.failure_modes))
+
+        benchmark_report = benchmark_qwen_candidates(
+            QwenCandidateBenchmarkConfig(
+                run_id=f"{config.run_id}-{candidate_id}",
+                materialization_report_path=materialization_dir / "qwen-candidate-materialization-report.json",
+                output_dir=benchmark_dir,
+                device=config.device,
+                benchmark_iterations=config.benchmark_iterations,
+                max_new_tokens=config.benchmark_max_new_tokens,
+                local_files_only=config.local_files_only,
+                mlflow_tracking_uri=config.mlflow_tracking_uri,
+                mlflow_experiment_name=config.mlflow_experiment_name,
+            )
+        )
+        if benchmark_report.failed_count:
+            raise RuntimeError(";".join(benchmark_report.candidates[0].failure_modes))
+        benchmark = benchmark_report.candidates[0]
+        metrics.update(tinybench_report.mlflow_metrics())
+        metrics.update(
+            {
+                "objective.latency_p95_seconds": benchmark.latency_p95_seconds,
+                "benchmark.latency_p95_seconds": benchmark.latency_p95_seconds,
+                "benchmark.tokens_per_second": benchmark.tokens_per_second,
+                "quality.loss_regression": float(dict(benchmark.quality).get("loss_regression", 0.0)),
+            }
+        )
+        _log_trial_to_mlflow(config, candidate_id, params, metrics, artifact_uri, ())
+        return QwenMultiObjectiveTrialResult(
+            trial_number=trial_number,
+            candidate_id=candidate_id,
+            params=dict(params),
+            benchmark_score=tinybench_report.benchmark_score,
+            latency_p95_seconds=benchmark.latency_p95_seconds,
+            state="COMPLETE",
+            pareto_candidate=False,
+            artifact_uri=artifact_uri,
+            metrics=metrics,
+        )
+    except Exception as exc:
+        failure_modes.append(str(exc))
+        metrics.update({"objective.benchmark_score": 0.0, "objective.latency_p95_seconds": FAILED_TRIAL_LATENCY_P95_SECONDS})
+        _log_trial_to_mlflow(config, candidate_id, params, metrics, artifact_uri, tuple(failure_modes))
+        return QwenMultiObjectiveTrialResult(
+            trial_number=trial_number,
+            candidate_id=candidate_id,
+            params=dict(params),
+            benchmark_score=0.0,
+            latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+            state="FAIL",
+            pareto_candidate=False,
+            artifact_uri=artifact_uri,
+            metrics=metrics,
+            failure_modes=tuple(failure_modes),
+        )
+
+
+def sample_qwen_multi_objective_params(trial: object, search_space: QwenMultiObjectiveSearchSpace | None = None) -> dict[str, object]:
+    """Sample one Qwen candidate from the constrained Epic 8 search space."""
+
+    space = search_space or QwenMultiObjectiveSearchSpace()
+    return {
+        "depth_layer": trial.suggest_int("depth_layer", space.depth_layer_min, space.depth_layer_max),
+        "width_keep_ratio": trial.suggest_categorical("width_keep_ratio", space.width_keep_ratios),
+        "width_targets": tuple(space.width_targets),
+    }
+
+
+def _run_optuna_trials(
+    config: QwenMultiObjectiveConfig,
+    trial_results: list[QwenMultiObjectiveTrialResult],
+    tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
+) -> None:
+    try:
+        import optuna
+    except ModuleNotFoundError as exc:
+        raise RuntimeError("install the nas optional dependencies to run Optuna multi-objective search") from exc
+
+    sampler = optuna.samplers.NSGAIISampler(population_size=max(2, min(8, config.trial_count)), seed=1347)
+    study = optuna.create_study(
+        study_name=config.study_name,
+        directions=["maximize", "minimize"],
+        sampler=sampler,
+        storage=config.optuna_storage_url,
+        load_if_exists=bool(config.optuna_storage_url),
+    )
+
+    def objective(trial: object) -> tuple[float, float]:
+        params = sample_qwen_multi_objective_params(trial, config.search_space)
+        result = run_qwen_multi_objective_trial(
+            int(getattr(trial, "number")),
+            params,
+            config,
+            tinybenchmarks_runner=tinybenchmarks_runner,
+        )
+        trial_results.append(result)
+        return result.benchmark_score, result.latency_p95_seconds
+
+    study.optimize(objective, n_trials=config.trial_count)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run Qwen tinyBenchmarks multi-objective optimization")
+    parser.add_argument("--run-id", default="qwen-multi-objective")
+    parser.add_argument("--output-dir", type=Path, default=Path("/tmp/slm-optimizer-qwen-multi-objective"))
+    parser.add_argument("--model-id", default=DEFAULT_QWEN_MODEL_ID)
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="cuda")
+    parser.add_argument("--allow-downloads", action="store_true")
+    parser.add_argument("--trial-count", type=int, default=2)
+    parser.add_argument("--study-name", default="qwen-multi-objective")
+    parser.add_argument("--optuna-storage-url")
+    parser.add_argument("--deterministic-smoke", action="store_true")
+    parser.add_argument("--tinybenchmarks-tasks", default=",".join(DEFAULT_TINYBENCHMARK_TASKS))
+    parser.add_argument("--tinybenchmarks-limit", type=int)
+    parser.add_argument("--benchmark-iterations", type=int, default=3)
+    parser.add_argument("--benchmark-max-new-tokens", type=int, default=16)
+    parser.add_argument("--mlflow-tracking-uri")
+    parser.add_argument("--mlflow-experiment-name", default="qwen-multi-objective")
+    args = parser.parse_args(argv)
+    report = run_qwen_multi_objective_optimization(
+        QwenMultiObjectiveConfig(
+            run_id=args.run_id,
+            output_dir=args.output_dir,
+            model_id=args.model_id,
+            local_files_only=not args.allow_downloads,
+            device=args.device,
+            trial_count=args.trial_count,
+            study_name=args.study_name,
+            optuna_storage_url=args.optuna_storage_url,
+            use_optuna=not args.deterministic_smoke,
+            tinybenchmarks_tasks=tuple(task.strip() for task in args.tinybenchmarks_tasks.split(",") if task.strip()),
+            tinybenchmarks_limit=args.tinybenchmarks_limit,
+            benchmark_iterations=args.benchmark_iterations,
+            benchmark_max_new_tokens=args.benchmark_max_new_tokens,
+            mlflow_tracking_uri=args.mlflow_tracking_uri,
+            mlflow_experiment_name=args.mlflow_experiment_name,
+        )
+    )
+    print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+    return 0 if report.failed_count == 0 else 1
+
+
+def _log_trial_to_mlflow(
+    config: QwenMultiObjectiveConfig,
+    candidate_id: str,
+    params: Mapping[str, object],
+    metrics: Mapping[str, float],
+    artifact_uri: str | None,
+    failure_modes: Sequence[str],
+) -> None:
+    if not config.mlflow_tracking_uri:
+        return
+    try:
+        import mlflow
+    except ImportError as exc:  # pragma: no cover - optional dependency surface
+        raise RuntimeError("install tracking optional dependencies to log Qwen multi-objective trials") from exc
+    mlflow.set_tracking_uri(config.mlflow_tracking_uri)
+    mlflow.set_experiment(config.mlflow_experiment_name)
+    with mlflow.start_run(run_name=f"{config.run_id}-{candidate_id}"):
+        mlflow.log_params(
+            {
+                "schema.version": "qwen-multi-objective-v1",
+                "candidate_id": candidate_id,
+                "base_model_id": config.model_id,
+                "tinybenchmarks.tasks": ",".join(config.tinybenchmarks_tasks),
+                **{f"trial.{key}": str(value) for key, value in params.items()},
+            }
+        )
+        mlflow.log_metrics(dict(metrics))
+        mlflow.set_tags(
+            {
+                "slm.schema.version": "qwen-multi-objective-v1",
+                "slm.base_model": config.model_id,
+                "slm.candidate_id": candidate_id,
+                "slm.stage": "qwen_multi_objective",
+                "slm.artifact.candidate": artifact_uri or "",
+                "slm.failure_modes": "|".join(failure_modes),
+            }
+        )
+
+
+def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_front: Sequence[object]) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    payload = report.to_dict()
+    (output_dir / "qwen-multi-objective-report.json").write_text(
+        json.dumps(payload, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    (output_dir / "qwen-pareto-front.json").write_text(
+        json.dumps([point.__dict__ for point in pareto_front], indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    with (output_dir / "qwen-multi-objective-trials.csv").open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=(
+                "trial_number",
+                "candidate_id",
+                "state",
+                "pareto_candidate",
+                "benchmark_score",
+                "latency_p95_seconds",
+                "artifact_uri",
+                "failure_modes",
+            ),
+        )
+        writer.writeheader()
+        for trial in report.trials:
+            writer.writerow(
+                {
+                    "trial_number": trial.trial_number,
+                    "candidate_id": trial.candidate_id,
+                    "state": trial.state,
+                    "pareto_candidate": trial.pareto_candidate,
+                    "benchmark_score": trial.benchmark_score,
+                    "latency_p95_seconds": trial.latency_p95_seconds,
+                    "artifact_uri": trial.artifact_uri or "",
+                    "failure_modes": "|".join(trial.failure_modes),
+                }
+            )
+    tradeoff_rows = [
+        {
+            "rank": index,
+            "candidate_id": trial.candidate_id,
+            "pareto_candidate": trial.pareto_candidate,
+            "benchmark_score": trial.benchmark_score,
+            "latency_p95_seconds": trial.latency_p95_seconds,
+            "artifact_uri": trial.artifact_uri,
+        }
+        for index, trial in enumerate(report.trials, start=1)
+    ]
+    (output_dir / "qwen-ranked-tradeoff-table.json").write_text(
+        json.dumps(tradeoff_rows, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    tinybenchmarks_rows = [
+        {
+            "trial_number": trial.trial_number,
+            "candidate_id": trial.candidate_id,
+            "benchmark_score": trial.benchmark_score,
+            "tinybenchmarks_metrics": {
+                key: value for key, value in trial.metrics.items() if key.startswith("tinybenchmarks.")
+            },
+        }
+        for trial in report.trials
+    ]
+    (output_dir / "qwen-tinybenchmarks-report.json").write_text(
+        json.dumps(tinybenchmarks_rows, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+
+
+def _validate_config(config: QwenMultiObjectiveConfig) -> None:
+    if config.trial_count <= 0:
+        raise ValueError("trial_count must be positive")
+    if not config.tinybenchmarks_tasks:
+        raise ValueError("tinybenchmarks_tasks cannot be empty")
+    if config.benchmark_iterations <= 0:
+        raise ValueError("benchmark_iterations must be positive")
+    if config.search_space.depth_layer_min > config.search_space.depth_layer_max:
+        raise ValueError("depth_layer_min cannot exceed depth_layer_max")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

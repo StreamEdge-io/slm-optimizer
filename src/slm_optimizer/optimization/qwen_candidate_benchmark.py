@@ -282,7 +282,6 @@ def _run_generate_benchmark(
         generated_tokens += _generated_token_count(outputs, batch["input_ids"])
     return latencies, generated_tokens
 
-
 def _generation_kwargs(tokenizer: Any) -> dict[str, int]:
     pad_token_id = getattr(tokenizer, "pad_token_id", None)
     eos_token_id = getattr(tokenizer, "eos_token_id", None)
