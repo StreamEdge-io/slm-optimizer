@@ -172,6 +172,8 @@ def parse_tinybenchmarks_results(
     """Normalize lm-eval tinyBenchmarks JSON into objective metrics."""
 
     raw_results = dict(payload.get("results", {}))
+    group_results = payload.get("groups", {})
+    group_subtasks = payload.get("group_subtasks", {})
     task_scores: list[TinyBenchmarksTaskScore] = []
     for task, raw_metrics in raw_results.items():
         if not isinstance(raw_metrics, Mapping):
@@ -185,7 +187,13 @@ def parse_tinybenchmarks_results(
     if not task_scores:
         raise ValueError("tinyBenchmarks results did not contain any usable numeric task score")
 
-    composite = sum(score.score for score in task_scores) / len(task_scores)
+    objective_scores = _objective_scores(config.tasks, task_scores, group_results, group_subtasks)
+    if not objective_scores:
+        requested = ", ".join(config.tasks)
+        available = ", ".join(sorted(score.task for score in task_scores))
+        raise ValueError(f"tinyBenchmarks results did not contain objective scores for requested tasks: {requested}; available: {available}")
+
+    composite = sum(objective_scores) / len(objective_scores)
     return TinyBenchmarksReport(
         run_id=config.run_id,
         model_path=config.model_path,
@@ -228,12 +236,13 @@ def main(argv: list[str] | None = None) -> int:
 def _numeric_metrics(raw_metrics: Mapping[str, object]) -> dict[str, float]:
     metrics: dict[str, float] = {}
     for key, value in raw_metrics.items():
-        if key.endswith("_stderr") or key.endswith(",stderr"):
+        metric_name = str(key)
+        if _is_stderr_metric(metric_name):
             continue
         if isinstance(value, bool):
             continue
         if isinstance(value, (int, float)) and math.isfinite(float(value)):
-            metrics[str(key)] = float(value)
+            metrics[metric_name] = float(value)
     return metrics
 
 
@@ -262,6 +271,55 @@ def _select_task_score(metrics: Mapping[str, float]) -> float | None:
     if score_like:
         return float(score_like[0])
     return None
+
+
+def _objective_scores(
+    requested_tasks: Sequence[str],
+    task_scores: Sequence[TinyBenchmarksTaskScore],
+    group_results: object,
+    group_subtasks: object,
+) -> list[float]:
+    by_task = {score.task: score for score in task_scores}
+    objective_scores: list[float] = []
+    for requested in requested_tasks:
+        if requested in by_task:
+            objective_scores.append(by_task[requested].score)
+            continue
+        group_score = _group_score(requested, group_results)
+        if group_score is not None:
+            objective_scores.append(round(group_score, 6))
+            continue
+        subtasks = _group_subtasks(requested, group_subtasks)
+        subtask_scores = [by_task[subtask].score for subtask in subtasks if subtask in by_task]
+        if subtask_scores:
+            objective_scores.append(round(sum(subtask_scores) / len(subtask_scores), 6))
+    return objective_scores
+
+
+def _group_score(requested: str, group_results: object) -> float | None:
+    if not isinstance(group_results, Mapping):
+        return None
+    raw_group_metrics = group_results.get(requested)
+    if not isinstance(raw_group_metrics, Mapping):
+        return None
+    metrics = _numeric_metrics(raw_group_metrics)
+    score = _select_task_score(metrics)
+    return round(score, 6) if score is not None else None
+
+
+def _group_subtasks(requested: str, group_subtasks: object) -> tuple[str, ...]:
+    if not isinstance(group_subtasks, Mapping):
+        return ()
+    raw_subtasks = group_subtasks.get(requested)
+    if not isinstance(raw_subtasks, Sequence) or isinstance(raw_subtasks, (str, bytes)):
+        return ()
+    return tuple(str(task) for task in raw_subtasks)
+
+
+def _is_stderr_metric(metric_name: str) -> bool:
+    metric_parts = metric_name.split(",", 1)
+    base_name = metric_parts[0]
+    return base_name.endswith("_stderr") or metric_name.endswith(",stderr")
 
 
 def _safe_metric_key(value: str) -> str:

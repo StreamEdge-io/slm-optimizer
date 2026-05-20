@@ -46,7 +46,12 @@ class QwenTinyBenchmarksTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             report = parse_tinybenchmarks_results(
                 payload,
-                TinyBenchmarksConfig(run_id="tinybench", model_path="/tmp/candidate", output_dir=Path(directory)),
+                TinyBenchmarksConfig(
+                    run_id="tinybench",
+                    model_path="/tmp/candidate",
+                    output_dir=Path(directory),
+                    tasks=("tinyMMLU", "tinyHellaswag"),
+                ),
                 Path(directory) / "raw.json",
             )
 
@@ -55,6 +60,56 @@ class QwenTinyBenchmarksTests(unittest.TestCase):
         metrics = report.mlflow_metrics()
         self.assertEqual(metrics["objective.benchmark_score"], 0.665)
         self.assertIn("tinybenchmarks.tinymmlu.score", metrics)
+        self.assertNotIn("tinybenchmarks.tinymmlu.irt_score_stderr_none", metrics)
+
+    def test_uses_requested_group_score_instead_of_averaging_flat_results(self):
+        payload = {
+            "results": {
+                "tinyMMLU": {"acc_norm,none": 0.6},
+                "tinyHellaswag": {"acc_norm,none": 0.2},
+            },
+            "groups": {
+                "tinyBenchmarks": {"irt_score,none": 0.77, "irt_score_stderr,none": 0.02},
+            },
+            "group_subtasks": {"tinyBenchmarks": ["tinyMMLU", "tinyHellaswag"]},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            report = parse_tinybenchmarks_results(
+                payload,
+                TinyBenchmarksConfig(
+                    run_id="tinybench",
+                    model_path="/tmp/candidate",
+                    output_dir=Path(directory),
+                    tasks=("tinyBenchmarks",),
+                ),
+                Path(directory) / "raw.json",
+            )
+
+        self.assertEqual(report.benchmark_score, 0.77)
+        self.assertEqual(len(report.task_scores), 2)
+
+    def test_averages_only_requested_group_subtasks_when_group_score_is_absent(self):
+        payload = {
+            "results": {
+                "tinyMMLU": {"acc_norm,none": 0.6},
+                "tinyHellaswag": {"acc_norm,none": 0.2},
+                "unrequested": {"acc_norm,none": 0.0},
+            },
+            "group_subtasks": {"tinyBenchmarks": ["tinyMMLU", "tinyHellaswag"]},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            report = parse_tinybenchmarks_results(
+                payload,
+                TinyBenchmarksConfig(
+                    run_id="tinybench",
+                    model_path="/tmp/candidate",
+                    output_dir=Path(directory),
+                    tasks=("tinyBenchmarks",),
+                ),
+                Path(directory) / "raw.json",
+            )
+
+        self.assertEqual(report.benchmark_score, 0.4)
 
     def test_rejects_payload_without_usable_scores(self):
         with tempfile.TemporaryDirectory() as directory:
