@@ -2,6 +2,7 @@ import sys
 import tempfile
 import types
 import unittest
+import json
 from pathlib import Path
 from unittest import mock
 
@@ -40,6 +41,28 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(params["depth_layer"], 24)
         self.assertEqual(params["width_keep_ratio"], 1.0)
         self.assertEqual(params["width_targets"], ("self_attn", "mlp"))
+
+    def test_free_disk_guard_fails_early_with_diagnostic_report(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._free_disk_gb",
+            return_value=12.5,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "free_disk_below_threshold"):
+                run_qwen_multi_objective_optimization(
+                    QwenMultiObjectiveConfig(
+                        run_id="disk-guard",
+                        output_dir=Path(directory),
+                        device="cpu",
+                        trial_count=1,
+                        use_optuna=False,
+                        min_free_disk_gb=50.0,
+                    )
+                )
+            payload = json.loads((Path(directory) / "qwen-disk-guard-failure.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(payload["free_disk_gb"], 12.5)
+        self.assertEqual(payload["min_free_disk_gb"], 50.0)
+        self.assertEqual(payload["failure_mode"], "free_disk_below_threshold")
 
     def test_deterministic_smoke_writes_pareto_artifacts_and_objectives(self):
         def fake_tinybenchmarks(config):
@@ -464,6 +487,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     "--disable-latency-calibration",
                     "--latency-calibration-count",
                     "5",
+                    "--min-free-disk-gb",
+                    "12.5",
                 ]
             )
 
@@ -471,6 +496,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         config = run_mock.call_args.args[0]
         self.assertFalse(config.latency_calibration_enabled)
         self.assertEqual(config.latency_calibration_count, 5)
+        self.assertEqual(config.min_free_disk_gb, 12.5)
 
 
 if __name__ == "__main__":

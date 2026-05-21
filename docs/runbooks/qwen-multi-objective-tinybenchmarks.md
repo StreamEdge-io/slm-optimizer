@@ -5,6 +5,7 @@ Issue #155 adds an explicit materialization policy. The default policy is now `l
 Issue #156 adds structured trial recipes and finalist metadata so recipe-only trials can be inspected and materialized later.
 Issue #157 changes lean mode to materialize retained artifacts only after search completes and only for selected finalists.
 Issue #158 adds default latency calibration. Calibration benchmarks all finalists first and then representative non-finalists up to the configured calibration count.
+Issue #159 adds a disk free-space guard so long toaster runs fail early before exhausting local storage.
 
 The objective tuple is:
 
@@ -29,6 +30,7 @@ PYTHONPATH=src python3 -m slm_optimizer.optimization.qwen_multi_objective \
   --materialization-policy lean \
   --finalist-top-k 3 \
   --latency-calibration-count 3 \
+  --min-free-disk-gb 50 \
   --mlflow-tracking-uri http://127.0.0.1:15000 \
   --mlflow-experiment-name issue-142-qwen-multi-objective
 ```
@@ -47,6 +49,7 @@ SLM_QWEN_TINYBENCH_TASKS=tinyBenchmarks \
 SLM_QWEN_MATERIALIZATION_POLICY=lean \
 SLM_QWEN_FINALIST_TOP_K=3 \
 SLM_QWEN_LATENCY_CALIBRATION_COUNT=3 \
+SLM_QWEN_MIN_FREE_DISK_GB=50 \
 scripts/k3s/run-qwen-multi-objective-toaster.sh
 ```
 
@@ -56,6 +59,7 @@ The toaster script starts local MLflow and MinIO port-forwards, reads MinIO cred
 `SLM_QWEN_FINALIST_TOP_K` controls how many additional top-quality candidates are marked as finalists beyond the Pareto set. The default is `3`.
 `SLM_QWEN_LATENCY_CALIBRATION_COUNT` controls the default calibration sample count. The default is `3`.
 Set `SLM_QWEN_DISABLE_LATENCY_CALIBRATION=1` or pass `--disable-latency-calibration` to disable non-finalist calibration.
+`SLM_QWEN_MIN_FREE_DISK_GB` controls the minimum free disk guard. The default is `50` GiB.
 
 ## Materialization policies
 
@@ -72,6 +76,12 @@ Reports distinguish search/proxy latency from deployment latency with these fiel
 - `deployment_latency_p95_seconds`
 
 Calibration metrics include proxy error seconds, proxy error percent, and proxy rank correlation when at least two calibrated samples are available.
+
+## Disk guard and cleanup
+
+The optimizer checks free space under the output root before starting and again before each materialization. If free space is below `SLM_QWEN_MIN_FREE_DISK_GB`, the run fails early with `free_disk_below_threshold` and writes `qwen-disk-guard-failure.json` with the checked path, free GiB, configured threshold, and failure mode.
+
+Lean calibration materializes candidates sequentially, so only one temporary model materialization is active at a time. Finalist model artifacts are retained. Non-finalist calibration materialization directories are deleted after success or failure; their tinyBenchmarks and benchmark reports remain for diagnostics.
 
 Do not set `SLM_QWEN_TINYBENCH_LIMIT` for tinyBenchmarks tasks. The IRT aggregation requires the full selected item set.
 
