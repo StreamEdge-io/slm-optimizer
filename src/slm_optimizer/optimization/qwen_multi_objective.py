@@ -188,6 +188,7 @@ def run_qwen_multi_objective_optimization(
         trials=ranked,
     )
     _write_reports(run_config.output_dir, report, pareto_front)
+    _log_report_summary_to_mlflow(run_config, report)
     return report
 
 
@@ -722,6 +723,63 @@ def _log_trial_to_mlflow(
         )
 
 
+def _log_report_summary_to_mlflow(config: QwenMultiObjectiveConfig, report: QwenMultiObjectiveReport) -> None:
+    if not config.mlflow_tracking_uri:
+        return
+    try:
+        import mlflow
+    except ImportError as exc:  # pragma: no cover - optional dependency surface
+        raise RuntimeError("install tracking optional dependencies to log Qwen multi-objective summaries") from exc
+    mlflow.set_tracking_uri(config.mlflow_tracking_uri)
+    mlflow.set_experiment(config.mlflow_experiment_name)
+    with mlflow.start_run(run_name=f"{config.run_id}-lean-summary"):
+        mlflow.log_params(_mlflow_summary_params(report))
+        mlflow.log_metrics(_mlflow_summary_metrics(config.output_dir, report))
+        mlflow.set_tags(
+            {
+                "slm.schema.version": "qwen-multi-objective-summary-v1",
+                "slm.stage": "qwen_multi_objective_summary",
+                "slm.materialization_policy": report.materialization_policy,
+            }
+        )
+
+
+def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
+    params = {
+        "schema.version": "qwen-multi-objective-summary-v1",
+        "materialization_policy": report.materialization_policy,
+        "latency_calibration_enabled": str(report.latency_calibration_enabled).lower(),
+        "latency_calibration_count": str(report.latency_calibration_count),
+        "finalist_top_k": str(report.finalist_top_k),
+    }
+    for trial in report.trials:
+        prefix = f"trial.{trial.trial_number}"
+        params[f"{prefix}.candidate_id"] = trial.candidate_id
+        params[f"{prefix}.finalist_candidate"] = str(trial.finalist_candidate).lower()
+        params[f"{prefix}.materialized"] = str(trial.materialized).lower()
+        params[f"{prefix}.recipe_only"] = str(not trial.materialized).lower()
+        params[f"{prefix}.artifact_uri"] = trial.artifact_uri or ""
+    return params
+
+
+def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> dict[str, float]:
+    metrics = {
+        "summary.trial_count": float(report.trial_count),
+        "summary.completed_count": float(report.completed_count),
+        "summary.failed_count": float(report.failed_count),
+        "summary.finalist_count": float(sum(1 for trial in report.trials if trial.finalist_candidate)),
+        "summary.materialized_count": float(sum(1 for trial in report.trials if trial.materialized)),
+        "summary.retained_artifact_count": float(
+            sum(1 for trial in report.trials if trial.metrics.get("materialization.retained_artifact") == 1.0)
+        ),
+        "summary.calibrated_count": float(sum(1 for trial in report.trials if "latency.deployment_p95_seconds" in trial.metrics)),
+    }
+    usage = shutil.disk_usage(output_dir)
+    metrics["disk.free_gb"] = usage.free / (1024**3)
+    metrics["disk.min_free_gb"] = report.min_free_disk_gb
+    return metrics
+
+
 def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_front: Sequence[object]) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     payload = report.to_dict()
@@ -808,6 +866,7 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
         json.dumps(tinybenchmarks_rows, indent=2, sort_keys=True),
         encoding="utf-8",
     )
+    (output_dir / "qwen-optimizer-metrics.prom").write_text(_prometheus_metrics(output_dir, report), encoding="utf-8")
 
 
 def _validate_config(config: QwenMultiObjectiveConfig) -> None:
@@ -968,6 +1027,51 @@ def _average_ranks(values: Sequence[float]) -> list[float]:
             ranks[original_index] = average_rank
         index = next_index
     return ranks
+
+
+def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> str:
+    summary_metrics = _mlflow_summary_metrics(output_dir, report)
+    lines = [
+        "# HELP slm_qwen_optimizer_trials Total Qwen optimizer trials in the run.",
+        "# TYPE slm_qwen_optimizer_trials gauge",
+        f"slm_qwen_optimizer_trials {summary_metrics['summary.trial_count']}",
+        "# HELP slm_qwen_optimizer_finalists Qwen optimizer finalist candidates.",
+        "# TYPE slm_qwen_optimizer_finalists gauge",
+        f"slm_qwen_optimizer_finalists {summary_metrics['summary.finalist_count']}",
+        "# HELP slm_qwen_optimizer_materialized Qwen optimizer materialized candidates.",
+        "# TYPE slm_qwen_optimizer_materialized gauge",
+        f"slm_qwen_optimizer_materialized {summary_metrics['summary.materialized_count']}",
+        "# HELP slm_qwen_optimizer_calibrated Qwen optimizer calibrated candidates.",
+        "# TYPE slm_qwen_optimizer_calibrated gauge",
+        f"slm_qwen_optimizer_calibrated {summary_metrics['summary.calibrated_count']}",
+        "# HELP slm_qwen_optimizer_failed Qwen optimizer failed trials.",
+        "# TYPE slm_qwen_optimizer_failed gauge",
+        f"slm_qwen_optimizer_failed {summary_metrics['summary.failed_count']}",
+        "# HELP slm_qwen_optimizer_disk_free_gb Free disk space at the run output path.",
+        "# TYPE slm_qwen_optimizer_disk_free_gb gauge",
+        f"slm_qwen_optimizer_disk_free_gb {summary_metrics['disk.free_gb']}",
+        "# HELP slm_qwen_optimizer_min_free_disk_gb Configured minimum free disk threshold.",
+        "# TYPE slm_qwen_optimizer_min_free_disk_gb gauge",
+        f"slm_qwen_optimizer_min_free_disk_gb {summary_metrics['disk.min_free_gb']}",
+    ]
+    for trial in report.trials:
+        labels = f'candidate_id="{_prometheus_label_value(trial.candidate_id)}",trial_number="{trial.trial_number}"'
+        lines.extend(
+            [
+                f"slm_qwen_optimizer_trial_finalist{{{labels}}} {1.0 if trial.finalist_candidate else 0.0}",
+                f"slm_qwen_optimizer_trial_materialized{{{labels}}} {1.0 if trial.materialized else 0.0}",
+                f"slm_qwen_optimizer_trial_calibrated{{{labels}}} {1.0 if 'latency.deployment_p95_seconds' in trial.metrics else 0.0}",
+                f"slm_qwen_optimizer_trial_search_proxy_latency_p95_seconds{{{labels}}} "
+                f"{float(trial.metrics.get('latency.search_proxy_p95_seconds', 0.0))}",
+                f"slm_qwen_optimizer_trial_deployment_latency_p95_seconds{{{labels}}} "
+                f"{float(trial.metrics.get('latency.deployment_p95_seconds', 0.0))}",
+            ]
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _prometheus_label_value(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
 
 if __name__ == "__main__":

@@ -12,7 +12,11 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     MATERIALIZATION_POLICY_LEAN,
     MATERIALIZATION_POLICY_PER_TRIAL,
     QwenMultiObjectiveConfig,
+    QwenMultiObjectiveReport,
     QwenMultiObjectiveSearchSpace,
+    QwenMultiObjectiveTrialResult,
+    _log_report_summary_to_mlflow,
+    _prometheus_metrics,
     main,
     run_qwen_multi_objective_optimization,
     sample_qwen_multi_objective_params,
@@ -497,6 +501,73 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertFalse(config.latency_calibration_enabled)
         self.assertEqual(config.latency_calibration_count, 5)
         self.assertEqual(config.min_free_disk_gb, 12.5)
+
+    def test_summary_mlflow_and_prometheus_metrics_include_lean_state(self):
+        trial = QwenMultiObjectiveTrialResult(
+            trial_number=0,
+            candidate_id="trial-0",
+            params={"depth_layer": 20},
+            benchmark_score=0.8,
+            latency_p95_seconds=0.25,
+            state="COMPLETE",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            finalist_candidate=True,
+            materialized=True,
+            artifact_uri="s3://candidate",
+            recipe={"candidate_id": "trial-0"},
+            metrics={
+                "latency.search_proxy_p95_seconds": 0.1,
+                "latency.deployment_p95_seconds": 0.25,
+                "materialization.retained_artifact": 1.0,
+            },
+        )
+        report = QwenMultiObjectiveReport(
+            run_id="summary",
+            study_name="summary",
+            directions=("maximize", "minimize"),
+            trial_count=1,
+            completed_count=1,
+            failed_count=0,
+            pareto_count=1,
+            wall_clock_seconds=1.0,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            finalist_top_k=3,
+            latency_calibration_enabled=True,
+            latency_calibration_count=3,
+            min_free_disk_gb=50.0,
+            trials=(trial,),
+        )
+        fake_run = mock.MagicMock()
+        fake_run.__enter__.return_value = fake_run
+        fake_mlflow = types.SimpleNamespace(
+            set_tracking_uri=mock.MagicMock(),
+            set_experiment=mock.MagicMock(),
+            start_run=mock.MagicMock(return_value=fake_run),
+            log_params=mock.MagicMock(),
+            log_metrics=mock.MagicMock(),
+            set_tags=mock.MagicMock(),
+        )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(sys.modules, {"mlflow": fake_mlflow}):
+            _log_report_summary_to_mlflow(
+                QwenMultiObjectiveConfig(
+                    run_id="summary",
+                    output_dir=Path(directory),
+                    mlflow_tracking_uri="http://mlflow",
+                ),
+                report,
+            )
+            prometheus = _prometheus_metrics(Path(directory), report)
+
+        params = fake_mlflow.log_params.call_args.args[0]
+        metrics = fake_mlflow.log_metrics.call_args.args[0]
+        self.assertEqual(params["trial.0.finalist_candidate"], "true")
+        self.assertEqual(params["trial.0.materialized"], "true")
+        self.assertEqual(params["trial.0.artifact_uri"], "s3://candidate")
+        self.assertEqual(metrics["summary.finalist_count"], 1.0)
+        self.assertIn("slm_qwen_optimizer_trial_deployment_latency_p95_seconds", prometheus)
+        self.assertIn("slm_qwen_optimizer_disk_free_gb", prometheus)
 
 
 if __name__ == "__main__":
