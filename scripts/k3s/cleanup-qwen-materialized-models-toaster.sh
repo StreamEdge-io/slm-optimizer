@@ -75,6 +75,35 @@ inventory_file="$evidence_dir/qwen-materialized-model-inventory.tsv"
 delete_list="$evidence_dir/delete-list.txt"
 delete_log="$evidence_dir/delete.log"
 
+is_safe_delete_path() {
+  local path="$1"
+  local path_real
+  local root
+  local root_real
+
+  path_real="$(realpath -m "$path" 2>/dev/null || true)"
+  [[ -n "$path_real" ]] || return 1
+  case "$path_real" in
+    */slm-optimizer-*|*/slm-optimizer-*/*)
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+
+  for root in $roots; do
+    [[ -d "$root" ]] || continue
+    root_real="$(realpath -m "$root" 2>/dev/null || true)"
+    [[ -n "$root_real" ]] || continue
+    case "$path_real" in
+      "$root_real"|"$root_real"/*)
+        return 0
+        ;;
+    esac
+  done
+  return 1
+}
+
 write_disk_evidence before
 
 : >"$delete_list"
@@ -115,15 +144,12 @@ if [[ "$delete" == true ]]; then
   : >"$delete_log"
   while IFS= read -r path; do
     [[ -n "$path" ]] || continue
-    case "$path" in
-      /tmp/slm-optimizer-*/*|/tmp/slm-optimizer-*)
-        echo "Deleting $path" | tee -a "$delete_log"
-        rm -rf -- "$path"
-        ;;
-      *)
-        echo "Skipping unsafe path outside /tmp/slm-optimizer*: $path" | tee -a "$delete_log"
-        ;;
-    esac
+    if is_safe_delete_path "$path"; then
+      echo "Deleting $path" | tee -a "$delete_log"
+      rm -rf -- "$path"
+    else
+      echo "Skipping unsafe path outside configured slm-optimizer cleanup roots: $path" | tee -a "$delete_log"
+    fi
   done <"$delete_list"
 else
   echo "Dry-run only. Re-run with --delete to remove the listed directories." | tee -a "$evidence_dir/summary.txt"
