@@ -56,6 +56,7 @@ class QwenMultiObjectiveConfig:
     finalist_top_k: int = 3
     latency_calibration_enabled: bool = True
     latency_calibration_count: int = 3
+    min_free_disk_gb: float = 50.0
     artifact_root: str = "s3://mlflow/artifacts/slm-optimizer"
     mlflow_tracking_uri: str | None = None
     mlflow_experiment_name: str = "qwen-multi-objective"
@@ -112,6 +113,7 @@ class QwenMultiObjectiveReport:
     finalist_top_k: int
     latency_calibration_enabled: bool
     latency_calibration_count: int
+    min_free_disk_gb: float
     trials: tuple[QwenMultiObjectiveTrialResult, ...]
 
     def to_dict(self) -> dict[str, object]:
@@ -129,6 +131,7 @@ class QwenMultiObjectiveReport:
             "finalist_top_k": self.finalist_top_k,
             "latency_calibration_enabled": self.latency_calibration_enabled,
             "latency_calibration_count": self.latency_calibration_count,
+            "min_free_disk_gb": self.min_free_disk_gb,
             "trials": [trial.to_dict() for trial in self.trials],
         }
 
@@ -144,6 +147,7 @@ def run_qwen_multi_objective_optimization(
     _validate_config(run_config)
     start = time.monotonic()
     run_config.output_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_min_free_disk(run_config.output_dir, run_config.min_free_disk_gb)
     trial_results: list[QwenMultiObjectiveTrialResult] = []
 
     if run_config.use_optuna:
@@ -180,6 +184,7 @@ def run_qwen_multi_objective_optimization(
         finalist_top_k=run_config.finalist_top_k,
         latency_calibration_enabled=run_config.latency_calibration_enabled,
         latency_calibration_count=run_config.latency_calibration_count,
+        min_free_disk_gb=run_config.min_free_disk_gb,
         trials=ranked,
     )
     _write_reports(run_config.output_dir, report, pareto_front)
@@ -474,6 +479,7 @@ def _materialize_lean_calibration_candidate(
     metrics = dict(result.metrics)
     failure_modes = list(result.failure_modes)
     try:
+        _ensure_min_free_disk(config.output_dir, config.min_free_disk_gb)
         materialization_report = materialize_qwen_candidates(
             QwenCandidateMaterializationConfig(
                 run_id=f"{config.run_id}-{result.candidate_id}-{stage}",
@@ -637,6 +643,7 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=int(os.environ.get("SLM_QWEN_LATENCY_CALIBRATION_COUNT", "3")),
     )
+    parser.add_argument("--min-free-disk-gb", type=float, default=float(os.environ.get("SLM_QWEN_MIN_FREE_DISK_GB", "50")))
     parser.add_argument("--mlflow-tracking-uri")
     parser.add_argument("--mlflow-experiment-name", default="qwen-multi-objective")
     parser.add_argument(
@@ -663,6 +670,7 @@ def main(argv: list[str] | None = None) -> int:
             finalist_top_k=args.finalist_top_k,
             latency_calibration_enabled=not args.disable_latency_calibration,
             latency_calibration_count=args.latency_calibration_count,
+            min_free_disk_gb=args.min_free_disk_gb,
             mlflow_tracking_uri=args.mlflow_tracking_uri,
             mlflow_experiment_name=args.mlflow_experiment_name,
             materialization_policy=args.materialization_policy,
@@ -813,10 +821,36 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("finalist_top_k cannot be negative")
     if config.latency_calibration_count < 0:
         raise ValueError("latency_calibration_count cannot be negative")
+    if config.min_free_disk_gb < 0:
+        raise ValueError("min_free_disk_gb cannot be negative")
     if config.search_space.depth_layer_min > config.search_space.depth_layer_max:
         raise ValueError("depth_layer_min cannot exceed depth_layer_max")
     if config.materialization_policy not in MATERIALIZATION_POLICIES:
         raise ValueError(f"materialization_policy must be one of {', '.join(MATERIALIZATION_POLICIES)}")
+
+
+def _ensure_min_free_disk(path: Path, min_free_disk_gb: float) -> None:
+    free_gb = _free_disk_gb(path)
+    if free_gb >= min_free_disk_gb:
+        return
+    payload = {
+        "schema_version": "qwen-disk-guard-failure-v1",
+        "path": str(path),
+        "free_disk_gb": round(free_gb, 3),
+        "min_free_disk_gb": min_free_disk_gb,
+        "failure_mode": "free_disk_below_threshold",
+    }
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "qwen-disk-guard-failure.json").write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    raise RuntimeError(
+        f"free_disk_below_threshold: {free_gb:.3f} GiB available at {path}; "
+        f"requires at least {min_free_disk_gb:.3f} GiB"
+    )
+
+
+def _free_disk_gb(path: Path) -> float:
+    usage = shutil.disk_usage(path)
+    return usage.free / (1024**3)
 
 
 def _candidate_recipe(candidate_id: str, params: Mapping[str, object], config: QwenMultiObjectiveConfig) -> dict[str, object]:
