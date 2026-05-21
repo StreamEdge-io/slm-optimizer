@@ -8,8 +8,11 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from slm_optimizer.optimization.qwen_multi_objective import (
+    MATERIALIZATION_POLICY_LEAN,
+    MATERIALIZATION_POLICY_PER_TRIAL,
     QwenMultiObjectiveConfig,
     QwenMultiObjectiveSearchSpace,
+    main,
     run_qwen_multi_objective_optimization,
     sample_qwen_multi_objective_params,
 )
@@ -49,7 +52,18 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 raw_results_path=str(config.output_dir / "raw.json"),
             )
 
-        quality_result = types.SimpleNamespace(failure_modes=(), accepted_count=1)
+        quality_result = types.SimpleNamespace(
+            failure_modes=(),
+            accepted_count=1,
+            candidates=(
+                types.SimpleNamespace(
+                    accepted=True,
+                    loss_regression=0.01,
+                    heldout_loss=1.01,
+                    perplexity=2.75,
+                ),
+            ),
+        )
         manifest = types.SimpleNamespace(candidate_dir=Path("/tmp/candidate"), artifact_uri="s3://candidate")
         materialization_result = types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
         benchmark_candidate = types.SimpleNamespace(
@@ -76,6 +90,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     device="cpu",
                     trial_count=2,
                     use_optuna=False,
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
                 ),
                 tinybenchmarks_runner=fake_tinybenchmarks,
             )
@@ -87,8 +102,50 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(report.completed_count, 2)
         self.assertEqual(report.trials[0].benchmark_score, 0.75)
         self.assertEqual(report.trials[0].latency_p95_seconds, 0.42)
+        self.assertEqual(report.materialization_policy, MATERIALIZATION_POLICY_PER_TRIAL)
+        self.assertEqual(report.trials[0].materialization_policy, MATERIALIZATION_POLICY_PER_TRIAL)
         self.assertTrue(report_written)
         self.assertTrue(pareto_written)
+
+    def test_default_lean_policy_skips_per_trial_materialization(self):
+        quality_result = types.SimpleNamespace(
+            failure_modes=(),
+            accepted_count=1,
+            candidates=(
+                types.SimpleNamespace(
+                    accepted=True,
+                    loss_regression=0.02,
+                    heldout_loss=1.02,
+                    perplexity=2.8,
+                ),
+            ),
+        )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+            return_value=quality_result,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+        ) as materialize_mock, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+        ) as benchmark_mock:
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="multi",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=1,
+                    use_optuna=False,
+                )
+            )
+
+        materialize_mock.assert_not_called()
+        benchmark_mock.assert_not_called()
+        self.assertEqual(report.materialization_policy, MATERIALIZATION_POLICY_LEAN)
+        self.assertEqual(report.completed_count, 1)
+        self.assertIsNone(report.trials[0].artifact_uri)
+        self.assertEqual(report.trials[0].materialization_policy, MATERIALIZATION_POLICY_LEAN)
+        self.assertEqual(report.trials[0].metrics["materialization.skipped_per_trial"], 1.0)
 
     def test_failed_trial_records_dominated_objectives(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch(
@@ -143,6 +200,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     latency_p95_seconds=0.5,
                     state="COMPLETE",
                     pareto_candidate=False,
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
                     artifact_uri="s3://candidate",
                     metrics={},
                     failure_modes=(),
@@ -150,7 +208,13 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             ],
         ):
             report = run_qwen_multi_objective_optimization(
-                QwenMultiObjectiveConfig(run_id="multi", output_dir=Path(directory), trial_count=1, use_optuna=True)
+                QwenMultiObjectiveConfig(
+                    run_id="multi",
+                    output_dir=Path(directory),
+                    trial_count=1,
+                    use_optuna=True,
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                )
             )
 
         fake_optuna.create_study.assert_called_once()
@@ -158,6 +222,17 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(kwargs["directions"], ["maximize", "minimize"])
         self.assertEqual(fake_study.objectives, [(0.8, 0.5)])
         self.assertEqual(report.completed_count, 1)
+
+    def test_cli_materialization_policy_defaults_from_environment(self):
+        with mock.patch.dict("os.environ", {"SLM_QWEN_MATERIALIZATION_POLICY": MATERIALIZATION_POLICY_PER_TRIAL}), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization"
+        ) as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(["--run-id", "env-policy", "--deterministic-smoke"])
+
+        self.assertEqual(exit_code, 0)
+        config = run_mock.call_args.args[0]
+        self.assertEqual(config.materialization_policy, MATERIALIZATION_POLICY_PER_TRIAL)
 
 
 if __name__ == "__main__":

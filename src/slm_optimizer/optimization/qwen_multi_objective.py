@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +19,9 @@ from .qwen_tinybenchmarks import DEFAULT_TINYBENCHMARK_TASKS, TinyBenchmarksConf
 
 
 FAILED_TRIAL_LATENCY_P95_SECONDS = 999999.0
+MATERIALIZATION_POLICY_LEAN = "lean"
+MATERIALIZATION_POLICY_PER_TRIAL = "per-trial"
+MATERIALIZATION_POLICIES = (MATERIALIZATION_POLICY_LEAN, MATERIALIZATION_POLICY_PER_TRIAL)
 
 
 @dataclass(frozen=True)
@@ -51,6 +55,7 @@ class QwenMultiObjectiveConfig:
     artifact_root: str = "s3://mlflow/artifacts/slm-optimizer"
     mlflow_tracking_uri: str | None = None
     mlflow_experiment_name: str = "qwen-multi-objective"
+    materialization_policy: str = MATERIALIZATION_POLICY_LEAN
 
 
 @dataclass(frozen=True)
@@ -62,6 +67,7 @@ class QwenMultiObjectiveTrialResult:
     latency_p95_seconds: float
     state: str
     pareto_candidate: bool
+    materialization_policy: str
     artifact_uri: str | None = None
     metrics: Mapping[str, float] = field(default_factory=dict)
     failure_modes: tuple[str, ...] = ()
@@ -75,6 +81,7 @@ class QwenMultiObjectiveTrialResult:
             "latency_p95_seconds": self.latency_p95_seconds,
             "state": self.state,
             "pareto_candidate": self.pareto_candidate,
+            "materialization_policy": self.materialization_policy,
             "artifact_uri": self.artifact_uri,
             "metrics": dict(self.metrics),
             "failure_modes": list(self.failure_modes),
@@ -91,6 +98,7 @@ class QwenMultiObjectiveReport:
     failed_count: int
     pareto_count: int
     wall_clock_seconds: float
+    materialization_policy: str
     trials: tuple[QwenMultiObjectiveTrialResult, ...]
 
     def to_dict(self) -> dict[str, object]:
@@ -104,6 +112,7 @@ class QwenMultiObjectiveReport:
             "failed_count": self.failed_count,
             "pareto_count": self.pareto_count,
             "wall_clock_seconds": self.wall_clock_seconds,
+            "materialization_policy": self.materialization_policy,
             "trials": [trial.to_dict() for trial in self.trials],
         }
 
@@ -158,6 +167,7 @@ def run_qwen_multi_objective_optimization(
             latency_p95_seconds=result.latency_p95_seconds,
             state=result.state,
             pareto_candidate=result.trial_number in pareto_numbers,
+            materialization_policy=result.materialization_policy,
             artifact_uri=result.artifact_uri,
             metrics=result.metrics,
             failure_modes=result.failure_modes,
@@ -180,6 +190,7 @@ def run_qwen_multi_objective_optimization(
         failed_count=sum(1 for result in ranked if result.state != "COMPLETE"),
         pareto_count=len(pareto_front),
         wall_clock_seconds=round(time.monotonic() - start, 6),
+        materialization_policy=run_config.materialization_policy,
         trials=ranked,
     )
     _write_reports(run_config.output_dir, report, pareto_front)
@@ -193,7 +204,7 @@ def run_qwen_multi_objective_trial(
     *,
     tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport] = run_tinybenchmarks,
 ) -> QwenMultiObjectiveTrialResult:
-    """Run one materialized Qwen candidate through tinyBenchmarks and latency benchmarking."""
+    """Run one Qwen candidate according to the configured materialization policy."""
 
     candidate_id = f"trial-{trial_number:04d}-depth{params['depth_layer']}-width{str(params['width_keep_ratio']).replace('.', '')}"
     trial_root = config.output_dir / f"trial-{trial_number:04d}"
@@ -231,6 +242,49 @@ def run_qwen_multi_objective_trial(
             raise RuntimeError(";".join(quality_report.failure_modes))
         if quality_report.accepted_count == 0:
             raise RuntimeError("quality_gate_rejected")
+
+        accepted_candidate = next((candidate for candidate in quality_report.candidates if candidate.accepted), None)
+        if accepted_candidate is None:
+            raise RuntimeError("accepted_candidate_missing")
+
+        metrics.update(
+            {
+                "materialization.policy.lean": 1.0
+                if config.materialization_policy == MATERIALIZATION_POLICY_LEAN
+                else 0.0,
+                "materialization.policy.per_trial": 1.0
+                if config.materialization_policy == MATERIALIZATION_POLICY_PER_TRIAL
+                else 0.0,
+                "quality.loss_regression": float(accepted_candidate.loss_regression),
+                "quality.heldout_loss": float(accepted_candidate.heldout_loss),
+                "quality.perplexity": float(accepted_candidate.perplexity),
+            }
+        )
+
+        if config.materialization_policy == MATERIALIZATION_POLICY_LEAN:
+            quality_proxy_score = max(0.0, 1.0 - float(accepted_candidate.loss_regression))
+            metrics.update(
+                {
+                    "objective.benchmark_score": 0.0,
+                    "objective.latency_p95_seconds": FAILED_TRIAL_LATENCY_P95_SECONDS,
+                    "quality.proxy_score": quality_proxy_score,
+                    "materialization.skipped_per_trial": 1.0,
+                    "materialization.retained_artifact": 0.0,
+                }
+            )
+            _log_trial_to_mlflow(config, candidate_id, params, metrics, artifact_uri, ())
+            return QwenMultiObjectiveTrialResult(
+                trial_number=trial_number,
+                candidate_id=candidate_id,
+                params=dict(params),
+                benchmark_score=0.0,
+                latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=config.materialization_policy,
+                artifact_uri=None,
+                metrics=metrics,
+            )
 
         materialization_report = materialize_qwen_candidates(
             QwenCandidateMaterializationConfig(
@@ -285,10 +339,13 @@ def run_qwen_multi_objective_trial(
         metrics.update(tinybench_report.mlflow_metrics())
         metrics.update(
             {
+                "objective.benchmark_score": tinybench_report.benchmark_score,
                 "objective.latency_p95_seconds": benchmark.latency_p95_seconds,
                 "benchmark.latency_p95_seconds": benchmark.latency_p95_seconds,
                 "benchmark.tokens_per_second": benchmark.tokens_per_second,
                 "quality.loss_regression": float(dict(benchmark.quality).get("loss_regression", 0.0)),
+                "materialization.skipped_per_trial": 0.0,
+                "materialization.retained_artifact": 1.0,
             }
         )
         _log_trial_to_mlflow(config, candidate_id, params, metrics, artifact_uri, ())
@@ -300,6 +357,7 @@ def run_qwen_multi_objective_trial(
             latency_p95_seconds=benchmark.latency_p95_seconds,
             state="COMPLETE",
             pareto_candidate=False,
+            materialization_policy=config.materialization_policy,
             artifact_uri=artifact_uri,
             metrics=metrics,
         )
@@ -315,6 +373,7 @@ def run_qwen_multi_objective_trial(
             latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
             state="FAIL",
             pareto_candidate=False,
+            materialization_policy=config.materialization_policy,
             artifact_uri=artifact_uri,
             metrics=metrics,
             failure_modes=tuple(failure_modes),
@@ -382,6 +441,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--benchmark-max-new-tokens", type=int, default=16)
     parser.add_argument("--mlflow-tracking-uri")
     parser.add_argument("--mlflow-experiment-name", default="qwen-multi-objective")
+    parser.add_argument(
+        "--materialization-policy",
+        choices=MATERIALIZATION_POLICIES,
+        default=os.environ.get("SLM_QWEN_MATERIALIZATION_POLICY", MATERIALIZATION_POLICY_LEAN),
+    )
     args = parser.parse_args(argv)
     report = run_qwen_multi_objective_optimization(
         QwenMultiObjectiveConfig(
@@ -400,6 +464,7 @@ def main(argv: list[str] | None = None) -> int:
             benchmark_max_new_tokens=args.benchmark_max_new_tokens,
             mlflow_tracking_uri=args.mlflow_tracking_uri,
             mlflow_experiment_name=args.mlflow_experiment_name,
+            materialization_policy=args.materialization_policy,
         )
     )
     print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
@@ -429,6 +494,7 @@ def _log_trial_to_mlflow(
                 "candidate_id": candidate_id,
                 "base_model_id": config.model_id,
                 "tinybenchmarks.tasks": ",".join(config.tinybenchmarks_tasks),
+                "materialization_policy": config.materialization_policy,
                 **{f"trial.{key}": str(value) for key, value in params.items()},
             }
         )
@@ -439,6 +505,7 @@ def _log_trial_to_mlflow(
                 "slm.base_model": config.model_id,
                 "slm.candidate_id": candidate_id,
                 "slm.stage": "qwen_multi_objective",
+                "slm.materialization_policy": config.materialization_policy,
                 "slm.artifact.candidate": artifact_uri or "",
                 "slm.failure_modes": "|".join(failure_modes),
             }
@@ -464,6 +531,7 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "candidate_id",
                 "state",
                 "pareto_candidate",
+                "materialization_policy",
                 "benchmark_score",
                 "latency_p95_seconds",
                 "artifact_uri",
@@ -478,6 +546,7 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "candidate_id": trial.candidate_id,
                     "state": trial.state,
                     "pareto_candidate": trial.pareto_candidate,
+                    "materialization_policy": trial.materialization_policy,
                     "benchmark_score": trial.benchmark_score,
                     "latency_p95_seconds": trial.latency_p95_seconds,
                     "artifact_uri": trial.artifact_uri or "",
@@ -489,6 +558,7 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
             "rank": index,
             "candidate_id": trial.candidate_id,
             "pareto_candidate": trial.pareto_candidate,
+            "materialization_policy": trial.materialization_policy,
             "benchmark_score": trial.benchmark_score,
             "latency_p95_seconds": trial.latency_p95_seconds,
             "artifact_uri": trial.artifact_uri,
@@ -525,6 +595,8 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("benchmark_iterations must be positive")
     if config.search_space.depth_layer_min > config.search_space.depth_layer_max:
         raise ValueError("depth_layer_min cannot exceed depth_layer_max")
+    if config.materialization_policy not in MATERIALIZATION_POLICIES:
+        raise ValueError(f"materialization_policy must be one of {', '.join(MATERIALIZATION_POLICIES)}")
 
 
 if __name__ == "__main__":
