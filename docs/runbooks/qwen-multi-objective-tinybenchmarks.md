@@ -94,6 +94,12 @@ Lean calibration materializes candidates sequentially, so only one temporary mod
 
 Do not set `SLM_QWEN_TINYBENCH_LIMIT` for tinyBenchmarks tasks. The IRT aggregation requires the full selected item set.
 
+## Search space uniqueness
+
+The default Qwen search space keeps width pruning disabled for latency claims with `width_keep_ratio=1.0`, and expands depth pruning across one-layer and two-layer removal recipes. Trial params include `depth_layers` and `depth_removed_layer_count`; candidate reports and trade-off tables preserve the complete removed-layer set.
+
+The optimizer tracks recipe uniqueness across a run. If Optuna or deterministic smoke sampling repeats a recipe, the runner resamples from the configured candidate recipe space when possible. Reports include `unique_candidate_count`, `duplicate_candidate_count`, and `exhausted_search_space`; MLflow summary metrics mirror those fields with `summary.unique_candidate_count`, `summary.duplicate_candidate_count`, and `summary.exhausted_search_space`.
+
 If `optuna` or `lm_eval` is missing, install dependencies first:
 
 ```bash
