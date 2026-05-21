@@ -73,17 +73,28 @@ class TinyQwen(torch.nn.Module):
         self._loss_index = index + 1
         return types.SimpleNamespace(loss=torch.tensor(self.losses[index]))
 
+    def generate(self, **kwargs):
+        input_ids = kwargs["input_ids"]
+        batch = input_ids.shape[0]
+        return torch.ones(batch, input_ids.shape[1] + 2, dtype=torch.long)
+
 
 class TinyTokenizer:
     load_kwargs = {}
+    padding_sides = []
     pad_token_id = 0
+
+    def __init__(self):
+        self.padding_side = "right"
 
     @classmethod
     def from_pretrained(cls, *args, **kwargs):
         cls.load_kwargs = dict(kwargs)
+        cls.padding_sides = []
         return cls()
 
     def __call__(self, prompts, return_tensors=None, padding=False):
+        self.__class__.padding_sides.append(self.padding_side)
         batch = len(tuple(prompts))
         return {
             "input_ids": torch.ones(batch, 4, dtype=torch.long),
@@ -137,6 +148,9 @@ class QwenQualitySearchTests(unittest.TestCase):
         self.assertTrue(all(candidate.masks_restored for candidate in report.candidates))
         self.assertEqual(payload["accepted_count"], 1)
         self.assertEqual(payload["candidates"][0]["width_targets"], ["self_attn", "mlp"])
+        self.assertEqual(payload["candidates"][0]["search_benchmark_iterations"], 3)
+        self.assertIn("search_latency_p95_seconds", payload["candidates"][0])
+        self.assertEqual(TinyTokenizer.padding_sides, ["right", "right", "left", "right", "left"])
 
     def test_accepted_candidate_creates_mlflow_run_when_tracking_is_configured(self):
         mlflow = mock.MagicMock()
@@ -163,6 +177,8 @@ class QwenQualitySearchTests(unittest.TestCase):
         mlflow.start_run.assert_called_once()
         logged_metrics = mlflow.log_metrics.call_args.args[0]
         self.assertEqual(logged_metrics["quality.accepted"], 1.0)
+        self.assertIn("search.latency_p95_seconds", logged_metrics)
+        self.assertEqual(logged_metrics["search.benchmark_iterations"], 3.0)
         self.assertEqual(report.candidates[0].mlflow["run_id"], "mlflow-candidate-1")
 
     def test_cuda_request_fails_before_model_load_when_cuda_unavailable(self):

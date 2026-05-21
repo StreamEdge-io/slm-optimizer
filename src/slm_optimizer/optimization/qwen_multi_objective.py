@@ -270,6 +270,8 @@ def run_qwen_multi_objective_trial(
                 local_files_only=config.local_files_only,
                 device=config.device,
                 max_loss_regression=config.max_loss_regression,
+                benchmark_iterations=config.benchmark_iterations,
+                benchmark_max_new_tokens=config.benchmark_max_new_tokens,
                 candidates=(
                     QwenPruningMaskSpec(
                         candidate_id=candidate_id,
@@ -303,17 +305,24 @@ def run_qwen_multi_objective_trial(
                 "quality.loss_regression": float(accepted_candidate.loss_regression),
                 "quality.heldout_loss": float(accepted_candidate.heldout_loss),
                 "quality.perplexity": float(accepted_candidate.perplexity),
+                "search.wall_clock_seconds": float(getattr(quality_report, "wall_clock_seconds", 0.0)),
+                "search.latency_p50_seconds": float(accepted_candidate.search_latency_p50_seconds),
+                "search.latency_p95_seconds": float(accepted_candidate.search_latency_p95_seconds),
+                "search.tokens_per_second": float(accepted_candidate.search_tokens_per_second),
+                "search.benchmark_iterations": float(accepted_candidate.search_benchmark_iterations),
+                "search.benchmark_warmup_iterations": float(accepted_candidate.search_benchmark_warmup_iterations),
             }
         )
 
         if config.materialization_policy == MATERIALIZATION_POLICY_LEAN:
             quality_proxy_score = max(0.0, 1.0 - float(accepted_candidate.loss_regression))
-            search_proxy_latency = float(getattr(quality_report, "wall_clock_seconds", FAILED_TRIAL_LATENCY_P95_SECONDS))
+            search_latency = float(accepted_candidate.search_latency_p95_seconds)
             metrics.update(
                 {
                     "objective.benchmark_score": quality_proxy_score,
-                    "objective.latency_p95_seconds": search_proxy_latency,
-                    "latency.search_proxy_p95_seconds": search_proxy_latency,
+                    "objective.latency_p95_seconds": search_latency,
+                    "objective.latency_source.search_masked": 1.0,
+                    "objective.latency_source.deployment": 0.0,
                     "quality.proxy_score": quality_proxy_score,
                     "materialization.skipped_per_trial": 1.0,
                     "materialization.retained_artifact": 0.0,
@@ -325,7 +334,7 @@ def run_qwen_multi_objective_trial(
                 candidate_id=candidate_id,
                 params=dict(params),
                 benchmark_score=quality_proxy_score,
-                latency_p95_seconds=search_proxy_latency,
+                latency_p95_seconds=search_latency,
                 state="COMPLETE",
                 pareto_candidate=False,
                 materialization_policy=config.materialization_policy,
@@ -391,8 +400,9 @@ def run_qwen_multi_objective_trial(
             {
                 "objective.benchmark_score": tinybench_report.benchmark_score,
                 "objective.latency_p95_seconds": benchmark.latency_p95_seconds,
-                "latency.search_proxy_p95_seconds": benchmark.latency_p95_seconds,
-                "latency.deployment_p95_seconds": benchmark.latency_p95_seconds,
+                "objective.latency_source.search_masked": 0.0,
+                "objective.latency_source.deployment": 1.0,
+                "deployment.latency_p95_seconds": benchmark.latency_p95_seconds,
                 "benchmark.latency_p95_seconds": benchmark.latency_p95_seconds,
                 "benchmark.tokens_per_second": benchmark.tokens_per_second,
                 "quality.loss_regression": float(dict(benchmark.quality).get("loss_regression", 0.0)),
@@ -536,7 +546,9 @@ def _materialize_lean_calibration_candidate(
             {
                 "objective.benchmark_score": tinybench_report.benchmark_score,
                 "objective.latency_p95_seconds": benchmark.latency_p95_seconds,
-                "latency.deployment_p95_seconds": benchmark.latency_p95_seconds,
+                "objective.latency_source.search_masked": 0.0,
+                "objective.latency_source.deployment": 1.0,
+                "deployment.latency_p95_seconds": benchmark.latency_p95_seconds,
                 "benchmark.latency_p95_seconds": benchmark.latency_p95_seconds,
                 "benchmark.tokens_per_second": benchmark.tokens_per_second,
                 "quality.loss_regression": float(dict(benchmark.quality).get("loss_regression", metrics.get("quality.loss_regression", 0.0))),
@@ -772,7 +784,7 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
         "summary.retained_artifact_count": float(
             sum(1 for trial in report.trials if trial.metrics.get("materialization.retained_artifact") == 1.0)
         ),
-        "summary.calibrated_count": float(sum(1 for trial in report.trials if "latency.deployment_p95_seconds" in trial.metrics)),
+        "summary.calibrated_count": float(sum(1 for trial in report.trials if "deployment.latency_p95_seconds" in trial.metrics)),
     }
     usage = shutil.disk_usage(output_dir)
     metrics["disk.free_gb"] = usage.free / (1024**3)
@@ -804,7 +816,8 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "materialized",
                 "benchmark_score",
                 "latency_p95_seconds",
-                "search_proxy_latency_p95_seconds",
+                "search_wall_clock_seconds",
+                "search_latency_p95_seconds",
                 "deployment_latency_p95_seconds",
                 "artifact_uri",
                 "failure_modes",
@@ -823,8 +836,9 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "materialized": trial.materialized,
                     "benchmark_score": trial.benchmark_score,
                     "latency_p95_seconds": trial.latency_p95_seconds,
-                    "search_proxy_latency_p95_seconds": trial.metrics.get("latency.search_proxy_p95_seconds", ""),
-                    "deployment_latency_p95_seconds": trial.metrics.get("latency.deployment_p95_seconds", ""),
+                    "search_wall_clock_seconds": trial.metrics.get("search.wall_clock_seconds", ""),
+                    "search_latency_p95_seconds": trial.metrics.get("search.latency_p95_seconds", ""),
+                    "deployment_latency_p95_seconds": trial.metrics.get("deployment.latency_p95_seconds", ""),
                     "artifact_uri": trial.artifact_uri or "",
                     "failure_modes": "|".join(trial.failure_modes),
                 }
@@ -839,8 +853,10 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
             "materialized": trial.materialized,
             "benchmark_score": trial.benchmark_score,
             "latency_p95_seconds": trial.latency_p95_seconds,
-            "search_proxy_latency_p95_seconds": trial.metrics.get("latency.search_proxy_p95_seconds"),
-            "deployment_latency_p95_seconds": trial.metrics.get("latency.deployment_p95_seconds"),
+            "search_wall_clock_seconds": trial.metrics.get("search.wall_clock_seconds"),
+            "search_latency_p95_seconds": trial.metrics.get("search.latency_p95_seconds"),
+            "deployment_latency_p95_seconds": trial.metrics.get("deployment.latency_p95_seconds"),
+            "objective_latency_source": _objective_latency_source(trial.metrics),
             "artifact_uri": trial.artifact_uri,
         }
         for index, trial in enumerate(report.trials, start=1)
@@ -978,23 +994,23 @@ def _add_latency_calibration_metrics(
 ) -> tuple[QwenMultiObjectiveTrialResult, ...]:
     if not enabled:
         return tuple(trials)
-    calibrated = [trial for trial in trials if "latency.deployment_p95_seconds" in trial.metrics]
+    calibrated = [trial for trial in trials if "deployment.latency_p95_seconds" in trial.metrics]
     correlation = _rank_correlation(
-        [float(trial.metrics.get("latency.search_proxy_p95_seconds", trial.latency_p95_seconds)) for trial in calibrated],
-        [float(trial.metrics["latency.deployment_p95_seconds"]) for trial in calibrated],
+        [float(trial.metrics.get("search.latency_p95_seconds", trial.latency_p95_seconds)) for trial in calibrated],
+        [float(trial.metrics["deployment.latency_p95_seconds"]) for trial in calibrated],
     )
     updated: list[QwenMultiObjectiveTrialResult] = []
     for trial in trials:
         metrics = dict(trial.metrics)
-        if "latency.deployment_p95_seconds" in metrics:
-            proxy_latency = float(metrics.get("latency.search_proxy_p95_seconds", trial.latency_p95_seconds))
-            deployment_latency = float(metrics["latency.deployment_p95_seconds"])
+        if "deployment.latency_p95_seconds" in metrics:
+            proxy_latency = float(metrics.get("search.latency_p95_seconds", trial.latency_p95_seconds))
+            deployment_latency = float(metrics["deployment.latency_p95_seconds"])
             error_seconds = deployment_latency - proxy_latency
-            metrics["latency.calibration.proxy_error_seconds"] = error_seconds
+            metrics["latency.calibration.search_to_deployment_error_seconds"] = error_seconds
             if proxy_latency:
-                metrics["latency.calibration.proxy_error_percent"] = error_seconds / proxy_latency * 100.0
+                metrics["latency.calibration.search_to_deployment_error_percent"] = error_seconds / proxy_latency * 100.0
             if correlation is not None:
-                metrics["latency.calibration.proxy_rank_correlation"] = correlation
+                metrics["latency.calibration.search_to_deployment_rank_correlation"] = correlation
         updated.append(replace(trial, metrics=metrics))
     return tuple(updated)
 
@@ -1060,14 +1076,22 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
             [
                 f"slm_qwen_optimizer_trial_finalist{{{labels}}} {1.0 if trial.finalist_candidate else 0.0}",
                 f"slm_qwen_optimizer_trial_materialized{{{labels}}} {1.0 if trial.materialized else 0.0}",
-                f"slm_qwen_optimizer_trial_calibrated{{{labels}}} {1.0 if 'latency.deployment_p95_seconds' in trial.metrics else 0.0}",
-                f"slm_qwen_optimizer_trial_search_proxy_latency_p95_seconds{{{labels}}} "
-                f"{float(trial.metrics.get('latency.search_proxy_p95_seconds', 0.0))}",
+                f"slm_qwen_optimizer_trial_calibrated{{{labels}}} {1.0 if 'deployment.latency_p95_seconds' in trial.metrics else 0.0}",
+                f"slm_qwen_optimizer_trial_search_latency_p95_seconds{{{labels}}} "
+                f"{float(trial.metrics.get('search.latency_p95_seconds', 0.0))}",
                 f"slm_qwen_optimizer_trial_deployment_latency_p95_seconds{{{labels}}} "
-                f"{float(trial.metrics.get('latency.deployment_p95_seconds', 0.0))}",
+                f"{float(trial.metrics.get('deployment.latency_p95_seconds', 0.0))}",
             ]
         )
     return "\n".join(lines) + "\n"
+
+
+def _objective_latency_source(metrics: Mapping[str, float]) -> str:
+    if metrics.get("objective.latency_source.deployment") == 1.0:
+        return "deployment"
+    if metrics.get("objective.latency_source.search_masked") == 1.0:
+        return "search_masked"
+    return "unknown"
 
 
 def _prometheus_label_value(value: str) -> str:

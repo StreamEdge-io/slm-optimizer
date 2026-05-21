@@ -74,12 +74,20 @@ Set `SLM_QWEN_DISABLE_LATENCY_CALIBRATION=1` or pass `--disable-latency-calibrat
 
 Latency calibration is enabled by default in lean mode. The calibration sample includes all finalists first, then representative complete non-finalists until `latency_calibration_count` is reached. Calibration materializes and benchmarks one candidate at a time. Finalist model artifacts are retained; non-finalist calibration model artifacts are deleted after benchmarking while their reports and metrics remain available.
 
-Reports distinguish search/proxy latency from deployment latency with these fields:
+Reports distinguish masked search latency, stage wall-clock time, and deployment latency with these fields:
 
-- `search_proxy_latency_p95_seconds`
+- `search_wall_clock_seconds`
+- `search_latency_p95_seconds`
 - `deployment_latency_p95_seconds`
 
-Calibration metrics include proxy error seconds, proxy error percent, and proxy rank correlation when at least two calibrated samples are available.
+The metric semantics are:
+
+- `search.latency_p95_seconds`: p95 latency of the masked, GPU-resident model during search. It uses the same benchmark prompts, warmup behavior, `SLM_QWEN_BENCHMARK_ITERATIONS`, and `SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS` as materialized candidate benchmarking.
+- `deployment.latency_p95_seconds`: p95 latency of the materialized optimized model artifact after it is loaded from the candidate directory and benchmarked.
+- `objective.latency_p95_seconds`: the latency value currently used by the optimizer objective. In lean search before materialization this is masked-search latency; after finalist materialization, and in `per-trial` mode, this is deployment latency. Source flags are logged with `objective.latency_source.search_masked` and `objective.latency_source.deployment`.
+- `search.wall_clock_seconds`: operational stage duration for quality search. It includes setup and quality-evaluation work and is not a latency objective.
+
+Calibration metrics include search-to-deployment error seconds, search-to-deployment error percent, and search-to-deployment rank correlation when at least two calibrated samples are available.
 
 ## Disk guard and cleanup
 
@@ -129,11 +137,14 @@ Each trial record includes:
 - `materialization.skipped_per_trial`
 - `materialization.finalist_retained`
 - `materialization.retained_artifact`
-- `latency.search_proxy_p95_seconds`
-- `latency.deployment_p95_seconds`
-- `latency.calibration.proxy_error_seconds`
-- `latency.calibration.proxy_error_percent`
-- `latency.calibration.proxy_rank_correlation`
+- `search.latency_p95_seconds`
+- `search.wall_clock_seconds`
+- `deployment.latency_p95_seconds`
+- `objective.latency_source.search_masked`
+- `objective.latency_source.deployment`
+- `latency.calibration.search_to_deployment_error_seconds`
+- `latency.calibration.search_to_deployment_error_percent`
+- `latency.calibration.search_to_deployment_rank_correlation`
 - `quality.proxy_score`
 - `objective.benchmark_score`
 - `objective.latency_p95_seconds`
@@ -157,5 +168,5 @@ The `qwen-optimizer-metrics.prom` artifact can be copied or mounted into a Prome
 - `slm_qwen_optimizer_calibrated`
 - `slm_qwen_optimizer_failed`
 - `slm_qwen_optimizer_disk_free_gb`
-- `slm_qwen_optimizer_trial_search_proxy_latency_p95_seconds`
+- `slm_qwen_optimizer_trial_search_latency_p95_seconds`
 - `slm_qwen_optimizer_trial_deployment_latency_p95_seconds`

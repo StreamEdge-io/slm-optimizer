@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from .qwen_candidate_benchmark import DEFAULT_BENCHMARK_PROMPTS, _percentile, _run_generate_benchmark
+
 
 DEFAULT_QWEN_MODEL_ID = "Qwen/Qwen2-1.5B"
 DEFAULT_HELDOUT_PROMPTS = (
@@ -51,6 +53,10 @@ class QwenQualitySearchConfig:
     device: str = "cuda"
     max_loss_regression: float = 0.05
     heldout_prompts: tuple[str, ...] = DEFAULT_HELDOUT_PROMPTS
+    benchmark_prompts: tuple[str, ...] = DEFAULT_BENCHMARK_PROMPTS
+    benchmark_warmup_iterations: int = 1
+    benchmark_iterations: int = 3
+    benchmark_max_new_tokens: int = 16
     candidates: tuple[QwenPruningMaskSpec, ...] = (
         QwenPruningMaskSpec(candidate_id="depth0-width995", depth_layers=(), width_keep_ratio=0.995),
         QwenPruningMaskSpec(candidate_id="depth0-width99", depth_layers=(), width_keep_ratio=0.99),
@@ -76,6 +82,11 @@ class QwenCandidateQualityResult:
     width_targets: tuple[str, ...]
     masks_applied: int
     masks_restored: bool
+    search_latency_p50_seconds: float
+    search_latency_p95_seconds: float
+    search_tokens_per_second: float
+    search_benchmark_iterations: int
+    search_benchmark_warmup_iterations: int
     mlflow: Mapping[str, object] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
@@ -90,6 +101,11 @@ class QwenCandidateQualityResult:
             "width_targets": list(self.width_targets),
             "masks_applied": self.masks_applied,
             "masks_restored": self.masks_restored,
+            "search_latency_p50_seconds": self.search_latency_p50_seconds,
+            "search_latency_p95_seconds": self.search_latency_p95_seconds,
+            "search_tokens_per_second": self.search_tokens_per_second,
+            "search_benchmark_iterations": self.search_benchmark_iterations,
+            "search_benchmark_warmup_iterations": self.search_benchmark_warmup_iterations,
             "mlflow": dict(self.mlflow),
         }
 
@@ -155,6 +171,14 @@ def run_qwen_quality_search(config: QwenQualitySearchConfig | None = None) -> Qw
     search_config = config or QwenQualitySearchConfig()
     start = time.monotonic()
     search_config.output_dir.mkdir(parents=True, exist_ok=True)
+    if search_config.benchmark_warmup_iterations < 0:
+        raise ValueError("benchmark_warmup_iterations must be non-negative")
+    if search_config.benchmark_iterations <= 0:
+        raise ValueError("benchmark_iterations must be positive")
+    if search_config.benchmark_max_new_tokens <= 0:
+        raise ValueError("benchmark_max_new_tokens must be positive")
+    if not search_config.benchmark_prompts:
+        raise ValueError("benchmark_prompts cannot be empty")
     for candidate in search_config.candidates:
         candidate.validate()
 
@@ -189,6 +213,13 @@ def run_qwen_quality_search(config: QwenQualitySearchConfig | None = None) -> Qw
     for candidate in search_config.candidates:
         with apply_qwen_pruning_masks(torch, model, candidate, device=device) as masks:
             candidate_loss = _heldout_next_token_loss(torch, model, tokenizer, search_config.heldout_prompts, device)
+            search_latencies, search_generated_tokens = _masked_generation_latency(
+                torch,
+                model,
+                tokenizer,
+                search_config,
+                device,
+            )
             candidate_perplexity = _perplexity(candidate_loss)
             loss_regression = (candidate_loss - base_loss) / base_loss if base_loss else math.inf
             accepted = candidate_loss <= max_loss
@@ -202,6 +233,8 @@ def run_qwen_quality_search(config: QwenQualitySearchConfig | None = None) -> Qw
                     candidate_perplexity=candidate_perplexity,
                     loss_regression=loss_regression,
                     masks_applied=masks.count,
+                    search_latency_p95_seconds=_percentile(search_latencies, 95),
+                    search_tokens_per_second=_tokens_per_second(search_generated_tokens, search_latencies),
                 )
         results.append(
             QwenCandidateQualityResult(
@@ -215,6 +248,11 @@ def run_qwen_quality_search(config: QwenQualitySearchConfig | None = None) -> Qw
                 width_targets=candidate.width_targets,
                 masks_applied=masks.count,
                 masks_restored=masks.restored,
+                search_latency_p50_seconds=round(_percentile(search_latencies, 50), 6),
+                search_latency_p95_seconds=round(_percentile(search_latencies, 95), 6),
+                search_tokens_per_second=round(_tokens_per_second(search_generated_tokens, search_latencies), 6),
+                search_benchmark_iterations=search_config.benchmark_iterations,
+                search_benchmark_warmup_iterations=search_config.benchmark_warmup_iterations,
                 mlflow=mlflow_payload,
             )
         )
@@ -267,6 +305,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="cuda")
     parser.add_argument("--allow-downloads", action="store_true")
     parser.add_argument("--max-loss-regression", type=float, default=0.05)
+    parser.add_argument("--benchmark-iterations", type=int, default=3)
+    parser.add_argument("--benchmark-max-new-tokens", type=int, default=16)
     parser.add_argument("--mlflow-tracking-uri")
     parser.add_argument("--mlflow-experiment-name", default="qwen-quality-search")
     args = parser.parse_args(argv)
@@ -278,6 +318,8 @@ def main(argv: list[str] | None = None) -> int:
             device=args.device,
             local_files_only=not args.allow_downloads,
             max_loss_regression=args.max_loss_regression,
+            benchmark_iterations=args.benchmark_iterations,
+            benchmark_max_new_tokens=args.benchmark_max_new_tokens,
             mlflow_tracking_uri=args.mlflow_tracking_uri,
             mlflow_experiment_name=args.mlflow_experiment_name,
         )
@@ -298,6 +340,49 @@ def _heldout_next_token_loss(torch: Any, model: Any, tokenizer: Any, prompts: Se
     return float(outputs.loss.detach().cpu().item())
 
 
+def _masked_generation_latency(
+    torch: Any,
+    model: Any,
+    tokenizer: Any,
+    config: QwenQualitySearchConfig,
+    device: str,
+) -> tuple[list[float], int]:
+    benchmark_config = _SearchLatencyBenchmarkConfig(
+        prompts=config.benchmark_prompts,
+        max_new_tokens=config.benchmark_max_new_tokens,
+        warmup_iterations=config.benchmark_warmup_iterations,
+        benchmark_iterations=config.benchmark_iterations,
+    )
+    original_padding_side = getattr(tokenizer, "padding_side", None)
+    if hasattr(tokenizer, "padding_side"):
+        tokenizer.padding_side = "left"
+    try:
+        return _run_generate_benchmark(torch, model, tokenizer, benchmark_config, device)
+    finally:
+        if original_padding_side is not None:
+            tokenizer.padding_side = original_padding_side
+
+
+class _SearchLatencyBenchmarkConfig:
+    def __init__(
+        self,
+        *,
+        prompts: tuple[str, ...],
+        max_new_tokens: int,
+        warmup_iterations: int,
+        benchmark_iterations: int,
+    ) -> None:
+        self.prompts = prompts
+        self.max_new_tokens = max_new_tokens
+        self.warmup_iterations = warmup_iterations
+        self.benchmark_iterations = benchmark_iterations
+
+
+def _tokens_per_second(generated_tokens: int, latencies: Sequence[float]) -> float:
+    total_latency = sum(latencies)
+    return generated_tokens / total_latency if total_latency else 0.0
+
+
 def _log_candidate_to_mlflow(
     config: QwenQualitySearchConfig,
     candidate: QwenPruningMaskSpec,
@@ -307,6 +392,8 @@ def _log_candidate_to_mlflow(
     candidate_perplexity: float,
     loss_regression: float,
     masks_applied: int,
+    search_latency_p95_seconds: float,
+    search_tokens_per_second: float,
 ) -> Mapping[str, object]:
     artifact_uri = (
         f"{config.artifact_root.rstrip('/')}/{config.mlflow_experiment_name}/{config.run_id}/"
@@ -348,6 +435,10 @@ def _log_candidate_to_mlflow(
                 "quality.max_loss_regression": float(config.max_loss_regression),
                 "quality.accepted": 1.0,
                 "pruning.masks_applied": float(masks_applied),
+                "search.latency_p95_seconds": float(search_latency_p95_seconds),
+                "search.tokens_per_second": float(search_tokens_per_second),
+                "search.benchmark_iterations": float(config.benchmark_iterations),
+                "search.benchmark_warmup_iterations": float(config.benchmark_warmup_iterations),
             }
         )
         mlflow.set_tags(
