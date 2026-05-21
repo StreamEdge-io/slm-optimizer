@@ -149,6 +149,51 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("pruning", report.trials[0].recipe)
         self.assertEqual(report.trials[0].recipe["base_model_id"], "Qwen/Qwen2-1.5B")
         self.assertEqual(report.trials[0].metrics["materialization.skipped_per_trial"], 1.0)
+        self.assertEqual(report.trials[0].metrics["objective.benchmark_score"], 0.98)
+        self.assertEqual(report.trials[0].benchmark_score, 0.98)
+
+    def test_lean_policy_proxy_score_prevents_every_trial_becoming_pareto(self):
+        quality_results = [
+            types.SimpleNamespace(
+                failure_modes=(),
+                accepted_count=1,
+                candidates=(
+                    types.SimpleNamespace(
+                        accepted=True,
+                        loss_regression=loss_regression,
+                        heldout_loss=1.0 + loss_regression,
+                        perplexity=2.8,
+                    ),
+                ),
+            )
+            for loss_regression in (0.01, 0.03, 0.05)
+        ]
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+            side_effect=quality_results,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+        ) as materialize_mock, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+        ) as benchmark_mock:
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="multi",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=3,
+                    finalist_top_k=1,
+                    use_optuna=False,
+                )
+            )
+
+        materialize_mock.assert_not_called()
+        benchmark_mock.assert_not_called()
+        finalists = [trial for trial in report.trials if trial.finalist_candidate]
+        self.assertEqual(len(finalists), 1)
+        self.assertEqual(finalists[0].benchmark_score, 0.99)
+        self.assertEqual(report.pareto_count, 1)
 
     def test_failed_trial_records_dominated_objectives(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch(

@@ -280,7 +280,7 @@ def run_qwen_multi_objective_trial(
             quality_proxy_score = max(0.0, 1.0 - float(accepted_candidate.loss_regression))
             metrics.update(
                 {
-                    "objective.benchmark_score": 0.0,
+                    "objective.benchmark_score": quality_proxy_score,
                     "objective.latency_p95_seconds": FAILED_TRIAL_LATENCY_P95_SECONDS,
                     "quality.proxy_score": quality_proxy_score,
                     "materialization.skipped_per_trial": 1.0,
@@ -292,7 +292,7 @@ def run_qwen_multi_objective_trial(
                 trial_number=trial_number,
                 candidate_id=candidate_id,
                 params=dict(params),
-                benchmark_score=0.0,
+                benchmark_score=quality_proxy_score,
                 latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
                 state="COMPLETE",
                 pareto_candidate=False,
