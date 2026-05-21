@@ -57,7 +57,7 @@ scripts/k3s/run-qwen-multi-objective-toaster.sh
 
 The toaster script starts local MLflow and MinIO port-forwards, reads MinIO credentials from `Secret/mlflow-stack-secrets`, and does not print decoded credentials.
 
-On toaster, use physical `nvidia-smi` GPU indices `1,2` for Qwen optimizer runs. GPU `0` is the local display GPU. The toaster script sets `CUDA_DEVICE_ORDER=PCI_BUS_ID` before Python starts so `CUDA_VISIBLE_DEVICES=1,2` maps to the two Titan RTX cards, then prints the visible CUDA devices and fails early if a `GeForce GT 1030` or unsupported compute capability is visible.
+On toaster, use physical `nvidia-smi` GPU indices `1,2` for Qwen optimizer runs. GPU `0` is the local display GPU. The toaster script sets `CUDA_DEVICE_ORDER=PCI_BUS_ID` before Python starts so `CUDA_VISIBLE_DEVICES=1,2` maps to the two Titan RTX cards, then prints the visible CUDA devices and fails early if any visible GPU is below `SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY`, which defaults to `7.0`. The preflight uses compute capability rather than hard-coded GPU model names. When `SLM_QWEN_MULTI_DEVICE=auto` and no CUDA device is available, the preflight is skipped so CPU fallback smoke runs still work.
 
 `SLM_QWEN_MATERIALIZATION_POLICY` accepts `lean` or `per-trial`. If the variable is unset, the script uses `lean`.
 `SLM_QWEN_FINALIST_TOP_K` controls how many additional top-quality candidates are marked as finalists beyond the Pareto set. The default is `3`.
