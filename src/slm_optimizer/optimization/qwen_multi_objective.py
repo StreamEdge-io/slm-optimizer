@@ -571,8 +571,8 @@ def _materialize_lean_calibration_candidate(
             result,
             state="FAIL",
             latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
-            materialized=artifact_uri is not None,
-            artifact_uri=artifact_uri,
+            materialized=retain_artifact and artifact_uri is not None,
+            artifact_uri=artifact_uri if retain_artifact else None,
             metrics=metrics,
             failure_modes=tuple(failure_modes),
         )
@@ -939,7 +939,7 @@ def _select_finalist_trial_numbers(
     if finalist_top_k == 0:
         return finalist_numbers
     quality_ranked = sorted(
-        (trial for trial in trial_results if trial.state == "COMPLETE"),
+        (trial for trial in trial_results if trial.state == "COMPLETE" and trial.trial_number not in pareto_numbers),
         key=lambda trial: (
             -_quality_score(trial),
             trial.latency_p95_seconds,
