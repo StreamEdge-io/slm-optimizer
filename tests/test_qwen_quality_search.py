@@ -81,14 +81,20 @@ class TinyQwen(torch.nn.Module):
 
 class TinyTokenizer:
     load_kwargs = {}
+    padding_sides = []
     pad_token_id = 0
+
+    def __init__(self):
+        self.padding_side = "right"
 
     @classmethod
     def from_pretrained(cls, *args, **kwargs):
         cls.load_kwargs = dict(kwargs)
+        cls.padding_sides = []
         return cls()
 
     def __call__(self, prompts, return_tensors=None, padding=False):
+        self.__class__.padding_sides.append(self.padding_side)
         batch = len(tuple(prompts))
         return {
             "input_ids": torch.ones(batch, 4, dtype=torch.long),
@@ -144,6 +150,7 @@ class QwenQualitySearchTests(unittest.TestCase):
         self.assertEqual(payload["candidates"][0]["width_targets"], ["self_attn", "mlp"])
         self.assertEqual(payload["candidates"][0]["search_benchmark_iterations"], 3)
         self.assertIn("search_latency_p95_seconds", payload["candidates"][0])
+        self.assertEqual(TinyTokenizer.padding_sides, ["right", "right", "left", "right", "left"])
 
     def test_accepted_candidate_creates_mlflow_run_when_tracking_is_configured(self):
         mlflow = mock.MagicMock()
