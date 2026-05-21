@@ -2,6 +2,7 @@
 
 Issue #142 implements the Epic 8 per-trial multi-objective mode for `Qwen/Qwen2-1.5B`.
 Issue #155 adds an explicit materialization policy. The default policy is now `lean`; use `per-trial` only when a run intentionally needs the legacy behavior that materializes every trial.
+Issue #156 adds structured trial recipes and finalist metadata so recipe-only trials can be inspected and materialized later.
 
 The objective tuple is:
 
@@ -24,6 +25,7 @@ PYTHONPATH=src python3 -m slm_optimizer.optimization.qwen_multi_objective \
   --tinybenchmarks-tasks tinyBenchmarks \
   --benchmark-iterations 3 \
   --materialization-policy lean \
+  --finalist-top-k 3 \
   --mlflow-tracking-uri http://127.0.0.1:15000 \
   --mlflow-experiment-name issue-142-qwen-multi-objective
 ```
@@ -40,12 +42,14 @@ For compatibility testing of the original per-trial path, set:
 SLM_QWEN_MULTI_TRIALS=2 \
 SLM_QWEN_TINYBENCH_TASKS=tinyBenchmarks \
 SLM_QWEN_MATERIALIZATION_POLICY=lean \
+SLM_QWEN_FINALIST_TOP_K=3 \
 scripts/k3s/run-qwen-multi-objective-toaster.sh
 ```
 
 The toaster script starts local MLflow and MinIO port-forwards, reads MinIO credentials from `Secret/mlflow-stack-secrets`, and does not print decoded credentials.
 
 `SLM_QWEN_MATERIALIZATION_POLICY` accepts `lean` or `per-trial`. If the variable is unset, the script uses `lean`.
+`SLM_QWEN_FINALIST_TOP_K` controls how many additional top-quality candidates are marked as finalists beyond the Pareto set. The default is `3`.
 
 ## Materialization policies
 
@@ -78,6 +82,13 @@ Alternatively, set `SLM_QWEN_INSTALL_BENCHMARK_DEPS=1` for the toaster script to
 - `qwen-ranked-tradeoff-table.json`
 - lean mode: per-trial quality reports and recipe/metric records
 - per-trial mode: per-trial quality, materialization, tinyBenchmarks, and latency benchmark reports
+
+Each trial record includes:
+
+- `recipe`: structured candidate metadata with base model lineage and pruning parameters
+- `finalist_candidate`: true when selected from the Pareto frontier or top-K quality list
+- `materialized`: true only when the trial produced a retained model artifact
+- `artifact_uri`: empty for recipe-only trials
 
 ## MLflow metrics
 
