@@ -353,7 +353,14 @@ def _masked_generation_latency(
         warmup_iterations=config.benchmark_warmup_iterations,
         benchmark_iterations=config.benchmark_iterations,
     )
-    return _run_generate_benchmark(torch, model, tokenizer, benchmark_config, device)
+    original_padding_side = getattr(tokenizer, "padding_side", None)
+    if hasattr(tokenizer, "padding_side"):
+        tokenizer.padding_side = "left"
+    try:
+        return _run_generate_benchmark(torch, model, tokenizer, benchmark_config, device)
+    finally:
+        if original_padding_side is not None:
+            tokenizer.padding_side = original_padding_side
 
 
 class _SearchLatencyBenchmarkConfig:
