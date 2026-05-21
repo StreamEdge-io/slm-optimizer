@@ -12,6 +12,10 @@ from typing import Any, Mapping, Sequence
 from .pruning import ArtifactConvention
 from .qwen_quality_search import DEFAULT_QWEN_MODEL_ID
 
+MLFLOW_LOGGING_STANDALONE = "standalone"
+MLFLOW_LOGGING_CALLER_OWNED = "caller-owned"
+MLFLOW_LOGGING_MODES = (MLFLOW_LOGGING_STANDALONE, MLFLOW_LOGGING_CALLER_OWNED)
+
 
 @dataclass(frozen=True)
 class QwenCandidateMaterializationConfig:
@@ -26,6 +30,7 @@ class QwenCandidateMaterializationConfig:
     experiment_name: str = "qwen-materialization"
     mlflow_tracking_uri: str | None = None
     mlflow_experiment_name: str = "qwen-materialization"
+    mlflow_logging_mode: str = MLFLOW_LOGGING_STANDALONE
     allow_width_dense_fallback: bool = False
 
 
@@ -130,6 +135,8 @@ def materialize_qwen_candidates(
     """Create Hugging Face-compatible directories for accepted Qwen candidates."""
 
     start = time.monotonic()
+    if config.mlflow_logging_mode not in MLFLOW_LOGGING_MODES:
+        raise ValueError(f"mlflow_logging_mode must be one of {', '.join(MLFLOW_LOGGING_MODES)}")
     config.output_dir.mkdir(parents=True, exist_ok=True)
     quality_report = json.loads(config.quality_report_path.read_text(encoding="utf-8"))
     accepted_candidates = [candidate for candidate in quality_report["candidates"] if candidate.get("accepted")]
@@ -455,6 +462,13 @@ def _log_materialized_candidate(
     if not config.mlflow_tracking_uri:
         return {
             "tracking_enabled": False,
+            "planned_experiment": config.mlflow_experiment_name,
+            "artifact_uri": manifest.artifact_uri,
+        }
+    if config.mlflow_logging_mode == MLFLOW_LOGGING_CALLER_OWNED:
+        return {
+            "tracking_enabled": False,
+            "caller_owned": True,
             "planned_experiment": config.mlflow_experiment_name,
             "artifact_uri": manifest.artifact_uri,
         }

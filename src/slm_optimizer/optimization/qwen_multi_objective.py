@@ -15,7 +15,13 @@ from typing import Callable, Mapping, Sequence
 from .nas import DeterministicTrial, NASTrial, TrialState, compute_pareto_front
 from .qwen_candidate_benchmark import QwenCandidateBenchmarkConfig, benchmark_qwen_candidates
 from .qwen_candidate_materialization import QwenCandidateMaterializationConfig, materialize_qwen_candidates
-from .qwen_quality_search import DEFAULT_QWEN_MODEL_ID, QwenPruningMaskSpec, QwenQualitySearchConfig, run_qwen_quality_search
+from .qwen_quality_search import (
+    DEFAULT_QWEN_MODEL_ID,
+    MLFLOW_LOGGING_CALLER_OWNED,
+    QwenPruningMaskSpec,
+    QwenQualitySearchConfig,
+    run_qwen_quality_search,
+)
 from .qwen_tinybenchmarks import DEFAULT_TINYBENCHMARK_TASKS, TinyBenchmarksConfig, TinyBenchmarksReport, run_tinybenchmarks
 
 
@@ -76,6 +82,7 @@ class QwenMultiObjectiveTrialResult:
     finalist_candidate: bool = False
     materialized: bool = False
     artifact_uri: str | None = None
+    mlflow_run_id: str | None = None
     recipe: Mapping[str, object] = field(default_factory=dict)
     metrics: Mapping[str, float] = field(default_factory=dict)
     failure_modes: tuple[str, ...] = ()
@@ -93,6 +100,7 @@ class QwenMultiObjectiveTrialResult:
             "finalist_candidate": self.finalist_candidate,
             "materialized": self.materialized,
             "artifact_uri": self.artifact_uri,
+            "mlflow_run_id": self.mlflow_run_id,
             "recipe": dict(self.recipe),
             "metrics": dict(self.metrics),
             "failure_modes": list(self.failure_modes),
@@ -226,6 +234,7 @@ def _rank_trials(
             finalist_candidate=result.trial_number in finalist_numbers,
             materialized=result.materialized,
             artifact_uri=result.artifact_uri,
+            mlflow_run_id=getattr(result, "mlflow_run_id", None),
             recipe=result.recipe,
             metrics=result.metrics,
             failure_modes=result.failure_modes,
@@ -282,6 +291,7 @@ def run_qwen_multi_objective_trial(
                 ),
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
                 mlflow_experiment_name=config.mlflow_experiment_name,
+                mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
                 artifact_root=config.artifact_root,
             )
         )
@@ -328,7 +338,7 @@ def run_qwen_multi_objective_trial(
                     "materialization.retained_artifact": 0.0,
                 }
             )
-            _log_trial_to_mlflow(config, candidate_id, params, metrics, artifact_uri, ())
+            mlflow_run_id = _log_trial_to_mlflow(config, candidate_id, params, metrics, artifact_uri, ())
             return QwenMultiObjectiveTrialResult(
                 trial_number=trial_number,
                 candidate_id=candidate_id,
@@ -341,6 +351,7 @@ def run_qwen_multi_objective_trial(
                 finalist_candidate=False,
                 materialized=False,
                 artifact_uri=None,
+                mlflow_run_id=mlflow_run_id,
                 recipe=recipe,
                 metrics=metrics,
             )
@@ -356,6 +367,7 @@ def run_qwen_multi_objective_trial(
                 experiment_name=config.mlflow_experiment_name,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
                 mlflow_experiment_name=config.mlflow_experiment_name,
+                mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
             )
         )
         if materialization_report.materialized_count == 0:
@@ -390,6 +402,7 @@ def run_qwen_multi_objective_trial(
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
                 mlflow_experiment_name=config.mlflow_experiment_name,
+                mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
             )
         )
         if benchmark_report.failed_count:
@@ -410,7 +423,15 @@ def run_qwen_multi_objective_trial(
                 "materialization.retained_artifact": 1.0,
             }
         )
-        _log_trial_to_mlflow(config, candidate_id, params, metrics, artifact_uri, ())
+        mlflow_run_id = _log_trial_to_mlflow(
+            config,
+            candidate_id,
+            params,
+            metrics,
+            artifact_uri,
+            (),
+            artifact_paths=(Path(candidate_manifest.candidate_dir),),
+        )
         return QwenMultiObjectiveTrialResult(
             trial_number=trial_number,
             candidate_id=candidate_id,
@@ -423,13 +444,14 @@ def run_qwen_multi_objective_trial(
             finalist_candidate=False,
             materialized=True,
             artifact_uri=artifact_uri,
+            mlflow_run_id=mlflow_run_id,
             recipe=recipe,
             metrics=metrics,
         )
     except Exception as exc:
         failure_modes.append(str(exc))
         metrics.update({"objective.benchmark_score": 0.0, "objective.latency_p95_seconds": FAILED_TRIAL_LATENCY_P95_SECONDS})
-        _log_trial_to_mlflow(config, candidate_id, params, metrics, artifact_uri, tuple(failure_modes))
+        mlflow_run_id = _log_trial_to_mlflow(config, candidate_id, params, metrics, artifact_uri, tuple(failure_modes))
         return QwenMultiObjectiveTrialResult(
             trial_number=trial_number,
             candidate_id=candidate_id,
@@ -442,6 +464,7 @@ def run_qwen_multi_objective_trial(
             finalist_candidate=False,
             materialized=artifact_uri is not None,
             artifact_uri=artifact_uri,
+            mlflow_run_id=mlflow_run_id,
             recipe=recipe,
             metrics=metrics,
             failure_modes=tuple(failure_modes),
@@ -502,6 +525,7 @@ def _materialize_lean_calibration_candidate(
                 experiment_name=config.mlflow_experiment_name,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
                 mlflow_experiment_name=config.mlflow_experiment_name,
+                mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
             )
         )
         if materialization_report.materialized_count == 0:
@@ -536,6 +560,7 @@ def _materialize_lean_calibration_candidate(
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
                 mlflow_experiment_name=config.mlflow_experiment_name,
+                mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
             )
         )
         if benchmark_report.failed_count:
@@ -560,12 +585,23 @@ def _materialize_lean_calibration_candidate(
         if not retain_artifact:
             artifact_uri = None
             shutil.rmtree(materialization_dir, ignore_errors=True)
+        mlflow_run_id = _log_trial_to_mlflow(
+            config,
+            result.candidate_id,
+            result.params,
+            metrics,
+            artifact_uri,
+            tuple(failure_modes),
+            mlflow_run_id=result.mlflow_run_id,
+            artifact_paths=(Path(candidate_manifest.candidate_dir),) if retain_artifact else (),
+        )
         return replace(
             result,
             benchmark_score=tinybench_report.benchmark_score,
             latency_p95_seconds=benchmark.latency_p95_seconds,
             materialized=retain_artifact,
             artifact_uri=artifact_uri,
+            mlflow_run_id=mlflow_run_id or result.mlflow_run_id,
             metrics=metrics,
         )
     except Exception as exc:
@@ -579,12 +615,22 @@ def _materialize_lean_calibration_candidate(
         )
         if not retain_artifact:
             shutil.rmtree(materialization_dir, ignore_errors=True)
+        mlflow_run_id = _log_trial_to_mlflow(
+            config,
+            result.candidate_id,
+            result.params,
+            metrics,
+            artifact_uri if retain_artifact else None,
+            tuple(failure_modes),
+            mlflow_run_id=result.mlflow_run_id,
+        )
         return replace(
             result,
             state="FAIL",
             latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
             materialized=retain_artifact and artifact_uri is not None,
             artifact_uri=artifact_uri if retain_artifact else None,
+            mlflow_run_id=mlflow_run_id or result.mlflow_run_id,
             metrics=metrics,
             failure_modes=tuple(failure_modes),
         )
@@ -700,16 +746,19 @@ def _log_trial_to_mlflow(
     metrics: Mapping[str, float],
     artifact_uri: str | None,
     failure_modes: Sequence[str],
-) -> None:
+    *,
+    mlflow_run_id: str | None = None,
+    artifact_paths: Sequence[Path] = (),
+) -> str | None:
     if not config.mlflow_tracking_uri:
-        return
+        return None
     try:
         import mlflow
     except ImportError as exc:  # pragma: no cover - optional dependency surface
         raise RuntimeError("install tracking optional dependencies to log Qwen multi-objective trials") from exc
     mlflow.set_tracking_uri(config.mlflow_tracking_uri)
     mlflow.set_experiment(config.mlflow_experiment_name)
-    with mlflow.start_run(run_name=f"{config.run_id}-{candidate_id}"):
+    with mlflow.start_run(run_id=mlflow_run_id, run_name=f"{config.run_id}-{candidate_id}") as run:
         mlflow.log_params(
             {
                 "schema.version": "qwen-multi-objective-v1",
@@ -727,12 +776,17 @@ def _log_trial_to_mlflow(
                 "slm.schema.version": "qwen-multi-objective-v1",
                 "slm.base_model": config.model_id,
                 "slm.candidate_id": candidate_id,
+                "slm.run_type": "candidate",
                 "slm.stage": "qwen_multi_objective",
                 "slm.materialization_policy": config.materialization_policy,
                 "slm.artifact.candidate": artifact_uri or "",
                 "slm.failure_modes": "|".join(failure_modes),
             }
         )
+        for artifact_path in artifact_paths:
+            if artifact_path.exists():
+                mlflow.log_artifacts(str(artifact_path), artifact_path=f"qwen-candidates/{candidate_id}")
+        return run.info.run_id
 
 
 def _log_report_summary_to_mlflow(config: QwenMultiObjectiveConfig, report: QwenMultiObjectiveReport) -> None:
@@ -750,6 +804,7 @@ def _log_report_summary_to_mlflow(config: QwenMultiObjectiveConfig, report: Qwen
         mlflow.set_tags(
             {
                 "slm.schema.version": "qwen-multi-objective-summary-v1",
+                "slm.run_type": "summary",
                 "slm.stage": "qwen_multi_objective_summary",
                 "slm.materialization_policy": report.materialization_policy,
             }
