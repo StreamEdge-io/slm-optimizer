@@ -107,50 +107,83 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertTrue(report_written)
         self.assertTrue(pareto_written)
 
-    def test_default_lean_policy_skips_per_trial_materialization(self):
-        quality_result = types.SimpleNamespace(
-            failure_modes=(),
-            accepted_count=1,
-            candidates=(
-                types.SimpleNamespace(
-                    accepted=True,
-                    loss_regression=0.02,
-                    heldout_loss=1.02,
-                    perplexity=2.8,
+    def test_default_lean_policy_materializes_only_finalists_after_search(self):
+        quality_results = [
+            types.SimpleNamespace(
+                failure_modes=(),
+                accepted_count=1,
+                candidates=(
+                    types.SimpleNamespace(
+                        accepted=True,
+                        loss_regression=loss_regression,
+                        heldout_loss=1.0 + loss_regression,
+                        perplexity=2.8,
+                    ),
                 ),
-            ),
+            )
+            for loss_regression in (0.01, 0.02, 0.03)
+        ]
+        manifest = types.SimpleNamespace(candidate_dir=Path("/tmp/finalist"), artifact_uri="s3://finalist")
+        materialization_result = types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
+        benchmark_candidate = types.SimpleNamespace(
+            latency_p95_seconds=0.33,
+            tokens_per_second=90.0,
+            quality={"loss_regression": 0.01},
         )
+        benchmark_result = types.SimpleNamespace(failed_count=0, candidates=(benchmark_candidate,))
+
+        def fake_tinybenchmarks(config):
+            return TinyBenchmarksReport(
+                run_id=config.run_id,
+                model_path=config.model_path,
+                tasks=config.tasks,
+                benchmark_score=0.82,
+                task_scores=(TinyBenchmarksTaskScore(task="tinyMMLU", score=0.82, metrics={"acc,none": 0.82}),),
+                raw_results_path=str(config.output_dir / "raw.json"),
+            )
 
         with tempfile.TemporaryDirectory() as directory, mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
-            return_value=quality_result,
+            side_effect=quality_results,
         ), mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            return_value=materialization_result,
         ) as materialize_mock, mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+            return_value=benchmark_result,
         ) as benchmark_mock:
             report = run_qwen_multi_objective_optimization(
                 QwenMultiObjectiveConfig(
                     run_id="multi",
                     output_dir=Path(directory),
                     device="cpu",
-                    trial_count=1,
+                    trial_count=3,
+                    finalist_top_k=1,
                     use_optuna=False,
-                )
+                ),
+                tinybenchmarks_runner=fake_tinybenchmarks,
             )
 
-        materialize_mock.assert_not_called()
-        benchmark_mock.assert_not_called()
+        materialize_mock.assert_called_once()
+        benchmark_mock.assert_called_once()
         self.assertEqual(report.materialization_policy, MATERIALIZATION_POLICY_LEAN)
-        self.assertEqual(report.completed_count, 1)
-        self.assertIsNone(report.trials[0].artifact_uri)
-        self.assertEqual(report.trials[0].materialization_policy, MATERIALIZATION_POLICY_LEAN)
-        self.assertFalse(report.trials[0].materialized)
-        self.assertIn("pruning", report.trials[0].recipe)
-        self.assertEqual(report.trials[0].recipe["base_model_id"], "Qwen/Qwen2-1.5B")
-        self.assertEqual(report.trials[0].metrics["materialization.skipped_per_trial"], 1.0)
-        self.assertEqual(report.trials[0].metrics["objective.benchmark_score"], 0.98)
-        self.assertEqual(report.trials[0].benchmark_score, 0.98)
+        self.assertEqual(report.completed_count, 3)
+        finalists = [trial for trial in report.trials if trial.finalist_candidate]
+        non_finalists = [trial for trial in report.trials if not trial.finalist_candidate]
+        self.assertEqual(len(finalists), 1)
+        self.assertTrue(finalists[0].materialized)
+        self.assertEqual(finalists[0].artifact_uri, "s3://finalist")
+        self.assertEqual(finalists[0].benchmark_score, 0.82)
+        self.assertEqual(finalists[0].latency_p95_seconds, 0.33)
+        self.assertTrue(all(trial.artifact_uri is None for trial in non_finalists))
+        self.assertTrue(all(not trial.materialized for trial in non_finalists))
+        self.assertIn("pruning", non_finalists[0].recipe)
+        self.assertEqual(non_finalists[0].recipe["base_model_id"], "Qwen/Qwen2-1.5B")
+        self.assertEqual(non_finalists[0].metrics["materialization.skipped_per_trial"], 1.0)
+        self.assertEqual(
+            sorted(trial.metrics["objective.benchmark_score"] for trial in non_finalists),
+            [0.97, 0.98],
+        )
 
     def test_lean_policy_proxy_score_prevents_every_trial_becoming_pareto(self):
         quality_results = [
@@ -168,14 +201,34 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             )
             for loss_regression in (0.01, 0.03, 0.05)
         ]
+        manifest = types.SimpleNamespace(candidate_dir=Path("/tmp/finalist"), artifact_uri="s3://finalist")
+        materialization_result = types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
+        benchmark_candidate = types.SimpleNamespace(
+            latency_p95_seconds=0.29,
+            tokens_per_second=95.0,
+            quality={"loss_regression": 0.01},
+        )
+        benchmark_result = types.SimpleNamespace(failed_count=0, candidates=(benchmark_candidate,))
+
+        def fake_tinybenchmarks(config):
+            return TinyBenchmarksReport(
+                run_id=config.run_id,
+                model_path=config.model_path,
+                tasks=config.tasks,
+                benchmark_score=0.83,
+                task_scores=(TinyBenchmarksTaskScore(task="tinyMMLU", score=0.83, metrics={"acc,none": 0.83}),),
+                raw_results_path=str(config.output_dir / "raw.json"),
+            )
 
         with tempfile.TemporaryDirectory() as directory, mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
             side_effect=quality_results,
         ), mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            return_value=materialization_result,
         ) as materialize_mock, mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+            return_value=benchmark_result,
         ) as benchmark_mock:
             report = run_qwen_multi_objective_optimization(
                 QwenMultiObjectiveConfig(
@@ -185,14 +238,21 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     trial_count=3,
                     finalist_top_k=1,
                     use_optuna=False,
-                )
+                ),
+                tinybenchmarks_runner=fake_tinybenchmarks,
             )
 
-        materialize_mock.assert_not_called()
-        benchmark_mock.assert_not_called()
+        materialize_mock.assert_called_once()
+        benchmark_mock.assert_called_once()
         finalists = [trial for trial in report.trials if trial.finalist_candidate]
+        non_finalists = [trial for trial in report.trials if not trial.finalist_candidate]
         self.assertEqual(len(finalists), 1)
-        self.assertEqual(finalists[0].benchmark_score, 0.99)
+        self.assertEqual(finalists[0].metrics["quality.proxy_score"], 0.99)
+        self.assertEqual(finalists[0].benchmark_score, 0.83)
+        self.assertEqual(
+            sorted(trial.metrics["quality.proxy_score"] for trial in non_finalists),
+            [0.95, 0.97],
+        )
         self.assertEqual(report.pareto_count, 1)
 
     def test_failed_trial_records_dominated_objectives(self):
@@ -354,6 +414,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     trial_count=3,
                     finalist_top_k=1,
                     use_optuna=True,
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
                 )
             )
 

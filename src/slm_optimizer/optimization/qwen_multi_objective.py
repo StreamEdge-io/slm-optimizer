@@ -7,7 +7,7 @@ import csv
 import json
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
@@ -153,7 +153,32 @@ def run_qwen_multi_objective_optimization(
             )
             trial_results.append(result)
 
-    pareto_front = compute_pareto_front(
+    pareto_front = _compute_pareto_front(trial_results)
+    pareto_numbers = {point.trial_number for point in pareto_front}
+    finalist_numbers = _select_finalist_trial_numbers(trial_results, pareto_numbers, run_config.finalist_top_k)
+    ranked = _rank_trials(trial_results, pareto_numbers, finalist_numbers)
+    if run_config.materialization_policy == MATERIALIZATION_POLICY_LEAN:
+        ranked = _materialize_lean_finalists(run_config, ranked, tinybenchmarks_runner)
+
+    report = QwenMultiObjectiveReport(
+        run_id=run_config.run_id,
+        study_name=run_config.study_name,
+        directions=("maximize", "minimize"),
+        trial_count=len(ranked),
+        completed_count=sum(1 for result in ranked if result.state == "COMPLETE"),
+        failed_count=sum(1 for result in ranked if result.state != "COMPLETE"),
+        pareto_count=len(pareto_front),
+        wall_clock_seconds=round(time.monotonic() - start, 6),
+        materialization_policy=run_config.materialization_policy,
+        finalist_top_k=run_config.finalist_top_k,
+        trials=ranked,
+    )
+    _write_reports(run_config.output_dir, report, pareto_front)
+    return report
+
+
+def _compute_pareto_front(trial_results: Sequence[QwenMultiObjectiveTrialResult]) -> tuple[object, ...]:
+    return compute_pareto_front(
         tuple(
             NASTrial(
                 number=result.trial_number,
@@ -166,9 +191,14 @@ def run_qwen_multi_objective_optimization(
             for result in trial_results
         )
     )
-    pareto_numbers = {point.trial_number for point in pareto_front}
-    finalist_numbers = _select_finalist_trial_numbers(trial_results, pareto_numbers, run_config.finalist_top_k)
-    ranked = tuple(
+
+
+def _rank_trials(
+    trial_results: Sequence[QwenMultiObjectiveTrialResult],
+    pareto_numbers: set[int],
+    finalist_numbers: set[int],
+) -> tuple[QwenMultiObjectiveTrialResult, ...]:
+    return tuple(
         QwenMultiObjectiveTrialResult(
             trial_number=result.trial_number,
             candidate_id=result.candidate_id,
@@ -194,21 +224,6 @@ def run_qwen_multi_objective_optimization(
             ),
         )
     )
-    report = QwenMultiObjectiveReport(
-        run_id=run_config.run_id,
-        study_name=run_config.study_name,
-        directions=("maximize", "minimize"),
-        trial_count=len(ranked),
-        completed_count=sum(1 for result in ranked if result.state == "COMPLETE"),
-        failed_count=sum(1 for result in ranked if result.state != "COMPLETE"),
-        pareto_count=len(pareto_front),
-        wall_clock_seconds=round(time.monotonic() - start, 6),
-        materialization_policy=run_config.materialization_policy,
-        finalist_top_k=run_config.finalist_top_k,
-        trials=ranked,
-    )
-    _write_reports(run_config.output_dir, report, pareto_front)
-    return report
 
 
 def run_qwen_multi_objective_trial(
@@ -399,6 +414,123 @@ def run_qwen_multi_objective_trial(
             materialized=artifact_uri is not None,
             artifact_uri=artifact_uri,
             recipe=recipe,
+            metrics=metrics,
+            failure_modes=tuple(failure_modes),
+        )
+
+
+def _materialize_lean_finalists(
+    config: QwenMultiObjectiveConfig,
+    ranked: Sequence[QwenMultiObjectiveTrialResult],
+    tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
+) -> tuple[QwenMultiObjectiveTrialResult, ...]:
+    materialized: list[QwenMultiObjectiveTrialResult] = []
+    for result in ranked:
+        if not result.finalist_candidate or result.state != "COMPLETE":
+            materialized.append(result)
+            continue
+        materialized.append(_materialize_lean_finalist(config, result, tinybenchmarks_runner))
+    return tuple(materialized)
+
+
+def _materialize_lean_finalist(
+    config: QwenMultiObjectiveConfig,
+    result: QwenMultiObjectiveTrialResult,
+    tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
+) -> QwenMultiObjectiveTrialResult:
+    trial_root = config.output_dir / f"trial-{result.trial_number:04d}"
+    quality_dir = trial_root / "quality"
+    materialization_dir = trial_root / "finalist-materialization"
+    tinybench_dir = trial_root / "finalist-tinybenchmarks"
+    benchmark_dir = trial_root / "finalist-benchmark"
+    artifact_uri: str | None = None
+    metrics = dict(result.metrics)
+    failure_modes = list(result.failure_modes)
+    try:
+        materialization_report = materialize_qwen_candidates(
+            QwenCandidateMaterializationConfig(
+                run_id=f"{config.run_id}-{result.candidate_id}-finalist",
+                quality_report_path=quality_dir / "qwen-quality-search-report.json",
+                output_dir=materialization_dir,
+                model_id=config.model_id,
+                local_files_only=config.local_files_only,
+                artifact_root=config.artifact_root,
+                experiment_name=config.mlflow_experiment_name,
+                mlflow_tracking_uri=config.mlflow_tracking_uri,
+                mlflow_experiment_name=config.mlflow_experiment_name,
+            )
+        )
+        if materialization_report.materialized_count == 0:
+            reasons = ",".join(str(item.get("reason", "unknown")) for item in materialization_report.skipped_candidates)
+            raise RuntimeError(f"finalist_materialization_failed: {reasons}")
+        candidate_manifest = materialization_report.candidates[0]
+        artifact_uri = candidate_manifest.artifact_uri
+
+        tinybench_report = tinybenchmarks_runner(
+            TinyBenchmarksConfig(
+                run_id=f"{config.run_id}-{result.candidate_id}-finalist",
+                model_path=str(candidate_manifest.candidate_dir),
+                output_dir=tinybench_dir,
+                tasks=config.tinybenchmarks_tasks,
+                device=config.device,
+                batch_size=config.tinybenchmarks_batch_size,
+                local_files_only=config.local_files_only,
+                limit=config.tinybenchmarks_limit,
+            )
+        )
+        if tinybench_report.failure_modes:
+            raise RuntimeError(";".join(tinybench_report.failure_modes))
+
+        benchmark_report = benchmark_qwen_candidates(
+            QwenCandidateBenchmarkConfig(
+                run_id=f"{config.run_id}-{result.candidate_id}-finalist",
+                materialization_report_path=materialization_dir / "qwen-candidate-materialization-report.json",
+                output_dir=benchmark_dir,
+                device=config.device,
+                benchmark_iterations=config.benchmark_iterations,
+                max_new_tokens=config.benchmark_max_new_tokens,
+                local_files_only=config.local_files_only,
+                mlflow_tracking_uri=config.mlflow_tracking_uri,
+                mlflow_experiment_name=config.mlflow_experiment_name,
+            )
+        )
+        if benchmark_report.failed_count:
+            raise RuntimeError(";".join(benchmark_report.candidates[0].failure_modes))
+        benchmark = benchmark_report.candidates[0]
+        metrics.update(tinybench_report.mlflow_metrics())
+        metrics.update(
+            {
+                "objective.benchmark_score": tinybench_report.benchmark_score,
+                "objective.latency_p95_seconds": benchmark.latency_p95_seconds,
+                "benchmark.latency_p95_seconds": benchmark.latency_p95_seconds,
+                "benchmark.tokens_per_second": benchmark.tokens_per_second,
+                "quality.loss_regression": float(dict(benchmark.quality).get("loss_regression", metrics.get("quality.loss_regression", 0.0))),
+                "materialization.finalist_retained": 1.0,
+                "materialization.retained_artifact": 1.0,
+            }
+        )
+        return replace(
+            result,
+            benchmark_score=tinybench_report.benchmark_score,
+            latency_p95_seconds=benchmark.latency_p95_seconds,
+            materialized=True,
+            artifact_uri=artifact_uri,
+            metrics=metrics,
+        )
+    except Exception as exc:
+        failure_modes.append(str(exc))
+        metrics.update(
+            {
+                "materialization.finalist_retained": 0.0,
+                "materialization.retained_artifact": 0.0,
+            }
+        )
+        return replace(
+            result,
+            state="FAIL",
+            latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+            materialized=artifact_uri is not None,
+            artifact_uri=artifact_uri,
             metrics=metrics,
             failure_modes=tuple(failure_modes),
         )

@@ -3,6 +3,7 @@
 Issue #142 implements the Epic 8 per-trial multi-objective mode for `Qwen/Qwen2-1.5B`.
 Issue #155 adds an explicit materialization policy. The default policy is now `lean`; use `per-trial` only when a run intentionally needs the legacy behavior that materializes every trial.
 Issue #156 adds structured trial recipes and finalist metadata so recipe-only trials can be inspected and materialized later.
+Issue #157 changes lean mode to materialize retained artifacts only after search completes and only for selected finalists.
 
 The objective tuple is:
 
@@ -53,7 +54,7 @@ The toaster script starts local MLflow and MinIO port-forwards, reads MinIO cred
 
 ## Materialization policies
 
-- `lean`: default. Trials run quality search and record recipe/quality metadata without calling candidate materialization for every trial. Trial records have no retained model artifact URI until later finalist materialization work handles selected candidates. In this mode, tinyBenchmarks and deployable latency are not claimed for each trial.
+- `lean`: default. Trials run quality search and record recipe/quality metadata without calling candidate materialization for every trial. After search and finalist selection complete, only finalist trials are materialized, evaluated with tinyBenchmarks, and benchmarked for deployable latency. Non-finalist trials keep recipe and metric data with an empty artifact URI.
 - `per-trial`: compatibility/debug mode. Every accepted trial is materialized, evaluated with tinyBenchmarks, and latency benchmarked before the objective returns. This mode can consume substantial disk and should not be used for long toaster runs unless that behavior is intentional.
 
 Do not set `SLM_QWEN_TINYBENCH_LIMIT` for tinyBenchmarks tasks. The IRT aggregation requires the full selected item set.
@@ -80,7 +81,7 @@ Alternatively, set `SLM_QWEN_INSTALL_BENCHMARK_DEPS=1` for the toaster script to
 - `qwen-multi-objective-trials.csv`
 - `qwen-pareto-front.json`
 - `qwen-ranked-tradeoff-table.json`
-- lean mode: per-trial quality reports and recipe/metric records
+- lean mode: per-trial quality reports and recipe/metric records for every trial, plus finalist-only materialization, tinyBenchmarks, and latency benchmark reports under each finalist trial directory
 - per-trial mode: per-trial quality, materialization, tinyBenchmarks, and latency benchmark reports
 
 Each trial record includes:
@@ -95,6 +96,7 @@ Each trial record includes:
 - `materialization.policy.lean`
 - `materialization.policy.per_trial`
 - `materialization.skipped_per_trial`
+- `materialization.finalist_retained`
 - `materialization.retained_artifact`
 - `quality.proxy_score`
 - `objective.benchmark_score`
