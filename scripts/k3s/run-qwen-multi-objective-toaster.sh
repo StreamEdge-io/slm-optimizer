@@ -15,6 +15,9 @@ materialization_policy="${SLM_QWEN_MATERIALIZATION_POLICY:-lean}"
 finalist_top_k="${SLM_QWEN_FINALIST_TOP_K:-3}"
 latency_calibration_count="${SLM_QWEN_LATENCY_CALIBRATION_COUNT:-3}"
 min_free_disk_gb="${SLM_QWEN_MIN_FREE_DISK_GB:-50}"
+run_until="${SLM_QWEN_RUN_UNTIL:-}"
+min_duration_seconds="${SLM_QWEN_MIN_DURATION_SECONDS:-}"
+max_deadline_trials="${SLM_QWEN_MAX_DEADLINE_TRIALS:-100000}"
 tinybench_limit="${SLM_QWEN_TINYBENCH_LIMIT:-}"
 namespace="${K3S_MLFLOW_NAMESPACE:-mlflow}"
 secret_name="${K3S_MLFLOW_SECRET_NAME:-mlflow-stack-secrets}"
@@ -42,6 +45,9 @@ Environment:
   SLM_QWEN_LATENCY_CALIBRATION_COUNT Calibration sample count. Default: 3
   SLM_QWEN_DISABLE_LATENCY_CALIBRATION Set to 1 to disable non-finalist calibration.
   SLM_QWEN_MIN_FREE_DISK_GB          Minimum free disk guard in GiB. Default: 50
+  SLM_QWEN_RUN_UNTIL                 Optional ISO-8601 or epoch deadline for soak mode.
+  SLM_QWEN_MIN_DURATION_SECONDS      Optional minimum runtime for soak mode.
+  SLM_QWEN_MAX_DEADLINE_TRIALS       Safety cap for deadline/min-duration mode. Default: 100000
   SLM_QWEN_INSTALL_BENCHMARK_DEPS    Set to 1 to install optional deps with pip if missing.
 USAGE
 }
@@ -130,6 +136,7 @@ args=(
   --finalist-top-k "$finalist_top_k"
   --latency-calibration-count "$latency_calibration_count"
   --min-free-disk-gb "$min_free_disk_gb"
+  --max-deadline-trials "$max_deadline_trials"
   --mlflow-tracking-uri "http://127.0.0.1:$mlflow_port"
   --mlflow-experiment-name "$experiment"
 )
@@ -140,6 +147,14 @@ fi
 
 if [[ -n "$tinybench_limit" ]]; then
   args+=(--tinybenchmarks-limit "$tinybench_limit")
+fi
+
+if [[ -n "$run_until" ]]; then
+  args+=(--run-until "$run_until")
+fi
+
+if [[ -n "$min_duration_seconds" ]]; then
+  args+=(--min-duration-seconds "$min_duration_seconds")
 fi
 
 if [[ -n "$optuna_storage_url" ]]; then

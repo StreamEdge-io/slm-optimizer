@@ -1,5 +1,6 @@
 import sys
 import tempfile
+import time
 import types
 import unittest
 import json
@@ -177,6 +178,80 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertTrue(report.exhausted_search_space)
         self.assertEqual(report.trials[1].metrics["search_space.duplicate_resampled"], 1.0)
         self.assertEqual(report.trials[1].metrics["search_space.exhausted"], 1.0)
+
+    def test_min_duration_mode_runs_additional_trials_and_reports_stop_reason(self):
+        def fake_trial(trial_number, params, config, *, tinybenchmarks_runner):
+            time.sleep(0.02)
+            return QwenMultiObjectiveTrialResult(
+                trial_number=trial_number,
+                candidate_id=f"trial-{trial_number}",
+                params=dict(params),
+                benchmark_score=0.9,
+                latency_p95_seconds=0.2,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                metrics={},
+            )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_trial",
+            side_effect=fake_trial,
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="deadline-smoke",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=1,
+                    min_duration_seconds=0.03,
+                    max_deadline_trials=10,
+                    use_optuna=False,
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                )
+            )
+            payload = json.loads((Path(directory) / "qwen-multi-objective-report.json").read_text(encoding="utf-8"))
+
+        self.assertGreaterEqual(report.completed_count, 2)
+        self.assertEqual(report.stop_reason, "min_duration_satisfied")
+        self.assertGreaterEqual(report.wall_clock_seconds, 0.03)
+        self.assertEqual(report.requested_duration_seconds, 0.03)
+        self.assertEqual(payload["stop_reason"], "min_duration_satisfied")
+        self.assertEqual(payload["actual_duration_seconds"], payload["wall_clock_seconds"])
+
+    def test_deadline_mode_respects_max_deadline_trials_safety_cap(self):
+        def fake_trial(trial_number, params, config, *, tinybenchmarks_runner):
+            return QwenMultiObjectiveTrialResult(
+                trial_number=trial_number,
+                candidate_id=f"trial-{trial_number}",
+                params=dict(params),
+                benchmark_score=0.9,
+                latency_p95_seconds=0.2,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                metrics={},
+            )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_trial",
+            side_effect=fake_trial,
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="deadline-cap",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=1,
+                    min_duration_seconds=60.0,
+                    max_deadline_trials=2,
+                    use_optuna=False,
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                )
+            )
+
+        self.assertEqual(report.completed_count, 2)
+        self.assertEqual(report.stop_reason, "max_deadline_trials_reached")
 
     def test_deterministic_smoke_writes_pareto_artifacts_and_objectives(self):
         def fake_tinybenchmarks(config):
@@ -884,6 +959,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             unique_candidate_count=1,
             duplicate_candidate_count=0,
             exhausted_search_space=False,
+            requested_duration_seconds=None,
+            stop_reason="trial_count_reached",
             wall_clock_seconds=1.0,
             materialization_policy=MATERIALIZATION_POLICY_LEAN,
             finalist_top_k=3,
