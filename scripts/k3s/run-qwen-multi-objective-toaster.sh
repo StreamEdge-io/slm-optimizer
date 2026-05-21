@@ -21,6 +21,8 @@ secret_name="${K3S_MLFLOW_SECRET_NAME:-mlflow-stack-secrets}"
 mlflow_port="${K3S_MLFLOW_PORT:-15000}"
 minio_port="${K3S_MINIO_PORT:-19000}"
 
+export CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"
+
 usage() {
   cat <<USAGE
 Usage: scripts/k3s/run-qwen-multi-objective-toaster.sh
@@ -70,6 +72,42 @@ wait_for_url() {
   return 1
 }
 
+print_and_validate_cuda_devices() {
+  if [[ "$device" != "cuda" && "$device" != "auto" ]]; then
+    return 0
+  fi
+  python3 - <<'PY'
+import sys
+
+try:
+    import torch
+except Exception as exc:
+    print(f"CUDA preflight skipped: torch import failed: {exc}", file=sys.stderr)
+    raise
+
+if not torch.cuda.is_available():
+    print("CUDA preflight failed: torch.cuda.is_available() is false", file=sys.stderr)
+    sys.exit(1)
+
+unsupported = []
+print("Visible CUDA devices:")
+for index in range(torch.cuda.device_count()):
+    name = torch.cuda.get_device_name(index)
+    capability = torch.cuda.get_device_capability(index)
+    print(f"  cuda:{index} {name} sm_{capability[0]}{capability[1]}")
+    if "GeForce GT 1030" in name or capability < (7, 0):
+        unsupported.append(f"cuda:{index} {name} sm_{capability[0]}{capability[1]}")
+
+if unsupported:
+    print(
+        "CUDA preflight failed: unsupported/display GPU visible: "
+        + "; ".join(unsupported),
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
+}
+
 mkdir -p "$root"
 
 if ! python3 - <<'PY'
@@ -98,6 +136,8 @@ then
     exit 1
   fi
 fi
+
+print_and_validate_cuda_devices
 
 mlflow_log="$(mktemp)"
 minio_log="$(mktemp)"
