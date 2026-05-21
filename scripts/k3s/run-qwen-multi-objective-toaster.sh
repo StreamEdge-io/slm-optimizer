@@ -13,6 +13,7 @@ benchmark_iterations="${SLM_QWEN_BENCHMARK_ITERATIONS:-3}"
 benchmark_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
 materialization_policy="${SLM_QWEN_MATERIALIZATION_POLICY:-lean}"
 finalist_top_k="${SLM_QWEN_FINALIST_TOP_K:-3}"
+latency_calibration_count="${SLM_QWEN_LATENCY_CALIBRATION_COUNT:-3}"
 tinybench_limit="${SLM_QWEN_TINYBENCH_LIMIT:-}"
 namespace="${K3S_MLFLOW_NAMESPACE:-mlflow}"
 secret_name="${K3S_MLFLOW_SECRET_NAME:-mlflow-stack-secrets}"
@@ -37,6 +38,8 @@ Environment:
   SLM_QWEN_BENCHMARK_ITERATIONS      Latency benchmark iterations. Default: 3
   SLM_QWEN_MATERIALIZATION_POLICY    lean or per-trial. Default: lean
   SLM_QWEN_FINALIST_TOP_K            Additional top quality finalists. Default: 3
+  SLM_QWEN_LATENCY_CALIBRATION_COUNT Calibration sample count. Default: 3
+  SLM_QWEN_DISABLE_LATENCY_CALIBRATION Set to 1 to disable non-finalist calibration.
   SLM_QWEN_INSTALL_BENCHMARK_DEPS    Set to 1 to install optional deps with pip if missing.
 USAGE
 }
@@ -123,9 +126,14 @@ args=(
   --benchmark-max-new-tokens "$benchmark_tokens"
   --materialization-policy "$materialization_policy"
   --finalist-top-k "$finalist_top_k"
+  --latency-calibration-count "$latency_calibration_count"
   --mlflow-tracking-uri "http://127.0.0.1:$mlflow_port"
   --mlflow-experiment-name "$experiment"
 )
+
+if [[ "${SLM_QWEN_DISABLE_LATENCY_CALIBRATION:-0}" == "1" ]]; then
+  args+=(--disable-latency-calibration)
+fi
 
 if [[ -n "$tinybench_limit" ]]; then
   args+=(--tinybenchmarks-limit "$tinybench_limit")
