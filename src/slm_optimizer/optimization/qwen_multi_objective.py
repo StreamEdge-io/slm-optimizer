@@ -76,6 +76,12 @@ class QwenMultiObjectiveConfig:
 
 
 @dataclass(frozen=True)
+class _DeadlineGate:
+    monotonic: float
+    source: str
+
+
+@dataclass(frozen=True)
 class QwenMultiObjectiveTrialResult:
     trial_number: int
     candidate_id: str
@@ -126,6 +132,7 @@ class QwenMultiObjectiveReport:
     duplicate_candidate_count: int
     exhausted_search_space: bool
     requested_duration_seconds: float | None
+    effective_duration_gate: str | None
     stop_reason: str
     wall_clock_seconds: float
     materialization_policy: str
@@ -149,6 +156,7 @@ class QwenMultiObjectiveReport:
             "duplicate_candidate_count": self.duplicate_candidate_count,
             "exhausted_search_space": self.exhausted_search_space,
             "requested_duration_seconds": self.requested_duration_seconds,
+            "effective_duration_gate": self.effective_duration_gate,
             "actual_duration_seconds": self.wall_clock_seconds,
             "stop_reason": self.stop_reason,
             "wall_clock_seconds": self.wall_clock_seconds,
@@ -177,7 +185,7 @@ def run_qwen_multi_objective_optimization(
     seen_recipe_keys: set[str] = set()
     duplicate_candidate_count = 0
     exhausted_search_space = False
-    deadline_monotonic = _deadline_monotonic(run_config, start)
+    deadline_gate = _deadline_gate(run_config, start)
 
     if run_config.use_optuna:
         duplicate_candidate_count, exhausted_search_space = _run_optuna_trials(
@@ -186,11 +194,11 @@ def run_qwen_multi_objective_optimization(
             tinybenchmarks_runner,
             seen_recipe_keys,
             start,
-            deadline_monotonic,
+            deadline_gate,
         )
     else:
         trial_number = 0
-        while _should_start_next_trial(run_config, start, deadline_monotonic, trial_number, exhausted_search_space):
+        while _should_start_next_trial(run_config, start, deadline_gate, trial_number, exhausted_search_space):
             trial = DeterministicTrial(trial_number)
             params = sample_qwen_multi_objective_params(trial, run_config.search_space)
             deduped = _deduplicate_qwen_params(params, seen_recipe_keys, run_config.search_space, trial_number)
@@ -227,8 +235,9 @@ def run_qwen_multi_objective_optimization(
         unique_candidate_count=len(seen_recipe_keys),
         duplicate_candidate_count=duplicate_candidate_count,
         exhausted_search_space=exhausted_search_space,
-        requested_duration_seconds=_requested_duration_seconds(run_config, start, deadline_monotonic),
-        stop_reason=_stop_reason(run_config, start, deadline_monotonic, len(ranked), exhausted_search_space),
+        requested_duration_seconds=_requested_duration_seconds(start, deadline_gate),
+        effective_duration_gate=deadline_gate.source if deadline_gate else None,
+        stop_reason=_stop_reason(run_config, start, deadline_gate, len(ranked), exhausted_search_space),
         wall_clock_seconds=wall_clock_seconds,
         materialization_policy=run_config.materialization_policy,
         finalist_top_k=run_config.finalist_top_k,
@@ -778,7 +787,7 @@ def _run_optuna_trials(
     tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
     seen_recipe_keys: set[str],
     start_monotonic: float,
-    deadline_monotonic: float | None,
+    deadline_gate: _DeadlineGate | None,
 ) -> tuple[int, bool]:
     try:
         import optuna
@@ -815,7 +824,7 @@ def _run_optuna_trials(
         trial_results.append(result)
         return result.benchmark_score, result.latency_p95_seconds
 
-    while _should_start_next_trial(config, start_monotonic, deadline_monotonic, len(trial_results), exhausted_search_space):
+    while _should_start_next_trial(config, start_monotonic, deadline_gate, len(trial_results), exhausted_search_space):
         study.optimize(objective, n_trials=1)
     return duplicate_candidate_count, exhausted_search_space
 
@@ -852,15 +861,15 @@ def _deadline_mode_enabled(config: QwenMultiObjectiveConfig) -> bool:
     return bool(config.run_until or config.min_duration_seconds is not None)
 
 
-def _deadline_monotonic(config: QwenMultiObjectiveConfig, start_monotonic: float) -> float | None:
-    deadlines: list[float] = []
+def _deadline_gate(config: QwenMultiObjectiveConfig, start_monotonic: float) -> _DeadlineGate | None:
+    deadlines: list[_DeadlineGate] = []
     if config.run_until:
         now = datetime.now(timezone.utc)
         target = _parse_run_until(config.run_until, now)
-        deadlines.append(start_monotonic + max(0.0, (target - now).total_seconds()))
+        deadlines.append(_DeadlineGate(start_monotonic + max(0.0, (target - now).total_seconds()), "run_until"))
     if config.min_duration_seconds is not None:
-        deadlines.append(start_monotonic + config.min_duration_seconds)
-    return max(deadlines) if deadlines else None
+        deadlines.append(_DeadlineGate(start_monotonic + config.min_duration_seconds, "min_duration_seconds"))
+    return max(deadlines, key=lambda deadline: deadline.monotonic) if deadlines else None
 
 
 def _parse_run_until(value: str, now: datetime) -> datetime:
@@ -878,7 +887,7 @@ def _parse_run_until(value: str, now: datetime) -> datetime:
 def _should_start_next_trial(
     config: QwenMultiObjectiveConfig,
     start_monotonic: float,
-    deadline_monotonic: float | None,
+    deadline_gate: _DeadlineGate | None,
     completed_trials: int,
     exhausted_search_space: bool,
 ) -> bool:
@@ -889,26 +898,25 @@ def _should_start_next_trial(
             return False
         if completed_trials < config.trial_count:
             return True
-        if deadline_monotonic is not None and time.monotonic() < deadline_monotonic:
+        if deadline_gate is not None and time.monotonic() < deadline_gate.monotonic:
             return True
         return False
     return completed_trials < config.trial_count
 
 
 def _requested_duration_seconds(
-    config: QwenMultiObjectiveConfig,
     start_monotonic: float,
-    deadline_monotonic: float | None,
+    deadline_gate: _DeadlineGate | None,
 ) -> float | None:
-    if deadline_monotonic is None:
+    if deadline_gate is None:
         return None
-    return max(0.0, round(deadline_monotonic - start_monotonic, 6))
+    return max(0.0, round(deadline_gate.monotonic - start_monotonic, 6))
 
 
 def _stop_reason(
     config: QwenMultiObjectiveConfig,
     start_monotonic: float,
-    deadline_monotonic: float | None,
+    deadline_gate: _DeadlineGate | None,
     completed_trials: int,
     exhausted_search_space: bool,
 ) -> str:
@@ -916,9 +924,9 @@ def _stop_reason(
         return "search_space_exhausted"
     if _deadline_mode_enabled(config) and completed_trials >= config.max_deadline_trials:
         return "max_deadline_trials_reached"
-    if config.run_until and deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+    if deadline_gate and deadline_gate.source == "run_until" and time.monotonic() >= deadline_gate.monotonic:
         return "deadline_reached"
-    if config.min_duration_seconds is not None and time.monotonic() - start_monotonic >= config.min_duration_seconds:
+    if deadline_gate and deadline_gate.source == "min_duration_seconds" and time.monotonic() >= deadline_gate.monotonic:
         return "min_duration_satisfied"
     return "trial_count_reached"
 
@@ -1080,6 +1088,8 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "exhausted_search_space": str(report.exhausted_search_space).lower(),
         "stop_reason": report.stop_reason,
     }
+    if report.effective_duration_gate is not None:
+        params["effective_duration_gate"] = report.effective_duration_gate
     if report.requested_duration_seconds is not None:
         params["requested_duration_seconds"] = str(report.requested_duration_seconds)
     for trial in report.trials:
