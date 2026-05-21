@@ -6,6 +6,7 @@ Issue #156 adds structured trial recipes and finalist metadata so recipe-only tr
 Issue #157 changes lean mode to materialize retained artifacts only after search completes and only for selected finalists.
 Issue #158 adds default latency calibration. Calibration benchmarks all finalists first and then representative non-finalists up to the configured calibration count.
 Issue #159 adds a disk free-space guard so long toaster runs fail early before exhausting local storage.
+Issue #160 adds aggregate MLflow summary fields and a Prometheus textfile metrics artifact for lean optimization observability.
 
 The objective tuple is:
 
@@ -109,6 +110,7 @@ Alternatively, set `SLM_QWEN_INSTALL_BENCHMARK_DEPS=1` for the toaster script to
 - `qwen-ranked-tradeoff-table.json`
 - lean mode: per-trial quality reports and recipe/metric records for every trial, plus finalist-only materialization, tinyBenchmarks, and latency benchmark reports under each finalist trial directory
 - per-trial mode: per-trial quality, materialization, tinyBenchmarks, and latency benchmark reports
+- `qwen-optimizer-metrics.prom`: Prometheus textfile metrics for trials, finalists, materialized candidates, calibrated candidates, failures, disk free space, and per-trial latency state
 
 Each trial record includes:
 
@@ -139,3 +141,18 @@ Each trial record includes:
 - `quality.loss_regression`
 
 Heldout loss/perplexity is diagnostic telemetry only and is not the task-quality objective.
+
+## Observability interpretation
+
+The aggregate MLflow summary run is named `<run_id>-lean-summary`. It records materialization policy, calibration settings, per-trial finalist/materialized/recipe-only state, artifact URIs when present, aggregate counts, and disk free-space metrics.
+
+The `qwen-optimizer-metrics.prom` artifact can be copied or mounted into a Prometheus textfile collector path, or used as validation evidence for Grafana panels. Useful gauges include:
+
+- `slm_qwen_optimizer_trials`
+- `slm_qwen_optimizer_finalists`
+- `slm_qwen_optimizer_materialized`
+- `slm_qwen_optimizer_calibrated`
+- `slm_qwen_optimizer_failed`
+- `slm_qwen_optimizer_disk_free_gb`
+- `slm_qwen_optimizer_trial_search_proxy_latency_p95_seconds`
+- `slm_qwen_optimizer_trial_deployment_latency_p95_seconds`
