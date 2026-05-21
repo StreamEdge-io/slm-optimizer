@@ -36,6 +36,28 @@ class FakeTrial:
         return choices[0]
 
 
+def fake_quality_report(loss_regression: float, *, search_latency: float | None = None):
+    search_latency = search_latency if search_latency is not None else 0.1 + loss_regression
+    return types.SimpleNamespace(
+        failure_modes=(),
+        accepted_count=1,
+        wall_clock_seconds=1.0 + loss_regression,
+        candidates=(
+            types.SimpleNamespace(
+                accepted=True,
+                loss_regression=loss_regression,
+                heldout_loss=1.0 + loss_regression,
+                perplexity=2.8,
+                search_latency_p50_seconds=search_latency,
+                search_latency_p95_seconds=search_latency,
+                search_tokens_per_second=100.0,
+                search_benchmark_iterations=3,
+                search_benchmark_warmup_iterations=1,
+            ),
+        ),
+    )
+
+
 class QwenMultiObjectiveTests(unittest.TestCase):
     def test_samples_qwen_trial_parameters(self):
         params = sample_qwen_multi_objective_params(
@@ -80,18 +102,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 raw_results_path=str(config.output_dir / "raw.json"),
             )
 
-        quality_result = types.SimpleNamespace(
-            failure_modes=(),
-            accepted_count=1,
-            candidates=(
-                types.SimpleNamespace(
-                    accepted=True,
-                    loss_regression=0.01,
-                    heldout_loss=1.01,
-                    perplexity=2.75,
-                ),
-            ),
-        )
+        quality_result = fake_quality_report(0.01)
         manifest = types.SimpleNamespace(candidate_dir=Path("/tmp/candidate"), artifact_uri="s3://candidate")
         materialization_result = types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
         benchmark_candidate = types.SimpleNamespace(
@@ -136,22 +147,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertTrue(pareto_written)
 
     def test_default_lean_policy_materializes_only_finalists_after_search(self):
-        quality_results = [
-            types.SimpleNamespace(
-                failure_modes=(),
-                accepted_count=1,
-                wall_clock_seconds=0.1 + loss_regression,
-                candidates=(
-                    types.SimpleNamespace(
-                        accepted=True,
-                        loss_regression=loss_regression,
-                        heldout_loss=1.0 + loss_regression,
-                        perplexity=2.8,
-                    ),
-                ),
-            )
-            for loss_regression in (0.01, 0.02, 0.03)
-        ]
+        quality_results = [fake_quality_report(loss_regression) for loss_regression in (0.01, 0.02, 0.03)]
         manifest = types.SimpleNamespace(candidate_dir=Path("/tmp/finalist"), artifact_uri="s3://finalist")
         materialization_result = types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
         benchmark_candidate = types.SimpleNamespace(
@@ -213,21 +209,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(non_finalists[0].metrics["objective.benchmark_score"], 0.97)
 
     def test_lean_policy_proxy_score_prevents_every_trial_becoming_pareto(self):
-        quality_results = [
-            types.SimpleNamespace(
-                failure_modes=(),
-                accepted_count=1,
-                candidates=(
-                    types.SimpleNamespace(
-                        accepted=True,
-                        loss_regression=loss_regression,
-                        heldout_loss=1.0 + loss_regression,
-                        perplexity=2.8,
-                    ),
-                ),
-            )
-            for loss_regression in (0.01, 0.03, 0.05)
-        ]
+        quality_results = [fake_quality_report(loss_regression) for loss_regression in (0.01, 0.03, 0.05)]
         manifest = types.SimpleNamespace(candidate_dir=Path("/tmp/finalist"), artifact_uri="s3://finalist")
         materialization_result = types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
         benchmark_candidate = types.SimpleNamespace(
@@ -285,22 +267,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(report.pareto_count, 1)
 
     def test_latency_calibration_defaults_to_finalists_then_non_finalists_and_cleans_artifacts(self):
-        quality_results = [
-            types.SimpleNamespace(
-                failure_modes=(),
-                accepted_count=1,
-                wall_clock_seconds=0.1 + loss_regression,
-                candidates=(
-                    types.SimpleNamespace(
-                        accepted=True,
-                        loss_regression=loss_regression,
-                        heldout_loss=1.0 + loss_regression,
-                        perplexity=2.8,
-                    ),
-                ),
-            )
-            for loss_regression in (0.01, 0.02, 0.03)
-        ]
+        quality_results = [fake_quality_report(loss_regression) for loss_regression in (0.01, 0.02, 0.03)]
         materialization_dirs = []
 
         def fake_materialize(config):
@@ -361,7 +328,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             finalist_dir_exists = finalist_dirs[0].exists()
             calibration_dir_exists = calibration_dirs[0].exists()
 
-        calibrated = [trial for trial in report.trials if "latency.deployment_p95_seconds" in trial.metrics]
+        calibrated = [trial for trial in report.trials if "deployment.latency_p95_seconds" in trial.metrics]
         finalists = [trial for trial in report.trials if trial.finalist_candidate]
         non_finalist_calibrated = [trial for trial in calibrated if not trial.finalist_candidate]
         self.assertEqual(len(calibrated), 2)
@@ -370,28 +337,13 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertTrue(finalists[0].materialized)
         self.assertFalse(non_finalist_calibrated[0].materialized)
         self.assertIsNone(non_finalist_calibrated[0].artifact_uri)
-        self.assertIn("latency.calibration.proxy_error_seconds", finalists[0].metrics)
-        self.assertIn("latency.calibration.proxy_rank_correlation", finalists[0].metrics)
+        self.assertIn("latency.calibration.search_to_deployment_error_seconds", finalists[0].metrics)
+        self.assertIn("latency.calibration.search_to_deployment_rank_correlation", finalists[0].metrics)
         self.assertTrue(finalist_dir_exists)
         self.assertFalse(calibration_dir_exists)
 
     def test_latency_calibration_failure_clears_non_finalist_artifact_state(self):
-        quality_results = [
-            types.SimpleNamespace(
-                failure_modes=(),
-                accepted_count=1,
-                wall_clock_seconds=0.1 + loss_regression,
-                candidates=(
-                    types.SimpleNamespace(
-                        accepted=True,
-                        loss_regression=loss_regression,
-                        heldout_loss=1.0 + loss_regression,
-                        perplexity=2.8,
-                    ),
-                ),
-            )
-            for loss_regression in (0.01, 0.02, 0.03)
-        ]
+        quality_results = [fake_quality_report(loss_regression) for loss_regression in (0.01, 0.02, 0.03)]
         materialization_dirs = []
 
         def fake_materialize(config):
@@ -731,8 +683,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             artifact_uri="s3://candidate",
             recipe={"candidate_id": "trial-0"},
             metrics={
-                "latency.search_proxy_p95_seconds": 0.1,
-                "latency.deployment_p95_seconds": 0.25,
+                "search.latency_p95_seconds": 0.1,
+                "deployment.latency_p95_seconds": 0.25,
                 "materialization.retained_artifact": 1.0,
             },
         )
