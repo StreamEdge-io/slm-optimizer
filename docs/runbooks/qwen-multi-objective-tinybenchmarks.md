@@ -7,6 +7,7 @@ Issue #157 changes lean mode to materialize retained artifacts only after search
 Issue #158 adds default latency calibration. Calibration benchmarks all finalists first and then representative non-finalists up to the configured calibration count.
 Issue #159 adds a disk free-space guard so long toaster runs fail early before exhausting local storage.
 Issue #160 adds aggregate MLflow summary fields and a Prometheus textfile metrics artifact for lean optimization observability.
+Issue #194 adds an optional width-pruning group discovery preflight. When any configured width keep ratio is below `1.0`, the optimizer loads the model metadata before Optuna starts, discovers dependency-compatible pruning groups, writes `qwen-width-pruning-group-map.json`, and emits structured `qwen_width_pruning_discovery` and `qwen_optimizer_stage` log events for Loki.
 
 The objective tuple is:
 
@@ -65,6 +66,17 @@ On toaster, use physical `nvidia-smi` GPU indices `1,2` for Qwen optimizer runs.
 Set `SLM_QWEN_DISABLE_LATENCY_CALIBRATION=1` or pass `--disable-latency-calibration` to disable non-finalist calibration.
 `SLM_QWEN_MIN_FREE_DISK_GB` controls the minimum free disk guard. The default is `50` GiB.
 
+## Width-pruning group discovery
+
+Width-pruning group discovery is enabled by default and is skipped when all configured width keep ratios are `1.0`. When enabled, it runs once before Optuna or deterministic trial search and produces:
+
+- `qwen-width-pruning-group-map.json`: immutable preflight artifact with model ID, discovery config, layers, group IDs, channel indices, and artifact hash
+- report fields: `width_pruning_group_map_path` and `width_pruning_group_map_hash`
+- Loki-friendly JSON logs with `event=qwen_width_pruning_discovery` for start, per-layer discovery, and completion
+- high-level optimizer stage logs with `event=qwen_optimizer_stage`
+
+Use `--disable-width-group-discovery` only for compatibility/debug runs. Use `--width-group-discovery-max-workers` to constrain parallel per-layer discovery, and `--width-group-include-weight-magnitude` to add static weight-magnitude scores to discovered groups.
+
 ## Materialization policies
 
 - `lean`: default. Trials run quality search and record recipe/quality metadata without calling candidate materialization for every trial. After search and finalist selection complete, only finalist trials are materialized, evaluated with tinyBenchmarks, and benchmarked for deployable latency. Non-finalist trials keep recipe and metric data with an empty artifact URI.
@@ -102,6 +114,12 @@ Do not set `SLM_QWEN_TINYBENCH_LIMIT` for tinyBenchmarks tasks. The IRT aggregat
 The default Qwen search space keeps width pruning disabled for latency claims with `width_keep_ratio=1.0`, and expands depth pruning across one-layer and two-layer removal recipes. Optuna suggests a canonical `recipe_id` directly, and the optimizer expands that recipe into `depth_layers`, `depth_removed_layer_count`, `width_keep_ratio`, and `width_targets`; candidate reports and trade-off tables preserve the complete removed-layer set.
 
 The optimizer tracks recipe uniqueness across a run. If Optuna or deterministic smoke sampling repeats a recipe, the duplicate is reported but is not silently rewritten into a different evaluated recipe. This keeps Optuna's stored `trial.params` aligned with objective values. Reports include `unique_candidate_count`, `duplicate_candidate_count`, and `exhausted_search_space`; MLflow summary metrics mirror those fields with `summary.unique_candidate_count`, `summary.duplicate_candidate_count`, and `summary.exhausted_search_space`.
+
+## Deadline and minimum-duration soaks
+
+Fixed trial-count mode remains the default. For long toaster soaks, set `SLM_QWEN_RUN_UNTIL` to an ISO-8601 timestamp or epoch seconds, or set `SLM_QWEN_MIN_DURATION_SECONDS` to keep launching additional trials until the requested duration is satisfied. `SLM_QWEN_MAX_DEADLINE_TRIALS` is a safety cap for deadline/min-duration runs.
+
+The optimizer finishes the current trial before stopping and still writes a complete report. Deadline reports include `requested_duration_seconds`, `effective_duration_gate`, `actual_duration_seconds`, `stop_reason`, `completed_count`, finalist count, and materialized count. If both `SLM_QWEN_RUN_UNTIL` and `SLM_QWEN_MIN_DURATION_SECONDS` are set, the later gate controls the run and `effective_duration_gate` records which gate was controlling. Expected stop reasons include `trial_count_reached`, `deadline_reached`, `min_duration_satisfied`, `search_space_exhausted`, and `max_deadline_trials_reached`.
 
 If `optuna` or `lm_eval` is missing, install dependencies first:
 

@@ -93,6 +93,13 @@ from .qwen_quality_search import (
     apply_qwen_pruning_masks,
     run_qwen_quality_search,
 )
+from .qwen_width_pruning import (
+    QwenWidthPruningGroup,
+    QwenWidthPruningGroupMap,
+    discover_qwen_width_pruning_groups,
+    load_qwen_width_group_map,
+    validate_qwen_width_pruning_group_map,
+)
 from .qwen_candidate_materialization import (
     QwenCandidateArtifactManifest,
     QwenCandidateMaterializationConfig,
@@ -187,6 +194,8 @@ __all__ = [
     "QwenSoakCandidateRecord",
     "QwenSoakTrackingConfig",
     "QwenSoakTrackingPayload",
+    "QwenWidthPruningGroup",
+    "QwenWidthPruningGroupMap",
     "SearchSpaceConfig",
     "SparsityScheduler",
     "TinyBenchmarksCalibration",
@@ -209,6 +218,7 @@ __all__ = [
     "compile_pipeline_dag",
     "create_peft_lora_config",
     "create_optuna_study",
+    "discover_qwen_width_pruning_groups",
     "export_optimized_model",
     "export_script_arguments",
     "export_pareto_dashboard_records",
@@ -216,6 +226,7 @@ __all__ = [
     "inject_peft_lora_adapter",
     "load_lora_adapter",
     "log_qwen_soak_to_mlflow",
+    "load_qwen_width_group_map",
     "merge_lora_adapter",
     "materialize_qwen_candidates",
     "optuna_objective",
@@ -236,5 +247,6 @@ __all__ = [
     "unsupported_export_error",
     "validate_export_equivalence",
     "validate_onnxruntime_equivalence",
+    "validate_qwen_width_pruning_group_map",
     "write_pipeline_upload_record",
 ]

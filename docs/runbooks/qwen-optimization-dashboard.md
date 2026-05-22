@@ -27,7 +27,7 @@ The dashboard uses toaster's existing observability sources:
 The dashboard covers:
 
 - model quality: heldout loss, perplexity, best/current loss regression
-- candidate progress: candidate count, pass/fail signals, pipeline stage progress
+- candidate progress: candidate count, pass/fail signals, pipeline stage progress, and the current optimization stage
 - candidate performance: latency p95 and throughput
 - resource health: GPU utilization and framebuffer memory
 - cluster health: pod phase, job duration, Kueue admission state
@@ -53,7 +53,7 @@ The validation script:
 - confirms the dashboard loads by UID
 - queries DCGM GPU utilization and framebuffer memory
 - queries pod phase and Kueue admission metrics
-- queries Loki for Qwen optimization stage logs
+- queries Loki for Qwen optimization stage logs, including `qwen_optimizer_stage` and `qwen_width_pruning_discovery` JSON events
 
 To capture evidence under `/tmp`:
 

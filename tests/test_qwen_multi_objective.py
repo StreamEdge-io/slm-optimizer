@@ -1,5 +1,6 @@
 import sys
 import tempfile
+import time
 import types
 import unittest
 import json
@@ -7,6 +8,8 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+import torch
 
 from slm_optimizer.optimization.qwen_multi_objective import (
     MATERIALIZATION_POLICY_LEAN,
@@ -37,6 +40,37 @@ class FakeTrial:
     def suggest_categorical(self, name, choices):
         self.params[name] = choices[0]
         return self.params[name]
+
+
+class TinyPreflightLayer(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.self_attn = torch.nn.Module()
+        self.self_attn.q_proj = torch.nn.Linear(4, 4, bias=False)
+        self.self_attn.k_proj = torch.nn.Linear(4, 4, bias=False)
+        self.self_attn.v_proj = torch.nn.Linear(4, 4, bias=False)
+        self.self_attn.o_proj = torch.nn.Linear(4, 4, bias=False)
+        self.mlp = torch.nn.Module()
+        self.mlp.gate_proj = torch.nn.Linear(4, 4, bias=False)
+        self.mlp.up_proj = torch.nn.Linear(4, 4, bias=False)
+        self.mlp.down_proj = torch.nn.Linear(4, 4, bias=False)
+
+
+class TinyPreflightQwen(torch.nn.Module):
+    @classmethod
+    def from_pretrained(cls, *args, **kwargs):
+        return cls()
+
+    def __init__(self):
+        super().__init__()
+        self.config = types.SimpleNamespace(
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            hidden_size=4,
+            intermediate_size=4,
+        )
+        self.model = torch.nn.Module()
+        self.model.layers = torch.nn.ModuleList([TinyPreflightLayer()])
 
 
 def fake_quality_report(loss_regression: float, *, search_latency: float | None = None):
@@ -184,6 +218,119 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(report.trials[1].metrics["search_space.duplicate_resampled"], 0.0)
         self.assertEqual(report.trials[1].metrics["search_space.exhausted"], 1.0)
 
+    def test_min_duration_mode_runs_additional_trials_and_reports_stop_reason(self):
+        def fake_trial(trial_number, params, config, *, tinybenchmarks_runner):
+            time.sleep(0.02)
+            return QwenMultiObjectiveTrialResult(
+                trial_number=trial_number,
+                candidate_id=f"trial-{trial_number}",
+                params=dict(params),
+                benchmark_score=0.9,
+                latency_p95_seconds=0.2,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                metrics={},
+            )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_trial",
+            side_effect=fake_trial,
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="deadline-smoke",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=1,
+                    min_duration_seconds=0.03,
+                    max_deadline_trials=10,
+                    use_optuna=False,
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                )
+            )
+            payload = json.loads((Path(directory) / "qwen-multi-objective-report.json").read_text(encoding="utf-8"))
+
+        self.assertGreaterEqual(report.completed_count, 2)
+        self.assertEqual(report.stop_reason, "min_duration_satisfied")
+        self.assertGreaterEqual(report.wall_clock_seconds, 0.03)
+        self.assertEqual(report.requested_duration_seconds, 0.03)
+        self.assertEqual(report.effective_duration_gate, "min_duration_seconds")
+        self.assertEqual(payload["stop_reason"], "min_duration_satisfied")
+        self.assertEqual(payload["effective_duration_gate"], "min_duration_seconds")
+        self.assertEqual(payload["actual_duration_seconds"], payload["wall_clock_seconds"])
+
+    def test_when_both_duration_gates_are_set_stop_reason_uses_later_gate(self):
+        def fake_trial(trial_number, params, config, *, tinybenchmarks_runner):
+            time.sleep(0.02)
+            return QwenMultiObjectiveTrialResult(
+                trial_number=trial_number,
+                candidate_id=f"trial-{trial_number}",
+                params=dict(params),
+                benchmark_score=0.9,
+                latency_p95_seconds=0.2,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                metrics={},
+            )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_trial",
+            side_effect=fake_trial,
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="both-gates",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=1,
+                    run_until="0",
+                    min_duration_seconds=0.03,
+                    max_deadline_trials=10,
+                    use_optuna=False,
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                )
+            )
+
+        self.assertGreaterEqual(report.completed_count, 2)
+        self.assertEqual(report.effective_duration_gate, "min_duration_seconds")
+        self.assertEqual(report.stop_reason, "min_duration_satisfied")
+
+    def test_deadline_mode_respects_max_deadline_trials_safety_cap(self):
+        def fake_trial(trial_number, params, config, *, tinybenchmarks_runner):
+            return QwenMultiObjectiveTrialResult(
+                trial_number=trial_number,
+                candidate_id=f"trial-{trial_number}",
+                params=dict(params),
+                benchmark_score=0.9,
+                latency_p95_seconds=0.2,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                metrics={},
+            )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_trial",
+            side_effect=fake_trial,
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="deadline-cap",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=1,
+                    min_duration_seconds=60.0,
+                    max_deadline_trials=2,
+                    use_optuna=False,
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                )
+            )
+
+        self.assertEqual(report.completed_count, 2)
+        self.assertEqual(report.stop_reason, "max_deadline_trials_reached")
+
     def test_optuna_suggested_recipe_id_matches_evaluated_recipe(self):
         class RecordingTrial:
             def __init__(self):
@@ -321,6 +468,67 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(non_finalists[0].recipe["base_model_id"], "Qwen/Qwen2-1.5B")
         self.assertEqual(non_finalists[0].metrics["materialization.skipped_per_trial"], 1.0)
         self.assertEqual(non_finalists[0].metrics["objective.benchmark_score"], 0.97)
+
+    def test_width_group_preflight_runs_once_before_search_when_width_enabled(self):
+        quality_result = fake_quality_report(0.01)
+        manifest = types.SimpleNamespace(candidate_dir=Path("/tmp/finalist"), artifact_uri="s3://finalist")
+        materialization_result = types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
+        benchmark_candidate = types.SimpleNamespace(
+            latency_p95_seconds=0.33,
+            tokens_per_second=90.0,
+            quality={"loss_regression": 0.01},
+        )
+        benchmark_result = types.SimpleNamespace(failed_count=0, candidates=(benchmark_candidate,))
+
+        def fake_tinybenchmarks(config):
+            return TinyBenchmarksReport(
+                run_id=config.run_id,
+                model_path=config.model_path,
+                tasks=config.tasks,
+                benchmark_score=0.82,
+                task_scores=(TinyBenchmarksTaskScore(task="tinyMMLU", score=0.82, metrics={"acc,none": 0.82}),),
+                raw_results_path=str(config.output_dir / "raw.json"),
+            )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._require_hf_runtime",
+            return_value=(torch, object, TinyPreflightQwen),
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+            return_value=quality_result,
+        ) as quality_mock, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            return_value=materialization_result,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+            return_value=benchmark_result,
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="width-preflight",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=1,
+                    use_optuna=False,
+                    min_free_disk_gb=0.0,
+                    search_space=QwenMultiObjectiveSearchSpace(width_keep_ratios=(0.95,)),
+                    latency_calibration_enabled=False,
+                ),
+                tinybenchmarks_runner=fake_tinybenchmarks,
+            )
+            group_map_path = Path(report.width_pruning_group_map_path or "")
+            group_map_written = group_map_path.exists()
+            payload = json.loads((Path(directory) / "qwen-multi-objective-report.json").read_text(encoding="utf-8"))
+
+        self.assertTrue(group_map_written)
+        self.assertTrue(report.width_pruning_group_map_hash)
+        self.assertEqual(payload["width_pruning_group_map_hash"], report.width_pruning_group_map_hash)
+        self.assertEqual(report.trials[0].recipe["pruning"]["width_pruning_group_map_hash"], report.width_pruning_group_map_hash)
+        self.assertTrue(report.trials[0].params["width_group_ids"])
+        self.assertEqual(
+            quality_mock.call_args.args[0].width_pruning_group_map_path,
+            report.width_pruning_group_map_path,
+        )
 
     def test_lean_policy_proxy_score_prevents_every_trial_becoming_pareto(self):
         quality_results = [fake_quality_report(loss_regression) for loss_regression in (0.01, 0.03, 0.05)]
@@ -911,6 +1119,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             unique_candidate_count=1,
             duplicate_candidate_count=0,
             exhausted_search_space=False,
+            requested_duration_seconds=None,
+            effective_duration_gate=None,
+            stop_reason="trial_count_reached",
             wall_clock_seconds=1.0,
             materialization_policy=MATERIALIZATION_POLICY_LEAN,
             finalist_top_k=3,
