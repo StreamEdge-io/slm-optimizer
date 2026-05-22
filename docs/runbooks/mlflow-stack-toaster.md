@@ -10,7 +10,7 @@ Deploy the stack with generated Kubernetes credentials:
 scripts/k3s/deploy-mlflow-stack-toaster.sh
 ```
 
-The script creates `Secret/mlflow-stack-secrets` in the `mlflow` namespace when it is missing. The generated values are not printed or written to the repository.
+The script creates `Secret/mlflow-stack-secrets` in the `mlflow` namespace when it is missing. It also creates a MinIO-only workload client Secret in `slm-training` so training Jobs can reference credentials from their own namespace. The generated values are not printed or written to the repository.
 
 To rotate credentials on the toaster dev stack, recreate the namespace, PVCs, and stack:
 
@@ -46,6 +46,22 @@ Runtime credentials are stored in Kubernetes `Secret/mlflow-stack-secrets` with 
 - `minio-secret-access-key`
 
 Do not decode or copy these values into committed files, PR text, issue comments, or evidence logs.
+
+Kubernetes Secrets are namespace-scoped. Workloads must reference a Secret in the same namespace as the pod. The deploy script therefore mirrors only the MinIO client keys into the training namespace by default:
+
+- source Secret: `mlflow/mlflow-stack-secrets`
+- client Secret: `slm-training/mlflow-stack-secrets`
+- client keys: `minio-access-key-id`, `minio-secret-access-key`
+
+The client namespace and name are configurable:
+
+```bash
+K3S_MLFLOW_CLIENT_SECRET_NAMESPACE=slm-training \
+K3S_MLFLOW_CLIENT_SECRET_NAME=mlflow-stack-secrets \
+scripts/k3s/deploy-mlflow-stack-toaster.sh
+```
+
+Do not use the `default` namespace as a shared secret namespace for optimizer workloads. It does not bypass Kubernetes namespace scoping and makes ownership and access harder to reason about.
 
 ## Local Access
 
