@@ -205,6 +205,28 @@ class QwenCandidateBenchmarkTests(unittest.TestCase):
         self.assertIn("benchmark.latency_p95_seconds", logged_metrics)
         self.assertIn("benchmark.tokens_per_second", logged_metrics)
 
+    def test_caller_owned_mlflow_mode_returns_metrics_without_stage_run(self):
+        mlflow = mock.MagicMock()
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(sys.modules, {"mlflow": mlflow}):
+            report_path = Path(directory) / "materialization.json"
+            write_materialization_report(report_path)
+
+            report = benchmark_qwen_candidates(
+                QwenCandidateBenchmarkConfig(
+                    run_id="benchmark-138",
+                    materialization_report_path=report_path,
+                    output_dir=Path(directory) / "benchmark",
+                    mlflow_tracking_uri="http://mlflow.example:5000",
+                    mlflow_logging_mode="caller-owned",
+                ),
+                tokenizer_cls=FakeTokenizer,
+                model_cls=FakeModel,
+                torch_module=FakeTorch(),
+            )
+
+        self.assertTrue(report.candidates[0].mlflow["caller_owned"])
+        mlflow.start_run.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

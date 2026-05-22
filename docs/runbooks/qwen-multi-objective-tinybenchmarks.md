@@ -132,6 +132,10 @@ Each trial record includes:
 
 ## MLflow metrics
 
+The multi-objective optimizer owns MLflow candidate runs. In optimizer-driven runs, quality search, materialization, tinyBenchmarks, and latency benchmark helpers return structured payloads and do not create their own MLflow runs. Each optimizer trial creates exactly one run tagged with `slm.run_type=candidate` and `slm.candidate_id=<candidate_id>`. Finalist materialization and calibration update that same run ID with artifact URI, tinyBenchmarks, deployment latency, throughput, and failure metadata.
+
+Helper CLIs still support standalone MLflow logging when invoked directly. The optimizer passes caller-owned MLflow mode to helpers to prevent duplicate candidate-like runs.
+
 - `materialization.policy.lean`
 - `materialization.policy.per_trial`
 - `materialization.skipped_per_trial`
@@ -158,7 +162,7 @@ Heldout loss/perplexity is diagnostic telemetry only and is not the task-quality
 
 ## Observability interpretation
 
-The aggregate MLflow summary run is named `<run_id>-lean-summary`. It records materialization policy, calibration settings, per-trial finalist/materialized/recipe-only state, artifact URIs when present, aggregate counts, and disk free-space metrics.
+The aggregate MLflow summary run is named `<run_id>-lean-summary` and is tagged with `slm.run_type=summary`. It records materialization policy, calibration settings, per-trial finalist/materialized/recipe-only state, artifact URIs when present, aggregate counts, and disk free-space metrics. Summary runs do not use `slm.candidate_id`.
 
 The `qwen-optimizer-metrics.prom` artifact can be copied or mounted into a Prometheus textfile collector path, or used as validation evidence for Grafana panels. Useful gauges include:
 

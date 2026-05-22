@@ -416,6 +416,104 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("benchmark_failed", non_finalist_calibrated[0].failure_modes[0])
         self.assertFalse(calibration_dir_exists)
 
+    def test_optimizer_owns_one_mlflow_candidate_run_per_trial(self):
+        quality_results = [fake_quality_report(loss_regression) for loss_regression in (0.01, 0.02, 0.03)]
+        manifest = types.SimpleNamespace(candidate_dir=Path("/tmp/finalist"), artifact_uri="s3://finalist")
+        materialization_result = types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
+        benchmark_candidate = types.SimpleNamespace(
+            latency_p95_seconds=0.31,
+            tokens_per_second=99.0,
+            quality={"loss_regression": 0.01},
+        )
+        benchmark_result = types.SimpleNamespace(failed_count=0, candidates=(benchmark_candidate,))
+
+        class RunContext:
+            def __init__(self, run_id):
+                self.info = types.SimpleNamespace(run_id=run_id)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, traceback):
+                return None
+
+        class FakeMlflow:
+            def __init__(self):
+                self.created_run_ids = []
+                self.set_tracking_uri = mock.MagicMock()
+                self.set_experiment = mock.MagicMock()
+                self.log_params = mock.MagicMock()
+                self.log_metrics = mock.MagicMock()
+                self.set_tags = mock.MagicMock()
+                self.log_artifacts = mock.MagicMock()
+                self.start_run = mock.MagicMock(side_effect=self._start_run)
+
+            def _start_run(self, **kwargs):
+                run_id = kwargs.get("run_id")
+                if run_id is None:
+                    run_id = f"mlflow-run-{len(self.created_run_ids)}"
+                    self.created_run_ids.append(run_id)
+                return RunContext(run_id)
+
+        fake_mlflow = FakeMlflow()
+
+        def fake_tinybenchmarks(config):
+            return TinyBenchmarksReport(
+                run_id=config.run_id,
+                model_path=config.model_path,
+                tasks=config.tasks,
+                benchmark_score=0.8,
+                task_scores=(TinyBenchmarksTaskScore(task="tinyMMLU", score=0.8, metrics={"acc,none": 0.8}),),
+                raw_results_path=str(config.output_dir / "raw.json"),
+            )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(sys.modules, {"mlflow": fake_mlflow}), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+            side_effect=quality_results,
+        ) as quality_mock, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            return_value=materialization_result,
+        ) as materialize_mock, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+            return_value=benchmark_result,
+        ) as benchmark_mock:
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="multi",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=3,
+                    finalist_top_k=0,
+                    latency_calibration_enabled=False,
+                    use_optuna=False,
+                    mlflow_tracking_uri="http://mlflow.example:5000",
+                ),
+                tinybenchmarks_runner=fake_tinybenchmarks,
+            )
+
+        candidate_creates = [
+            call.kwargs
+            for call in fake_mlflow.start_run.call_args_list
+            if call.kwargs.get("run_id") is None and not call.kwargs.get("run_name", "").endswith("-lean-summary")
+        ]
+        summary_creates = [
+            call.kwargs
+            for call in fake_mlflow.start_run.call_args_list
+            if call.kwargs.get("run_name", "").endswith("-lean-summary")
+        ]
+        self.assertEqual(len(candidate_creates), 3)
+        self.assertEqual(len(summary_creates), 1)
+        self.assertEqual(len({trial.mlflow_run_id for trial in report.trials}), 3)
+        self.assertTrue(all(call.args[0].mlflow_logging_mode == "caller-owned" for call in quality_mock.call_args_list))
+        self.assertTrue(all(call.args[0].mlflow_logging_mode == "caller-owned" for call in materialize_mock.call_args_list))
+        self.assertTrue(all(call.args[0].mlflow_logging_mode == "caller-owned" for call in benchmark_mock.call_args_list))
+        tag_payloads = [call.args[0] for call in fake_mlflow.set_tags.call_args_list]
+        candidate_tags = [tags for tags in tag_payloads if tags.get("slm.run_type") == "candidate"]
+        summary_tags = [tags for tags in tag_payloads if tags.get("slm.run_type") == "summary"]
+        self.assertEqual({tags["slm.candidate_id"] for tags in candidate_tags}, {trial.candidate_id for trial in report.trials})
+        self.assertEqual(len(summary_tags), 1)
+        self.assertNotIn("slm.candidate_id", summary_tags[0])
+
     def test_failed_trial_records_dominated_objectives(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",

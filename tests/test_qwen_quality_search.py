@@ -181,6 +181,27 @@ class QwenQualitySearchTests(unittest.TestCase):
         self.assertEqual(logged_metrics["search.benchmark_iterations"], 3.0)
         self.assertEqual(report.candidates[0].mlflow["run_id"], "mlflow-candidate-1")
 
+    def test_caller_owned_mlflow_mode_returns_payload_without_creating_run(self):
+        mlflow = mock.MagicMock()
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_quality_search._require_hf_runtime",
+            return_value=(torch, TinyTokenizer, TinyQwen),
+        ), mock.patch.dict(sys.modules, {"mlflow": mlflow}):
+            report = run_qwen_quality_search(
+                QwenQualitySearchConfig(
+                    run_id="quality-search-caller-owned",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    candidates=(QwenPruningMaskSpec(candidate_id="accepted", width_keep_ratio=0.95),),
+                    mlflow_tracking_uri="http://mlflow.example:5000",
+                    mlflow_logging_mode="caller-owned",
+                )
+            )
+
+        mlflow.start_run.assert_not_called()
+        self.assertTrue(report.candidates[0].mlflow["caller_owned"])
+
     def test_cuda_request_fails_before_model_load_when_cuda_unavailable(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch(
             "slm_optimizer.optimization.qwen_quality_search._require_hf_runtime",
