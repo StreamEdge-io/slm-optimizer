@@ -82,6 +82,7 @@ class QwenMultiObjectiveConfig:
     width_group_include_weight_magnitude: bool = False
     width_pruning_group_map_path: str | None = None
     width_pruning_group_map_hash: str | None = None
+    allow_width_dense_fallback: bool = False
 
 
 @dataclass(frozen=True)
@@ -486,6 +487,7 @@ def run_qwen_multi_objective_trial(
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
                 mlflow_experiment_name=config.mlflow_experiment_name,
                 mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
+                allow_width_dense_fallback=config.allow_width_dense_fallback,
             )
         )
         if materialization_report.materialized_count == 0:
@@ -526,6 +528,7 @@ def run_qwen_multi_objective_trial(
         if benchmark_report.failed_count:
             raise RuntimeError(";".join(benchmark_report.candidates[0].failure_modes))
         benchmark = benchmark_report.candidates[0]
+        width_materialization = dict(getattr(candidate_manifest, "pruning", {})).get("width_materialization")
         metrics.update(tinybench_report.mlflow_metrics())
         metrics.update(
             {
@@ -539,6 +542,7 @@ def run_qwen_multi_objective_trial(
                 "quality.loss_regression": float(dict(benchmark.quality).get("loss_regression", 0.0)),
                 "materialization.skipped_per_trial": 0.0,
                 "materialization.retained_artifact": 1.0,
+                "materialization.width_dense_fallback": 1.0 if width_materialization == "dense_mask_fallback" else 0.0,
             }
         )
         mlflow_run_id = _log_trial_to_mlflow(
@@ -644,6 +648,7 @@ def _materialize_lean_calibration_candidate(
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
                 mlflow_experiment_name=config.mlflow_experiment_name,
                 mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
+                allow_width_dense_fallback=config.allow_width_dense_fallback,
             )
         )
         if materialization_report.materialized_count == 0:
@@ -684,6 +689,7 @@ def _materialize_lean_calibration_candidate(
         if benchmark_report.failed_count:
             raise RuntimeError(";".join(benchmark_report.candidates[0].failure_modes))
         benchmark = benchmark_report.candidates[0]
+        width_materialization = dict(getattr(candidate_manifest, "pruning", {})).get("width_materialization")
         metrics.update(tinybench_report.mlflow_metrics())
         metrics.update(
             {
@@ -697,6 +703,7 @@ def _materialize_lean_calibration_candidate(
                 "quality.loss_regression": float(dict(benchmark.quality).get("loss_regression", metrics.get("quality.loss_regression", 0.0))),
                 "materialization.finalist_retained": 1.0 if retain_artifact else 0.0,
                 "materialization.retained_artifact": 1.0 if retain_artifact else 0.0,
+                "materialization.width_dense_fallback": 1.0 if width_materialization == "dense_mask_fallback" else 0.0,
                 "latency.calibration_sample": 1.0,
             }
         )
@@ -1011,6 +1018,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--deterministic-smoke", action="store_true")
     parser.add_argument("--tinybenchmarks-tasks", default=",".join(DEFAULT_TINYBENCHMARK_TASKS))
     parser.add_argument("--tinybenchmarks-limit", type=int)
+    parser.add_argument(
+        "--width-keep-ratios",
+        default=os.environ.get("SLM_QWEN_WIDTH_KEEP_RATIOS", "1.0"),
+        help="Comma-separated width keep ratios for the Qwen search space. Default: 1.0",
+    )
+    parser.add_argument(
+        "--width-targets",
+        default=os.environ.get("SLM_QWEN_WIDTH_TARGETS", "self_attn,mlp"),
+        help="Comma-separated width targets for the Qwen search space. Default: self_attn,mlp",
+    )
     parser.add_argument("--benchmark-iterations", type=int, default=3)
     parser.add_argument("--benchmark-max-new-tokens", type=int, default=16)
     parser.add_argument("--finalist-top-k", type=int, default=int(os.environ.get("SLM_QWEN_FINALIST_TOP_K", "3")))
@@ -1026,6 +1043,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--disable-width-group-discovery", action="store_true")
     parser.add_argument("--width-group-discovery-max-workers", type=int)
     parser.add_argument("--width-group-include-weight-magnitude", action="store_true")
+    parser.add_argument(
+        "--allow-width-dense-fallback",
+        action="store_true",
+        default=os.environ.get("SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK", "0") == "1",
+        help="Allow smoke-only dense masked width artifact materialization until structural width compaction lands.",
+    )
     parser.add_argument("--run-until", default=os.environ.get("SLM_QWEN_RUN_UNTIL"))
     parser.add_argument(
         "--min-duration-seconds",
@@ -1056,6 +1079,10 @@ def main(argv: list[str] | None = None) -> int:
             study_name=args.study_name,
             optuna_storage_url=args.optuna_storage_url,
             use_optuna=not args.deterministic_smoke,
+            search_space=QwenMultiObjectiveSearchSpace(
+                width_keep_ratios=_parse_width_keep_ratios(args.width_keep_ratios),
+                width_targets=_parse_csv_values(args.width_targets, field_name="width_targets"),
+            ),
             tinybenchmarks_tasks=tuple(task.strip() for task in args.tinybenchmarks_tasks.split(",") if task.strip()),
             tinybenchmarks_limit=args.tinybenchmarks_limit,
             benchmark_iterations=args.benchmark_iterations,
@@ -1073,10 +1100,25 @@ def main(argv: list[str] | None = None) -> int:
             width_group_discovery_enabled=not args.disable_width_group_discovery,
             width_group_discovery_max_workers=args.width_group_discovery_max_workers,
             width_group_include_weight_magnitude=args.width_group_include_weight_magnitude,
+            allow_width_dense_fallback=args.allow_width_dense_fallback,
         )
     )
     print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
     return 0 if report.failed_count == 0 else 1
+
+
+def _parse_csv_values(value: str, *, field_name: str) -> tuple[str, ...]:
+    values = tuple(item.strip() for item in value.split(",") if item.strip())
+    if not values:
+        raise ValueError(f"{field_name} cannot be empty")
+    return values
+
+
+def _parse_width_keep_ratios(value: str) -> tuple[float, ...]:
+    ratios = tuple(float(item) for item in _parse_csv_values(value, field_name="width_keep_ratios"))
+    if any(ratio <= 0.0 or ratio > 1.0 for ratio in ratios):
+        raise ValueError("width_keep_ratios must be in (0.0, 1.0]")
+    return ratios
 
 
 def _log_trial_to_mlflow(

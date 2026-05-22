@@ -8,6 +8,7 @@ Issue #158 adds default latency calibration. Calibration benchmarks all finalist
 Issue #159 adds a disk free-space guard so long toaster runs fail early before exhausting local storage.
 Issue #160 adds aggregate MLflow summary fields and a Prometheus textfile metrics artifact for lean optimization observability.
 Issue #194 adds an optional width-pruning group discovery preflight. When any configured width keep ratio is below `1.0`, the optimizer loads the model metadata before Optuna starts, discovers dependency-compatible pruning groups, writes `qwen-width-pruning-group-map.json`, and emits structured `qwen_width_pruning_discovery` and `qwen_optimizer_stage` log events for Loki.
+Issue #200 adds width keep-ratio and target controls to the multi-objective CLI and toaster runner so short width-random soaks can be launched through the standard runner.
 
 The objective tuple is:
 
@@ -28,6 +29,8 @@ PYTHONPATH=src python3 -m slm_optimizer.optimization.qwen_multi_objective \
   --device cuda \
   --trial-count 2 \
   --tinybenchmarks-tasks tinyBenchmarks \
+  --width-keep-ratios 1.0 \
+  --width-targets self_attn,mlp \
   --benchmark-iterations 3 \
   --materialization-policy lean \
   --finalist-top-k 3 \
@@ -49,6 +52,8 @@ For compatibility testing of the original per-trial path, set:
 CUDA_VISIBLE_DEVICES=1,2 \
 SLM_QWEN_MULTI_TRIALS=2 \
 SLM_QWEN_TINYBENCH_TASKS=tinyBenchmarks \
+SLM_QWEN_WIDTH_KEEP_RATIOS=1.0 \
+SLM_QWEN_WIDTH_TARGETS=self_attn,mlp \
 SLM_QWEN_MATERIALIZATION_POLICY=lean \
 SLM_QWEN_FINALIST_TOP_K=3 \
 SLM_QWEN_LATENCY_CALIBRATION_COUNT=3 \
@@ -61,6 +66,9 @@ The toaster script starts local MLflow and MinIO port-forwards, reads MinIO cred
 On toaster, use physical `nvidia-smi` GPU indices `1,2` for Qwen optimizer runs. GPU `0` is the local display GPU. The toaster script sets `CUDA_DEVICE_ORDER=PCI_BUS_ID` before Python starts so `CUDA_VISIBLE_DEVICES=1,2` maps to the two Titan RTX cards, then prints the visible CUDA devices and fails early if any visible GPU is below `SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY`, which defaults to `7.0`. The preflight uses compute capability rather than hard-coded GPU model names. When `SLM_QWEN_MULTI_DEVICE=auto` and no CUDA device is available, the preflight is skipped so CPU fallback smoke runs still work.
 
 `SLM_QWEN_MATERIALIZATION_POLICY` accepts `lean` or `per-trial`. If the variable is unset, the script uses `lean`.
+`SLM_QWEN_WIDTH_KEEP_RATIOS` accepts comma-separated width keep ratios. Any value below `1.0` enables width-pruning group discovery before search.
+`SLM_QWEN_WIDTH_TARGETS` accepts comma-separated width targets. The default is `self_attn,mlp`.
+Set `SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=1` only for smoke validation of width-pruned finalist materialization before structural width compaction lands. Dense fallback artifacts are marked as `dense_mask_fallback` and are not deployment-latency claim evidence.
 `SLM_QWEN_FINALIST_TOP_K` controls how many additional top-quality candidates are marked as finalists beyond the Pareto set. The default is `3`.
 `SLM_QWEN_LATENCY_CALIBRATION_COUNT` controls the default calibration sample count. The default is `3`.
 Set `SLM_QWEN_DISABLE_LATENCY_CALIBRATION=1` or pass `--disable-latency-calibration` to disable non-finalist calibration.
@@ -76,6 +84,28 @@ Width-pruning group discovery is enabled by default and is skipped when all conf
 - high-level optimizer stage logs with `event=qwen_optimizer_stage`
 
 Use `--disable-width-group-discovery` only for compatibility/debug runs. Use `--width-group-discovery-max-workers` to constrain parallel per-layer discovery, and `--width-group-include-weight-magnitude` to add static weight-magnitude scores to discovered groups.
+
+## Width-Random Short Soak
+
+Use this command for a 2-trial seeded-random width-pruning smoke after 12.1 is available. It keeps lean finalist materialization enabled and allows the current dense fallback explicitly until structural width compaction lands in Epic 12 (#184).
+
+```bash
+CUDA_VISIBLE_DEVICES=1,2 \
+SLM_QWEN_MULTI_RUN_ID=width-random-short-soak-$(date -u +%Y%m%dT%H%M%SZ) \
+SLM_QWEN_MULTI_ROOT=/tmp/slm-optimizer-width-random-short-soak \
+SLM_QWEN_MULTI_EXPERIMENT=width-random-short-soak \
+SLM_QWEN_MULTI_STUDY=width-random-short-soak \
+SLM_QWEN_MULTI_TRIALS=2 \
+SLM_QWEN_TINYBENCH_TASKS=tinyBenchmarks \
+SLM_QWEN_WIDTH_KEEP_RATIOS=0.95 \
+SLM_QWEN_WIDTH_TARGETS=self_attn,mlp \
+SLM_QWEN_MATERIALIZATION_POLICY=lean \
+SLM_QWEN_FINALIST_TOP_K=2 \
+SLM_QWEN_LATENCY_CALIBRATION_COUNT=2 \
+SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=1 \
+SLM_QWEN_MIN_FREE_DISK_GB=50 \
+scripts/k3s/run-qwen-multi-objective-toaster.sh
+```
 
 ## Materialization policies
 

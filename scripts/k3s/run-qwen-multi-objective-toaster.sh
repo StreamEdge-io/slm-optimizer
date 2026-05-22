@@ -20,6 +20,8 @@ min_duration_seconds="${SLM_QWEN_MIN_DURATION_SECONDS:-}"
 max_deadline_trials="${SLM_QWEN_MAX_DEADLINE_TRIALS:-100000}"
 min_cuda_compute_capability="${SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY:-7.0}"
 tinybench_limit="${SLM_QWEN_TINYBENCH_LIMIT:-}"
+width_keep_ratios="${SLM_QWEN_WIDTH_KEEP_RATIOS:-1.0}"
+width_targets="${SLM_QWEN_WIDTH_TARGETS:-self_attn,mlp}"
 namespace="${K3S_MLFLOW_NAMESPACE:-mlflow}"
 secret_name="${K3S_MLFLOW_SECRET_NAME:-mlflow-stack-secrets}"
 mlflow_port="${K3S_MLFLOW_PORT:-15000}"
@@ -42,6 +44,9 @@ Environment:
   SLM_QWEN_MULTI_TRIALS              Trial count. Default: 2
   SLM_QWEN_TINYBENCH_TASKS           tinyBenchmarks task group/list. Default: tinyBenchmarks
   SLM_QWEN_TINYBENCH_LIMIT           Optional lm-eval limit for quick smoke.
+  SLM_QWEN_WIDTH_KEEP_RATIOS         Comma-separated width keep ratios. Default: 1.0
+  SLM_QWEN_WIDTH_TARGETS             Comma-separated width targets. Default: self_attn,mlp
+  SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK Set to 1 for smoke-only dense width artifact materialization.
   SLM_QWEN_BENCHMARK_ITERATIONS      Latency benchmark iterations. Default: 3
   SLM_QWEN_MATERIALIZATION_POLICY    lean or per-trial. Default: lean
   SLM_QWEN_FINALIST_TOP_K            Additional top quality finalists. Default: 3
@@ -193,6 +198,8 @@ args=(
   --trial-count "$trial_count"
   --study-name "$study_name"
   --tinybenchmarks-tasks "$tasks"
+  --width-keep-ratios "$width_keep_ratios"
+  --width-targets "$width_targets"
   --benchmark-iterations "$benchmark_iterations"
   --benchmark-max-new-tokens "$benchmark_tokens"
   --materialization-policy "$materialization_policy"
@@ -206,6 +213,10 @@ args=(
 
 if [[ "${SLM_QWEN_DISABLE_LATENCY_CALIBRATION:-0}" == "1" ]]; then
   args+=(--disable-latency-calibration)
+fi
+
+if [[ "${SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK:-0}" == "1" ]]; then
+  args+=(--allow-width-dense-fallback)
 fi
 
 if [[ -n "$tinybench_limit" ]]; then
