@@ -43,7 +43,7 @@ Environment:
   K3S_QWEN_MULTI_OBJECTIVE_JOB_NAME    Job name. Default: qwen-multi-objective-width-random-short-soak
   K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT   Requested GPUs. Default: 1
   K3S_QWEN_MULTI_OBJECTIVE_TIMEOUT     Wait timeout. Default: 7200s
-  K3S_MLFLOW_SECRET_NAME               Secret with MinIO keys. Default: mlflow-stack-secrets
+  K3S_MLFLOW_SECRET_NAME               Same-namespace Secret with MinIO keys. Default: mlflow-stack-secrets
   K3S_MLFLOW_TRACKING_URI              In-cluster MLflow URI. Default: http://mlflow.mlflow.svc.cluster.local:5000
   K3S_MLFLOW_S3_ENDPOINT_URL           In-cluster MinIO URI. Default: http://minio.mlflow.svc.cluster.local:9000
   SLM_QWEN_MULTI_TRIALS                Trial count. Default: 2
@@ -66,6 +66,22 @@ if [[ ! -f "$manifest" ]]; then
   echo "missing manifest template: $manifest" >&2
   exit 1
 fi
+
+kubectl create namespace "$namespace" --dry-run=client -o yaml | kubectl apply -f -
+
+if ! kubectl get secret -n "$namespace" "$mlflow_secret_name" >/dev/null 2>&1; then
+  echo "missing same-namespace MLflow client Secret: $namespace/$mlflow_secret_name" >&2
+  echo "run scripts/k3s/deploy-mlflow-stack-toaster.sh from 12.11 to sync MinIO client keys into $namespace" >&2
+  exit 1
+fi
+
+for key in minio-access-key-id minio-secret-access-key; do
+  if [[ "$(kubectl get secret -n "$namespace" "$mlflow_secret_name" -o "go-template={{ if index .data \"$key\" }}present{{ end }}")" != "present" ]]; then
+    echo "missing key $key in Secret $namespace/$mlflow_secret_name" >&2
+    echo "run scripts/k3s/deploy-mlflow-stack-toaster.sh from 12.11 to refresh the MLflow client Secret" >&2
+    exit 1
+  fi
+done
 
 rendered="$(mktemp)"
 cleanup() {
@@ -102,7 +118,6 @@ sed \
   "$manifest" > "$rendered"
 
 echo "Launching k3s Qwen multi-objective Job $namespace/$job_name"
-kubectl create namespace "$namespace" --dry-run=client -o yaml | kubectl apply -f -
 kubectl delete job -n "$namespace" "$job_name" --ignore-not-found --wait=true
 kubectl apply -f "$rendered"
 

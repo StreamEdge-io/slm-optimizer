@@ -49,7 +49,16 @@ For compatibility testing of the original per-trial path, set:
 
 ## Preferred Toaster k3s Job Command
 
-Use the k3s Job launcher for toaster soak validation. This path runs the optimizer inside a pod with `runtimeClassName: nvidia`, requests `nvidia.com/gpu`, uses in-cluster MLflow/MinIO services, and reads MinIO keys from `Secret/mlflow-stack-secrets`.
+Use the k3s Job launcher for toaster soak validation. This path runs the optimizer inside a pod with `runtimeClassName: nvidia`, requests `nvidia.com/gpu`, uses in-cluster MLflow/MinIO services, and reads MinIO keys from the namespace-local `Secret/slm-training/mlflow-stack-secrets`.
+
+Before launching the Job, run the MLflow stack deploy path from 12.11 so the MinIO-only client Secret is synced into the training namespace:
+
+```bash
+scripts/k3s/deploy-mlflow-stack-toaster.sh
+kubectl get secret -n slm-training mlflow-stack-secrets
+```
+
+Do not point the Job at `mlflow/mlflow-stack-secrets`; Kubernetes Secrets are namespace-scoped and pods cannot read Secret refs across namespaces.
 
 ```bash
 K3S_QWEN_MULTI_OBJECTIVE_IMAGE=slm-optimizer:local \
@@ -64,7 +73,7 @@ SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=1 \
 scripts/k3s/run-qwen-multi-objective-job-toaster.sh
 ```
 
-The launcher renders `infra/k3s/orchestrator/qwen-multi-objective-job.yaml`, applies it to the `slm-training` namespace, waits for completion, and prints pod logs. The default Job performs a CUDA preflight inside the pod before the optimizer starts and fails if any visible GPU is below `SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY`, which defaults to `7.0`.
+The launcher verifies `slm-training/mlflow-stack-secrets` exists with `minio-access-key-id` and `minio-secret-access-key`, renders `infra/k3s/orchestrator/qwen-multi-objective-job.yaml`, applies it to the `slm-training` namespace, waits for completion, and prints pod logs. The default Job performs a CUDA preflight inside the pod before the optimizer starts and fails if any visible GPU is below `SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY`, which defaults to `7.0`.
 
 ## Host-Local Toaster Command
 

@@ -38,6 +38,10 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
 
         self.assertIn("qwen-multi-objective-job.yaml", script)
         self.assertIn("kubectl create namespace", script)
+        self.assertIn('kubectl get secret -n "$namespace" "$mlflow_secret_name"', script)
+        self.assertIn("missing same-namespace MLflow client Secret", script)
+        self.assertIn("minio-access-key-id minio-secret-access-key", script)
+        self.assertIn("deploy-mlflow-stack-toaster.sh from 12.11", script)
         self.assertIn("kubectl apply -f \"$rendered\"", script)
         self.assertIn("kubectl wait -n \"$namespace\" --for=condition=complete", script)
         self.assertIn("kubectl logs -n \"$namespace\" \"job/$job_name\"", script)
