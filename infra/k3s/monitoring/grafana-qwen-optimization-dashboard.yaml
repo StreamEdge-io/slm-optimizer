@@ -249,7 +249,7 @@ data:
           "id": 10,
           "targets": [
             {
-              "expr": "{namespace=\"slm-training\"} |~ \"quality_search|qwen_materialization|qwen_candidate_benchmark|qwen_soak\"",
+              "expr": "{namespace=\"slm-training\"} |~ \"qwen_optimizer_stage|qwen_width_pruning_discovery|quality_search|qwen_materialization|qwen_candidate_benchmark|qwen_soak\"",
               "refId": "A"
             }
           ],
@@ -296,6 +296,27 @@ data:
             }
           ],
           "title": "MLflow Run Links And Artifact URIs",
+          "type": "logs"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 24,
+            "x": 0,
+            "y": 48
+          },
+          "id": 13,
+          "targets": [
+            {
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_optimizer_stage\\\"\" | json | line_format \"{{.run_id}} {{.stage}} {{.state}}\"",
+              "refId": "A"
+            }
+          ],
+          "title": "Current Optimization Stage",
           "type": "logs"
         }
       ],

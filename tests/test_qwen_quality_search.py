@@ -16,6 +16,7 @@ from slm_optimizer.optimization.qwen_quality_search import (
     apply_qwen_pruning_masks,
     run_qwen_quality_search,
 )
+from slm_optimizer.optimization.qwen_width_pruning import discover_qwen_width_pruning_groups
 
 
 class TinyProjection(torch.nn.Module):
@@ -56,6 +57,12 @@ class TinyQwen(torch.nn.Module):
 
     def __init__(self, losses=None):
         super().__init__()
+        self.config = types.SimpleNamespace(
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            hidden_size=4,
+            intermediate_size=4,
+        )
         self.model = torch.nn.Module()
         self.model.layers = torch.nn.ModuleList([TinyLayer(), TinyLayer()])
         self.losses = list(losses or [1.0])
@@ -137,6 +144,7 @@ class QwenQualitySearchTests(unittest.TestCase):
                 )
             )
             payload = json.loads((Path(directory) / "qwen-quality-search-report.json").read_text(encoding="utf-8"))
+            group_map_written = (Path(directory) / "qwen-width-pruning-group-map.json").exists()
 
         self.assertEqual(TinyTokenizer.load_kwargs["local_files_only"], True)
         self.assertEqual(TinyQwen.load_kwargs["local_files_only"], True)
@@ -148,6 +156,8 @@ class QwenQualitySearchTests(unittest.TestCase):
         self.assertTrue(all(candidate.masks_restored for candidate in report.candidates))
         self.assertEqual(payload["accepted_count"], 1)
         self.assertEqual(payload["candidates"][0]["width_targets"], ["self_attn", "mlp"])
+        self.assertEqual(payload["width_pruning_group_map"]["group_count"], 12)
+        self.assertTrue(group_map_written)
         self.assertEqual(payload["candidates"][0]["search_benchmark_iterations"], 3)
         self.assertIn("search_latency_p95_seconds", payload["candidates"][0])
         self.assertEqual(TinyTokenizer.padding_sides, ["right", "right", "left", "right", "left"])
@@ -196,6 +206,20 @@ class QwenQualitySearchTests(unittest.TestCase):
 
         self.assertIn("cuda_unavailable", report.failure_modes)
         self.assertEqual(report.accepted_count, 0)
+
+    def test_pruning_masks_can_reference_preflight_group_ids(self):
+        model = TinyQwen(losses=[1.0])
+        group_map = discover_qwen_width_pruning_groups(model, model_id="tiny-qwen", max_workers=1)
+        spec = QwenPruningMaskSpec(
+            candidate_id="group-mask",
+            width_keep_ratio=1.0,
+            width_group_ids=("layer0.mlp.channel0",),
+        )
+
+        with apply_qwen_pruning_masks(torch, model, spec, device="cpu", width_group_map=group_map) as masks:
+            self.assertEqual(masks.count, 3)
+
+        self.assertTrue(masks.restored)
 
 
 if __name__ == "__main__":
