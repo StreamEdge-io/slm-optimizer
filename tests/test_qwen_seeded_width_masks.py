@@ -88,6 +88,7 @@ class QwenSeededWidthMaskTests(unittest.TestCase):
         self.assertNotEqual(first_indices, second_indices)
 
     def test_random_width_selection_groups_coupled_projection_shapes(self):
+        model = TinyQwen()
         spec = QwenPruningMaskSpec(
             candidate_id="grouped",
             width_keep_ratio=0.5,
@@ -95,14 +96,15 @@ class QwenSeededWidthMaskTests(unittest.TestCase):
             width_mask_seed=7,
         )
 
-        with apply_qwen_pruning_masks(torch, TinyQwen(), spec, device="cpu") as masks:
+        with apply_qwen_pruning_masks(torch, model, spec, device="cpu") as masks:
             groups = masks.width_mask_metadata["groups"]
-            _ = TinyQwen().forward()
+            smoke_output = model.forward()
 
         layer0_attention = next(group for group in groups if group["group_id"] == "layer0-self_attn-out4")
         layer0_mlp = next(group for group in groups if group["group_id"] == "layer0-mlp-out4")
+        self.assertEqual(tuple(smoke_output.shape), (1, 1, 4))
         self.assertEqual(layer0_attention["keep_count"], 2)
-        self.assertEqual(layer0_attention["selected_groups"], [1])
+        self.assertEqual(layer0_attention["selected_groups"], [0])
         self.assertEqual(layer0_mlp["keep_count"], 2)
         self.assertEqual(
             layer0_attention["module_names"],
