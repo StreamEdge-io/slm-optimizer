@@ -7,6 +7,7 @@ Issue #157 changes lean mode to materialize retained artifacts only after search
 Issue #158 adds default latency calibration. Calibration benchmarks all finalists first and then representative non-finalists up to the configured calibration count.
 Issue #159 adds a disk free-space guard so long toaster runs fail early before exhausting local storage.
 Issue #160 adds aggregate MLflow summary fields and a Prometheus textfile metrics artifact for lean optimization observability.
+Issue #194 adds an optional width-pruning group discovery preflight. When any configured width keep ratio is below `1.0`, the optimizer loads the model metadata before Optuna starts, discovers dependency-compatible pruning groups, writes `qwen-width-pruning-group-map.json`, and emits structured `qwen_width_pruning_discovery` and `qwen_optimizer_stage` log events for Loki.
 
 The objective tuple is:
 
@@ -64,6 +65,17 @@ On toaster, use physical `nvidia-smi` GPU indices `1,2` for Qwen optimizer runs.
 `SLM_QWEN_LATENCY_CALIBRATION_COUNT` controls the default calibration sample count. The default is `3`.
 Set `SLM_QWEN_DISABLE_LATENCY_CALIBRATION=1` or pass `--disable-latency-calibration` to disable non-finalist calibration.
 `SLM_QWEN_MIN_FREE_DISK_GB` controls the minimum free disk guard. The default is `50` GiB.
+
+## Width-pruning group discovery
+
+Width-pruning group discovery is enabled by default and is skipped when all configured width keep ratios are `1.0`. When enabled, it runs once before Optuna or deterministic trial search and produces:
+
+- `qwen-width-pruning-group-map.json`: immutable preflight artifact with model ID, discovery config, layers, group IDs, channel indices, and artifact hash
+- report fields: `width_pruning_group_map_path` and `width_pruning_group_map_hash`
+- Loki-friendly JSON logs with `event=qwen_width_pruning_discovery` for start, per-layer discovery, and completion
+- high-level optimizer stage logs with `event=qwen_optimizer_stage`
+
+Use `--disable-width-group-discovery` only for compatibility/debug runs. Use `--width-group-discovery-max-workers` to constrain parallel per-layer discovery, and `--width-group-include-weight-magnitude` to add static weight-magnitude scores to discovered groups.
 
 ## Materialization policies
 

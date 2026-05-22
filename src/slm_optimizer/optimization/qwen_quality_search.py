@@ -12,6 +12,12 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .qwen_candidate_benchmark import DEFAULT_BENCHMARK_PROMPTS, _percentile, _run_generate_benchmark
+from .qwen_width_pruning import (
+    QwenWidthPruningGroupMap,
+    discover_qwen_width_pruning_groups,
+    load_qwen_width_group_map,
+    qwen_width_group_map_to_json,
+)
 
 
 DEFAULT_QWEN_MODEL_ID = "Qwen/Qwen2-1.5B"
@@ -33,6 +39,7 @@ class QwenPruningMaskSpec:
     depth_layers: tuple[int, ...] = ()
     width_keep_ratio: float = 1.0
     width_targets: tuple[str, ...] = ("self_attn", "mlp")
+    width_group_ids: tuple[str, ...] = ()
 
     def validate(self) -> None:
         if not self.candidate_id.strip():
@@ -60,6 +67,10 @@ class QwenQualitySearchConfig:
     benchmark_warmup_iterations: int = 1
     benchmark_iterations: int = 3
     benchmark_max_new_tokens: int = 16
+    width_group_discovery_enabled: bool = True
+    width_group_discovery_max_workers: int | None = None
+    width_group_include_weight_magnitude: bool = False
+    width_pruning_group_map_path: str | None = None
     candidates: tuple[QwenPruningMaskSpec, ...] = (
         QwenPruningMaskSpec(candidate_id="depth0-width995", depth_layers=(), width_keep_ratio=0.995),
         QwenPruningMaskSpec(candidate_id="depth0-width99", depth_layers=(), width_keep_ratio=0.99),
@@ -127,6 +138,7 @@ class QwenQualitySearchReport:
     rejected_count: int
     wall_clock_seconds: float
     candidates: tuple[QwenCandidateQualityResult, ...]
+    width_pruning_group_map: Mapping[str, object] | None = None
     failure_modes: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
@@ -142,6 +154,7 @@ class QwenQualitySearchReport:
             "rejected_count": self.rejected_count,
             "wall_clock_seconds": self.wall_clock_seconds,
             "candidates": [candidate.to_dict() for candidate in self.candidates],
+            "width_pruning_group_map": dict(self.width_pruning_group_map) if self.width_pruning_group_map else None,
             "failure_modes": list(self.failure_modes),
         }
 
@@ -211,13 +224,14 @@ def run_qwen_quality_search(config: QwenQualitySearchConfig | None = None) -> Qw
 
     model.to(device)
     model.eval()
+    width_group_map = _discover_width_group_map(search_config, model)
     base_loss = _heldout_next_token_loss(torch, model, tokenizer, search_config.heldout_prompts, device)
     base_perplexity = _perplexity(base_loss)
     max_loss = base_loss * search_config.max_candidate_loss
     results: list[QwenCandidateQualityResult] = []
 
     for candidate in search_config.candidates:
-        with apply_qwen_pruning_masks(torch, model, candidate, device=device) as masks:
+        with apply_qwen_pruning_masks(torch, model, candidate, device=device, width_group_map=width_group_map) as masks:
             candidate_loss = _heldout_next_token_loss(torch, model, tokenizer, search_config.heldout_prompts, device)
             search_latencies, search_generated_tokens = _masked_generation_latency(
                 torch,
@@ -275,12 +289,20 @@ def run_qwen_quality_search(config: QwenQualitySearchConfig | None = None) -> Qw
         rejected_count=sum(1 for result in results if not result.accepted),
         wall_clock_seconds=round(time.monotonic() - start, 6),
         candidates=tuple(results),
+        width_pruning_group_map=_group_map_report_payload(width_group_map),
     )
     _write_report(search_config.output_dir, report)
     return report
 
 
-def apply_qwen_pruning_masks(torch: Any, model: Any, spec: QwenPruningMaskSpec, *, device: str) -> AppliedQwenMasks:
+def apply_qwen_pruning_masks(
+    torch: Any,
+    model: Any,
+    spec: QwenPruningMaskSpec,
+    *,
+    device: str,
+    width_group_map: QwenWidthPruningGroupMap | None = None,
+) -> AppliedQwenMasks:
     """Apply temporary depth and width masks without reloading the model."""
 
     spec.validate()
@@ -293,6 +315,19 @@ def apply_qwen_pruning_masks(torch: Any, model: Any, spec: QwenPruningMaskSpec, 
         if layer_match and int(layer_match.group(1)) in depth_layers:
             handles.append(module.register_forward_hook(_skip_layer_hook))
             continue
+
+        if spec.width_group_ids and width_group_map is not None:
+            selected_groups = {group.group_id: group for group in width_group_map.groups if group.group_id in spec.width_group_ids}
+            missing_group_ids = set(spec.width_group_ids) - set(selected_groups)
+            if missing_group_ids:
+                raise ValueError(f"unknown width_pruning_group_ids: {','.join(sorted(missing_group_ids))}")
+            for group in selected_groups.values():
+                if name in group.module_names:
+                    out_features = int(getattr(module, "out_features", 0) or 0)
+                    if out_features > 0:
+                        channel_indices = group.module_channel_indices.get(name, group.channel_indices)
+                        mask = _channel_mask_from_indices(torch, out_features, channel_indices, device)
+                        handles.append(module.register_forward_hook(_width_mask_hook(mask)))
 
         if spec.width_keep_ratio < 1.0 and _is_width_target(name, spec.width_targets):
             out_features = int(getattr(module, "out_features", 0) or 0)
@@ -514,6 +549,48 @@ def _channel_mask(torch: Any, out_features: int, keep_ratio: float, device: str)
     mask = torch.zeros(out_features, device=device)
     mask[:keep_count] = 1.0
     return mask
+
+
+def _channel_mask_from_indices(torch: Any, out_features: int, channel_indices: Sequence[int], device: str) -> Any:
+    mask = torch.ones(out_features, device=device)
+    for index in channel_indices:
+        if 0 <= int(index) < out_features:
+            mask[int(index)] = 0.0
+    return mask
+
+
+def _discover_width_group_map(config: QwenQualitySearchConfig, model: Any) -> QwenWidthPruningGroupMap | None:
+    if config.width_pruning_group_map_path:
+        return load_qwen_width_group_map(config.width_pruning_group_map_path)
+    if not config.width_group_discovery_enabled:
+        return None
+    if not any(candidate.width_keep_ratio < 1.0 or candidate.width_group_ids for candidate in config.candidates):
+        return None
+
+    width_targets = tuple(sorted({target for candidate in config.candidates for target in candidate.width_targets}))
+    group_map = discover_qwen_width_pruning_groups(
+        model,
+        model_id=config.model_id,
+        width_targets=width_targets,
+        max_workers=config.width_group_discovery_max_workers,
+        include_weight_magnitude=config.width_group_include_weight_magnitude,
+    )
+    path = config.output_dir / "qwen-width-pruning-group-map.json"
+    path.write_text(qwen_width_group_map_to_json(group_map), encoding="utf-8")
+    return group_map
+
+
+def _group_map_report_payload(group_map: QwenWidthPruningGroupMap | None) -> Mapping[str, object] | None:
+    if group_map is None:
+        return None
+    return {
+        "schema_version": group_map.discovery_version,
+        "artifact_hash": group_map.artifact_hash,
+        "group_count": len(group_map.groups),
+        "layers": list(group_map.layers),
+        "width_targets": list(group_map.width_targets),
+        "artifact_path": "qwen-width-pruning-group-map.json",
+    }
 
 
 def _perplexity(loss: float) -> float:

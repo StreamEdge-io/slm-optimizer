@@ -8,6 +8,7 @@ import itertools
 import json
 import os
 import shutil
+import sys
 import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -22,9 +23,11 @@ from .qwen_quality_search import (
     MLFLOW_LOGGING_CALLER_OWNED,
     QwenPruningMaskSpec,
     QwenQualitySearchConfig,
+    _require_hf_runtime,
     run_qwen_quality_search,
 )
 from .qwen_tinybenchmarks import DEFAULT_TINYBENCHMARK_TASKS, TinyBenchmarksConfig, TinyBenchmarksReport, run_tinybenchmarks
+from .qwen_width_pruning import discover_qwen_width_pruning_groups, qwen_width_group_map_to_json
 
 
 FAILED_TRIAL_LATENCY_P95_SECONDS = 999999.0
@@ -42,6 +45,7 @@ class QwenMultiObjectiveSearchSpace:
     depth_layer_counts: tuple[int, ...] = (1, 2)
     width_keep_ratios: tuple[float, ...] = (1.0,)
     width_targets: tuple[str, ...] = ("self_attn", "mlp")
+    width_group_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -73,6 +77,11 @@ class QwenMultiObjectiveConfig:
     mlflow_tracking_uri: str | None = None
     mlflow_experiment_name: str = "qwen-multi-objective"
     materialization_policy: str = MATERIALIZATION_POLICY_LEAN
+    width_group_discovery_enabled: bool = True
+    width_group_discovery_max_workers: int | None = None
+    width_group_include_weight_magnitude: bool = False
+    width_pruning_group_map_path: str | None = None
+    width_pruning_group_map_hash: str | None = None
 
 
 @dataclass(frozen=True)
@@ -140,7 +149,9 @@ class QwenMultiObjectiveReport:
     latency_calibration_enabled: bool
     latency_calibration_count: int
     min_free_disk_gb: float
-    trials: tuple[QwenMultiObjectiveTrialResult, ...]
+    width_pruning_group_map_path: str | None = None
+    width_pruning_group_map_hash: str | None = None
+    trials: tuple[QwenMultiObjectiveTrialResult, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -165,6 +176,8 @@ class QwenMultiObjectiveReport:
             "latency_calibration_enabled": self.latency_calibration_enabled,
             "latency_calibration_count": self.latency_calibration_count,
             "min_free_disk_gb": self.min_free_disk_gb,
+            "width_pruning_group_map_path": self.width_pruning_group_map_path,
+            "width_pruning_group_map_hash": self.width_pruning_group_map_hash,
             "trials": [trial.to_dict() for trial in self.trials],
         }
 
@@ -181,6 +194,14 @@ def run_qwen_multi_objective_optimization(
     start = time.monotonic()
     run_config.output_dir.mkdir(parents=True, exist_ok=True)
     _ensure_min_free_disk(run_config.output_dir, run_config.min_free_disk_gb)
+    _emit_optimizer_stage("width_group_discovery", "start", run_config)
+    run_config = _with_width_pruning_group_preflight(run_config)
+    _emit_optimizer_stage(
+        "width_group_discovery",
+        "complete",
+        run_config,
+        width_pruning_group_map_hash=run_config.width_pruning_group_map_hash or "",
+    )
     trial_results: list[QwenMultiObjectiveTrialResult] = []
     seen_recipe_keys: set[str] = set()
     duplicate_candidate_count = 0
@@ -188,6 +209,7 @@ def run_qwen_multi_objective_optimization(
     deadline_gate = _deadline_gate(run_config, start)
 
     if run_config.use_optuna:
+        _emit_optimizer_stage("optuna_search", "start", run_config)
         duplicate_candidate_count, exhausted_search_space = _run_optuna_trials(
             run_config,
             trial_results,
@@ -196,7 +218,9 @@ def run_qwen_multi_objective_optimization(
             start,
             deadline_gate,
         )
+        _emit_optimizer_stage("optuna_search", "complete", run_config, trial_count=len(trial_results))
     else:
+        _emit_optimizer_stage("deterministic_search", "start", run_config)
         trial_number = 0
         while _should_start_next_trial(run_config, start, deadline_gate, trial_number, exhausted_search_space):
             trial = DeterministicTrial(trial_number)
@@ -214,13 +238,16 @@ def run_qwen_multi_objective_optimization(
             result = _annotate_search_space_metrics(result, deduped)
             trial_results.append(result)
             trial_number += 1
+        _emit_optimizer_stage("deterministic_search", "complete", run_config, trial_count=len(trial_results))
 
     pareto_front = _compute_pareto_front(trial_results)
     pareto_numbers = {point.trial_number for point in pareto_front}
     finalist_numbers = _select_finalist_trial_numbers(trial_results, pareto_numbers, run_config.finalist_top_k)
     ranked = _rank_trials(trial_results, pareto_numbers, finalist_numbers)
     if run_config.materialization_policy == MATERIALIZATION_POLICY_LEAN:
+        _emit_optimizer_stage("finalist_materialization", "start", run_config, finalist_count=len(finalist_numbers))
         ranked = _materialize_lean_finalists(run_config, ranked, tinybenchmarks_runner)
+        _emit_optimizer_stage("finalist_materialization", "complete", run_config, finalist_count=len(finalist_numbers))
 
     wall_clock_seconds = round(time.monotonic() - start, 6)
     report = QwenMultiObjectiveReport(
@@ -243,10 +270,13 @@ def run_qwen_multi_objective_optimization(
         latency_calibration_enabled=run_config.latency_calibration_enabled,
         latency_calibration_count=run_config.latency_calibration_count,
         min_free_disk_gb=run_config.min_free_disk_gb,
+        width_pruning_group_map_path=run_config.width_pruning_group_map_path,
+        width_pruning_group_map_hash=run_config.width_pruning_group_map_hash,
         trials=ranked,
     )
     _write_reports(run_config.output_dir, report, pareto_front)
     _log_report_summary_to_mlflow(run_config, report)
+    _emit_optimizer_stage("reporting", "complete", run_config, completed_count=report.completed_count, failed_count=report.failed_count)
     return report
 
 
@@ -263,6 +293,39 @@ def _compute_pareto_front(trial_results: Sequence[QwenMultiObjectiveTrialResult]
             )
             for result in trial_results
         )
+    )
+
+
+def _with_width_pruning_group_preflight(config: QwenMultiObjectiveConfig) -> QwenMultiObjectiveConfig:
+    if not config.width_group_discovery_enabled:
+        return config
+    if config.width_pruning_group_map_path:
+        return config
+    if not any(float(ratio) < 1.0 for ratio in config.search_space.width_keep_ratios):
+        return config
+
+    torch, _, model_cls = _require_hf_runtime()
+    dtype = torch.float32
+    model = model_cls.from_pretrained(
+        config.model_id,
+        local_files_only=config.local_files_only,
+        trust_remote_code=True,
+        dtype=dtype,
+    )
+    group_map = discover_qwen_width_pruning_groups(
+        model,
+        model_id=config.model_id,
+        width_targets=config.search_space.width_targets,
+        max_workers=config.width_group_discovery_max_workers,
+        include_weight_magnitude=config.width_group_include_weight_magnitude,
+    )
+    path = config.output_dir / "qwen-width-pruning-group-map.json"
+    path.write_text(qwen_width_group_map_to_json(group_map), encoding="utf-8")
+    return replace(
+        config,
+        search_space=replace(config.search_space, width_group_ids=tuple(group.group_id for group in group_map.groups)),
+        width_pruning_group_map_path=str(path),
+        width_pruning_group_map_hash=group_map.artifact_hash,
     )
 
 
@@ -339,12 +402,15 @@ def run_qwen_multi_objective_trial(
                         depth_layers=depth_layers,
                         width_keep_ratio=float(params["width_keep_ratio"]),
                         width_targets=tuple(str(target) for target in params["width_targets"]),
+                        width_group_ids=tuple(str(group_id) for group_id in params.get("width_group_ids", ())),
                     ),
                 ),
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
                 mlflow_experiment_name=config.mlflow_experiment_name,
                 mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
                 artifact_root=config.artifact_root,
+                width_group_discovery_enabled=False,
+                width_pruning_group_map_path=config.width_pruning_group_map_path,
             )
         )
         if quality_report.failure_modes:
@@ -720,16 +786,27 @@ def _candidate_param_space(search_space: QwenMultiObjectiveSearchSpace) -> tuple
     for count in sorted(set(search_space.depth_layer_counts)):
         for depth_layers in itertools.combinations(layers, count):
             for width_keep_ratio in search_space.width_keep_ratios:
-                candidates.append(
-                    {
-                        "recipe_id": _recipe_id(depth_layers, float(width_keep_ratio), search_space.width_targets),
-                        "depth_layer": depth_layers[0],
-                        "depth_layers": tuple(depth_layers),
-                        "depth_removed_layer_count": len(depth_layers),
-                        "width_keep_ratio": float(width_keep_ratio),
-                        "width_targets": tuple(search_space.width_targets),
-                    }
-                )
+                width_group_choices: tuple[str | None, ...] = (None,)
+                if float(width_keep_ratio) < 1.0 and search_space.width_group_ids:
+                    width_group_choices = tuple(str(group_id) for group_id in search_space.width_group_ids)
+                for width_group_id in width_group_choices:
+                    width_group_ids = () if width_group_id is None else (width_group_id,)
+                    candidates.append(
+                        {
+                            "recipe_id": _recipe_id(
+                                depth_layers,
+                                float(width_keep_ratio),
+                                search_space.width_targets,
+                                width_group_ids,
+                            ),
+                            "depth_layer": depth_layers[0],
+                            "depth_layers": tuple(depth_layers),
+                            "depth_removed_layer_count": len(depth_layers),
+                            "width_keep_ratio": float(width_keep_ratio),
+                            "width_targets": tuple(search_space.width_targets),
+                            "width_group_ids": width_group_ids,
+                        }
+                    )
     return tuple(candidates)
 
 
@@ -737,17 +814,31 @@ def _candidate_by_recipe_id(candidates: Sequence[Mapping[str, object]]) -> dict[
     return {str(candidate["recipe_id"]): candidate for candidate in candidates}
 
 
-def _recipe_id(depth_layers: Sequence[int], width_keep_ratio: float, width_targets: Sequence[str]) -> str:
+def _recipe_id(
+    depth_layers: Sequence[int],
+    width_keep_ratio: float,
+    width_targets: Sequence[str],
+    width_group_ids: Sequence[str] = (),
+) -> str:
     depth = ",".join(str(index) for index in depth_layers)
     targets = ",".join(str(target) for target in width_targets)
-    return f"depth={depth}|width={float(width_keep_ratio)}|targets={targets}"
+    groups = ",".join(str(group_id) for group_id in width_group_ids)
+    recipe_id = f"depth={depth}|width={float(width_keep_ratio)}|targets={targets}"
+    if groups:
+        recipe_id = f"{recipe_id}|groups={groups}"
+    return recipe_id
 
 
 def _recipe_key_from_params(params: Mapping[str, object]) -> str:
     recipe_id = params.get("recipe_id")
     if recipe_id is not None:
         return str(recipe_id)
-    return _recipe_id(_depth_layers_from_params(params), float(params["width_keep_ratio"]), tuple(str(target) for target in params["width_targets"]))
+    return _recipe_id(
+        _depth_layers_from_params(params),
+        float(params["width_keep_ratio"]),
+        tuple(str(target) for target in params["width_targets"]),
+        tuple(str(group_id) for group_id in params.get("width_group_ids", ())),
+    )
 
 
 def _depth_layers_from_params(params: Mapping[str, object]) -> tuple[int, ...]:
@@ -932,6 +1023,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min-free-disk-gb", type=float, default=float(os.environ.get("SLM_QWEN_MIN_FREE_DISK_GB", "50")))
     parser.add_argument("--mlflow-tracking-uri")
     parser.add_argument("--mlflow-experiment-name", default="qwen-multi-objective")
+    parser.add_argument("--disable-width-group-discovery", action="store_true")
+    parser.add_argument("--width-group-discovery-max-workers", type=int)
+    parser.add_argument("--width-group-include-weight-magnitude", action="store_true")
     parser.add_argument("--run-until", default=os.environ.get("SLM_QWEN_RUN_UNTIL"))
     parser.add_argument(
         "--min-duration-seconds",
@@ -976,6 +1070,9 @@ def main(argv: list[str] | None = None) -> int:
             mlflow_tracking_uri=args.mlflow_tracking_uri,
             mlflow_experiment_name=args.mlflow_experiment_name,
             materialization_policy=args.materialization_policy,
+            width_group_discovery_enabled=not args.disable_width_group_discovery,
+            width_group_discovery_max_workers=args.width_group_discovery_max_workers,
+            width_group_include_weight_magnitude=args.width_group_include_weight_magnitude,
         )
     )
     print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
@@ -1061,6 +1158,8 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "latency_calibration_enabled": str(report.latency_calibration_enabled).lower(),
         "latency_calibration_count": str(report.latency_calibration_count),
         "finalist_top_k": str(report.finalist_top_k),
+        "width_pruning_group_map_path": report.width_pruning_group_map_path or "",
+        "width_pruning_group_map_hash": report.width_pruning_group_map_hash or "",
         "exhausted_search_space": str(report.exhausted_search_space).lower(),
         "stop_reason": report.stop_reason,
     }
@@ -1254,6 +1353,18 @@ def _free_disk_gb(path: Path) -> float:
     return usage.free / (1024**3)
 
 
+def _emit_optimizer_stage(stage: str, state: str, config: QwenMultiObjectiveConfig, **fields: object) -> None:
+    payload = {
+        "event": "qwen_optimizer_stage",
+        "run_id": config.run_id,
+        "stage": stage,
+        "state": state,
+        "materialization_policy": config.materialization_policy,
+        **fields,
+    }
+    print(json.dumps(payload, sort_keys=True), file=sys.stderr, flush=True)
+
+
 def _candidate_recipe(candidate_id: str, params: Mapping[str, object], config: QwenMultiObjectiveConfig) -> dict[str, object]:
     depth_layers = _depth_layers_from_params(params)
     return {
@@ -1267,6 +1378,9 @@ def _candidate_recipe(candidate_id: str, params: Mapping[str, object], config: Q
             "removed_layer_count": len(depth_layers),
             "width_keep_ratio": float(params["width_keep_ratio"]),
             "width_targets": [str(target) for target in params["width_targets"]],
+            "width_group_ids": [str(group_id) for group_id in params.get("width_group_ids", ())],
+            "width_pruning_group_map_path": config.width_pruning_group_map_path,
+            "width_pruning_group_map_hash": config.width_pruning_group_map_hash,
         },
         "quality_gate": {
             "max_loss_regression": config.max_loss_regression,

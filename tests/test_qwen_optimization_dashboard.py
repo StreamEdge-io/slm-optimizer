@@ -37,6 +37,7 @@ class QwenOptimizationDashboardTests(unittest.TestCase):
         self.assertIn("Job Duration", titles)
         self.assertIn("Kueue Admission State", titles)
         self.assertIn("Pipeline Stage Progress", titles)
+        self.assertIn("Current Optimization Stage", titles)
         self.assertIn("Failures", titles)
         self.assertIn("MLflow Run Links And Artifact URIs", titles)
 
@@ -56,6 +57,8 @@ class QwenOptimizationDashboardTests(unittest.TestCase):
         self.assertIn("kueue_admitted_workloads", expressions)
         self.assertIn("quality.heldout_loss", expressions)
         self.assertIn("benchmark.latency_p95_seconds", expressions)
+        self.assertIn("qwen_optimizer_stage", expressions)
+        self.assertIn("qwen_width_pruning_discovery", expressions)
 
 
 if __name__ == "__main__":
