@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import random
 import re
 import time
 from dataclasses import dataclass, field
@@ -33,6 +35,9 @@ class QwenPruningMaskSpec:
     depth_layers: tuple[int, ...] = ()
     width_keep_ratio: float = 1.0
     width_targets: tuple[str, ...] = ("self_attn", "mlp")
+    width_mask_seed: int | None = None
+    width_selection_strategy: str = "seeded_random"
+    attention_head_dim: int | None = None
 
     def validate(self) -> None:
         if not self.candidate_id.strip():
@@ -43,6 +48,10 @@ class QwenPruningMaskSpec:
             raise ValueError("depth_layers must be non-negative")
         if not self.width_targets:
             raise ValueError("width_targets cannot be empty")
+        if self.width_selection_strategy != "seeded_random":
+            raise ValueError("width_selection_strategy must be seeded_random")
+        if self.attention_head_dim is not None and self.attention_head_dim <= 0:
+            raise ValueError("attention_head_dim must be positive")
 
 
 @dataclass(frozen=True)
@@ -91,6 +100,7 @@ class QwenCandidateQualityResult:
     search_tokens_per_second: float
     search_benchmark_iterations: int
     search_benchmark_warmup_iterations: int
+    width_mask_metadata: Mapping[str, object] = field(default_factory=dict)
     mlflow: Mapping[str, object] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
@@ -110,6 +120,7 @@ class QwenCandidateQualityResult:
             "search_tokens_per_second": self.search_tokens_per_second,
             "search_benchmark_iterations": self.search_benchmark_iterations,
             "search_benchmark_warmup_iterations": self.search_benchmark_warmup_iterations,
+            "width_mask_metadata": dict(self.width_mask_metadata),
             "mlflow": dict(self.mlflow),
         }
 
@@ -149,8 +160,9 @@ class QwenQualitySearchReport:
 class AppliedQwenMasks:
     """Removable runtime mask handles for one Qwen candidate."""
 
-    def __init__(self, handles: Sequence[Any]):
+    def __init__(self, handles: Sequence[Any], *, width_mask_metadata: Mapping[str, object] | None = None):
         self._handles = tuple(handles)
+        self.width_mask_metadata = dict(width_mask_metadata or {})
         self.restored = False
 
     @property
@@ -239,6 +251,7 @@ def run_qwen_quality_search(config: QwenQualitySearchConfig | None = None) -> Qw
                     candidate_perplexity=candidate_perplexity,
                     loss_regression=loss_regression,
                     masks_applied=masks.count,
+                    width_mask_metadata=masks.width_mask_metadata,
                     search_latency_p95_seconds=_percentile(search_latencies, 95),
                     search_tokens_per_second=_tokens_per_second(search_generated_tokens, search_latencies),
                 )
@@ -259,6 +272,7 @@ def run_qwen_quality_search(config: QwenQualitySearchConfig | None = None) -> Qw
                 search_tokens_per_second=round(_tokens_per_second(search_generated_tokens, search_latencies), 6),
                 search_benchmark_iterations=search_config.benchmark_iterations,
                 search_benchmark_warmup_iterations=search_config.benchmark_warmup_iterations,
+                width_mask_metadata=masks.width_mask_metadata,
                 mlflow=mlflow_payload,
             )
         )
@@ -287,6 +301,7 @@ def apply_qwen_pruning_masks(torch: Any, model: Any, spec: QwenPruningMaskSpec, 
     handles: list[Any] = []
     layer_pattern = re.compile(r"(?:^|\.)layers\.(\d+)$")
     depth_layers = set(spec.depth_layers)
+    width_modules: list[tuple[str, Any, int, int | None, str]] = []
 
     for name, module in model.named_modules():
         layer_match = layer_pattern.search(name)
@@ -294,13 +309,20 @@ def apply_qwen_pruning_masks(torch: Any, model: Any, spec: QwenPruningMaskSpec, 
             handles.append(module.register_forward_hook(_skip_layer_hook))
             continue
 
-        if spec.width_keep_ratio < 1.0 and _is_width_target(name, spec.width_targets):
+        target = _width_target_for_module(name, spec.width_targets)
+        if spec.width_keep_ratio < 1.0 and target is not None:
             out_features = int(getattr(module, "out_features", 0) or 0)
             if out_features > 0:
-                mask = _channel_mask(torch, out_features, spec.width_keep_ratio, device)
-                handles.append(module.register_forward_hook(_width_mask_hook(mask)))
+                width_modules.append((name, module, out_features, _layer_index(name), target))
 
-    return AppliedQwenMasks(handles)
+    width_metadata = _build_width_mask_metadata(model, spec, width_modules)
+    for group in width_metadata["groups"]:
+        mask = _channel_mask(torch, int(group["out_features"]), tuple(int(index) for index in group["selected_indices"]), device)
+        for module_name in group["module_names"]:
+            module = next(module for name, module, *_ in width_modules if name == module_name)
+            handles.append(module.register_forward_hook(_width_mask_hook(mask)))
+
+    return AppliedQwenMasks(handles, width_mask_metadata=width_metadata)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -398,6 +420,7 @@ def _log_candidate_to_mlflow(
     candidate_perplexity: float,
     loss_regression: float,
     masks_applied: int,
+    width_mask_metadata: Mapping[str, object],
     search_latency_p95_seconds: float,
     search_tokens_per_second: float,
 ) -> Mapping[str, object]:
@@ -436,6 +459,9 @@ def _log_candidate_to_mlflow(
                 "depth_layers": ",".join(str(index) for index in candidate.depth_layers),
                 "width_keep_ratio": str(candidate.width_keep_ratio),
                 "width_targets": ",".join(candidate.width_targets),
+                "width_selection_strategy": str(width_mask_metadata.get("selection_strategy", "")),
+                "width_mask_seed": str(width_mask_metadata.get("seed", "")),
+                "width_mask_groups": json.dumps(width_mask_metadata.get("groups", ()), sort_keys=True),
                 "artifact_uri": artifact_uri,
             }
         )
@@ -488,9 +514,24 @@ def _require_hf_runtime() -> tuple[Any, Any, Any]:
 
 
 def _is_width_target(module_name: str, targets: Sequence[str]) -> bool:
-    if not any(target in module_name for target in targets):
-        return False
-    return any(suffix in module_name for suffix in ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"))
+    return _width_target_for_module(module_name, targets) is not None
+
+
+def _width_target_for_module(module_name: str, targets: Sequence[str]) -> str | None:
+    if "self_attn" in targets and "self_attn" in module_name and any(
+        suffix in module_name for suffix in ("q_proj", "k_proj", "v_proj", "o_proj")
+    ):
+        return "self_attn"
+    if "mlp" in targets and "mlp" in module_name and any(
+        suffix in module_name for suffix in ("gate_proj", "up_proj", "down_proj")
+    ):
+        return "mlp"
+    return None
+
+
+def _layer_index(module_name: str) -> int | None:
+    match = re.search(r"(?:^|\.)layers\.(\d+)\.", module_name)
+    return int(match.group(1)) if match else None
 
 
 def _skip_layer_hook(module: Any, inputs: tuple[Any, ...], output: Any) -> Any:
@@ -509,10 +550,110 @@ def _width_mask_hook(mask: Any):
     return hook
 
 
-def _channel_mask(torch: Any, out_features: int, keep_ratio: float, device: str) -> Any:
-    keep_count = max(1, min(out_features, int(round(out_features * keep_ratio))))
+def _build_width_mask_metadata(
+    model: Any,
+    spec: QwenPruningMaskSpec,
+    width_modules: Sequence[tuple[str, Any, int, int | None, str]],
+) -> dict[str, object]:
+    seed = spec.width_mask_seed if spec.width_mask_seed is not None else _stable_width_seed(spec)
+    head_dim = spec.attention_head_dim if spec.attention_head_dim is not None else _model_attention_head_dim(model)
+    grouped: dict[tuple[int | None, str, int], list[str]] = {}
+    for name, _module, out_features, layer_index, target in width_modules:
+        grouped.setdefault((layer_index, target, out_features), []).append(name)
+
+    groups: list[dict[str, object]] = []
+    for group_index, ((layer_index, target, out_features), module_names) in enumerate(sorted(grouped.items(), key=lambda item: str(item[0]))):
+        if target == "self_attn" and head_dim is not None:
+            _validate_attention_group(out_features, head_dim, module_names)
+            selected_groups, selected_indices = _selected_attention_head_indices(out_features, head_dim, spec.width_keep_ratio, seed, group_index)
+        else:
+            selected_groups = ()
+            keep_count = _width_keep_count(out_features, spec.width_keep_ratio)
+            selected_indices = _selected_channel_indices(out_features, keep_count, seed, group_index)
+        groups.append(
+            {
+                "group_id": f"layer{layer_index if layer_index is not None else 'global'}-{target}-out{out_features}",
+                "layer_index": layer_index,
+                "target": target,
+                "out_features": out_features,
+                "keep_count": len(selected_indices),
+                "module_names": sorted(module_names),
+                "selected_groups": list(selected_groups),
+                "selected_indices": list(selected_indices),
+            }
+        )
+
+    return {
+        "schema_version": "qwen-width-mask-v1",
+        "selection_strategy": spec.width_selection_strategy,
+        "seed": seed,
+        "width_keep_ratio": spec.width_keep_ratio,
+        "attention_head_dim": head_dim,
+        "groups": groups,
+    }
+
+
+def _stable_width_seed(spec: QwenPruningMaskSpec) -> int:
+    payload = {
+        "candidate_id": spec.candidate_id,
+        "depth_layers": list(spec.depth_layers),
+        "width_keep_ratio": spec.width_keep_ratio,
+        "width_targets": list(spec.width_targets),
+    }
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+    return int(digest[:16], 16)
+
+
+def _model_attention_head_dim(model: Any) -> int | None:
+    config = getattr(model, "config", None)
+    hidden_size = getattr(config, "hidden_size", None)
+    attention_heads = getattr(config, "num_attention_heads", None)
+    if not hidden_size or not attention_heads:
+        return None
+    if int(hidden_size) % int(attention_heads) != 0:
+        return None
+    return int(hidden_size) // int(attention_heads)
+
+
+def _validate_attention_group(out_features: int, head_dim: int, module_names: Sequence[str]) -> None:
+    if out_features % head_dim != 0:
+        raise ValueError(
+            "unsafe width-pruning recipe: attention out_features must be divisible by attention_head_dim "
+            f"for {', '.join(module_names)}"
+        )
+
+
+def _width_keep_count(out_features: int, keep_ratio: float) -> int:
+    return max(1, min(out_features, int(round(out_features * keep_ratio))))
+
+
+def _selected_channel_indices(out_features: int, keep_count: int, seed: int, group_index: int) -> tuple[int, ...]:
+    rng = random.Random(seed + group_index)
+    return tuple(sorted(rng.sample(range(out_features), keep_count)))
+
+
+def _selected_attention_head_indices(
+    out_features: int,
+    head_dim: int,
+    keep_ratio: float,
+    seed: int,
+    group_index: int,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    head_count = out_features // head_dim
+    keep_heads = _width_keep_count(head_count, keep_ratio)
+    selected_heads = _selected_channel_indices(head_count, keep_heads, seed, group_index)
+    selected_indices = tuple(
+        channel
+        for head_index in selected_heads
+        for channel in range(head_index * head_dim, (head_index + 1) * head_dim)
+    )
+    return selected_heads, selected_indices
+
+
+def _channel_mask(torch: Any, out_features: int, selected_indices: Sequence[int], device: str) -> Any:
     mask = torch.zeros(out_features, device=device)
-    mask[:keep_count] = 1.0
+    if selected_indices:
+        mask[list(selected_indices)] = 1.0
     return mask
 
 
