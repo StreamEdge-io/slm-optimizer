@@ -22,6 +22,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _prometheus_metrics,
     _select_finalist_trial_numbers,
     main,
+    run_qwen_multi_objective_trial,
     run_qwen_multi_objective_optimization,
     sample_qwen_multi_objective_params,
 )
@@ -468,6 +469,66 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(non_finalists[0].recipe["base_model_id"], "Qwen/Qwen2-1.5B")
         self.assertEqual(non_finalists[0].metrics["materialization.skipped_per_trial"], 1.0)
         self.assertEqual(non_finalists[0].metrics["objective.benchmark_score"], 0.97)
+
+    def test_lean_finalist_materialization_can_use_width_dense_fallback_for_smoke(self):
+        quality_result = fake_quality_report(0.01)
+        manifest = types.SimpleNamespace(
+            candidate_dir=Path("/tmp/finalist"),
+            artifact_uri="s3://finalist",
+            pruning={"width_materialization": "dense_mask_fallback"},
+        )
+        materialization_result = types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
+        benchmark_candidate = types.SimpleNamespace(
+            latency_p95_seconds=0.33,
+            tokens_per_second=90.0,
+            quality={"loss_regression": 0.01},
+        )
+        benchmark_result = types.SimpleNamespace(failed_count=0, candidates=(benchmark_candidate,))
+
+        def fake_tinybenchmarks(config):
+            return TinyBenchmarksReport(
+                run_id=config.run_id,
+                model_path=config.model_path,
+                tasks=config.tasks,
+                benchmark_score=0.82,
+                task_scores=(TinyBenchmarksTaskScore(task="tinyMMLU", score=0.82, metrics={"acc,none": 0.82}),),
+                raw_results_path=str(config.output_dir / "raw.json"),
+            )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+            return_value=quality_result,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            return_value=materialization_result,
+        ) as materialize_mock, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+            return_value=benchmark_result,
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="width-dense-fallback",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=1,
+                    finalist_top_k=1,
+                    latency_calibration_enabled=False,
+                    use_optuna=False,
+                    search_space=QwenMultiObjectiveSearchSpace(
+                        depth_layer_min=20,
+                        depth_layer_max=20,
+                        depth_layer_counts=(1,),
+                        width_keep_ratios=(0.95,),
+                    ),
+                    width_group_discovery_enabled=False,
+                    allow_width_dense_fallback=True,
+                ),
+                tinybenchmarks_runner=fake_tinybenchmarks,
+            )
+
+        materialize_config = materialize_mock.call_args.args[0]
+        self.assertTrue(materialize_config.allow_width_dense_fallback)
+        self.assertEqual(report.trials[0].metrics["materialization.width_dense_fallback"], 1.0)
 
     def test_width_group_preflight_runs_once_before_search_when_width_enabled(self):
         quality_result = fake_quality_report(0.01)
@@ -1087,6 +1148,54 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertFalse(config.latency_calibration_enabled)
         self.assertEqual(config.latency_calibration_count, 5)
         self.assertEqual(config.min_free_disk_gb, 12.5)
+
+    def test_cli_accepts_width_search_space_and_dense_fallback_controls(self):
+        with mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(
+                [
+                    "--run-id",
+                    "width-random",
+                    "--deterministic-smoke",
+                    "--width-keep-ratios",
+                    "0.95,1.0",
+                    "--width-targets",
+                    "self_attn,mlp",
+                    "--allow-width-dense-fallback",
+                ]
+            )
+
+        self.assertEqual(exit_code, 0)
+        config = run_mock.call_args.args[0]
+        self.assertEqual(config.search_space.width_keep_ratios, (0.95, 1.0))
+        self.assertEqual(config.search_space.width_targets, ("self_attn", "mlp"))
+        self.assertTrue(config.allow_width_dense_fallback)
+
+    def test_width_ratio_reaches_quality_search_candidate_spec(self):
+        with mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+            return_value=fake_quality_report(0.01),
+        ) as quality_mock:
+            report = run_qwen_multi_objective_trial(
+                0,
+                {
+                    "depth_layer": 20,
+                    "depth_layers": (20,),
+                    "depth_removed_layer_count": 1,
+                    "width_keep_ratio": 0.95,
+                    "width_targets": ("self_attn", "mlp"),
+                    "width_group_ids": ("layer0-self_attn-out4",),
+                    "recipe_id": "depth=20|width=0.95|targets=self_attn,mlp|groups=layer0-self_attn-out4",
+                },
+                QwenMultiObjectiveConfig(run_id="width", device="cpu", materialization_policy=MATERIALIZATION_POLICY_LEAN),
+            )
+
+        search_config = quality_mock.call_args.args[0]
+        candidate = search_config.candidates[0]
+        self.assertEqual(report.state, "COMPLETE")
+        self.assertEqual(candidate.width_keep_ratio, 0.95)
+        self.assertEqual(candidate.width_targets, ("self_attn", "mlp"))
+        self.assertEqual(candidate.width_group_ids, ("layer0-self_attn-out4",))
 
     def test_summary_mlflow_and_prometheus_metrics_include_lean_state(self):
         trial = QwenMultiObjectiveTrialResult(
