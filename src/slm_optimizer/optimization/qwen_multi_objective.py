@@ -31,6 +31,7 @@ class QwenMultiObjectiveSearchSpace:
 
     depth_layer_min: int = 20
     depth_layer_max: int = 26
+    depth_layer_choices: tuple[tuple[int, ...], ...] | None = None
     width_keep_ratios: tuple[float, ...] = (1.0,)
     width_targets: tuple[str, ...] = ("self_attn", "mlp")
 
@@ -250,7 +251,9 @@ def run_qwen_multi_objective_trial(
 ) -> QwenMultiObjectiveTrialResult:
     """Run one Qwen candidate according to the configured materialization policy."""
 
-    candidate_id = f"trial-{trial_number:04d}-depth{params['depth_layer']}-width{str(params['width_keep_ratio']).replace('.', '')}"
+    depth_layers = _depth_layers_from_params(params)
+    depth_slug = "-".join(str(layer) for layer in depth_layers)
+    candidate_id = f"trial-{trial_number:04d}-depth{depth_slug}-width{str(params['width_keep_ratio']).replace('.', '')}"
     trial_root = config.output_dir / f"trial-{trial_number:04d}"
     quality_dir = trial_root / "quality"
     materialization_dir = trial_root / "materialization"
@@ -275,7 +278,7 @@ def run_qwen_multi_objective_trial(
                 candidates=(
                     QwenPruningMaskSpec(
                         candidate_id=candidate_id,
-                        depth_layers=(int(params["depth_layer"]),),
+                        depth_layers=depth_layers,
                         width_keep_ratio=float(params["width_keep_ratio"]),
                         width_targets=tuple(str(target) for target in params["width_targets"]),
                     ),
@@ -594,8 +597,9 @@ def sample_qwen_multi_objective_params(trial: object, search_space: QwenMultiObj
     """Sample one Qwen candidate from the constrained Epic 8 search space."""
 
     space = search_space or QwenMultiObjectiveSearchSpace()
+    depth_layers = trial.suggest_categorical("depth_layers", _encoded_depth_layer_choices(space))
     return {
-        "depth_layer": trial.suggest_int("depth_layer", space.depth_layer_min, space.depth_layer_max),
+        "depth_layers": depth_layers,
         "width_keep_ratio": trial.suggest_categorical("width_keep_ratio", space.width_keep_ratios),
         "width_targets": tuple(space.width_targets),
     }
@@ -620,8 +624,19 @@ def _run_optuna_trials(
         load_if_exists=bool(config.optuna_storage_url),
     )
 
+    seen_recipe_keys: set[str] = set()
+
     def objective(trial: object) -> tuple[float, float]:
-        params = sample_qwen_multi_objective_params(trial, config.search_space)
+        try:
+            params = sample_qwen_multi_objective_params(trial, config.search_space)
+            recipe_key = _canonical_recipe_key(params)
+            if recipe_key in seen_recipe_keys:
+                raise ValueError(f"duplicate_recipe: {recipe_key}")
+            seen_recipe_keys.add(recipe_key)
+        except ValueError as exc:
+            result = _pruned_trial_result(int(getattr(trial, "number")), config, str(exc))
+            trial_results.append(result)
+            raise optuna.TrialPruned(str(exc)) from exc
         result = run_qwen_multi_objective_trial(
             int(getattr(trial, "number")),
             params,
@@ -900,6 +915,7 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("min_free_disk_gb cannot be negative")
     if config.search_space.depth_layer_min > config.search_space.depth_layer_max:
         raise ValueError("depth_layer_min cannot exceed depth_layer_max")
+    _encoded_depth_layer_choices(config.search_space)
     if config.materialization_policy not in MATERIALIZATION_POLICIES:
         raise ValueError(f"materialization_policy must be one of {', '.join(MATERIALIZATION_POLICIES)}")
 
@@ -929,14 +945,16 @@ def _free_disk_gb(path: Path) -> float:
 
 
 def _candidate_recipe(candidate_id: str, params: Mapping[str, object], config: QwenMultiObjectiveConfig) -> dict[str, object]:
+    depth_layers = _depth_layers_from_params(params)
     return {
         "schema_version": "qwen-candidate-recipe-v1",
         "candidate_id": candidate_id,
+        "recipe_key": _canonical_recipe_key(params),
         "base_model_id": config.model_id,
         "local_files_only": config.local_files_only,
         "materialization_policy": config.materialization_policy,
         "pruning": {
-            "depth_layers": [int(params["depth_layer"])],
+            "depth_layers": list(depth_layers),
             "width_keep_ratio": float(params["width_keep_ratio"]),
             "width_targets": [str(target) for target in params["width_targets"]],
         },
@@ -944,6 +962,97 @@ def _candidate_recipe(candidate_id: str, params: Mapping[str, object], config: Q
             "max_loss_regression": config.max_loss_regression,
         },
     }
+
+
+def _encoded_depth_layer_choices(space: QwenMultiObjectiveSearchSpace) -> tuple[str, ...]:
+    raw_choices = space.depth_layer_choices or _default_depth_layer_choices(space)
+    encoded: list[str] = []
+    seen: set[str] = set()
+    for raw_choice in raw_choices:
+        if not raw_choice:
+            raise ValueError("depth_layer_choices cannot include an empty recipe")
+        layers = tuple(int(layer) for layer in raw_choice)
+        if tuple(sorted(layers)) != layers:
+            raise ValueError(f"depth_layer_choices must be canonical ascending layer IDs: {raw_choice}")
+        if len(set(layers)) != len(layers):
+            raise ValueError(f"depth_layer_choices cannot include duplicate layers: {raw_choice}")
+        out_of_range = [layer for layer in layers if layer < space.depth_layer_min or layer > space.depth_layer_max]
+        if out_of_range:
+            raise ValueError(
+                "depth_layer_choices must stay within "
+                f"{space.depth_layer_min}..{space.depth_layer_max}: {tuple(out_of_range)}"
+            )
+        encoded_choice = _encode_depth_layers(layers)
+        if encoded_choice in seen:
+            raise ValueError(f"duplicate depth_layer_choice: {encoded_choice}")
+        seen.add(encoded_choice)
+        encoded.append(encoded_choice)
+    if not encoded:
+        raise ValueError("depth_layer_choices cannot be empty")
+    return tuple(encoded)
+
+
+def _default_depth_layer_choices(space: QwenMultiObjectiveSearchSpace) -> tuple[tuple[int, ...], ...]:
+    layers = tuple(range(space.depth_layer_min, space.depth_layer_max + 1))
+    adjacent_pairs = tuple((left, right) for left, right in zip(layers, layers[1:]))
+    return tuple((layer,) for layer in layers) + adjacent_pairs
+
+
+def _encode_depth_layers(depth_layers: Sequence[int]) -> str:
+    return ",".join(str(layer) for layer in depth_layers)
+
+
+def _depth_layers_from_params(params: Mapping[str, object]) -> tuple[int, ...]:
+    if "depth_layers" not in params:
+        return (int(params["depth_layer"]),)
+    raw_depth_layers = params["depth_layers"]
+    if isinstance(raw_depth_layers, str):
+        layers = tuple(int(part) for part in raw_depth_layers.split(",") if part)
+    elif isinstance(raw_depth_layers, Sequence):
+        layers = tuple(int(part) for part in raw_depth_layers)
+    else:
+        raise ValueError(f"unsupported depth_layers value: {raw_depth_layers!r}")
+    if not layers:
+        raise ValueError("depth_layers cannot be empty")
+    if tuple(sorted(layers)) != layers:
+        raise ValueError(f"depth_layers must be canonical ascending layer IDs: {raw_depth_layers!r}")
+    if len(set(layers)) != len(layers):
+        raise ValueError(f"depth_layers cannot contain duplicates: {raw_depth_layers!r}")
+    return layers
+
+
+def _canonical_recipe_key(params: Mapping[str, object]) -> str:
+    return json.dumps(
+        {
+            "depth_layers": _encode_depth_layers(_depth_layers_from_params(params)),
+            "width_keep_ratio": float(params["width_keep_ratio"]),
+            "width_targets": [str(target) for target in params["width_targets"]],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _pruned_trial_result(trial_number: int, config: QwenMultiObjectiveConfig, reason: str) -> QwenMultiObjectiveTrialResult:
+    candidate_id = f"trial-{trial_number:04d}-pruned"
+    metrics = {
+        "objective.pruned": 1.0,
+        "objective.benchmark_score": 0.0,
+        "objective.latency_p95_seconds": FAILED_TRIAL_LATENCY_P95_SECONDS,
+    }
+    _log_trial_to_mlflow(config, candidate_id, {"pruned_reason": reason}, metrics, None, (reason,))
+    return QwenMultiObjectiveTrialResult(
+        trial_number=trial_number,
+        candidate_id=candidate_id,
+        params={"pruned_reason": reason},
+        benchmark_score=0.0,
+        latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+        state="PRUNED",
+        pareto_candidate=False,
+        materialization_policy=config.materialization_policy,
+        metrics=metrics,
+        failure_modes=(reason,),
+    )
 
 
 def _select_finalist_trial_numbers(

@@ -7,6 +7,7 @@ Issue #157 changes lean mode to materialize retained artifacts only after search
 Issue #158 adds default latency calibration. Calibration benchmarks all finalists first and then representative non-finalists up to the configured calibration count.
 Issue #159 adds a disk free-space guard so long toaster runs fail early before exhausting local storage.
 Issue #160 adds aggregate MLflow summary fields and a Prometheus textfile metrics artifact for lean optimization observability.
+Issue #193 aligns Optuna trial parameters with the evaluated Qwen recipe. Depth pruning is sampled from canonical `depth_layers` choices, including one-layer and multi-layer recipes, so reports and MLflow `trial.depth_layers` describe the exact candidate that produced the objective values.
 
 The objective tuple is:
 
@@ -155,6 +156,10 @@ Each trial record includes:
 - `quality.loss_regression`
 
 Heldout loss/perplexity is diagnostic telemetry only and is not the task-quality objective.
+
+## Canonical Optuna recipes
+
+Optuna samples canonical recipe parameters directly. The depth-pruning parameter is `depth_layers`, encoded as a comma-separated layer list such as `20` or `20,21`. The objective evaluates that exact layer list. Invalid configured depth recipes fail validation before the run starts. Duplicate recipes sampled by Optuna are explicitly pruned/skipped and recorded as duplicate failures in the aggregate report instead of being rewritten to a different candidate.
 
 ## Observability interpretation
 
