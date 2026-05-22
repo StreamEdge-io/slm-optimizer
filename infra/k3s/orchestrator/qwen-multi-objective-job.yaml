@@ -1,0 +1,134 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: __JOB_NAME__
+  namespace: __NAMESPACE__
+  labels:
+    app.kubernetes.io/name: slm-optimizer
+    app.kubernetes.io/component: qwen-multi-objective
+    slm.streamedge.io/run-type: width-random-short-soak
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: slm-optimizer
+        app.kubernetes.io/component: qwen-multi-objective
+        slm.streamedge.io/run-type: width-random-short-soak
+    spec:
+      restartPolicy: Never
+      runtimeClassName: nvidia
+      nodeSelector:
+        nvidia.com/gpu.present: "true"
+      containers:
+        - name: qwen-multi-objective
+          image: __IMAGE__
+          imagePullPolicy: __IMAGE_PULL_POLICY__
+          command: ["bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              python - <<'PY'
+              import torch
+
+              print(f"torch_version={torch.__version__}")
+              print(f"cuda_available={torch.cuda.is_available()}")
+              print(f"cuda_device_count={torch.cuda.device_count()}")
+              if not torch.cuda.is_available():
+                  raise SystemExit("cuda_unavailable_in_k3s_job")
+              minimum = tuple(int(part) for part in "__MIN_CUDA_COMPUTE_CAPABILITY__".split("."))
+              for index in range(torch.cuda.device_count()):
+                  capability = torch.cuda.get_device_capability(index)
+                  name = torch.cuda.get_device_name(index)
+                  print(f"cuda_device[{index}]={name} capability={capability[0]}.{capability[1]}")
+                  if capability < minimum:
+                      raise SystemExit(
+                          f"cuda_device_below_minimum:index={index}:capability={capability[0]}.{capability[1]}:minimum={minimum[0]}.{minimum[1]}"
+                      )
+              PY
+
+              allow_width_dense_fallback_args=()
+              if [[ "${SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK:-0}" == "1" ]]; then
+                allow_width_dense_fallback_args+=(--allow-width-dense-fallback)
+              fi
+              if [[ "${SLM_QWEN_DISABLE_LATENCY_CALIBRATION:-0}" == "1" ]]; then
+                latency_calibration_args=(--disable-latency-calibration)
+              else
+                latency_calibration_args=()
+              fi
+
+              PYTHONPATH="${PYTHONPATH:-src}" python -m slm_optimizer.optimization.qwen_multi_objective \
+                --run-id "$SLM_QWEN_MULTI_RUN_ID" \
+                --output-dir "$SLM_QWEN_MULTI_ROOT" \
+                --device cuda \
+                --trial-count "$SLM_QWEN_MULTI_TRIALS" \
+                --study-name "$SLM_QWEN_MULTI_STUDY" \
+                --tinybenchmarks-tasks "$SLM_QWEN_TINYBENCH_TASKS" \
+                --width-keep-ratios "$SLM_QWEN_WIDTH_KEEP_RATIOS" \
+                --width-targets "$SLM_QWEN_WIDTH_TARGETS" \
+                --benchmark-iterations "$SLM_QWEN_BENCHMARK_ITERATIONS" \
+                --benchmark-max-new-tokens "$SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS" \
+                --materialization-policy "$SLM_QWEN_MATERIALIZATION_POLICY" \
+                --finalist-top-k "$SLM_QWEN_FINALIST_TOP_K" \
+                --latency-calibration-count "$SLM_QWEN_LATENCY_CALIBRATION_COUNT" \
+                --min-free-disk-gb "$SLM_QWEN_MIN_FREE_DISK_GB" \
+                --mlflow-tracking-uri "$MLFLOW_TRACKING_URI" \
+                --mlflow-experiment-name "$SLM_QWEN_MULTI_EXPERIMENT" \
+                "${allow_width_dense_fallback_args[@]}" \
+                "${latency_calibration_args[@]}"
+
+              echo "Qwen multi-objective report: $SLM_QWEN_MULTI_ROOT/qwen-multi-objective-report.json"
+          env:
+            - name: PYTHONPATH
+              value: "src"
+            - name: MLFLOW_TRACKING_URI
+              value: "__MLFLOW_TRACKING_URI__"
+            - name: MLFLOW_S3_ENDPOINT_URL
+              value: "__MLFLOW_S3_ENDPOINT_URL__"
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: __MLFLOW_SECRET_NAME__
+                  key: minio-access-key-id
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: __MLFLOW_SECRET_NAME__
+                  key: minio-secret-access-key
+            - name: SLM_QWEN_MULTI_RUN_ID
+              value: "__RUN_ID__"
+            - name: SLM_QWEN_MULTI_ROOT
+              value: "__OUTPUT_ROOT__"
+            - name: SLM_QWEN_MULTI_EXPERIMENT
+              value: "__EXPERIMENT__"
+            - name: SLM_QWEN_MULTI_STUDY
+              value: "__STUDY__"
+            - name: SLM_QWEN_MULTI_TRIALS
+              value: "__TRIAL_COUNT__"
+            - name: SLM_QWEN_TINYBENCH_TASKS
+              value: "__TINYBENCH_TASKS__"
+            - name: SLM_QWEN_WIDTH_KEEP_RATIOS
+              value: "__WIDTH_KEEP_RATIOS__"
+            - name: SLM_QWEN_WIDTH_TARGETS
+              value: "__WIDTH_TARGETS__"
+            - name: SLM_QWEN_MATERIALIZATION_POLICY
+              value: "__MATERIALIZATION_POLICY__"
+            - name: SLM_QWEN_FINALIST_TOP_K
+              value: "__FINALIST_TOP_K__"
+            - name: SLM_QWEN_LATENCY_CALIBRATION_COUNT
+              value: "__LATENCY_CALIBRATION_COUNT__"
+            - name: SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK
+              value: "__ALLOW_WIDTH_DENSE_FALLBACK__"
+            - name: SLM_QWEN_DISABLE_LATENCY_CALIBRATION
+              value: "__DISABLE_LATENCY_CALIBRATION__"
+            - name: SLM_QWEN_BENCHMARK_ITERATIONS
+              value: "__BENCHMARK_ITERATIONS__"
+            - name: SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS
+              value: "__BENCHMARK_MAX_NEW_TOKENS__"
+            - name: SLM_QWEN_MIN_FREE_DISK_GB
+              value: "__MIN_FREE_DISK_GB__"
+          resources:
+            requests:
+              nvidia.com/gpu: "__GPU_COUNT__"
+            limits:
+              nvidia.com/gpu: "__GPU_COUNT__"
