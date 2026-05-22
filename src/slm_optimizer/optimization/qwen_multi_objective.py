@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import itertools
 import json
 import os
 import shutil
@@ -37,6 +38,7 @@ class QwenMultiObjectiveSearchSpace:
 
     depth_layer_min: int = 20
     depth_layer_max: int = 26
+    depth_layer_counts: tuple[int, ...] = (1, 2)
     width_keep_ratios: tuple[float, ...] = (1.0,)
     width_targets: tuple[str, ...] = ("self_attn", "mlp")
 
@@ -116,6 +118,9 @@ class QwenMultiObjectiveReport:
     completed_count: int
     failed_count: int
     pareto_count: int
+    unique_candidate_count: int
+    duplicate_candidate_count: int
+    exhausted_search_space: bool
     wall_clock_seconds: float
     materialization_policy: str
     finalist_top_k: int
@@ -134,6 +139,9 @@ class QwenMultiObjectiveReport:
             "completed_count": self.completed_count,
             "failed_count": self.failed_count,
             "pareto_count": self.pareto_count,
+            "unique_candidate_count": self.unique_candidate_count,
+            "duplicate_candidate_count": self.duplicate_candidate_count,
+            "exhausted_search_space": self.exhausted_search_space,
             "wall_clock_seconds": self.wall_clock_seconds,
             "materialization_policy": self.materialization_policy,
             "finalist_top_k": self.finalist_top_k,
@@ -157,19 +165,32 @@ def run_qwen_multi_objective_optimization(
     run_config.output_dir.mkdir(parents=True, exist_ok=True)
     _ensure_min_free_disk(run_config.output_dir, run_config.min_free_disk_gb)
     trial_results: list[QwenMultiObjectiveTrialResult] = []
+    seen_recipe_keys: set[str] = set()
+    duplicate_candidate_count = 0
+    exhausted_search_space = False
 
     if run_config.use_optuna:
-        _run_optuna_trials(run_config, trial_results, tinybenchmarks_runner)
+        duplicate_candidate_count, exhausted_search_space = _run_optuna_trials(
+            run_config,
+            trial_results,
+            tinybenchmarks_runner,
+            seen_recipe_keys,
+        )
     else:
         for trial_number in range(run_config.trial_count):
             trial = DeterministicTrial(trial_number)
             params = sample_qwen_multi_objective_params(trial, run_config.search_space)
+            deduped = _record_qwen_recipe(params, seen_recipe_keys, run_config.search_space)
+            duplicate_candidate_count += int(deduped.duplicate)
+            exhausted_search_space = exhausted_search_space or deduped.exhausted_search_space
+            seen_recipe_keys.add(_recipe_key_from_params(params))
             result = run_qwen_multi_objective_trial(
                 trial_number,
                 params,
                 run_config,
                 tinybenchmarks_runner=tinybenchmarks_runner,
             )
+            result = _annotate_search_space_metrics(result, deduped)
             trial_results.append(result)
 
     pareto_front = _compute_pareto_front(trial_results)
@@ -187,6 +208,9 @@ def run_qwen_multi_objective_optimization(
         completed_count=sum(1 for result in ranked if result.state == "COMPLETE"),
         failed_count=sum(1 for result in ranked if result.state != "COMPLETE"),
         pareto_count=len(pareto_front),
+        unique_candidate_count=len(seen_recipe_keys),
+        duplicate_candidate_count=duplicate_candidate_count,
+        exhausted_search_space=exhausted_search_space,
         wall_clock_seconds=round(time.monotonic() - start, 6),
         materialization_policy=run_config.materialization_policy,
         finalist_top_k=run_config.finalist_top_k,
@@ -259,7 +283,9 @@ def run_qwen_multi_objective_trial(
 ) -> QwenMultiObjectiveTrialResult:
     """Run one Qwen candidate according to the configured materialization policy."""
 
-    candidate_id = f"trial-{trial_number:04d}-depth{params['depth_layer']}-width{str(params['width_keep_ratio']).replace('.', '')}"
+    depth_layers = _depth_layers_from_params(params)
+    depth_suffix = "-".join(str(index) for index in depth_layers)
+    candidate_id = f"trial-{trial_number:04d}-depth{depth_suffix}-width{str(params['width_keep_ratio']).replace('.', '')}"
     trial_root = config.output_dir / f"trial-{trial_number:04d}"
     quality_dir = trial_root / "quality"
     materialization_dir = trial_root / "materialization"
@@ -284,7 +310,7 @@ def run_qwen_multi_objective_trial(
                 candidates=(
                     QwenPruningMaskSpec(
                         candidate_id=candidate_id,
-                        depth_layers=(int(params["depth_layer"]),),
+                        depth_layers=depth_layers,
                         width_keep_ratio=float(params["width_keep_ratio"]),
                         width_targets=tuple(str(target) for target in params["width_targets"]),
                     ),
@@ -640,18 +666,77 @@ def sample_qwen_multi_objective_params(trial: object, search_space: QwenMultiObj
     """Sample one Qwen candidate from the constrained Epic 8 search space."""
 
     space = search_space or QwenMultiObjectiveSearchSpace()
-    return {
-        "depth_layer": trial.suggest_int("depth_layer", space.depth_layer_min, space.depth_layer_max),
-        "width_keep_ratio": trial.suggest_categorical("width_keep_ratio", space.width_keep_ratios),
-        "width_targets": tuple(space.width_targets),
-    }
+    candidates = _candidate_param_space(space)
+    recipe_id = str(trial.suggest_categorical("recipe_id", tuple(candidate["recipe_id"] for candidate in candidates)))
+    return dict(_candidate_by_recipe_id(candidates)[recipe_id])
+
+
+@dataclass(frozen=True)
+class _RecipeRecord:
+    duplicate: bool
+    exhausted_search_space: bool
+
+
+def _record_qwen_recipe(
+    params: Mapping[str, object],
+    seen_recipe_keys: set[str],
+    search_space: QwenMultiObjectiveSearchSpace,
+) -> _RecipeRecord:
+    recipe_key = _recipe_key_from_params(params)
+    duplicate = recipe_key in seen_recipe_keys
+    exhausted = duplicate and len(seen_recipe_keys) >= len(_candidate_param_space(search_space))
+    return _RecipeRecord(duplicate=duplicate, exhausted_search_space=exhausted)
+
+
+def _candidate_param_space(search_space: QwenMultiObjectiveSearchSpace) -> tuple[dict[str, object], ...]:
+    layers = tuple(range(search_space.depth_layer_min, search_space.depth_layer_max + 1))
+    candidates: list[dict[str, object]] = []
+    for count in sorted(set(search_space.depth_layer_counts)):
+        for depth_layers in itertools.combinations(layers, count):
+            for width_keep_ratio in search_space.width_keep_ratios:
+                candidates.append(
+                    {
+                        "recipe_id": _recipe_id(depth_layers, float(width_keep_ratio), search_space.width_targets),
+                        "depth_layer": depth_layers[0],
+                        "depth_layers": tuple(depth_layers),
+                        "depth_removed_layer_count": len(depth_layers),
+                        "width_keep_ratio": float(width_keep_ratio),
+                        "width_targets": tuple(search_space.width_targets),
+                    }
+                )
+    return tuple(candidates)
+
+
+def _candidate_by_recipe_id(candidates: Sequence[Mapping[str, object]]) -> dict[str, Mapping[str, object]]:
+    return {str(candidate["recipe_id"]): candidate for candidate in candidates}
+
+
+def _recipe_id(depth_layers: Sequence[int], width_keep_ratio: float, width_targets: Sequence[str]) -> str:
+    depth = ",".join(str(index) for index in depth_layers)
+    targets = ",".join(str(target) for target in width_targets)
+    return f"depth={depth}|width={float(width_keep_ratio)}|targets={targets}"
+
+
+def _recipe_key_from_params(params: Mapping[str, object]) -> str:
+    recipe_id = params.get("recipe_id")
+    if recipe_id is not None:
+        return str(recipe_id)
+    return _recipe_id(_depth_layers_from_params(params), float(params["width_keep_ratio"]), tuple(str(target) for target in params["width_targets"]))
+
+
+def _depth_layers_from_params(params: Mapping[str, object]) -> tuple[int, ...]:
+    raw_depth_layers = params.get("depth_layers")
+    if raw_depth_layers is None:
+        return (int(params["depth_layer"]),)
+    return tuple(sorted(int(index) for index in raw_depth_layers))
 
 
 def _run_optuna_trials(
     config: QwenMultiObjectiveConfig,
     trial_results: list[QwenMultiObjectiveTrialResult],
     tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
-) -> None:
+    seen_recipe_keys: set[str],
+) -> tuple[int, bool]:
     try:
         import optuna
     except ModuleNotFoundError as exc:
@@ -665,19 +750,58 @@ def _run_optuna_trials(
         storage=config.optuna_storage_url,
         load_if_exists=bool(config.optuna_storage_url),
     )
+    duplicate_candidate_count = 0
+    exhausted_search_space = False
 
     def objective(trial: object) -> tuple[float, float]:
+        nonlocal duplicate_candidate_count
+        nonlocal exhausted_search_space
         params = sample_qwen_multi_objective_params(trial, config.search_space)
+        deduped = _record_qwen_recipe(params, seen_recipe_keys, config.search_space)
+        duplicate_candidate_count += int(deduped.duplicate)
+        exhausted_search_space = exhausted_search_space or deduped.exhausted_search_space
+        seen_recipe_keys.add(_recipe_key_from_params(params))
         result = run_qwen_multi_objective_trial(
             int(getattr(trial, "number")),
             params,
             config,
             tinybenchmarks_runner=tinybenchmarks_runner,
         )
+        result = _annotate_search_space_metrics(result, deduped)
         trial_results.append(result)
         return result.benchmark_score, result.latency_p95_seconds
 
     study.optimize(objective, n_trials=config.trial_count)
+    return duplicate_candidate_count, exhausted_search_space
+
+
+def _annotate_search_space_metrics(
+    result: QwenMultiObjectiveTrialResult,
+    deduped: _RecipeRecord,
+) -> QwenMultiObjectiveTrialResult:
+    metrics = dict(result.metrics)
+    metrics["search_space.duplicate_sampled"] = 1.0 if deduped.duplicate else 0.0
+    metrics["search_space.duplicate_resampled"] = 0.0
+    metrics["search_space.exhausted"] = 1.0 if deduped.exhausted_search_space else 0.0
+    if isinstance(result, QwenMultiObjectiveTrialResult):
+        return replace(result, metrics=metrics)
+    return QwenMultiObjectiveTrialResult(
+        trial_number=result.trial_number,
+        candidate_id=result.candidate_id,
+        params=dict(result.params),
+        benchmark_score=result.benchmark_score,
+        latency_p95_seconds=result.latency_p95_seconds,
+        state=result.state,
+        pareto_candidate=result.pareto_candidate,
+        materialization_policy=result.materialization_policy,
+        finalist_candidate=result.finalist_candidate,
+        materialized=result.materialized,
+        artifact_uri=result.artifact_uri,
+        mlflow_run_id=getattr(result, "mlflow_run_id", None),
+        recipe=result.recipe,
+        metrics=metrics,
+        failure_modes=result.failure_modes,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -818,6 +942,7 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "latency_calibration_enabled": str(report.latency_calibration_enabled).lower(),
         "latency_calibration_count": str(report.latency_calibration_count),
         "finalist_top_k": str(report.finalist_top_k),
+        "exhausted_search_space": str(report.exhausted_search_space).lower(),
     }
     for trial in report.trials:
         prefix = f"trial.{trial.trial_number}"
@@ -834,6 +959,9 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
         "summary.trial_count": float(report.trial_count),
         "summary.completed_count": float(report.completed_count),
         "summary.failed_count": float(report.failed_count),
+        "summary.unique_candidate_count": float(report.unique_candidate_count),
+        "summary.duplicate_candidate_count": float(report.duplicate_candidate_count),
+        "summary.exhausted_search_space": float(report.exhausted_search_space),
         "summary.finalist_count": float(sum(1 for trial in report.trials if trial.finalist_candidate)),
         "summary.materialized_count": float(sum(1 for trial in report.trials if trial.materialized)),
         "summary.retained_artifact_count": float(
@@ -871,6 +999,7 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "materialized",
                 "benchmark_score",
                 "latency_p95_seconds",
+                "depth_layers",
                 "search_wall_clock_seconds",
                 "search_latency_p95_seconds",
                 "deployment_latency_p95_seconds",
@@ -891,6 +1020,7 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "materialized": trial.materialized,
                     "benchmark_score": trial.benchmark_score,
                     "latency_p95_seconds": trial.latency_p95_seconds,
+                    "depth_layers": ",".join(str(index) for index in _depth_layers_from_params(trial.params)),
                     "search_wall_clock_seconds": trial.metrics.get("search.wall_clock_seconds", ""),
                     "search_latency_p95_seconds": trial.metrics.get("search.latency_p95_seconds", ""),
                     "deployment_latency_p95_seconds": trial.metrics.get("deployment.latency_p95_seconds", ""),
@@ -908,6 +1038,7 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
             "materialized": trial.materialized,
             "benchmark_score": trial.benchmark_score,
             "latency_p95_seconds": trial.latency_p95_seconds,
+            "depth_layers": list(_depth_layers_from_params(trial.params)),
             "search_wall_clock_seconds": trial.metrics.get("search.wall_clock_seconds"),
             "search_latency_p95_seconds": trial.metrics.get("search.latency_p95_seconds"),
             "deployment_latency_p95_seconds": trial.metrics.get("deployment.latency_p95_seconds"),
@@ -955,6 +1086,17 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("min_free_disk_gb cannot be negative")
     if config.search_space.depth_layer_min > config.search_space.depth_layer_max:
         raise ValueError("depth_layer_min cannot exceed depth_layer_max")
+    if not config.search_space.depth_layer_counts:
+        raise ValueError("depth_layer_counts cannot be empty")
+    available_depth_layers = config.search_space.depth_layer_max - config.search_space.depth_layer_min + 1
+    if any(count <= 0 for count in config.search_space.depth_layer_counts):
+        raise ValueError("depth_layer_counts must be positive")
+    if any(count > available_depth_layers for count in config.search_space.depth_layer_counts):
+        raise ValueError("depth_layer_counts cannot exceed available depth layer count")
+    if not config.search_space.width_keep_ratios:
+        raise ValueError("width_keep_ratios cannot be empty")
+    if not config.search_space.width_targets:
+        raise ValueError("width_targets cannot be empty")
     if config.materialization_policy not in MATERIALIZATION_POLICIES:
         raise ValueError(f"materialization_policy must be one of {', '.join(MATERIALIZATION_POLICIES)}")
 
@@ -984,6 +1126,7 @@ def _free_disk_gb(path: Path) -> float:
 
 
 def _candidate_recipe(candidate_id: str, params: Mapping[str, object], config: QwenMultiObjectiveConfig) -> dict[str, object]:
+    depth_layers = _depth_layers_from_params(params)
     return {
         "schema_version": "qwen-candidate-recipe-v1",
         "candidate_id": candidate_id,
@@ -991,7 +1134,8 @@ def _candidate_recipe(candidate_id: str, params: Mapping[str, object], config: Q
         "local_files_only": config.local_files_only,
         "materialization_policy": config.materialization_policy,
         "pruning": {
-            "depth_layers": [int(params["depth_layer"])],
+            "depth_layers": list(depth_layers),
+            "removed_layer_count": len(depth_layers),
             "width_keep_ratio": float(params["width_keep_ratio"]),
             "width_targets": [str(target) for target in params["width_targets"]],
         },
@@ -1118,6 +1262,12 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_failed Qwen optimizer failed trials.",
         "# TYPE slm_qwen_optimizer_failed gauge",
         f"slm_qwen_optimizer_failed {summary_metrics['summary.failed_count']}",
+        "# HELP slm_qwen_optimizer_unique_candidates Unique Qwen optimizer recipes sampled in the run.",
+        "# TYPE slm_qwen_optimizer_unique_candidates gauge",
+        f"slm_qwen_optimizer_unique_candidates {summary_metrics['summary.unique_candidate_count']}",
+        "# HELP slm_qwen_optimizer_duplicate_candidates Duplicate Qwen optimizer recipes sampled in the run.",
+        "# TYPE slm_qwen_optimizer_duplicate_candidates gauge",
+        f"slm_qwen_optimizer_duplicate_candidates {summary_metrics['summary.duplicate_candidate_count']}",
         "# HELP slm_qwen_optimizer_disk_free_gb Free disk space at the run output path.",
         "# TYPE slm_qwen_optimizer_disk_free_gb gauge",
         f"slm_qwen_optimizer_disk_free_gb {summary_metrics['disk.free_gb']}",

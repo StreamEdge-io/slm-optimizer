@@ -28,12 +28,15 @@ from slm_optimizer.optimization.qwen_tinybenchmarks import TinyBenchmarksReport,
 class FakeTrial:
     def __init__(self):
         self.number = 3
+        self.params = {}
 
     def suggest_int(self, name, low, high):
-        return high
+        self.params[name] = high
+        return self.params[name]
 
     def suggest_categorical(self, name, choices):
-        return choices[0]
+        self.params[name] = choices[0]
+        return self.params[name]
 
 
 def fake_quality_report(loss_regression: float, *, search_latency: float | None = None):
@@ -65,9 +68,21 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             QwenMultiObjectiveSearchSpace(depth_layer_min=20, depth_layer_max=24, width_keep_ratios=(1.0,)),
         )
 
-        self.assertEqual(params["depth_layer"], 24)
+        self.assertEqual(params["recipe_id"], "depth=20|width=1.0|targets=self_attn,mlp")
+        self.assertEqual(params["depth_layer"], 20)
+        self.assertEqual(params["depth_layers"], (20,))
         self.assertEqual(params["width_keep_ratio"], 1.0)
         self.assertEqual(params["width_targets"], ("self_attn", "mlp"))
+
+    def test_samples_multi_layer_depth_candidates(self):
+        params = sample_qwen_multi_objective_params(
+            FakeTrial(),
+            QwenMultiObjectiveSearchSpace(depth_layer_min=20, depth_layer_max=24, depth_layer_counts=(2,)),
+        )
+
+        self.assertEqual(params["depth_removed_layer_count"], 2)
+        self.assertEqual(params["recipe_id"], "depth=20,21|width=1.0|targets=self_attn,mlp")
+        self.assertEqual(params["depth_layers"], (20, 21))
 
     def test_free_disk_guard_fails_early_with_diagnostic_report(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch(
@@ -90,6 +105,105 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(payload["free_disk_gb"], 12.5)
         self.assertEqual(payload["min_free_disk_gb"], 50.0)
         self.assertEqual(payload["failure_mode"], "free_disk_below_threshold")
+
+    def test_deterministic_twenty_trial_smoke_reports_expanded_unique_recipes(self):
+        def fake_trial(trial_number, params, config, *, tinybenchmarks_runner):
+            depth_layers = tuple(params["depth_layers"])
+            return QwenMultiObjectiveTrialResult(
+                trial_number=trial_number,
+                candidate_id=f"trial-{trial_number}-depth-{'-'.join(str(index) for index in depth_layers)}",
+                params=dict(params),
+                benchmark_score=1.0 - (trial_number * 0.001),
+                latency_p95_seconds=0.1 + (trial_number * 0.001),
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                metrics={},
+            )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_trial",
+            side_effect=fake_trial,
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="unique-smoke",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=20,
+                    use_optuna=False,
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                )
+            )
+
+        recipe_keys = {tuple(trial.params["depth_layers"]) for trial in report.trials}
+        self.assertEqual(report.trial_count, 20)
+        self.assertGreater(report.unique_candidate_count, 7)
+        self.assertEqual(report.unique_candidate_count, len(recipe_keys))
+        self.assertFalse(report.exhausted_search_space)
+
+    def test_reports_duplicate_and_exhausted_search_space_when_recipe_space_is_spent(self):
+        def fake_trial(trial_number, params, config, *, tinybenchmarks_runner):
+            return QwenMultiObjectiveTrialResult(
+                trial_number=trial_number,
+                candidate_id=f"trial-{trial_number}",
+                params=dict(params),
+                benchmark_score=0.9,
+                latency_p95_seconds=0.2,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                metrics={},
+            )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_trial",
+            side_effect=fake_trial,
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="exhausted-smoke",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=2,
+                    search_space=QwenMultiObjectiveSearchSpace(
+                        depth_layer_min=20,
+                        depth_layer_max=20,
+                        depth_layer_counts=(1,),
+                        width_keep_ratios=(1.0,),
+                    ),
+                    use_optuna=False,
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                )
+            )
+
+        self.assertEqual(report.unique_candidate_count, 1)
+        self.assertEqual(report.duplicate_candidate_count, 1)
+        self.assertTrue(report.exhausted_search_space)
+        self.assertEqual(report.trials[1].metrics["search_space.duplicate_sampled"], 1.0)
+        self.assertEqual(report.trials[1].metrics["search_space.duplicate_resampled"], 0.0)
+        self.assertEqual(report.trials[1].metrics["search_space.exhausted"], 1.0)
+
+    def test_optuna_suggested_recipe_id_matches_evaluated_recipe(self):
+        class RecordingTrial:
+            def __init__(self):
+                self.number = 0
+                self.params = {}
+
+            def suggest_categorical(self, name, choices):
+                value = choices[1]
+                self.params[name] = value
+                return value
+
+        trial = RecordingTrial()
+        params = sample_qwen_multi_objective_params(
+            trial,
+            QwenMultiObjectiveSearchSpace(depth_layer_min=20, depth_layer_max=22, depth_layer_counts=(1, 2)),
+        )
+
+        self.assertEqual(trial.params, {"recipe_id": params["recipe_id"]})
+        self.assertEqual(params["recipe_id"], "depth=21|width=1.0|targets=self_attn,mlp")
+        self.assertEqual(params["depth_layers"], (21,))
 
     def test_deterministic_smoke_writes_pareto_artifacts_and_objectives(self):
         def fake_tinybenchmarks(config):
@@ -794,6 +908,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             completed_count=1,
             failed_count=0,
             pareto_count=1,
+            unique_candidate_count=1,
+            duplicate_candidate_count=0,
+            exhausted_search_space=False,
             wall_clock_seconds=1.0,
             materialization_policy=MATERIALIZATION_POLICY_LEAN,
             finalist_top_k=3,
