@@ -2,6 +2,8 @@
 set -euo pipefail
 
 namespace="${K3S_MLFLOW_NAMESPACE:-mlflow}"
+client_secret_namespace="${K3S_MLFLOW_CLIENT_SECRET_NAMESPACE:-slm-training}"
+client_secret_name="${K3S_MLFLOW_CLIENT_SECRET_NAME:-mlflow-stack-secrets}"
 evidence_dir="${K3S_MLFLOW_EVIDENCE_DIR:-}"
 smoke_job="${K3S_MLFLOW_SMOKE_JOB:-mlflow-smoke-run}"
 verify_job="${K3S_MLFLOW_VERIFY_JOB:-mlflow-verify-run}"
@@ -41,6 +43,9 @@ if [[ -n "$evidence_dir" ]]; then
 fi
 
 run kubectl get secret -n "$namespace" mlflow-stack-secrets
+run kubectl get secret -n "$client_secret_namespace" "$client_secret_name"
+run test "$(kubectl get secret -n "$client_secret_namespace" "$client_secret_name" -o 'go-template={{ if index .data "minio-access-key-id" }}present{{ end }}')" = present
+run test "$(kubectl get secret -n "$client_secret_namespace" "$client_secret_name" -o 'go-template={{ if index .data "minio-secret-access-key" }}present{{ end }}')" = present
 run kubectl rollout status statefulset -n "$namespace" postgresql --timeout=300s
 run kubectl rollout status statefulset -n "$namespace" minio --timeout=300s
 run kubectl wait -n "$namespace" --for=condition=complete job/minio-create-buckets --timeout=300s
