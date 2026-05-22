@@ -10,6 +10,7 @@ import os
 import shutil
 import time
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
@@ -65,10 +66,19 @@ class QwenMultiObjectiveConfig:
     latency_calibration_enabled: bool = True
     latency_calibration_count: int = 3
     min_free_disk_gb: float = 50.0
+    run_until: str | None = None
+    min_duration_seconds: float | None = None
+    max_deadline_trials: int = 100000
     artifact_root: str = "s3://mlflow/artifacts/slm-optimizer"
     mlflow_tracking_uri: str | None = None
     mlflow_experiment_name: str = "qwen-multi-objective"
     materialization_policy: str = MATERIALIZATION_POLICY_LEAN
+
+
+@dataclass(frozen=True)
+class _DeadlineGate:
+    monotonic: float
+    source: str
 
 
 @dataclass(frozen=True)
@@ -121,6 +131,9 @@ class QwenMultiObjectiveReport:
     unique_candidate_count: int
     duplicate_candidate_count: int
     exhausted_search_space: bool
+    requested_duration_seconds: float | None
+    effective_duration_gate: str | None
+    stop_reason: str
     wall_clock_seconds: float
     materialization_policy: str
     finalist_top_k: int
@@ -142,6 +155,10 @@ class QwenMultiObjectiveReport:
             "unique_candidate_count": self.unique_candidate_count,
             "duplicate_candidate_count": self.duplicate_candidate_count,
             "exhausted_search_space": self.exhausted_search_space,
+            "requested_duration_seconds": self.requested_duration_seconds,
+            "effective_duration_gate": self.effective_duration_gate,
+            "actual_duration_seconds": self.wall_clock_seconds,
+            "stop_reason": self.stop_reason,
             "wall_clock_seconds": self.wall_clock_seconds,
             "materialization_policy": self.materialization_policy,
             "finalist_top_k": self.finalist_top_k,
@@ -168,6 +185,7 @@ def run_qwen_multi_objective_optimization(
     seen_recipe_keys: set[str] = set()
     duplicate_candidate_count = 0
     exhausted_search_space = False
+    deadline_gate = _deadline_gate(run_config, start)
 
     if run_config.use_optuna:
         duplicate_candidate_count, exhausted_search_space = _run_optuna_trials(
@@ -175,9 +193,12 @@ def run_qwen_multi_objective_optimization(
             trial_results,
             tinybenchmarks_runner,
             seen_recipe_keys,
+            start,
+            deadline_gate,
         )
     else:
-        for trial_number in range(run_config.trial_count):
+        trial_number = 0
+        while _should_start_next_trial(run_config, start, deadline_gate, trial_number, exhausted_search_space):
             trial = DeterministicTrial(trial_number)
             params = sample_qwen_multi_objective_params(trial, run_config.search_space)
             deduped = _record_qwen_recipe(params, seen_recipe_keys, run_config.search_space)
@@ -192,6 +213,7 @@ def run_qwen_multi_objective_optimization(
             )
             result = _annotate_search_space_metrics(result, deduped)
             trial_results.append(result)
+            trial_number += 1
 
     pareto_front = _compute_pareto_front(trial_results)
     pareto_numbers = {point.trial_number for point in pareto_front}
@@ -200,6 +222,7 @@ def run_qwen_multi_objective_optimization(
     if run_config.materialization_policy == MATERIALIZATION_POLICY_LEAN:
         ranked = _materialize_lean_finalists(run_config, ranked, tinybenchmarks_runner)
 
+    wall_clock_seconds = round(time.monotonic() - start, 6)
     report = QwenMultiObjectiveReport(
         run_id=run_config.run_id,
         study_name=run_config.study_name,
@@ -211,7 +234,10 @@ def run_qwen_multi_objective_optimization(
         unique_candidate_count=len(seen_recipe_keys),
         duplicate_candidate_count=duplicate_candidate_count,
         exhausted_search_space=exhausted_search_space,
-        wall_clock_seconds=round(time.monotonic() - start, 6),
+        requested_duration_seconds=_requested_duration_seconds(start, deadline_gate),
+        effective_duration_gate=deadline_gate.source if deadline_gate else None,
+        stop_reason=_stop_reason(run_config, start, deadline_gate, len(ranked), exhausted_search_space),
+        wall_clock_seconds=wall_clock_seconds,
         materialization_policy=run_config.materialization_policy,
         finalist_top_k=run_config.finalist_top_k,
         latency_calibration_enabled=run_config.latency_calibration_enabled,
@@ -736,6 +762,8 @@ def _run_optuna_trials(
     trial_results: list[QwenMultiObjectiveTrialResult],
     tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
     seen_recipe_keys: set[str],
+    start_monotonic: float,
+    deadline_gate: _DeadlineGate | None,
 ) -> tuple[int, bool]:
     try:
         import optuna
@@ -771,7 +799,8 @@ def _run_optuna_trials(
         trial_results.append(result)
         return result.benchmark_score, result.latency_p95_seconds
 
-    study.optimize(objective, n_trials=config.trial_count)
+    while _should_start_next_trial(config, start_monotonic, deadline_gate, len(trial_results), exhausted_search_space):
+        study.optimize(objective, n_trials=1)
     return duplicate_candidate_count, exhausted_search_space
 
 
@@ -804,6 +833,80 @@ def _annotate_search_space_metrics(
     )
 
 
+def _deadline_mode_enabled(config: QwenMultiObjectiveConfig) -> bool:
+    return bool(config.run_until or config.min_duration_seconds is not None)
+
+
+def _deadline_gate(config: QwenMultiObjectiveConfig, start_monotonic: float) -> _DeadlineGate | None:
+    deadlines: list[_DeadlineGate] = []
+    if config.run_until:
+        now = datetime.now(timezone.utc)
+        target = _parse_run_until(config.run_until, now)
+        deadlines.append(_DeadlineGate(start_monotonic + max(0.0, (target - now).total_seconds()), "run_until"))
+    if config.min_duration_seconds is not None:
+        deadlines.append(_DeadlineGate(start_monotonic + config.min_duration_seconds, "min_duration_seconds"))
+    return max(deadlines, key=lambda deadline: deadline.monotonic) if deadlines else None
+
+
+def _parse_run_until(value: str, now: datetime) -> datetime:
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError("run_until cannot be empty")
+    if stripped.replace(".", "", 1).isdigit():
+        return datetime.fromtimestamp(float(stripped), tz=timezone.utc)
+    parsed = datetime.fromisoformat(stripped.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=now.tzinfo)
+    return parsed.astimezone(timezone.utc)
+
+
+def _should_start_next_trial(
+    config: QwenMultiObjectiveConfig,
+    start_monotonic: float,
+    deadline_gate: _DeadlineGate | None,
+    completed_trials: int,
+    exhausted_search_space: bool,
+) -> bool:
+    if exhausted_search_space:
+        return False
+    if _deadline_mode_enabled(config):
+        if completed_trials >= config.max_deadline_trials:
+            return False
+        if completed_trials < config.trial_count:
+            return True
+        if deadline_gate is not None and time.monotonic() < deadline_gate.monotonic:
+            return True
+        return False
+    return completed_trials < config.trial_count
+
+
+def _requested_duration_seconds(
+    start_monotonic: float,
+    deadline_gate: _DeadlineGate | None,
+) -> float | None:
+    if deadline_gate is None:
+        return None
+    return max(0.0, round(deadline_gate.monotonic - start_monotonic, 6))
+
+
+def _stop_reason(
+    config: QwenMultiObjectiveConfig,
+    start_monotonic: float,
+    deadline_gate: _DeadlineGate | None,
+    completed_trials: int,
+    exhausted_search_space: bool,
+) -> str:
+    if exhausted_search_space:
+        return "search_space_exhausted"
+    if _deadline_mode_enabled(config) and completed_trials >= config.max_deadline_trials:
+        return "max_deadline_trials_reached"
+    if deadline_gate and deadline_gate.source == "run_until" and time.monotonic() >= deadline_gate.monotonic:
+        return "deadline_reached"
+    if deadline_gate and deadline_gate.source == "min_duration_seconds" and time.monotonic() >= deadline_gate.monotonic:
+        return "min_duration_satisfied"
+    return "trial_count_reached"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run Qwen tinyBenchmarks multi-objective optimization")
     parser.add_argument("--run-id", default="qwen-multi-objective")
@@ -829,6 +932,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min-free-disk-gb", type=float, default=float(os.environ.get("SLM_QWEN_MIN_FREE_DISK_GB", "50")))
     parser.add_argument("--mlflow-tracking-uri")
     parser.add_argument("--mlflow-experiment-name", default="qwen-multi-objective")
+    parser.add_argument("--run-until", default=os.environ.get("SLM_QWEN_RUN_UNTIL"))
+    parser.add_argument(
+        "--min-duration-seconds",
+        type=float,
+        default=float(os.environ["SLM_QWEN_MIN_DURATION_SECONDS"])
+        if os.environ.get("SLM_QWEN_MIN_DURATION_SECONDS")
+        else None,
+    )
+    parser.add_argument(
+        "--max-deadline-trials",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_MAX_DEADLINE_TRIALS", "100000")),
+    )
     parser.add_argument(
         "--materialization-policy",
         choices=MATERIALIZATION_POLICIES,
@@ -854,6 +970,9 @@ def main(argv: list[str] | None = None) -> int:
             latency_calibration_enabled=not args.disable_latency_calibration,
             latency_calibration_count=args.latency_calibration_count,
             min_free_disk_gb=args.min_free_disk_gb,
+            run_until=args.run_until,
+            min_duration_seconds=args.min_duration_seconds,
+            max_deadline_trials=args.max_deadline_trials,
             mlflow_tracking_uri=args.mlflow_tracking_uri,
             mlflow_experiment_name=args.mlflow_experiment_name,
             materialization_policy=args.materialization_policy,
@@ -943,7 +1062,12 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "latency_calibration_count": str(report.latency_calibration_count),
         "finalist_top_k": str(report.finalist_top_k),
         "exhausted_search_space": str(report.exhausted_search_space).lower(),
+        "stop_reason": report.stop_reason,
     }
+    if report.effective_duration_gate is not None:
+        params["effective_duration_gate"] = report.effective_duration_gate
+    if report.requested_duration_seconds is not None:
+        params["requested_duration_seconds"] = str(report.requested_duration_seconds)
     for trial in report.trials:
         prefix = f"trial.{trial.trial_number}"
         params[f"{prefix}.candidate_id"] = trial.candidate_id
@@ -962,6 +1086,7 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
         "summary.unique_candidate_count": float(report.unique_candidate_count),
         "summary.duplicate_candidate_count": float(report.duplicate_candidate_count),
         "summary.exhausted_search_space": float(report.exhausted_search_space),
+        "summary.actual_duration_seconds": float(report.wall_clock_seconds),
         "summary.finalist_count": float(sum(1 for trial in report.trials if trial.finalist_candidate)),
         "summary.materialized_count": float(sum(1 for trial in report.trials if trial.materialized)),
         "summary.retained_artifact_count": float(
@@ -1084,6 +1209,10 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("latency_calibration_count cannot be negative")
     if config.min_free_disk_gb < 0:
         raise ValueError("min_free_disk_gb cannot be negative")
+    if config.min_duration_seconds is not None and config.min_duration_seconds < 0:
+        raise ValueError("min_duration_seconds cannot be negative")
+    if config.max_deadline_trials <= 0:
+        raise ValueError("max_deadline_trials must be positive")
     if config.search_space.depth_layer_min > config.search_space.depth_layer_max:
         raise ValueError("depth_layer_min cannot exceed depth_layer_max")
     if not config.search_space.depth_layer_counts:
@@ -1268,6 +1397,9 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_duplicate_candidates Duplicate Qwen optimizer recipes sampled in the run.",
         "# TYPE slm_qwen_optimizer_duplicate_candidates gauge",
         f"slm_qwen_optimizer_duplicate_candidates {summary_metrics['summary.duplicate_candidate_count']}",
+        "# HELP slm_qwen_optimizer_actual_duration_seconds Qwen optimizer run wall-clock duration.",
+        "# TYPE slm_qwen_optimizer_actual_duration_seconds gauge",
+        f"slm_qwen_optimizer_actual_duration_seconds {summary_metrics['summary.actual_duration_seconds']}",
         "# HELP slm_qwen_optimizer_disk_free_gb Free disk space at the run output path.",
         "# TYPE slm_qwen_optimizer_disk_free_gb gauge",
         f"slm_qwen_optimizer_disk_free_gb {summary_metrics['disk.free_gb']}",
