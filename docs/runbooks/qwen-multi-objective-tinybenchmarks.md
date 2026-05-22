@@ -45,6 +45,7 @@ For compatibility testing of the original per-trial path, set:
 ## Toaster command
 
 ```bash
+CUDA_VISIBLE_DEVICES=1,2 \
 SLM_QWEN_MULTI_TRIALS=2 \
 SLM_QWEN_TINYBENCH_TASKS=tinyBenchmarks \
 SLM_QWEN_MATERIALIZATION_POLICY=lean \
@@ -55,6 +56,8 @@ scripts/k3s/run-qwen-multi-objective-toaster.sh
 ```
 
 The toaster script starts local MLflow and MinIO port-forwards, reads MinIO credentials from `Secret/mlflow-stack-secrets`, and does not print decoded credentials.
+
+On toaster, use physical `nvidia-smi` GPU indices `1,2` for Qwen optimizer runs. GPU `0` is the local display GPU. The toaster script sets `CUDA_DEVICE_ORDER=PCI_BUS_ID` before Python starts so `CUDA_VISIBLE_DEVICES=1,2` maps to the two Titan RTX cards, then prints the visible CUDA devices and fails early if any visible GPU is below `SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY`, which defaults to `7.0`. The preflight uses compute capability rather than hard-coded GPU model names. When `SLM_QWEN_MULTI_DEVICE=auto` and no CUDA device is available, the preflight is skipped so CPU fallback smoke runs still work.
 
 `SLM_QWEN_MATERIALIZATION_POLICY` accepts `lean` or `per-trial`. If the variable is unset, the script uses `lean`.
 `SLM_QWEN_FINALIST_TOP_K` controls how many additional top-quality candidates are marked as finalists beyond the Pareto set. The default is `3`.
@@ -96,9 +99,9 @@ Do not set `SLM_QWEN_TINYBENCH_LIMIT` for tinyBenchmarks tasks. The IRT aggregat
 
 ## Search space uniqueness
 
-The default Qwen search space keeps width pruning disabled for latency claims with `width_keep_ratio=1.0`, and expands depth pruning across one-layer and two-layer removal recipes. Trial params include `depth_layers` and `depth_removed_layer_count`; candidate reports and trade-off tables preserve the complete removed-layer set.
+The default Qwen search space keeps width pruning disabled for latency claims with `width_keep_ratio=1.0`, and expands depth pruning across one-layer and two-layer removal recipes. Optuna suggests a canonical `recipe_id` directly, and the optimizer expands that recipe into `depth_layers`, `depth_removed_layer_count`, `width_keep_ratio`, and `width_targets`; candidate reports and trade-off tables preserve the complete removed-layer set.
 
-The optimizer tracks recipe uniqueness across a run. If Optuna or deterministic smoke sampling repeats a recipe, the runner resamples from the configured candidate recipe space when possible. Reports include `unique_candidate_count`, `duplicate_candidate_count`, and `exhausted_search_space`; MLflow summary metrics mirror those fields with `summary.unique_candidate_count`, `summary.duplicate_candidate_count`, and `summary.exhausted_search_space`.
+The optimizer tracks recipe uniqueness across a run. If Optuna or deterministic smoke sampling repeats a recipe, the duplicate is reported but is not silently rewritten into a different evaluated recipe. This keeps Optuna's stored `trial.params` aligned with objective values. Reports include `unique_candidate_count`, `duplicate_candidate_count`, and `exhausted_search_space`; MLflow summary metrics mirror those fields with `summary.unique_candidate_count`, `summary.duplicate_candidate_count`, and `summary.exhausted_search_space`.
 
 ## Deadline and minimum-duration soaks
 

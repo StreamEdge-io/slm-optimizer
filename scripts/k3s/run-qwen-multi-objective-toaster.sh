@@ -18,11 +18,14 @@ min_free_disk_gb="${SLM_QWEN_MIN_FREE_DISK_GB:-50}"
 run_until="${SLM_QWEN_RUN_UNTIL:-}"
 min_duration_seconds="${SLM_QWEN_MIN_DURATION_SECONDS:-}"
 max_deadline_trials="${SLM_QWEN_MAX_DEADLINE_TRIALS:-100000}"
+min_cuda_compute_capability="${SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY:-7.0}"
 tinybench_limit="${SLM_QWEN_TINYBENCH_LIMIT:-}"
 namespace="${K3S_MLFLOW_NAMESPACE:-mlflow}"
 secret_name="${K3S_MLFLOW_SECRET_NAME:-mlflow-stack-secrets}"
 mlflow_port="${K3S_MLFLOW_PORT:-15000}"
 minio_port="${K3S_MINIO_PORT:-19000}"
+
+export CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"
 
 usage() {
   cat <<USAGE
@@ -48,6 +51,7 @@ Environment:
   SLM_QWEN_RUN_UNTIL                 Optional ISO-8601 or epoch deadline for soak mode.
   SLM_QWEN_MIN_DURATION_SECONDS      Optional minimum runtime for soak mode.
   SLM_QWEN_MAX_DEADLINE_TRIALS       Safety cap for deadline/min-duration mode. Default: 100000
+  SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY Minimum visible GPU SM capability. Default: 7.0
   SLM_QWEN_INSTALL_BENCHMARK_DEPS    Set to 1 to install optional deps with pip if missing.
 USAGE
 }
@@ -74,6 +78,63 @@ wait_for_url() {
   done
   echo "$name did not become reachable at $url" >&2
   return 1
+}
+
+print_and_validate_cuda_devices() {
+  if [[ "$device" == "cpu" ]]; then
+    return 0
+  fi
+  if [[ "$device" != "cuda" && "$device" != "auto" ]]; then
+    echo "Unsupported device mode for CUDA preflight: $device" >&2
+    return 1
+  fi
+  SLM_QWEN_MULTI_DEVICE="$device" \
+  SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY="$min_cuda_compute_capability" \
+  python3 - <<'PY'
+import os
+import sys
+
+try:
+    import torch
+except Exception as exc:
+    print(f"CUDA preflight skipped: torch import failed: {exc}", file=sys.stderr)
+    raise
+
+device_mode = os.environ["SLM_QWEN_MULTI_DEVICE"]
+try:
+    minimum_parts = os.environ["SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY"].split(".")
+    if len(minimum_parts) != 2:
+        raise ValueError
+    minimum = tuple(int(part) for part in minimum_parts)
+except ValueError:
+    print("CUDA preflight failed: SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY must look like 7.0", file=sys.stderr)
+    sys.exit(1)
+
+if not torch.cuda.is_available():
+    if device_mode == "auto":
+        print("CUDA preflight skipped: device=auto and no CUDA device is available")
+        sys.exit(0)
+    print("CUDA preflight failed: device=cuda but torch.cuda.is_available() is false", file=sys.stderr)
+    sys.exit(1)
+
+unsupported = []
+print("Visible CUDA devices:")
+for index in range(torch.cuda.device_count()):
+    name = torch.cuda.get_device_name(index)
+    capability = torch.cuda.get_device_capability(index)
+    print(f"  cuda:{index} {name} sm_{capability[0]}{capability[1]}")
+    if capability < minimum:
+        unsupported.append(f"cuda:{index} {name} sm_{capability[0]}{capability[1]}")
+
+if unsupported:
+    print(
+        "CUDA preflight failed: visible GPU below required compute capability "
+        + f"sm_{minimum[0]}{minimum[1]}: "
+        + "; ".join(unsupported),
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
 }
 
 mkdir -p "$root"
@@ -104,6 +165,8 @@ then
     exit 1
   fi
 fi
+
+print_and_validate_cuda_devices
 
 mlflow_log="$(mktemp)"
 minio_log="$(mktemp)"
