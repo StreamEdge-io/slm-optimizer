@@ -201,6 +201,28 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
         self.assertEqual(manifest.mlflow_metrics()["artifact.latency_claim_ready"], 1.0)
         mlflow.log_artifacts.assert_called_once()
 
+    def test_caller_owned_mlflow_mode_skips_stage_run_creation(self):
+        mlflow = mock.MagicMock()
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(sys.modules, {"mlflow": mlflow}):
+            report_path = Path(directory) / "quality-report.json"
+            output_dir = Path(directory) / "candidates"
+            write_quality_report(report_path)
+
+            report = materialize_qwen_candidates(
+                QwenCandidateMaterializationConfig(
+                    run_id="materialize-137",
+                    quality_report_path=report_path,
+                    output_dir=output_dir,
+                    mlflow_tracking_uri="http://mlflow.example:5000",
+                    mlflow_logging_mode="caller-owned",
+                ),
+                tokenizer_cls=FakeTokenizer,
+                model_cls=FakeModel,
+            )
+
+        self.assertTrue(report.candidates[0].mlflow["caller_owned"])
+        mlflow.start_run.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

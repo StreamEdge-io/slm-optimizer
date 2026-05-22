@@ -109,6 +109,18 @@ Lean calibration materializes candidates sequentially, so only one temporary mod
 
 Do not set `SLM_QWEN_TINYBENCH_LIMIT` for tinyBenchmarks tasks. The IRT aggregation requires the full selected item set.
 
+## Search space uniqueness
+
+The default Qwen search space keeps width pruning disabled for latency claims with `width_keep_ratio=1.0`, and expands depth pruning across one-layer and two-layer removal recipes. Optuna suggests a canonical `recipe_id` directly, and the optimizer expands that recipe into `depth_layers`, `depth_removed_layer_count`, `width_keep_ratio`, and `width_targets`; candidate reports and trade-off tables preserve the complete removed-layer set.
+
+The optimizer tracks recipe uniqueness across a run. If Optuna or deterministic smoke sampling repeats a recipe, the duplicate is reported but is not silently rewritten into a different evaluated recipe. This keeps Optuna's stored `trial.params` aligned with objective values. Reports include `unique_candidate_count`, `duplicate_candidate_count`, and `exhausted_search_space`; MLflow summary metrics mirror those fields with `summary.unique_candidate_count`, `summary.duplicate_candidate_count`, and `summary.exhausted_search_space`.
+
+## Deadline and minimum-duration soaks
+
+Fixed trial-count mode remains the default. For long toaster soaks, set `SLM_QWEN_RUN_UNTIL` to an ISO-8601 timestamp or epoch seconds, or set `SLM_QWEN_MIN_DURATION_SECONDS` to keep launching additional trials until the requested duration is satisfied. `SLM_QWEN_MAX_DEADLINE_TRIALS` is a safety cap for deadline/min-duration runs.
+
+The optimizer finishes the current trial before stopping and still writes a complete report. Deadline reports include `requested_duration_seconds`, `effective_duration_gate`, `actual_duration_seconds`, `stop_reason`, `completed_count`, finalist count, and materialized count. If both `SLM_QWEN_RUN_UNTIL` and `SLM_QWEN_MIN_DURATION_SECONDS` are set, the later gate controls the run and `effective_duration_gate` records which gate was controlling. Expected stop reasons include `trial_count_reached`, `deadline_reached`, `min_duration_satisfied`, `search_space_exhausted`, and `max_deadline_trials_reached`.
+
 If `optuna` or `lm_eval` is missing, install dependencies first:
 
 ```bash
@@ -144,6 +156,10 @@ Each trial record includes:
 
 ## MLflow metrics
 
+The multi-objective optimizer owns MLflow candidate runs. In optimizer-driven runs, quality search, materialization, tinyBenchmarks, and latency benchmark helpers return structured payloads and do not create their own MLflow runs. Each optimizer trial creates exactly one run tagged with `slm.run_type=candidate` and `slm.candidate_id=<candidate_id>`. Finalist materialization and calibration update that same run ID with artifact URI, tinyBenchmarks, deployment latency, throughput, and failure metadata.
+
+Helper CLIs still support standalone MLflow logging when invoked directly. The optimizer passes caller-owned MLflow mode to helpers to prevent duplicate candidate-like runs.
+
 - `materialization.policy.lean`
 - `materialization.policy.per_trial`
 - `materialization.skipped_per_trial`
@@ -170,7 +186,7 @@ Heldout loss/perplexity is diagnostic telemetry only and is not the task-quality
 
 ## Observability interpretation
 
-The aggregate MLflow summary run is named `<run_id>-lean-summary`. It records materialization policy, calibration settings, per-trial finalist/materialized/recipe-only state, artifact URIs when present, aggregate counts, and disk free-space metrics.
+The aggregate MLflow summary run is named `<run_id>-lean-summary` and is tagged with `slm.run_type=summary`. It records materialization policy, calibration settings, per-trial finalist/materialized/recipe-only state, artifact URIs when present, aggregate counts, and disk free-space metrics. Summary runs do not use `slm.candidate_id`.
 
 The `qwen-optimizer-metrics.prom` artifact can be copied or mounted into a Prometheus textfile collector path, or used as validation evidence for Grafana panels. Useful gauges include:
 

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import csv
+import itertools
 import json
 import os
 import shutil
 import sys
 import time
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
@@ -18,6 +20,7 @@ from .qwen_candidate_benchmark import QwenCandidateBenchmarkConfig, benchmark_qw
 from .qwen_candidate_materialization import QwenCandidateMaterializationConfig, materialize_qwen_candidates
 from .qwen_quality_search import (
     DEFAULT_QWEN_MODEL_ID,
+    MLFLOW_LOGGING_CALLER_OWNED,
     QwenPruningMaskSpec,
     QwenQualitySearchConfig,
     _require_hf_runtime,
@@ -39,6 +42,7 @@ class QwenMultiObjectiveSearchSpace:
 
     depth_layer_min: int = 20
     depth_layer_max: int = 26
+    depth_layer_counts: tuple[int, ...] = (1, 2)
     width_keep_ratios: tuple[float, ...] = (1.0,)
     width_targets: tuple[str, ...] = ("self_attn", "mlp")
     width_group_ids: tuple[str, ...] = ()
@@ -66,6 +70,9 @@ class QwenMultiObjectiveConfig:
     latency_calibration_enabled: bool = True
     latency_calibration_count: int = 3
     min_free_disk_gb: float = 50.0
+    run_until: str | None = None
+    min_duration_seconds: float | None = None
+    max_deadline_trials: int = 100000
     artifact_root: str = "s3://mlflow/artifacts/slm-optimizer"
     mlflow_tracking_uri: str | None = None
     mlflow_experiment_name: str = "qwen-multi-objective"
@@ -75,6 +82,12 @@ class QwenMultiObjectiveConfig:
     width_group_include_weight_magnitude: bool = False
     width_pruning_group_map_path: str | None = None
     width_pruning_group_map_hash: str | None = None
+
+
+@dataclass(frozen=True)
+class _DeadlineGate:
+    monotonic: float
+    source: str
 
 
 @dataclass(frozen=True)
@@ -90,6 +103,7 @@ class QwenMultiObjectiveTrialResult:
     finalist_candidate: bool = False
     materialized: bool = False
     artifact_uri: str | None = None
+    mlflow_run_id: str | None = None
     recipe: Mapping[str, object] = field(default_factory=dict)
     metrics: Mapping[str, float] = field(default_factory=dict)
     failure_modes: tuple[str, ...] = ()
@@ -107,6 +121,7 @@ class QwenMultiObjectiveTrialResult:
             "finalist_candidate": self.finalist_candidate,
             "materialized": self.materialized,
             "artifact_uri": self.artifact_uri,
+            "mlflow_run_id": self.mlflow_run_id,
             "recipe": dict(self.recipe),
             "metrics": dict(self.metrics),
             "failure_modes": list(self.failure_modes),
@@ -122,6 +137,12 @@ class QwenMultiObjectiveReport:
     completed_count: int
     failed_count: int
     pareto_count: int
+    unique_candidate_count: int
+    duplicate_candidate_count: int
+    exhausted_search_space: bool
+    requested_duration_seconds: float | None
+    effective_duration_gate: str | None
+    stop_reason: str
     wall_clock_seconds: float
     materialization_policy: str
     finalist_top_k: int
@@ -142,6 +163,13 @@ class QwenMultiObjectiveReport:
             "completed_count": self.completed_count,
             "failed_count": self.failed_count,
             "pareto_count": self.pareto_count,
+            "unique_candidate_count": self.unique_candidate_count,
+            "duplicate_candidate_count": self.duplicate_candidate_count,
+            "exhausted_search_space": self.exhausted_search_space,
+            "requested_duration_seconds": self.requested_duration_seconds,
+            "effective_duration_gate": self.effective_duration_gate,
+            "actual_duration_seconds": self.wall_clock_seconds,
+            "stop_reason": self.stop_reason,
             "wall_clock_seconds": self.wall_clock_seconds,
             "materialization_policy": self.materialization_policy,
             "finalist_top_k": self.finalist_top_k,
@@ -175,23 +203,41 @@ def run_qwen_multi_objective_optimization(
         width_pruning_group_map_hash=run_config.width_pruning_group_map_hash or "",
     )
     trial_results: list[QwenMultiObjectiveTrialResult] = []
+    seen_recipe_keys: set[str] = set()
+    duplicate_candidate_count = 0
+    exhausted_search_space = False
+    deadline_gate = _deadline_gate(run_config, start)
 
     if run_config.use_optuna:
         _emit_optimizer_stage("optuna_search", "start", run_config)
-        _run_optuna_trials(run_config, trial_results, tinybenchmarks_runner)
+        duplicate_candidate_count, exhausted_search_space = _run_optuna_trials(
+            run_config,
+            trial_results,
+            tinybenchmarks_runner,
+            seen_recipe_keys,
+            start,
+            deadline_gate,
+        )
         _emit_optimizer_stage("optuna_search", "complete", run_config, trial_count=len(trial_results))
     else:
         _emit_optimizer_stage("deterministic_search", "start", run_config)
-        for trial_number in range(run_config.trial_count):
+        trial_number = 0
+        while _should_start_next_trial(run_config, start, deadline_gate, trial_number, exhausted_search_space):
             trial = DeterministicTrial(trial_number)
             params = sample_qwen_multi_objective_params(trial, run_config.search_space)
+            deduped = _record_qwen_recipe(params, seen_recipe_keys, run_config.search_space)
+            duplicate_candidate_count += int(deduped.duplicate)
+            exhausted_search_space = exhausted_search_space or deduped.exhausted_search_space
+            seen_recipe_keys.add(_recipe_key_from_params(params))
             result = run_qwen_multi_objective_trial(
                 trial_number,
                 params,
                 run_config,
                 tinybenchmarks_runner=tinybenchmarks_runner,
             )
+            result = _annotate_search_space_metrics(result, deduped)
             trial_results.append(result)
+            trial_number += 1
         _emit_optimizer_stage("deterministic_search", "complete", run_config, trial_count=len(trial_results))
 
     pareto_front = _compute_pareto_front(trial_results)
@@ -203,6 +249,7 @@ def run_qwen_multi_objective_optimization(
         ranked = _materialize_lean_finalists(run_config, ranked, tinybenchmarks_runner)
         _emit_optimizer_stage("finalist_materialization", "complete", run_config, finalist_count=len(finalist_numbers))
 
+    wall_clock_seconds = round(time.monotonic() - start, 6)
     report = QwenMultiObjectiveReport(
         run_id=run_config.run_id,
         study_name=run_config.study_name,
@@ -211,7 +258,13 @@ def run_qwen_multi_objective_optimization(
         completed_count=sum(1 for result in ranked if result.state == "COMPLETE"),
         failed_count=sum(1 for result in ranked if result.state != "COMPLETE"),
         pareto_count=len(pareto_front),
-        wall_clock_seconds=round(time.monotonic() - start, 6),
+        unique_candidate_count=len(seen_recipe_keys),
+        duplicate_candidate_count=duplicate_candidate_count,
+        exhausted_search_space=exhausted_search_space,
+        requested_duration_seconds=_requested_duration_seconds(start, deadline_gate),
+        effective_duration_gate=deadline_gate.source if deadline_gate else None,
+        stop_reason=_stop_reason(run_config, start, deadline_gate, len(ranked), exhausted_search_space),
+        wall_clock_seconds=wall_clock_seconds,
         materialization_policy=run_config.materialization_policy,
         finalist_top_k=run_config.finalist_top_k,
         latency_calibration_enabled=run_config.latency_calibration_enabled,
@@ -294,6 +347,7 @@ def _rank_trials(
             finalist_candidate=result.trial_number in finalist_numbers,
             materialized=result.materialized,
             artifact_uri=result.artifact_uri,
+            mlflow_run_id=getattr(result, "mlflow_run_id", None),
             recipe=result.recipe,
             metrics=result.metrics,
             failure_modes=result.failure_modes,
@@ -318,7 +372,9 @@ def run_qwen_multi_objective_trial(
 ) -> QwenMultiObjectiveTrialResult:
     """Run one Qwen candidate according to the configured materialization policy."""
 
-    candidate_id = f"trial-{trial_number:04d}-depth{params['depth_layer']}-width{str(params['width_keep_ratio']).replace('.', '')}"
+    depth_layers = _depth_layers_from_params(params)
+    depth_suffix = "-".join(str(index) for index in depth_layers)
+    candidate_id = f"trial-{trial_number:04d}-depth{depth_suffix}-width{str(params['width_keep_ratio']).replace('.', '')}"
     trial_root = config.output_dir / f"trial-{trial_number:04d}"
     quality_dir = trial_root / "quality"
     materialization_dir = trial_root / "materialization"
@@ -343,7 +399,7 @@ def run_qwen_multi_objective_trial(
                 candidates=(
                     QwenPruningMaskSpec(
                         candidate_id=candidate_id,
-                        depth_layers=(int(params["depth_layer"]),),
+                        depth_layers=depth_layers,
                         width_keep_ratio=float(params["width_keep_ratio"]),
                         width_targets=tuple(str(target) for target in params["width_targets"]),
                         width_group_ids=tuple(str(group_id) for group_id in params.get("width_group_ids", ())),
@@ -351,6 +407,7 @@ def run_qwen_multi_objective_trial(
                 ),
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
                 mlflow_experiment_name=config.mlflow_experiment_name,
+                mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
                 artifact_root=config.artifact_root,
                 width_group_discovery_enabled=False,
                 width_pruning_group_map_path=config.width_pruning_group_map_path,
@@ -399,7 +456,7 @@ def run_qwen_multi_objective_trial(
                     "materialization.retained_artifact": 0.0,
                 }
             )
-            _log_trial_to_mlflow(config, candidate_id, params, metrics, artifact_uri, ())
+            mlflow_run_id = _log_trial_to_mlflow(config, candidate_id, params, metrics, artifact_uri, ())
             return QwenMultiObjectiveTrialResult(
                 trial_number=trial_number,
                 candidate_id=candidate_id,
@@ -412,6 +469,7 @@ def run_qwen_multi_objective_trial(
                 finalist_candidate=False,
                 materialized=False,
                 artifact_uri=None,
+                mlflow_run_id=mlflow_run_id,
                 recipe=recipe,
                 metrics=metrics,
             )
@@ -427,6 +485,7 @@ def run_qwen_multi_objective_trial(
                 experiment_name=config.mlflow_experiment_name,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
                 mlflow_experiment_name=config.mlflow_experiment_name,
+                mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
             )
         )
         if materialization_report.materialized_count == 0:
@@ -461,6 +520,7 @@ def run_qwen_multi_objective_trial(
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
                 mlflow_experiment_name=config.mlflow_experiment_name,
+                mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
             )
         )
         if benchmark_report.failed_count:
@@ -481,7 +541,15 @@ def run_qwen_multi_objective_trial(
                 "materialization.retained_artifact": 1.0,
             }
         )
-        _log_trial_to_mlflow(config, candidate_id, params, metrics, artifact_uri, ())
+        mlflow_run_id = _log_trial_to_mlflow(
+            config,
+            candidate_id,
+            params,
+            metrics,
+            artifact_uri,
+            (),
+            artifact_paths=(Path(candidate_manifest.candidate_dir),),
+        )
         return QwenMultiObjectiveTrialResult(
             trial_number=trial_number,
             candidate_id=candidate_id,
@@ -494,13 +562,14 @@ def run_qwen_multi_objective_trial(
             finalist_candidate=False,
             materialized=True,
             artifact_uri=artifact_uri,
+            mlflow_run_id=mlflow_run_id,
             recipe=recipe,
             metrics=metrics,
         )
     except Exception as exc:
         failure_modes.append(str(exc))
         metrics.update({"objective.benchmark_score": 0.0, "objective.latency_p95_seconds": FAILED_TRIAL_LATENCY_P95_SECONDS})
-        _log_trial_to_mlflow(config, candidate_id, params, metrics, artifact_uri, tuple(failure_modes))
+        mlflow_run_id = _log_trial_to_mlflow(config, candidate_id, params, metrics, artifact_uri, tuple(failure_modes))
         return QwenMultiObjectiveTrialResult(
             trial_number=trial_number,
             candidate_id=candidate_id,
@@ -513,6 +582,7 @@ def run_qwen_multi_objective_trial(
             finalist_candidate=False,
             materialized=artifact_uri is not None,
             artifact_uri=artifact_uri,
+            mlflow_run_id=mlflow_run_id,
             recipe=recipe,
             metrics=metrics,
             failure_modes=tuple(failure_modes),
@@ -573,6 +643,7 @@ def _materialize_lean_calibration_candidate(
                 experiment_name=config.mlflow_experiment_name,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
                 mlflow_experiment_name=config.mlflow_experiment_name,
+                mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
             )
         )
         if materialization_report.materialized_count == 0:
@@ -607,6 +678,7 @@ def _materialize_lean_calibration_candidate(
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
                 mlflow_experiment_name=config.mlflow_experiment_name,
+                mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
             )
         )
         if benchmark_report.failed_count:
@@ -631,12 +703,23 @@ def _materialize_lean_calibration_candidate(
         if not retain_artifact:
             artifact_uri = None
             shutil.rmtree(materialization_dir, ignore_errors=True)
+        mlflow_run_id = _log_trial_to_mlflow(
+            config,
+            result.candidate_id,
+            result.params,
+            metrics,
+            artifact_uri,
+            tuple(failure_modes),
+            mlflow_run_id=result.mlflow_run_id,
+            artifact_paths=(Path(candidate_manifest.candidate_dir),) if retain_artifact else (),
+        )
         return replace(
             result,
             benchmark_score=tinybench_report.benchmark_score,
             latency_p95_seconds=benchmark.latency_p95_seconds,
             materialized=retain_artifact,
             artifact_uri=artifact_uri,
+            mlflow_run_id=mlflow_run_id or result.mlflow_run_id,
             metrics=metrics,
         )
     except Exception as exc:
@@ -650,12 +733,22 @@ def _materialize_lean_calibration_candidate(
         )
         if not retain_artifact:
             shutil.rmtree(materialization_dir, ignore_errors=True)
+        mlflow_run_id = _log_trial_to_mlflow(
+            config,
+            result.candidate_id,
+            result.params,
+            metrics,
+            artifact_uri if retain_artifact else None,
+            tuple(failure_modes),
+            mlflow_run_id=result.mlflow_run_id,
+        )
         return replace(
             result,
             state="FAIL",
             latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
             materialized=retain_artifact and artifact_uri is not None,
             artifact_uri=artifact_uri if retain_artifact else None,
+            mlflow_run_id=mlflow_run_id or result.mlflow_run_id,
             metrics=metrics,
             failure_modes=tuple(failure_modes),
         )
@@ -665,28 +758,104 @@ def sample_qwen_multi_objective_params(trial: object, search_space: QwenMultiObj
     """Sample one Qwen candidate from the constrained Epic 8 search space."""
 
     space = search_space or QwenMultiObjectiveSearchSpace()
-    width_keep_ratio = trial.suggest_categorical("width_keep_ratio", space.width_keep_ratios)
-    width_group_ids: tuple[str, ...] = ()
-    if float(width_keep_ratio) < 1.0 and space.width_group_ids:
-        width_group_ids = (
-            trial.suggest_categorical(
-                "width_group_id",
-                space.width_group_ids,
-            ),
-        )
-    return {
-        "depth_layer": trial.suggest_int("depth_layer", space.depth_layer_min, space.depth_layer_max),
-        "width_keep_ratio": width_keep_ratio,
-        "width_targets": tuple(space.width_targets),
-        "width_group_ids": width_group_ids,
-    }
+    candidates = _candidate_param_space(space)
+    recipe_id = str(trial.suggest_categorical("recipe_id", tuple(candidate["recipe_id"] for candidate in candidates)))
+    return dict(_candidate_by_recipe_id(candidates)[recipe_id])
+
+
+@dataclass(frozen=True)
+class _RecipeRecord:
+    duplicate: bool
+    exhausted_search_space: bool
+
+
+def _record_qwen_recipe(
+    params: Mapping[str, object],
+    seen_recipe_keys: set[str],
+    search_space: QwenMultiObjectiveSearchSpace,
+) -> _RecipeRecord:
+    recipe_key = _recipe_key_from_params(params)
+    duplicate = recipe_key in seen_recipe_keys
+    exhausted = duplicate and len(seen_recipe_keys) >= len(_candidate_param_space(search_space))
+    return _RecipeRecord(duplicate=duplicate, exhausted_search_space=exhausted)
+
+
+def _candidate_param_space(search_space: QwenMultiObjectiveSearchSpace) -> tuple[dict[str, object], ...]:
+    layers = tuple(range(search_space.depth_layer_min, search_space.depth_layer_max + 1))
+    candidates: list[dict[str, object]] = []
+    for count in sorted(set(search_space.depth_layer_counts)):
+        for depth_layers in itertools.combinations(layers, count):
+            for width_keep_ratio in search_space.width_keep_ratios:
+                width_group_choices: tuple[str | None, ...] = (None,)
+                if float(width_keep_ratio) < 1.0 and search_space.width_group_ids:
+                    width_group_choices = tuple(str(group_id) for group_id in search_space.width_group_ids)
+                for width_group_id in width_group_choices:
+                    width_group_ids = () if width_group_id is None else (width_group_id,)
+                    candidates.append(
+                        {
+                            "recipe_id": _recipe_id(
+                                depth_layers,
+                                float(width_keep_ratio),
+                                search_space.width_targets,
+                                width_group_ids,
+                            ),
+                            "depth_layer": depth_layers[0],
+                            "depth_layers": tuple(depth_layers),
+                            "depth_removed_layer_count": len(depth_layers),
+                            "width_keep_ratio": float(width_keep_ratio),
+                            "width_targets": tuple(search_space.width_targets),
+                            "width_group_ids": width_group_ids,
+                        }
+                    )
+    return tuple(candidates)
+
+
+def _candidate_by_recipe_id(candidates: Sequence[Mapping[str, object]]) -> dict[str, Mapping[str, object]]:
+    return {str(candidate["recipe_id"]): candidate for candidate in candidates}
+
+
+def _recipe_id(
+    depth_layers: Sequence[int],
+    width_keep_ratio: float,
+    width_targets: Sequence[str],
+    width_group_ids: Sequence[str] = (),
+) -> str:
+    depth = ",".join(str(index) for index in depth_layers)
+    targets = ",".join(str(target) for target in width_targets)
+    groups = ",".join(str(group_id) for group_id in width_group_ids)
+    recipe_id = f"depth={depth}|width={float(width_keep_ratio)}|targets={targets}"
+    if groups:
+        recipe_id = f"{recipe_id}|groups={groups}"
+    return recipe_id
+
+
+def _recipe_key_from_params(params: Mapping[str, object]) -> str:
+    recipe_id = params.get("recipe_id")
+    if recipe_id is not None:
+        return str(recipe_id)
+    return _recipe_id(
+        _depth_layers_from_params(params),
+        float(params["width_keep_ratio"]),
+        tuple(str(target) for target in params["width_targets"]),
+        tuple(str(group_id) for group_id in params.get("width_group_ids", ())),
+    )
+
+
+def _depth_layers_from_params(params: Mapping[str, object]) -> tuple[int, ...]:
+    raw_depth_layers = params.get("depth_layers")
+    if raw_depth_layers is None:
+        return (int(params["depth_layer"]),)
+    return tuple(sorted(int(index) for index in raw_depth_layers))
 
 
 def _run_optuna_trials(
     config: QwenMultiObjectiveConfig,
     trial_results: list[QwenMultiObjectiveTrialResult],
     tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
-) -> None:
+    seen_recipe_keys: set[str],
+    start_monotonic: float,
+    deadline_gate: _DeadlineGate | None,
+) -> tuple[int, bool]:
     try:
         import optuna
     except ModuleNotFoundError as exc:
@@ -700,19 +869,133 @@ def _run_optuna_trials(
         storage=config.optuna_storage_url,
         load_if_exists=bool(config.optuna_storage_url),
     )
+    duplicate_candidate_count = 0
+    exhausted_search_space = False
 
     def objective(trial: object) -> tuple[float, float]:
+        nonlocal duplicate_candidate_count
+        nonlocal exhausted_search_space
         params = sample_qwen_multi_objective_params(trial, config.search_space)
+        deduped = _record_qwen_recipe(params, seen_recipe_keys, config.search_space)
+        duplicate_candidate_count += int(deduped.duplicate)
+        exhausted_search_space = exhausted_search_space or deduped.exhausted_search_space
+        seen_recipe_keys.add(_recipe_key_from_params(params))
         result = run_qwen_multi_objective_trial(
             int(getattr(trial, "number")),
             params,
             config,
             tinybenchmarks_runner=tinybenchmarks_runner,
         )
+        result = _annotate_search_space_metrics(result, deduped)
         trial_results.append(result)
         return result.benchmark_score, result.latency_p95_seconds
 
-    study.optimize(objective, n_trials=config.trial_count)
+    while _should_start_next_trial(config, start_monotonic, deadline_gate, len(trial_results), exhausted_search_space):
+        study.optimize(objective, n_trials=1)
+    return duplicate_candidate_count, exhausted_search_space
+
+
+def _annotate_search_space_metrics(
+    result: QwenMultiObjectiveTrialResult,
+    deduped: _RecipeRecord,
+) -> QwenMultiObjectiveTrialResult:
+    metrics = dict(result.metrics)
+    metrics["search_space.duplicate_sampled"] = 1.0 if deduped.duplicate else 0.0
+    metrics["search_space.duplicate_resampled"] = 0.0
+    metrics["search_space.exhausted"] = 1.0 if deduped.exhausted_search_space else 0.0
+    if isinstance(result, QwenMultiObjectiveTrialResult):
+        return replace(result, metrics=metrics)
+    return QwenMultiObjectiveTrialResult(
+        trial_number=result.trial_number,
+        candidate_id=result.candidate_id,
+        params=dict(result.params),
+        benchmark_score=result.benchmark_score,
+        latency_p95_seconds=result.latency_p95_seconds,
+        state=result.state,
+        pareto_candidate=result.pareto_candidate,
+        materialization_policy=result.materialization_policy,
+        finalist_candidate=result.finalist_candidate,
+        materialized=result.materialized,
+        artifact_uri=result.artifact_uri,
+        mlflow_run_id=getattr(result, "mlflow_run_id", None),
+        recipe=result.recipe,
+        metrics=metrics,
+        failure_modes=result.failure_modes,
+    )
+
+
+def _deadline_mode_enabled(config: QwenMultiObjectiveConfig) -> bool:
+    return bool(config.run_until or config.min_duration_seconds is not None)
+
+
+def _deadline_gate(config: QwenMultiObjectiveConfig, start_monotonic: float) -> _DeadlineGate | None:
+    deadlines: list[_DeadlineGate] = []
+    if config.run_until:
+        now = datetime.now(timezone.utc)
+        target = _parse_run_until(config.run_until, now)
+        deadlines.append(_DeadlineGate(start_monotonic + max(0.0, (target - now).total_seconds()), "run_until"))
+    if config.min_duration_seconds is not None:
+        deadlines.append(_DeadlineGate(start_monotonic + config.min_duration_seconds, "min_duration_seconds"))
+    return max(deadlines, key=lambda deadline: deadline.monotonic) if deadlines else None
+
+
+def _parse_run_until(value: str, now: datetime) -> datetime:
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError("run_until cannot be empty")
+    if stripped.replace(".", "", 1).isdigit():
+        return datetime.fromtimestamp(float(stripped), tz=timezone.utc)
+    parsed = datetime.fromisoformat(stripped.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=now.tzinfo)
+    return parsed.astimezone(timezone.utc)
+
+
+def _should_start_next_trial(
+    config: QwenMultiObjectiveConfig,
+    start_monotonic: float,
+    deadline_gate: _DeadlineGate | None,
+    completed_trials: int,
+    exhausted_search_space: bool,
+) -> bool:
+    if exhausted_search_space:
+        return False
+    if _deadline_mode_enabled(config):
+        if completed_trials >= config.max_deadline_trials:
+            return False
+        if completed_trials < config.trial_count:
+            return True
+        if deadline_gate is not None and time.monotonic() < deadline_gate.monotonic:
+            return True
+        return False
+    return completed_trials < config.trial_count
+
+
+def _requested_duration_seconds(
+    start_monotonic: float,
+    deadline_gate: _DeadlineGate | None,
+) -> float | None:
+    if deadline_gate is None:
+        return None
+    return max(0.0, round(deadline_gate.monotonic - start_monotonic, 6))
+
+
+def _stop_reason(
+    config: QwenMultiObjectiveConfig,
+    start_monotonic: float,
+    deadline_gate: _DeadlineGate | None,
+    completed_trials: int,
+    exhausted_search_space: bool,
+) -> str:
+    if exhausted_search_space:
+        return "search_space_exhausted"
+    if _deadline_mode_enabled(config) and completed_trials >= config.max_deadline_trials:
+        return "max_deadline_trials_reached"
+    if deadline_gate and deadline_gate.source == "run_until" and time.monotonic() >= deadline_gate.monotonic:
+        return "deadline_reached"
+    if deadline_gate and deadline_gate.source == "min_duration_seconds" and time.monotonic() >= deadline_gate.monotonic:
+        return "min_duration_satisfied"
+    return "trial_count_reached"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -743,6 +1026,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--disable-width-group-discovery", action="store_true")
     parser.add_argument("--width-group-discovery-max-workers", type=int)
     parser.add_argument("--width-group-include-weight-magnitude", action="store_true")
+    parser.add_argument("--run-until", default=os.environ.get("SLM_QWEN_RUN_UNTIL"))
+    parser.add_argument(
+        "--min-duration-seconds",
+        type=float,
+        default=float(os.environ["SLM_QWEN_MIN_DURATION_SECONDS"])
+        if os.environ.get("SLM_QWEN_MIN_DURATION_SECONDS")
+        else None,
+    )
+    parser.add_argument(
+        "--max-deadline-trials",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_MAX_DEADLINE_TRIALS", "100000")),
+    )
     parser.add_argument(
         "--materialization-policy",
         choices=MATERIALIZATION_POLICIES,
@@ -768,6 +1064,9 @@ def main(argv: list[str] | None = None) -> int:
             latency_calibration_enabled=not args.disable_latency_calibration,
             latency_calibration_count=args.latency_calibration_count,
             min_free_disk_gb=args.min_free_disk_gb,
+            run_until=args.run_until,
+            min_duration_seconds=args.min_duration_seconds,
+            max_deadline_trials=args.max_deadline_trials,
             mlflow_tracking_uri=args.mlflow_tracking_uri,
             mlflow_experiment_name=args.mlflow_experiment_name,
             materialization_policy=args.materialization_policy,
@@ -787,16 +1086,19 @@ def _log_trial_to_mlflow(
     metrics: Mapping[str, float],
     artifact_uri: str | None,
     failure_modes: Sequence[str],
-) -> None:
+    *,
+    mlflow_run_id: str | None = None,
+    artifact_paths: Sequence[Path] = (),
+) -> str | None:
     if not config.mlflow_tracking_uri:
-        return
+        return None
     try:
         import mlflow
     except ImportError as exc:  # pragma: no cover - optional dependency surface
         raise RuntimeError("install tracking optional dependencies to log Qwen multi-objective trials") from exc
     mlflow.set_tracking_uri(config.mlflow_tracking_uri)
     mlflow.set_experiment(config.mlflow_experiment_name)
-    with mlflow.start_run(run_name=f"{config.run_id}-{candidate_id}"):
+    with mlflow.start_run(run_id=mlflow_run_id, run_name=f"{config.run_id}-{candidate_id}") as run:
         mlflow.log_params(
             {
                 "schema.version": "qwen-multi-objective-v1",
@@ -814,12 +1116,17 @@ def _log_trial_to_mlflow(
                 "slm.schema.version": "qwen-multi-objective-v1",
                 "slm.base_model": config.model_id,
                 "slm.candidate_id": candidate_id,
+                "slm.run_type": "candidate",
                 "slm.stage": "qwen_multi_objective",
                 "slm.materialization_policy": config.materialization_policy,
                 "slm.artifact.candidate": artifact_uri or "",
                 "slm.failure_modes": "|".join(failure_modes),
             }
         )
+        for artifact_path in artifact_paths:
+            if artifact_path.exists():
+                mlflow.log_artifacts(str(artifact_path), artifact_path=f"qwen-candidates/{candidate_id}")
+        return run.info.run_id
 
 
 def _log_report_summary_to_mlflow(config: QwenMultiObjectiveConfig, report: QwenMultiObjectiveReport) -> None:
@@ -837,6 +1144,7 @@ def _log_report_summary_to_mlflow(config: QwenMultiObjectiveConfig, report: Qwen
         mlflow.set_tags(
             {
                 "slm.schema.version": "qwen-multi-objective-summary-v1",
+                "slm.run_type": "summary",
                 "slm.stage": "qwen_multi_objective_summary",
                 "slm.materialization_policy": report.materialization_policy,
             }
@@ -852,7 +1160,13 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "finalist_top_k": str(report.finalist_top_k),
         "width_pruning_group_map_path": report.width_pruning_group_map_path or "",
         "width_pruning_group_map_hash": report.width_pruning_group_map_hash or "",
+        "exhausted_search_space": str(report.exhausted_search_space).lower(),
+        "stop_reason": report.stop_reason,
     }
+    if report.effective_duration_gate is not None:
+        params["effective_duration_gate"] = report.effective_duration_gate
+    if report.requested_duration_seconds is not None:
+        params["requested_duration_seconds"] = str(report.requested_duration_seconds)
     for trial in report.trials:
         prefix = f"trial.{trial.trial_number}"
         params[f"{prefix}.candidate_id"] = trial.candidate_id
@@ -868,6 +1182,10 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
         "summary.trial_count": float(report.trial_count),
         "summary.completed_count": float(report.completed_count),
         "summary.failed_count": float(report.failed_count),
+        "summary.unique_candidate_count": float(report.unique_candidate_count),
+        "summary.duplicate_candidate_count": float(report.duplicate_candidate_count),
+        "summary.exhausted_search_space": float(report.exhausted_search_space),
+        "summary.actual_duration_seconds": float(report.wall_clock_seconds),
         "summary.finalist_count": float(sum(1 for trial in report.trials if trial.finalist_candidate)),
         "summary.materialized_count": float(sum(1 for trial in report.trials if trial.materialized)),
         "summary.retained_artifact_count": float(
@@ -905,6 +1223,7 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "materialized",
                 "benchmark_score",
                 "latency_p95_seconds",
+                "depth_layers",
                 "search_wall_clock_seconds",
                 "search_latency_p95_seconds",
                 "deployment_latency_p95_seconds",
@@ -925,6 +1244,7 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "materialized": trial.materialized,
                     "benchmark_score": trial.benchmark_score,
                     "latency_p95_seconds": trial.latency_p95_seconds,
+                    "depth_layers": ",".join(str(index) for index in _depth_layers_from_params(trial.params)),
                     "search_wall_clock_seconds": trial.metrics.get("search.wall_clock_seconds", ""),
                     "search_latency_p95_seconds": trial.metrics.get("search.latency_p95_seconds", ""),
                     "deployment_latency_p95_seconds": trial.metrics.get("deployment.latency_p95_seconds", ""),
@@ -942,6 +1262,7 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
             "materialized": trial.materialized,
             "benchmark_score": trial.benchmark_score,
             "latency_p95_seconds": trial.latency_p95_seconds,
+            "depth_layers": list(_depth_layers_from_params(trial.params)),
             "search_wall_clock_seconds": trial.metrics.get("search.wall_clock_seconds"),
             "search_latency_p95_seconds": trial.metrics.get("search.latency_p95_seconds"),
             "deployment_latency_p95_seconds": trial.metrics.get("deployment.latency_p95_seconds"),
@@ -987,8 +1308,23 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("latency_calibration_count cannot be negative")
     if config.min_free_disk_gb < 0:
         raise ValueError("min_free_disk_gb cannot be negative")
+    if config.min_duration_seconds is not None and config.min_duration_seconds < 0:
+        raise ValueError("min_duration_seconds cannot be negative")
+    if config.max_deadline_trials <= 0:
+        raise ValueError("max_deadline_trials must be positive")
     if config.search_space.depth_layer_min > config.search_space.depth_layer_max:
         raise ValueError("depth_layer_min cannot exceed depth_layer_max")
+    if not config.search_space.depth_layer_counts:
+        raise ValueError("depth_layer_counts cannot be empty")
+    available_depth_layers = config.search_space.depth_layer_max - config.search_space.depth_layer_min + 1
+    if any(count <= 0 for count in config.search_space.depth_layer_counts):
+        raise ValueError("depth_layer_counts must be positive")
+    if any(count > available_depth_layers for count in config.search_space.depth_layer_counts):
+        raise ValueError("depth_layer_counts cannot exceed available depth layer count")
+    if not config.search_space.width_keep_ratios:
+        raise ValueError("width_keep_ratios cannot be empty")
+    if not config.search_space.width_targets:
+        raise ValueError("width_targets cannot be empty")
     if config.materialization_policy not in MATERIALIZATION_POLICIES:
         raise ValueError(f"materialization_policy must be one of {', '.join(MATERIALIZATION_POLICIES)}")
 
@@ -1030,6 +1366,7 @@ def _emit_optimizer_stage(stage: str, state: str, config: QwenMultiObjectiveConf
 
 
 def _candidate_recipe(candidate_id: str, params: Mapping[str, object], config: QwenMultiObjectiveConfig) -> dict[str, object]:
+    depth_layers = _depth_layers_from_params(params)
     return {
         "schema_version": "qwen-candidate-recipe-v1",
         "candidate_id": candidate_id,
@@ -1037,7 +1374,8 @@ def _candidate_recipe(candidate_id: str, params: Mapping[str, object], config: Q
         "local_files_only": config.local_files_only,
         "materialization_policy": config.materialization_policy,
         "pruning": {
-            "depth_layers": [int(params["depth_layer"])],
+            "depth_layers": list(depth_layers),
+            "removed_layer_count": len(depth_layers),
             "width_keep_ratio": float(params["width_keep_ratio"]),
             "width_targets": [str(target) for target in params["width_targets"]],
             "width_group_ids": [str(group_id) for group_id in params.get("width_group_ids", ())],
@@ -1167,6 +1505,15 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_failed Qwen optimizer failed trials.",
         "# TYPE slm_qwen_optimizer_failed gauge",
         f"slm_qwen_optimizer_failed {summary_metrics['summary.failed_count']}",
+        "# HELP slm_qwen_optimizer_unique_candidates Unique Qwen optimizer recipes sampled in the run.",
+        "# TYPE slm_qwen_optimizer_unique_candidates gauge",
+        f"slm_qwen_optimizer_unique_candidates {summary_metrics['summary.unique_candidate_count']}",
+        "# HELP slm_qwen_optimizer_duplicate_candidates Duplicate Qwen optimizer recipes sampled in the run.",
+        "# TYPE slm_qwen_optimizer_duplicate_candidates gauge",
+        f"slm_qwen_optimizer_duplicate_candidates {summary_metrics['summary.duplicate_candidate_count']}",
+        "# HELP slm_qwen_optimizer_actual_duration_seconds Qwen optimizer run wall-clock duration.",
+        "# TYPE slm_qwen_optimizer_actual_duration_seconds gauge",
+        f"slm_qwen_optimizer_actual_duration_seconds {summary_metrics['summary.actual_duration_seconds']}",
         "# HELP slm_qwen_optimizer_disk_free_gb Free disk space at the run output path.",
         "# TYPE slm_qwen_optimizer_disk_free_gb gauge",
         f"slm_qwen_optimizer_disk_free_gb {summary_metrics['disk.free_gb']}",

@@ -15,6 +15,9 @@ DEFAULT_BENCHMARK_PROMPTS = (
     "Summarize how pruning affects transformer inference latency.",
     "Explain why heldout perplexity is useful during model optimization.",
 )
+MLFLOW_LOGGING_STANDALONE = "standalone"
+MLFLOW_LOGGING_CALLER_OWNED = "caller-owned"
+MLFLOW_LOGGING_MODES = (MLFLOW_LOGGING_STANDALONE, MLFLOW_LOGGING_CALLER_OWNED)
 
 
 @dataclass(frozen=True)
@@ -30,6 +33,7 @@ class QwenCandidateBenchmarkConfig:
     local_files_only: bool = True
     mlflow_tracking_uri: str | None = None
     mlflow_experiment_name: str = "qwen-candidate-benchmark"
+    mlflow_logging_mode: str = MLFLOW_LOGGING_STANDALONE
 
 
 @dataclass(frozen=True)
@@ -387,6 +391,13 @@ def _log_benchmark_metrics(
             "artifact_uri": result.artifact_uri,
             "candidate_run_id": dict(candidate.get("mlflow", {})).get("run_id"),
         }
+    if config.mlflow_logging_mode == MLFLOW_LOGGING_CALLER_OWNED:
+        return {
+            "tracking_enabled": False,
+            "caller_owned": True,
+            "artifact_uri": result.artifact_uri,
+            "candidate_run_id": dict(candidate.get("mlflow", {})).get("run_id"),
+        }
     try:
         import mlflow
     except ImportError as exc:  # pragma: no cover - optional dependency surface
@@ -488,6 +499,8 @@ def _validate_config(config: QwenCandidateBenchmarkConfig) -> None:
         raise ValueError("benchmark_iterations must be positive")
     if not config.prompts:
         raise ValueError("prompts cannot be empty")
+    if config.mlflow_logging_mode not in MLFLOW_LOGGING_MODES:
+        raise ValueError(f"mlflow_logging_mode must be one of {', '.join(MLFLOW_LOGGING_MODES)}")
 
 
 if __name__ == "__main__":

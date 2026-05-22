@@ -21,6 +21,9 @@ from .qwen_width_pruning import (
 
 
 DEFAULT_QWEN_MODEL_ID = "Qwen/Qwen2-1.5B"
+MLFLOW_LOGGING_STANDALONE = "standalone"
+MLFLOW_LOGGING_CALLER_OWNED = "caller-owned"
+MLFLOW_LOGGING_MODES = (MLFLOW_LOGGING_STANDALONE, MLFLOW_LOGGING_CALLER_OWNED)
 DEFAULT_HELDOUT_PROMPTS = (
     "Structured pruning removes redundant transformer capacity while preserving task quality.",
     "Knowledge distillation transfers behavior from a larger teacher into a smaller student model.",
@@ -74,6 +77,7 @@ class QwenQualitySearchConfig:
     )
     mlflow_tracking_uri: str | None = None
     mlflow_experiment_name: str = "qwen-quality-search"
+    mlflow_logging_mode: str = MLFLOW_LOGGING_STANDALONE
     artifact_root: str = "s3://mlflow/artifacts/slm-optimizer"
 
     @property
@@ -192,6 +196,8 @@ def run_qwen_quality_search(config: QwenQualitySearchConfig | None = None) -> Qw
         raise ValueError("benchmark_max_new_tokens must be positive")
     if not search_config.benchmark_prompts:
         raise ValueError("benchmark_prompts cannot be empty")
+    if search_config.mlflow_logging_mode not in MLFLOW_LOGGING_MODES:
+        raise ValueError(f"mlflow_logging_mode must be one of {', '.join(MLFLOW_LOGGING_MODES)}")
     for candidate in search_config.candidates:
         candidate.validate()
 
@@ -437,6 +443,13 @@ def _log_candidate_to_mlflow(
     if not config.mlflow_tracking_uri:
         return {
             "tracking_enabled": False,
+            "planned_experiment": config.mlflow_experiment_name,
+            "artifact_uri": artifact_uri,
+        }
+    if config.mlflow_logging_mode == MLFLOW_LOGGING_CALLER_OWNED:
+        return {
+            "tracking_enabled": False,
+            "caller_owned": True,
             "planned_experiment": config.mlflow_experiment_name,
             "artifact_uri": artifact_uri,
         }
