@@ -16,7 +16,7 @@ PostgreSQL stores MLflow metadata and Optuna study metadata. MinIO stores MLflow
 
 ## Credential Handling
 
-Deployment is performed by `scripts/k3s/deploy-mlflow-stack-toaster.sh`, which creates `Secret/mlflow-stack-secrets` with generated values when the secret is missing. The manifest consumes these secret keys and does not commit decoded values:
+Deployment is performed by `scripts/k3s/deploy-mlflow-stack-toaster.sh`, which creates `Secret/mlflow-stack-secrets` with generated values when the secret is missing. The script also mirrors only the MinIO client keys into `slm-training/mlflow-stack-secrets` for training workloads that need same-namespace Secret references. The manifest consumes these secret keys and does not commit decoded values:
 
 - `postgres-password`
 - `mlflow-db-password`
