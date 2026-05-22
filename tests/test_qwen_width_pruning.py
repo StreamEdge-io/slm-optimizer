@@ -27,6 +27,15 @@ class TinyProjection(torch.nn.Module):
         self.o_proj = torch.nn.Linear(4, 4, bias=False)
 
 
+class TinyGQAProjection(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.q_proj = torch.nn.Linear(4, 4, bias=False)
+        self.k_proj = torch.nn.Linear(4, 2, bias=False)
+        self.v_proj = torch.nn.Linear(4, 2, bias=False)
+        self.o_proj = torch.nn.Linear(4, 4, bias=False)
+
+
 class TinyMLP(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -36,23 +45,23 @@ class TinyMLP(torch.nn.Module):
 
 
 class TinyLayer(torch.nn.Module):
-    def __init__(self):
+    def __init__(self, projection_cls=TinyProjection):
         super().__init__()
-        self.self_attn = TinyProjection()
+        self.self_attn = projection_cls()
         self.mlp = TinyMLP()
 
 
 class TinyQwen(torch.nn.Module):
-    def __init__(self):
+    def __init__(self, *, projection_cls=TinyProjection, num_attention_heads=2, num_key_value_heads=2):
         super().__init__()
         self.config = types.SimpleNamespace(
-            num_attention_heads=2,
-            num_key_value_heads=2,
+            num_attention_heads=num_attention_heads,
+            num_key_value_heads=num_key_value_heads,
             hidden_size=4,
             intermediate_size=4,
         )
         self.model = torch.nn.Module()
-        self.model.layers = torch.nn.ModuleList([TinyLayer(), TinyLayer()])
+        self.model.layers = torch.nn.ModuleList([TinyLayer(projection_cls), TinyLayer(projection_cls)])
 
 
 class QwenWidthPruningGroupDiscoveryTests(unittest.TestCase):
@@ -109,6 +118,22 @@ class QwenWidthPruningGroupDiscoveryTests(unittest.TestCase):
 
         self.assertEqual(loaded.artifact_hash, group_map.artifact_hash)
         self.assertEqual([group.group_id for group in loaded.groups], [group.group_id for group in group_map.groups])
+
+    def test_attention_groups_map_q_heads_to_shared_kv_heads(self):
+        group_map = discover_qwen_width_pruning_groups(
+            TinyQwen(projection_cls=TinyGQAProjection, num_attention_heads=2, num_key_value_heads=1),
+            model_id="tiny-gqa-qwen",
+            width_targets=("self_attn",),
+            max_workers=1,
+        )
+
+        head1 = next(group for group in group_map.groups if group.group_id == "layer0.self_attn.head1")
+
+        self.assertEqual(head1.channel_indices, (2, 3))
+        self.assertEqual(head1.module_channel_indices["model.layers.0.self_attn.q_proj"], (2, 3))
+        self.assertEqual(head1.module_channel_indices["model.layers.0.self_attn.o_proj"], (2, 3))
+        self.assertEqual(head1.module_channel_indices["model.layers.0.self_attn.k_proj"], (0, 1))
+        self.assertEqual(head1.module_channel_indices["model.layers.0.self_attn.v_proj"], (0, 1))
 
 
 if __name__ == "__main__":

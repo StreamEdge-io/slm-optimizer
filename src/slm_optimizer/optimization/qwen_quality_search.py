@@ -319,9 +319,9 @@ def apply_qwen_pruning_masks(
                 if name in group.module_names:
                     out_features = int(getattr(module, "out_features", 0) or 0)
                     if out_features > 0:
-                        mask = _channel_mask_from_indices(torch, out_features, group.channel_indices, device)
+                        channel_indices = group.module_channel_indices.get(name, group.channel_indices)
+                        mask = _channel_mask_from_indices(torch, out_features, channel_indices, device)
                         handles.append(module.register_forward_hook(_width_mask_hook(mask)))
-            continue
 
         if spec.width_keep_ratio < 1.0 and _is_width_target(name, spec.width_targets):
             out_features = int(getattr(module, "out_features", 0) or 0)

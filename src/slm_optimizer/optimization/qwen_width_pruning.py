@@ -9,7 +9,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 
 DISCOVERY_VERSION = "qwen-width-pruning-groups-v1"
@@ -25,6 +25,7 @@ class QwenWidthPruningGroup:
     kind: str
     module_names: tuple[str, ...]
     channel_indices: tuple[int, ...]
+    module_channel_indices: Mapping[str, tuple[int, ...]] = field(default_factory=dict)
     score: float | None = None
 
     def to_dict(self) -> dict[str, object]:
@@ -35,6 +36,9 @@ class QwenWidthPruningGroup:
             "kind": self.kind,
             "module_names": list(self.module_names),
             "channel_indices": list(self.channel_indices),
+            "module_channel_indices": {
+                name: list(indices) for name, indices in sorted(self.module_channel_indices.items())
+            },
         }
         if self.score is not None:
             payload["score"] = self.score
@@ -83,6 +87,10 @@ def qwen_width_group_map_from_dict(payload: Mapping[str, object]) -> QwenWidthPr
             kind=str(group["kind"]),
             module_names=tuple(str(name) for name in group["module_names"]),
             channel_indices=tuple(int(index) for index in group["channel_indices"]),
+            module_channel_indices={
+                str(name): tuple(int(index) for index in indices)
+                for name, indices in dict(group.get("module_channel_indices", {})).items()
+            },
             score=float(group["score"]) if "score" in group else None,
         )
         for group in payload.get("groups", ())
@@ -269,10 +277,23 @@ def _attention_groups(
         raise ValueError(f"layer {layer_index} attention head dimensions are incompatible")
 
     groups: list[QwenWidthPruningGroup] = []
-    modules_for_score = tuple(module for _, module in projections.values())
+    q_name, q_module = projections["q_proj"]
+    k_name, k_module = projections["k_proj"]
+    v_name, v_module = projections["v_proj"]
+    o_name, o_module = projections["o_proj"]
+    kv_groups_per_head = max(1, int(num_heads) // int(num_kv_heads))
     for head_index in range(int(num_heads)):
         start = head_index * head_dim
         indices = tuple(range(start, start + head_dim))
+        kv_head_index = min(int(num_kv_heads) - 1, head_index // kv_groups_per_head)
+        kv_start = kv_head_index * head_dim
+        kv_indices = tuple(range(kv_start, kv_start + head_dim))
+        module_channel_indices = {
+            q_name: indices,
+            k_name: kv_indices,
+            v_name: kv_indices,
+            o_name: indices,
+        }
         groups.append(
             QwenWidthPruningGroup(
                 group_id=f"layer{layer_index}.self_attn.head{head_index}",
@@ -281,7 +302,11 @@ def _attention_groups(
                 kind="attention_head",
                 module_names=tuple(name for name, _ in projections.values()),
                 channel_indices=indices,
-                score=_group_score(modules_for_score, indices, include_weight_magnitude),
+                module_channel_indices=module_channel_indices,
+                score=_group_score_by_module(
+                    ((q_module, indices), (k_module, kv_indices), (v_module, kv_indices), (o_module, indices)),
+                    include_weight_magnitude,
+                ),
             )
         )
     return tuple(groups)
@@ -316,6 +341,7 @@ def _mlp_groups(
                 kind="mlp_intermediate_channel",
                 module_names=tuple(name for name, _ in projections.values()),
                 channel_indices=(channel_index,),
+                module_channel_indices={name: (channel_index,) for name, _ in projections.values()},
                 score=_group_score(modules_for_score, (channel_index,), include_weight_magnitude),
             )
         )
@@ -359,10 +385,14 @@ def _int_or_none(value: Any) -> int | None:
 
 
 def _group_score(modules: Sequence[Any], channel_indices: Sequence[int], enabled: bool) -> float | None:
+    return _group_score_by_module(((module, channel_indices) for module in modules), enabled)
+
+
+def _group_score_by_module(module_indices: Iterable[tuple[Any, Sequence[int]]], enabled: bool) -> float | None:
     if not enabled:
         return None
     values: list[float] = []
-    for module in modules:
+    for module, channel_indices in module_indices:
         weight = getattr(module, "weight", None)
         if weight is None:
             continue

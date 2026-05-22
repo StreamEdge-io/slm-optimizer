@@ -221,6 +221,21 @@ class QwenQualitySearchTests(unittest.TestCase):
 
         self.assertTrue(masks.restored)
 
+    def test_group_masks_still_honor_width_keep_ratio(self):
+        model = TinyQwen(losses=[1.0])
+        group_map = discover_qwen_width_pruning_groups(model, model_id="tiny-qwen", max_workers=1)
+        spec = QwenPruningMaskSpec(
+            candidate_id="group-mask-with-ratio",
+            width_keep_ratio=0.5,
+            width_targets=("self_attn", "mlp"),
+            width_group_ids=("layer0.mlp.channel0",),
+        )
+
+        with apply_qwen_pruning_masks(torch, model, spec, device="cpu", width_group_map=group_map) as masks:
+            self.assertEqual(masks.count, 17)
+
+        self.assertTrue(masks.restored)
+
 
 if __name__ == "__main__":
     unittest.main()
