@@ -99,9 +99,9 @@ Do not set `SLM_QWEN_TINYBENCH_LIMIT` for tinyBenchmarks tasks. The IRT aggregat
 
 ## Search space uniqueness
 
-The default Qwen search space keeps width pruning disabled for latency claims with `width_keep_ratio=1.0`, and expands depth pruning across one-layer and two-layer removal recipes. Trial params include `depth_layers` and `depth_removed_layer_count`; candidate reports and trade-off tables preserve the complete removed-layer set.
+The default Qwen search space keeps width pruning disabled for latency claims with `width_keep_ratio=1.0`, and expands depth pruning across one-layer and two-layer removal recipes. Optuna suggests a canonical `recipe_id` directly, and the optimizer expands that recipe into `depth_layers`, `depth_removed_layer_count`, `width_keep_ratio`, and `width_targets`; candidate reports and trade-off tables preserve the complete removed-layer set.
 
-The optimizer tracks recipe uniqueness across a run. If Optuna or deterministic smoke sampling repeats a recipe, the runner resamples from the configured candidate recipe space when possible. Reports include `unique_candidate_count`, `duplicate_candidate_count`, and `exhausted_search_space`; MLflow summary metrics mirror those fields with `summary.unique_candidate_count`, `summary.duplicate_candidate_count`, and `summary.exhausted_search_space`.
+The optimizer tracks recipe uniqueness across a run. If Optuna or deterministic smoke sampling repeats a recipe, the duplicate is reported but is not silently rewritten into a different evaluated recipe. This keeps Optuna's stored `trial.params` aligned with objective values. Reports include `unique_candidate_count`, `duplicate_candidate_count`, and `exhausted_search_space`; MLflow summary metrics mirror those fields with `summary.unique_candidate_count`, `summary.duplicate_candidate_count`, and `summary.exhausted_search_space`.
 
 If `optuna` or `lm_eval` is missing, install dependencies first:
 

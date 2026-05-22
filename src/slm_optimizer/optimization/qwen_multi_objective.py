@@ -180,9 +180,8 @@ def run_qwen_multi_objective_optimization(
         for trial_number in range(run_config.trial_count):
             trial = DeterministicTrial(trial_number)
             params = sample_qwen_multi_objective_params(trial, run_config.search_space)
-            deduped = _deduplicate_qwen_params(params, seen_recipe_keys, run_config.search_space, trial_number)
-            params = deduped.params
-            duplicate_candidate_count += deduped.duplicate_count
+            deduped = _record_qwen_recipe(params, seen_recipe_keys, run_config.search_space)
+            duplicate_candidate_count += int(deduped.duplicate)
             exhausted_search_space = exhausted_search_space or deduped.exhausted_search_space
             seen_recipe_keys.add(_recipe_key_from_params(params))
             result = run_qwen_multi_objective_trial(
@@ -667,61 +666,26 @@ def sample_qwen_multi_objective_params(trial: object, search_space: QwenMultiObj
     """Sample one Qwen candidate from the constrained Epic 8 search space."""
 
     space = search_space or QwenMultiObjectiveSearchSpace()
-    depth_layer_count = int(trial.suggest_categorical("depth_removed_layer_count", space.depth_layer_counts))
-    available_layers = tuple(range(space.depth_layer_min, space.depth_layer_max + 1))
-    depth_layers: list[int] = []
-    for index in range(depth_layer_count):
-        sampled = int(trial.suggest_int(f"depth_layer_{index}", space.depth_layer_min, space.depth_layer_max))
-        if sampled in depth_layers:
-            sampled = _next_available_depth_layer(sampled, available_layers, depth_layers)
-        depth_layers.append(sampled)
-    depth_layers_tuple = tuple(sorted(depth_layers))
-    return {
-        "depth_layer": depth_layers_tuple[0],
-        "depth_layers": depth_layers_tuple,
-        "depth_removed_layer_count": len(depth_layers_tuple),
-        "width_keep_ratio": trial.suggest_categorical("width_keep_ratio", space.width_keep_ratios),
-        "width_targets": tuple(space.width_targets),
-    }
-
-
-def _next_available_depth_layer(sampled: int, available_layers: Sequence[int], selected_layers: Sequence[int]) -> int:
-    selected = set(selected_layers)
-    if len(selected) >= len(available_layers):
-        raise ValueError("depth_layer_count cannot exceed available depth layer count")
-    start_index = available_layers.index(sampled)
-    for offset in range(len(available_layers)):
-        candidate = available_layers[(start_index + offset) % len(available_layers)]
-        if candidate not in selected:
-            return candidate
-    raise ValueError("no available depth layer found")
+    candidates = _candidate_param_space(space)
+    recipe_id = str(trial.suggest_categorical("recipe_id", tuple(candidate["recipe_id"] for candidate in candidates)))
+    return dict(_candidate_by_recipe_id(candidates)[recipe_id])
 
 
 @dataclass(frozen=True)
-class _DeduplicatedParams:
-    params: Mapping[str, object]
-    duplicate_count: int
+class _RecipeRecord:
+    duplicate: bool
     exhausted_search_space: bool
 
 
-def _deduplicate_qwen_params(
+def _record_qwen_recipe(
     params: Mapping[str, object],
     seen_recipe_keys: set[str],
     search_space: QwenMultiObjectiveSearchSpace,
-    trial_number: int,
-) -> _DeduplicatedParams:
+) -> _RecipeRecord:
     recipe_key = _recipe_key_from_params(params)
-    if recipe_key not in seen_recipe_keys:
-        return _DeduplicatedParams(dict(params), duplicate_count=0, exhausted_search_space=False)
-
-    candidates = _candidate_param_space(search_space)
-    if len(seen_recipe_keys) >= len(candidates):
-        return _DeduplicatedParams(dict(params), duplicate_count=1, exhausted_search_space=True)
-
-    for candidate in itertools.islice(itertools.cycle(candidates), trial_number, trial_number + len(candidates)):
-        if _recipe_key_from_params(candidate) not in seen_recipe_keys:
-            return _DeduplicatedParams(candidate, duplicate_count=1, exhausted_search_space=False)
-    return _DeduplicatedParams(dict(params), duplicate_count=1, exhausted_search_space=True)
+    duplicate = recipe_key in seen_recipe_keys
+    exhausted = duplicate and len(seen_recipe_keys) >= len(_candidate_param_space(search_space))
+    return _RecipeRecord(duplicate=duplicate, exhausted_search_space=exhausted)
 
 
 def _candidate_param_space(search_space: QwenMultiObjectiveSearchSpace) -> tuple[dict[str, object], ...]:
@@ -732,6 +696,7 @@ def _candidate_param_space(search_space: QwenMultiObjectiveSearchSpace) -> tuple
             for width_keep_ratio in search_space.width_keep_ratios:
                 candidates.append(
                     {
+                        "recipe_id": _recipe_id(depth_layers, float(width_keep_ratio), search_space.width_targets),
                         "depth_layer": depth_layers[0],
                         "depth_layers": tuple(depth_layers),
                         "depth_removed_layer_count": len(depth_layers),
@@ -742,10 +707,21 @@ def _candidate_param_space(search_space: QwenMultiObjectiveSearchSpace) -> tuple
     return tuple(candidates)
 
 
+def _candidate_by_recipe_id(candidates: Sequence[Mapping[str, object]]) -> dict[str, Mapping[str, object]]:
+    return {str(candidate["recipe_id"]): candidate for candidate in candidates}
+
+
+def _recipe_id(depth_layers: Sequence[int], width_keep_ratio: float, width_targets: Sequence[str]) -> str:
+    depth = ",".join(str(index) for index in depth_layers)
+    targets = ",".join(str(target) for target in width_targets)
+    return f"depth={depth}|width={float(width_keep_ratio)}|targets={targets}"
+
+
 def _recipe_key_from_params(params: Mapping[str, object]) -> str:
-    depth_layers = ",".join(str(index) for index in _depth_layers_from_params(params))
-    width_targets = ",".join(str(target) for target in params["width_targets"])
-    return f"depth={depth_layers}|width={float(params['width_keep_ratio'])}|targets={width_targets}"
+    recipe_id = params.get("recipe_id")
+    if recipe_id is not None:
+        return str(recipe_id)
+    return _recipe_id(_depth_layers_from_params(params), float(params["width_keep_ratio"]), tuple(str(target) for target in params["width_targets"]))
 
 
 def _depth_layers_from_params(params: Mapping[str, object]) -> tuple[int, ...]:
@@ -781,9 +757,8 @@ def _run_optuna_trials(
         nonlocal duplicate_candidate_count
         nonlocal exhausted_search_space
         params = sample_qwen_multi_objective_params(trial, config.search_space)
-        deduped = _deduplicate_qwen_params(params, seen_recipe_keys, config.search_space, int(getattr(trial, "number")))
-        params = deduped.params
-        duplicate_candidate_count += deduped.duplicate_count
+        deduped = _record_qwen_recipe(params, seen_recipe_keys, config.search_space)
+        duplicate_candidate_count += int(deduped.duplicate)
         exhausted_search_space = exhausted_search_space or deduped.exhausted_search_space
         seen_recipe_keys.add(_recipe_key_from_params(params))
         result = run_qwen_multi_objective_trial(
@@ -802,17 +777,18 @@ def _run_optuna_trials(
 
 def _annotate_search_space_metrics(
     result: QwenMultiObjectiveTrialResult,
-    deduped: _DeduplicatedParams,
+    deduped: _RecipeRecord,
 ) -> QwenMultiObjectiveTrialResult:
     metrics = dict(result.metrics)
-    metrics["search_space.duplicate_resampled"] = 1.0 if deduped.duplicate_count else 0.0
+    metrics["search_space.duplicate_sampled"] = 1.0 if deduped.duplicate else 0.0
+    metrics["search_space.duplicate_resampled"] = 0.0
     metrics["search_space.exhausted"] = 1.0 if deduped.exhausted_search_space else 0.0
     if isinstance(result, QwenMultiObjectiveTrialResult):
-        return replace(result, params=dict(deduped.params), metrics=metrics)
+        return replace(result, metrics=metrics)
     return QwenMultiObjectiveTrialResult(
         trial_number=result.trial_number,
         candidate_id=result.candidate_id,
-        params=dict(deduped.params),
+        params=dict(result.params),
         benchmark_score=result.benchmark_score,
         latency_p95_seconds=result.latency_p95_seconds,
         state=result.state,
