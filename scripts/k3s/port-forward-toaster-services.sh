@@ -218,8 +218,9 @@ start_ray_dashboard() {
 
   if output="$(kubectl get pods -n "$ray_namespace" \
     -l "ray.io/cluster=$ray_cluster,ray.io/node-type=head" \
-    -o jsonpath='{range .items[*]}{.metadata.name}{end}' 2>&1)"; then
-    pod="$output"
+    --field-selector=status.phase=Running \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>&1)"; then
+    pod="$(printf '%s\n' "$output" | sed -n '/./{p;q;}')"
   else
     printf '  failed: unable to query Ray head pod in namespace %s\n' "$ray_namespace" >&2
     printf '%s\n' "$output" | sed 's/^/    /' >&2
