@@ -30,11 +30,13 @@ class MlflowClientSecretTests(unittest.TestCase):
         self.assertNotIn("echo \"$minio_access_key_id", script)
         self.assertNotIn("echo \"$minio_secret_access_key", script)
 
-    def test_deploy_script_refuses_to_overwrite_stack_secret(self):
+    def test_deploy_script_skips_sync_when_client_target_matches_stack_secret(self):
         script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
 
         self.assertIn('[[ "$client_secret_namespace" == "$namespace" && "$client_secret_name" == "$secret_name" ]]', script)
-        self.assertIn("refusing to overwrite stack credentials", script)
+        self.assertIn("sync_client_secret=false", script)
+        self.assertIn("using stack Secret directly", script)
+        self.assertNotIn("refusing to overwrite stack credentials", script)
 
     def test_validation_checks_client_secret_keys_without_printing_values(self):
         script = VALIDATE_SCRIPT.read_text(encoding="utf-8")

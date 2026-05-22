@@ -6,6 +6,7 @@ manifest="${K3S_MLFLOW_MANIFEST:-infra/k3s/orchestrator/mlflow-stack.yaml}"
 secret_name="${K3S_MLFLOW_SECRET_NAME:-mlflow-stack-secrets}"
 client_secret_namespace="${K3S_MLFLOW_CLIENT_SECRET_NAMESPACE:-slm-training}"
 client_secret_name="${K3S_MLFLOW_CLIENT_SECRET_NAME:-$secret_name}"
+sync_client_secret=true
 reset=false
 
 usage() {
@@ -80,8 +81,7 @@ if [[ "$reset" == true ]] && kubectl get namespace "$namespace" >/dev/null 2>&1;
 fi
 
 if [[ "$client_secret_namespace" == "$namespace" && "$client_secret_name" == "$secret_name" ]]; then
-  echo "Client Secret target matches stack Secret $namespace/$secret_name; refusing to overwrite stack credentials." >&2
-  exit 1
+  sync_client_secret=false
 fi
 
 kubectl create namespace "$namespace" --dry-run=client -o yaml | kubectl apply -f -
@@ -108,17 +108,18 @@ else
     -o yaml | kubectl apply -f -
 fi
 
-echo "Syncing MinIO client Secret $client_secret_namespace/$client_secret_name from $namespace/$secret_name."
-kubectl create namespace "$client_secret_namespace" --dry-run=client -o yaml | kubectl apply -f -
-minio_access_key_id_data="$(secret_data minio-access-key-id)"
-minio_secret_access_key_data="$(secret_data minio-secret-access-key)"
+if [[ "$sync_client_secret" == true ]]; then
+  echo "Syncing MinIO client Secret $client_secret_namespace/$client_secret_name from $namespace/$secret_name."
+  kubectl create namespace "$client_secret_namespace" --dry-run=client -o yaml | kubectl apply -f -
+  minio_access_key_id_data="$(secret_data minio-access-key-id)"
+  minio_secret_access_key_data="$(secret_data minio-secret-access-key)"
 
-if [[ -z "$minio_access_key_id_data" || -z "$minio_secret_access_key_data" ]]; then
-  echo "Failed to read MinIO key data from Secret $namespace/$secret_name." >&2
-  exit 1
-fi
+  if [[ -z "$minio_access_key_id_data" || -z "$minio_secret_access_key_data" ]]; then
+    echo "Failed to read MinIO key data from Secret $namespace/$secret_name." >&2
+    exit 1
+  fi
 
-cat <<EOF | kubectl apply -f -
+  cat <<EOF | kubectl apply -f -
 apiVersion: v1
 kind: Secret
 metadata:
@@ -135,5 +136,8 @@ data:
   minio-access-key-id: $minio_access_key_id_data
   minio-secret-access-key: $minio_secret_access_key_data
 EOF
+else
+  echo "Client Secret target matches stack Secret $namespace/$secret_name; using stack Secret directly."
+fi
 
 kubectl apply -f "$manifest"
