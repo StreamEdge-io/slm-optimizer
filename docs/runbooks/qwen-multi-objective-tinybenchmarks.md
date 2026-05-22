@@ -9,6 +9,7 @@ Issue #159 adds a disk free-space guard so long toaster runs fail early before e
 Issue #160 adds aggregate MLflow summary fields and a Prometheus textfile metrics artifact for lean optimization observability.
 Issue #194 adds an optional width-pruning group discovery preflight. When any configured width keep ratio is below `1.0`, the optimizer loads the model metadata before Optuna starts, discovers dependency-compatible pruning groups, writes `qwen-width-pruning-group-map.json`, and emits structured `qwen_width_pruning_discovery` and `qwen_optimizer_stage` log events for Loki.
 Issue #200 adds width keep-ratio and target controls to the multi-objective CLI and toaster runner so short width-random soaks can be launched through the standard runner.
+Issue #202 adds a k3s GPU Job launch path so short soaks execute inside the toaster cluster instead of requiring CUDA-visible shell access on the launcher.
 
 The objective tuple is:
 
@@ -46,7 +47,26 @@ For compatibility testing of the original per-trial path, set:
 --materialization-policy per-trial
 ```
 
-## Toaster command
+## Preferred Toaster k3s Job Command
+
+Use the k3s Job launcher for toaster soak validation. This path runs the optimizer inside a pod with `runtimeClassName: nvidia`, requests `nvidia.com/gpu`, uses in-cluster MLflow/MinIO services, and reads MinIO keys from `Secret/mlflow-stack-secrets`.
+
+```bash
+K3S_QWEN_MULTI_OBJECTIVE_IMAGE=slm-optimizer:local \
+SLM_QWEN_MULTI_RUN_ID=width-random-k3s-short-soak-$(date -u +%Y%m%dT%H%M%SZ) \
+SLM_QWEN_MULTI_TRIALS=2 \
+SLM_QWEN_WIDTH_KEEP_RATIOS=0.95 \
+SLM_QWEN_WIDTH_TARGETS=self_attn,mlp \
+SLM_QWEN_MATERIALIZATION_POLICY=lean \
+SLM_QWEN_FINALIST_TOP_K=2 \
+SLM_QWEN_LATENCY_CALIBRATION_COUNT=2 \
+SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=1 \
+scripts/k3s/run-qwen-multi-objective-job-toaster.sh
+```
+
+The launcher renders `infra/k3s/orchestrator/qwen-multi-objective-job.yaml`, applies it to the `slm-training` namespace, waits for completion, and prints pod logs. The default Job performs a CUDA preflight inside the pod before the optimizer starts and fails if any visible GPU is below `SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY`, which defaults to `7.0`.
+
+## Host-Local Toaster Command
 
 ```bash
 CUDA_VISIBLE_DEVICES=1,2 \
@@ -61,7 +81,7 @@ SLM_QWEN_MIN_FREE_DISK_GB=50 \
 scripts/k3s/run-qwen-multi-objective-toaster.sh
 ```
 
-The toaster script starts local MLflow and MinIO port-forwards, reads MinIO credentials from `Secret/mlflow-stack-secrets`, and does not print decoded credentials.
+The host-local toaster script starts local MLflow and MinIO port-forwards, reads MinIO credentials from `Secret/mlflow-stack-secrets`, and does not print decoded credentials. It runs Python in the invoking shell, so it requires shell-visible CUDA. Use this path only for local debugging; use the k3s Job path for cluster GPU validation.
 
 On toaster, use physical `nvidia-smi` GPU indices `1,2` for Qwen optimizer runs. GPU `0` is the local display GPU. The toaster script sets `CUDA_DEVICE_ORDER=PCI_BUS_ID` before Python starts so `CUDA_VISIBLE_DEVICES=1,2` maps to the two Titan RTX cards, then prints the visible CUDA devices and fails early if any visible GPU is below `SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY`, which defaults to `7.0`. The preflight uses compute capability rather than hard-coded GPU model names. When `SLM_QWEN_MULTI_DEVICE=auto` and no CUDA device is available, the preflight is skipped so CPU fallback smoke runs still work.
 
@@ -87,12 +107,12 @@ Use `--disable-width-group-discovery` only for compatibility/debug runs. Use `--
 
 ## Width-Random Short Soak
 
-Use this command for a 2-trial seeded-random width-pruning smoke after 12.1 is available. It keeps lean finalist materialization enabled and allows the current dense fallback explicitly until structural width compaction lands in Epic 12 (#184).
+Use this command for a 2-trial seeded-random width-pruning smoke after 12.1 is available. It keeps lean finalist materialization enabled and allows the current dense fallback explicitly until structural width compaction lands in Epic 12 (#184). This is the preferred k3s Job path.
 
 ```bash
-CUDA_VISIBLE_DEVICES=1,2 \
+K3S_QWEN_MULTI_OBJECTIVE_IMAGE=slm-optimizer:local \
 SLM_QWEN_MULTI_RUN_ID=width-random-short-soak-$(date -u +%Y%m%dT%H%M%SZ) \
-SLM_QWEN_MULTI_ROOT=/tmp/slm-optimizer-width-random-short-soak \
+SLM_QWEN_MULTI_ROOT=/tmp/slm-optimizer-width-random-k3s-short-soak \
 SLM_QWEN_MULTI_EXPERIMENT=width-random-short-soak \
 SLM_QWEN_MULTI_STUDY=width-random-short-soak \
 SLM_QWEN_MULTI_TRIALS=2 \
@@ -104,7 +124,7 @@ SLM_QWEN_FINALIST_TOP_K=2 \
 SLM_QWEN_LATENCY_CALIBRATION_COUNT=2 \
 SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=1 \
 SLM_QWEN_MIN_FREE_DISK_GB=50 \
-scripts/k3s/run-qwen-multi-objective-toaster.sh
+scripts/k3s/run-qwen-multi-objective-job-toaster.sh
 ```
 
 ## Materialization policies
