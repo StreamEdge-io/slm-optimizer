@@ -30,6 +30,8 @@ benchmark_max_new_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
 min_free_disk_gb="${SLM_QWEN_MIN_FREE_DISK_GB:-50}"
 min_cuda_compute_capability="${SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY:-7.0}"
 gpu_count="${K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT:-1}"
+lifecycle_validate="${K3S_QWEN_LIFECYCLE_VALIDATE:-1}"
+lifecycle_validation_script="${K3S_QWEN_LIFECYCLE_VALIDATION_SCRIPT:-$repo_root/scripts/k3s/validate-qwen-multi-objective-soak-lifecycle-toaster.sh}"
 
 usage() {
   cat <<USAGE
@@ -46,6 +48,8 @@ Environment:
   K3S_MLFLOW_SECRET_NAME               Same-namespace Secret with MinIO keys. Default: mlflow-stack-secrets
   K3S_MLFLOW_TRACKING_URI              In-cluster MLflow URI. Default: http://mlflow.mlflow.svc.cluster.local:5000
   K3S_MLFLOW_S3_ENDPOINT_URL           In-cluster MinIO URI. Default: http://minio.mlflow.svc.cluster.local:9000
+  K3S_QWEN_LIFECYCLE_VALIDATE          Run post-job lifecycle validation. Default: 1
+  K3S_QWEN_LIFECYCLE_EVIDENCE_DIR      Evidence output directory for lifecycle validation.
   SLM_QWEN_MULTI_TRIALS                Trial count. Default: 2
   SLM_QWEN_WIDTH_KEEP_RATIOS           Width keep ratios. Default: 0.95
   SLM_QWEN_WIDTH_TARGETS               Width targets. Default: self_attn,mlp
@@ -130,4 +134,7 @@ if ! kubectl wait -n "$namespace" --for=condition=complete "job/$job_name" --tim
 fi
 
 kubectl logs -n "$namespace" "job/$job_name" --all-containers --tail=-1
+if [[ "$lifecycle_validate" == "1" ]]; then
+  "$lifecycle_validation_script"
+fi
 echo "Completed k3s Qwen multi-objective Job $namespace/$job_name"
