@@ -1,3 +1,4 @@
+import json
 import sys
 import tempfile
 import types
@@ -118,6 +119,99 @@ class QwenWidthPruningGroupDiscoveryTests(unittest.TestCase):
 
         self.assertEqual(loaded.artifact_hash, group_map.artifact_hash)
         self.assertEqual([group.group_id for group in loaded.groups], [group.group_id for group in group_map.groups])
+
+    def test_group_map_hash_is_stable_across_semantically_equivalent_ordering(self):
+        group_a = QwenWidthPruningGroup(
+            group_id="layer0.mlp.channel0",
+            layer_index=0,
+            target="mlp",
+            kind="mlp_intermediate_channel",
+            module_names=("model.layers.0.mlp.up_proj", "model.layers.0.mlp.gate_proj"),
+            channel_indices=(2, 0),
+            module_channel_indices={
+                "model.layers.0.mlp.up_proj": (2, 0),
+                "model.layers.0.mlp.gate_proj": (2, 0),
+            },
+            score=0.25,
+        )
+        group_b = QwenWidthPruningGroup(
+            group_id="layer0.self_attn.head0",
+            layer_index=0,
+            target="self_attn",
+            kind="attention_head",
+            module_names=("model.layers.0.self_attn.o_proj", "model.layers.0.self_attn.q_proj"),
+            channel_indices=(1, 0),
+            module_channel_indices={
+                "model.layers.0.self_attn.q_proj": (1, 0),
+                "model.layers.0.self_attn.o_proj": (1, 0),
+            },
+        )
+
+        first = QwenWidthPruningGroupMap(
+            model_id="tiny-qwen",
+            discovery_version="test",
+            width_targets=("mlp", "self_attn"),
+            layers=(1, 0),
+            groups=(group_a, group_b),
+            config={"b": {"y": 2, "x": 1}, "a": [3, {"d": 4, "c": 5}]},
+        )
+        second = QwenWidthPruningGroupMap(
+            model_id="tiny-qwen",
+            discovery_version="test",
+            width_targets=("self_attn", "mlp"),
+            layers=(0, 1),
+            groups=(group_b, group_a),
+            config={"a": [3, {"c": 5, "d": 4}], "b": {"x": 1, "y": 2}},
+        )
+
+        self.assertEqual(second.artifact_hash, first.artifact_hash)
+
+    def test_group_map_hash_changes_when_group_content_changes(self):
+        base_group = QwenWidthPruningGroup(
+            group_id="layer0.mlp.channel0",
+            layer_index=0,
+            target="mlp",
+            kind="mlp_intermediate_channel",
+            module_names=("model.layers.0.mlp.up_proj",),
+            channel_indices=(0,),
+        )
+        changed_group = QwenWidthPruningGroup(
+            group_id="layer0.mlp.channel0",
+            layer_index=0,
+            target="mlp",
+            kind="mlp_intermediate_channel",
+            module_names=("model.layers.0.mlp.up_proj",),
+            channel_indices=(1,),
+        )
+
+        base = QwenWidthPruningGroupMap(
+            model_id="tiny-qwen",
+            discovery_version="test",
+            width_targets=("mlp",),
+            layers=(0,),
+            groups=(base_group,),
+        )
+        changed = QwenWidthPruningGroupMap(
+            model_id="tiny-qwen",
+            discovery_version="test",
+            width_targets=("mlp",),
+            layers=(0,),
+            groups=(changed_group,),
+        )
+
+        self.assertNotEqual(changed.artifact_hash, base.artifact_hash)
+
+    def test_load_rejects_group_map_with_stale_artifact_hash(self):
+        group_map = discover_qwen_width_pruning_groups(TinyQwen(), model_id="tiny-qwen")
+        payload = group_map.to_dict()
+        payload["groups"][0]["channel_indices"] = [99]
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "stale-group-map.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "artifact_hash mismatch"):
+                load_qwen_width_group_map(str(path))
 
     def test_attention_groups_map_q_heads_to_shared_kv_heads(self):
         group_map = discover_qwen_width_pruning_groups(
