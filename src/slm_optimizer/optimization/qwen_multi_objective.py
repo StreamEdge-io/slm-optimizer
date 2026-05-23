@@ -85,6 +85,7 @@ class QwenMultiObjectiveConfig:
     tinybenchmarks_tasks: tuple[str, ...] = DEFAULT_TINYBENCHMARK_TASKS
     tinybenchmarks_limit: int | None = None
     tinybenchmarks_batch_size: str = "auto"
+    tinybenchmarks_generation_max_tokens: int | None = None
     benchmark_iterations: int = 3
     benchmark_max_new_tokens: int = 16
     finalist_top_k: int = 3
@@ -627,6 +628,7 @@ def run_qwen_multi_objective_trial(
                 batch_size=config.tinybenchmarks_batch_size,
                 local_files_only=config.local_files_only,
                 limit=config.tinybenchmarks_limit,
+                generation_max_tokens=config.tinybenchmarks_generation_max_tokens,
             )
         )
         if tinybench_report.failure_modes:
@@ -788,6 +790,7 @@ def _materialize_lean_calibration_candidate(
                 batch_size=config.tinybenchmarks_batch_size,
                 local_files_only=config.local_files_only,
                 limit=config.tinybenchmarks_limit,
+                generation_max_tokens=config.tinybenchmarks_generation_max_tokens,
             )
         )
         if tinybench_report.failure_modes:
@@ -1306,6 +1309,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--deterministic-smoke", action="store_true")
     parser.add_argument("--tinybenchmarks-tasks", default=",".join(DEFAULT_TINYBENCHMARK_TASKS))
     parser.add_argument("--tinybenchmarks-limit", type=int)
+    parser.add_argument("--tinybenchmarks-generation-max-tokens", type=int)
     parser.add_argument(
         "--width-keep-ratios",
         default=os.environ.get("SLM_QWEN_WIDTH_KEEP_RATIOS", "1.0"),
@@ -1389,6 +1393,7 @@ def main(argv: list[str] | None = None) -> int:
             ),
             tinybenchmarks_tasks=tuple(task.strip() for task in args.tinybenchmarks_tasks.split(",") if task.strip()),
             tinybenchmarks_limit=args.tinybenchmarks_limit,
+            tinybenchmarks_generation_max_tokens=args.tinybenchmarks_generation_max_tokens,
             benchmark_iterations=args.benchmark_iterations,
             benchmark_max_new_tokens=args.benchmark_max_new_tokens,
             finalist_top_k=args.finalist_top_k,
