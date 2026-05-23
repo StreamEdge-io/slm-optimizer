@@ -27,6 +27,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     sample_qwen_multi_objective_params,
 )
 from slm_optimizer.optimization.qwen_tinybenchmarks import TinyBenchmarksReport, TinyBenchmarksTaskScore
+from slm_optimizer.optimization.qwen_width_pruning import discover_qwen_width_pruning_groups
 
 
 class FakeTrial:
@@ -74,6 +75,59 @@ class TinyPreflightQwen(torch.nn.Module):
         self.model.layers = torch.nn.ModuleList([TinyPreflightLayer()])
 
 
+class ResidentLeanTokenizer:
+    load_count = 0
+    pad_token_id = 0
+
+    def __init__(self):
+        self.padding_side = "right"
+
+    @classmethod
+    def from_pretrained(cls, *args, **kwargs):
+        cls.load_count += 1
+        return cls()
+
+    def __call__(self, prompts, return_tensors=None, padding=False):
+        batch = len(tuple(prompts))
+        return {
+            "input_ids": torch.ones(batch, 4, dtype=torch.long),
+            "attention_mask": torch.ones(batch, 4, dtype=torch.long),
+        }
+
+
+class ResidentLeanQwen(torch.nn.Module):
+    load_count = 0
+    last_instance = None
+
+    def __init__(self):
+        super().__init__()
+        self.forward_count = 0
+        self.config = types.SimpleNamespace(
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            hidden_size=4,
+            intermediate_size=4,
+        )
+        self.model = torch.nn.Module()
+        self.model.layers = torch.nn.ModuleList([TinyPreflightLayer(), TinyPreflightLayer()])
+
+    @classmethod
+    def from_pretrained(cls, *args, **kwargs):
+        cls.load_count += 1
+        cls.last_instance = cls()
+        return cls.last_instance
+
+    def forward(self, **kwargs):
+        self.forward_count += 1
+        losses = (1.0, 1.02, 1.03, 1.04)
+        index = min(self.forward_count - 1, len(losses) - 1)
+        return types.SimpleNamespace(loss=torch.tensor(losses[index]))
+
+    def generate(self, **kwargs):
+        input_ids = kwargs["input_ids"]
+        return torch.ones(input_ids.shape[0], input_ids.shape[1] + 2, dtype=torch.long)
+
+
 def fake_quality_report(loss_regression: float, *, search_latency: float | None = None):
     search_latency = search_latency if search_latency is not None else 0.1 + loss_regression
     return types.SimpleNamespace(
@@ -94,6 +148,25 @@ def fake_quality_report(loss_regression: float, *, search_latency: float | None 
             ),
         ),
     )
+
+
+class FakeResidentQualityEvaluator:
+    def __init__(self, results, *, width_group_map=None):
+        if isinstance(results, BaseException):
+            self._results = results
+        elif isinstance(results, (list, tuple)):
+            self._results = list(results)
+        else:
+            self._results = [results]
+        self.width_group_map = width_group_map
+        self.evaluate = mock.MagicMock(side_effect=self._evaluate)
+
+    def _evaluate(self, config):
+        if isinstance(self._results, BaseException):
+            raise self._results
+        if len(self._results) == 1:
+            return self._results[0]
+        return self._results.pop(0)
 
 
 class QwenMultiObjectiveTests(unittest.TestCase):
@@ -140,6 +213,44 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(payload["free_disk_gb"], 12.5)
         self.assertEqual(payload["min_free_disk_gb"], 50.0)
         self.assertEqual(payload["failure_mode"], "free_disk_below_threshold")
+
+    def test_lean_search_reuses_one_resident_model_across_trials(self):
+        ResidentLeanTokenizer.load_count = 0
+        ResidentLeanQwen.load_count = 0
+        ResidentLeanQwen.last_instance = None
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_quality_search._require_hf_runtime",
+            return_value=(torch, ResidentLeanTokenizer, ResidentLeanQwen),
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._materialize_lean_finalists",
+            side_effect=lambda config, ranked, tinybenchmarks_runner: tuple(ranked),
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="resident-lean",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=2,
+                    use_optuna=False,
+                    materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                    latency_calibration_enabled=False,
+                    finalist_top_k=0,
+                    search_space=QwenMultiObjectiveSearchSpace(
+                        depth_layer_min=20,
+                        depth_layer_max=21,
+                        depth_layer_counts=(1,),
+                        width_keep_ratios=(1.0,),
+                    ),
+                )
+            )
+
+        self.assertEqual(ResidentLeanTokenizer.load_count, 1)
+        self.assertEqual(ResidentLeanQwen.load_count, 1)
+        self.assertIsNotNone(ResidentLeanQwen.last_instance)
+        self.assertEqual(ResidentLeanQwen.last_instance.forward_count, 3)
+        self.assertEqual(report.completed_count, 2)
+        self.assertTrue(all(trial.state == "COMPLETE" for trial in report.trials))
 
     def test_deterministic_twenty_trial_smoke_reports_expanded_unique_recipes(self):
         def fake_trial(trial_number, params, config, *, tinybenchmarks_runner):
@@ -429,9 +540,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 raw_results_path=str(config.output_dir / "raw.json"),
             )
 
+        resident_evaluator = FakeResidentQualityEvaluator(quality_results)
         with tempfile.TemporaryDirectory() as directory, mock.patch(
-            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
-            side_effect=quality_results,
+            "slm_optimizer.optimization.qwen_multi_objective.QwenResidentQualityEvaluator.from_config",
+            return_value=resident_evaluator,
         ), mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
             return_value=materialization_result,
@@ -495,9 +607,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 raw_results_path=str(config.output_dir / "raw.json"),
             )
 
+        resident_evaluator = FakeResidentQualityEvaluator(quality_result)
         with tempfile.TemporaryDirectory() as directory, mock.patch(
-            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
-            return_value=quality_result,
+            "slm_optimizer.optimization.qwen_multi_objective.QwenResidentQualityEvaluator.from_config",
+            return_value=resident_evaluator,
         ), mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
             return_value=materialization_result,
@@ -551,13 +664,12 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 raw_results_path=str(config.output_dir / "raw.json"),
             )
 
+        group_map = discover_qwen_width_pruning_groups(TinyPreflightQwen(), model_id="tiny-qwen", max_workers=1)
+        resident_evaluator = FakeResidentQualityEvaluator(quality_result, width_group_map=group_map)
         with tempfile.TemporaryDirectory() as directory, mock.patch(
-            "slm_optimizer.optimization.qwen_multi_objective._require_hf_runtime",
-            return_value=(torch, object, TinyPreflightQwen),
+            "slm_optimizer.optimization.qwen_multi_objective.QwenResidentQualityEvaluator.from_config",
+            return_value=resident_evaluator,
         ), mock.patch(
-            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
-            return_value=quality_result,
-        ) as quality_mock, mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
             return_value=materialization_result,
         ), mock.patch(
@@ -586,10 +698,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(payload["width_pruning_group_map_hash"], report.width_pruning_group_map_hash)
         self.assertEqual(report.trials[0].recipe["pruning"]["width_pruning_group_map_hash"], report.width_pruning_group_map_hash)
         self.assertTrue(report.trials[0].params["width_group_ids"])
-        self.assertEqual(
-            quality_mock.call_args.args[0].width_pruning_group_map_path,
-            report.width_pruning_group_map_path,
-        )
+        search_config = resident_evaluator.evaluate.call_args.args[0]
+        self.assertEqual(search_config.width_pruning_group_map_path, report.width_pruning_group_map_path)
 
     def test_lean_policy_proxy_score_prevents_every_trial_becoming_pareto(self):
         quality_results = [fake_quality_report(loss_regression) for loss_regression in (0.01, 0.03, 0.05)]
@@ -612,9 +722,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 raw_results_path=str(config.output_dir / "raw.json"),
             )
 
+        resident_evaluator = FakeResidentQualityEvaluator(quality_results)
         with tempfile.TemporaryDirectory() as directory, mock.patch(
-            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
-            side_effect=quality_results,
+            "slm_optimizer.optimization.qwen_multi_objective.QwenResidentQualityEvaluator.from_config",
+            return_value=resident_evaluator,
         ), mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
             return_value=materialization_result,
@@ -684,9 +795,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             for latency in (0.25, 0.4)
         ]
 
+        resident_evaluator = FakeResidentQualityEvaluator(quality_results)
         with tempfile.TemporaryDirectory() as directory, mock.patch(
-            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
-            side_effect=quality_results,
+            "slm_optimizer.optimization.qwen_multi_objective.QwenResidentQualityEvaluator.from_config",
+            return_value=resident_evaluator,
         ), mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
             side_effect=fake_materialize,
@@ -763,9 +875,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             ),
         ]
 
+        resident_evaluator = FakeResidentQualityEvaluator(quality_results)
         with tempfile.TemporaryDirectory() as directory, mock.patch(
-            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
-            side_effect=quality_results,
+            "slm_optimizer.optimization.qwen_multi_objective.QwenResidentQualityEvaluator.from_config",
+            return_value=resident_evaluator,
         ), mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
             side_effect=fake_materialize,
@@ -850,10 +963,11 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 raw_results_path=str(config.output_dir / "raw.json"),
             )
 
+        resident_evaluator = FakeResidentQualityEvaluator(quality_results)
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(sys.modules, {"mlflow": fake_mlflow}), mock.patch(
-            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
-            side_effect=quality_results,
-        ) as quality_mock, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.QwenResidentQualityEvaluator.from_config",
+            return_value=resident_evaluator,
+        ), mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
             return_value=materialization_result,
         ) as materialize_mock, mock.patch(
@@ -887,7 +1001,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(len(candidate_creates), 3)
         self.assertEqual(len(summary_creates), 1)
         self.assertEqual(len({trial.mlflow_run_id for trial in report.trials}), 3)
-        self.assertTrue(all(call.args[0].mlflow_logging_mode == "caller-owned" for call in quality_mock.call_args_list))
+        self.assertTrue(all(call.args[0].mlflow_logging_mode == "caller-owned" for call in resident_evaluator.evaluate.call_args_list))
         self.assertTrue(all(call.args[0].mlflow_logging_mode == "caller-owned" for call in materialize_mock.call_args_list))
         self.assertTrue(all(call.args[0].mlflow_logging_mode == "caller-owned" for call in benchmark_mock.call_args_list))
         tag_payloads = [call.args[0] for call in fake_mlflow.set_tags.call_args_list]
@@ -898,9 +1012,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertNotIn("slm.candidate_id", summary_tags[0])
 
     def test_failed_trial_records_dominated_objectives(self):
+        resident_evaluator = FakeResidentQualityEvaluator(RuntimeError("cuda_unavailable"))
         with tempfile.TemporaryDirectory() as directory, mock.patch(
-            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
-            side_effect=RuntimeError("cuda_unavailable"),
+            "slm_optimizer.optimization.qwen_multi_objective.QwenResidentQualityEvaluator.from_config",
+            return_value=resident_evaluator,
         ):
             report = run_qwen_multi_objective_optimization(
                 QwenMultiObjectiveConfig(
@@ -916,6 +1031,34 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(report.trials[0].benchmark_score, 0.0)
         self.assertGreater(report.trials[0].latency_p95_seconds, 1000.0)
         self.assertIn("cuda_unavailable", report.trials[0].failure_modes[0])
+
+    def test_resident_runtime_init_failure_is_reported_as_trial_failure(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.QwenResidentQualityEvaluator.from_config",
+            side_effect=RuntimeError("missing_local_model_files"),
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="resident-init-failure",
+                    output_dir=Path(directory),
+                    device="cuda",
+                    trial_count=2,
+                    use_optuna=False,
+                    materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                    finalist_top_k=0,
+                    latency_calibration_enabled=False,
+                )
+            )
+            payload = json.loads((Path(directory) / "qwen-multi-objective-report.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(report.failed_count, 2)
+        self.assertEqual(report.completed_count, 0)
+        self.assertEqual(payload["failed_count"], 2)
+        self.assertEqual(payload["trial_count"], 2)
+        self.assertTrue(
+            all("resident_quality_runtime_init_failed" in trial.failure_modes[0] for trial in report.trials)
+        )
+        self.assertTrue(all("missing_local_model_files" in trial.failure_modes[0] for trial in report.trials))
 
     def test_optuna_path_creates_nsga_ii_study_with_multi_objective_directions(self):
         class FakeSampler:

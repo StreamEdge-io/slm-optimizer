@@ -46,6 +46,8 @@ memory_request="${K3S_QWEN_MULTI_OBJECTIVE_MEMORY_REQUEST:-32Gi}"
 memory_limit="${K3S_QWEN_MULTI_OBJECTIVE_MEMORY_LIMIT:-96Gi}"
 active_deadline_buffer_seconds="${K3S_QWEN_ACTIVE_DEADLINE_BUFFER_SECONDS:-1800}"
 active_deadline_seconds="${K3S_QWEN_MULTI_OBJECTIVE_ACTIVE_DEADLINE_SECONDS:-}"
+lifecycle_validate="${K3S_QWEN_LIFECYCLE_VALIDATE:-1}"
+lifecycle_validation_script="${K3S_QWEN_LIFECYCLE_VALIDATION_SCRIPT:-$repo_root/scripts/k3s/validate-qwen-multi-objective-soak-lifecycle-toaster.sh}"
 
 usage() {
   cat <<USAGE
@@ -69,6 +71,8 @@ Environment:
   K3S_QWEN_MULTI_OBJECTIVE_ACTIVE_DEADLINE_SECONDS Override Job activeDeadlineSeconds.
   K3S_QWEN_ACTIVE_DEADLINE_BUFFER_SECONDS Buffer added to deadline/min-duration active deadline. Default: 1800
   K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT Persistent host output root for long soaks. Default: /var/lib/slm-optimizer/qwen-multi-objective
+  K3S_QWEN_LIFECYCLE_VALIDATE          Run post-job lifecycle validation. Default: 1
+  K3S_QWEN_LIFECYCLE_EVIDENCE_DIR      Evidence output directory for lifecycle validation.
   SLM_QWEN_MULTI_TRIALS                Trial count. Default: 2
   SLM_QWEN_RUN_UNTIL                   Optional ISO-8601 or epoch deadline for long soak mode.
   SLM_QWEN_MIN_DURATION_SECONDS        Optional minimum runtime for long soak mode.
@@ -205,4 +209,7 @@ if ! kubectl wait -n "$namespace" --for=condition=complete "job/$job_name" --tim
 fi
 
 kubectl logs -n "$namespace" "job/$job_name" --all-containers --tail=-1
+if [[ "$lifecycle_validate" == "1" ]]; then
+  "$lifecycle_validation_script"
+fi
 echo "Completed k3s Qwen multi-objective Job $namespace/$job_name"
