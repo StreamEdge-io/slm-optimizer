@@ -29,6 +29,10 @@ trial_count="${SLM_QWEN_MULTI_TRIALS:-2}"
 tinybench_tasks="${SLM_QWEN_TINYBENCH_TASKS:-tinyBenchmarks}"
 width_keep_ratios="${SLM_QWEN_WIDTH_KEEP_RATIOS:-0.95}"
 width_targets="${SLM_QWEN_WIDTH_TARGETS:-self_attn,mlp}"
+width_group_layer_min="${SLM_QWEN_WIDTH_GROUP_LAYER_MIN:-}"
+width_group_layer_max="${SLM_QWEN_WIDTH_GROUP_LAYER_MAX:-}"
+width_group_targets="${SLM_QWEN_WIDTH_GROUP_TARGETS:-}"
+width_group_max_groups_per_trial="${SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL:-1}"
 materialization_policy="${SLM_QWEN_MATERIALIZATION_POLICY:-lean}"
 finalist_top_k="${SLM_QWEN_FINALIST_TOP_K:-2}"
 latency_calibration_count="${SLM_QWEN_LATENCY_CALIBRATION_COUNT:-2}"
@@ -79,6 +83,10 @@ Environment:
   SLM_QWEN_MAX_DEADLINE_TRIALS         Safety cap for deadline/min-duration mode. Default: 100000
   SLM_QWEN_WIDTH_KEEP_RATIOS           Width keep ratios. Default: 0.95
   SLM_QWEN_WIDTH_TARGETS               Width targets. Default: self_attn,mlp
+  SLM_QWEN_WIDTH_GROUP_LAYER_MIN       Optional structured width-group minimum layer.
+  SLM_QWEN_WIDTH_GROUP_LAYER_MAX       Optional structured width-group maximum layer.
+  SLM_QWEN_WIDTH_GROUP_TARGETS         Optional structured width-group target-family constraint.
+  SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL Maximum structured width groups per trial. Default: 1
   SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK  Dense fallback for smoke materialization. Default: 1
 USAGE
 }
@@ -175,6 +183,10 @@ sed \
   -e "s|__TINYBENCH_TASKS__|$tinybench_tasks|g" \
   -e "s|__WIDTH_KEEP_RATIOS__|$width_keep_ratios|g" \
   -e "s|__WIDTH_TARGETS__|$width_targets|g" \
+  -e "s|__WIDTH_GROUP_LAYER_MIN__|$width_group_layer_min|g" \
+  -e "s|__WIDTH_GROUP_LAYER_MAX__|$width_group_layer_max|g" \
+  -e "s|__WIDTH_GROUP_TARGETS__|$width_group_targets|g" \
+  -e "s|__WIDTH_GROUP_MAX_GROUPS_PER_TRIAL__|$width_group_max_groups_per_trial|g" \
   -e "s|__MATERIALIZATION_POLICY__|$materialization_policy|g" \
   -e "s|__FINALIST_TOP_K__|$finalist_top_k|g" \
   -e "s|__LATENCY_CALIBRATION_COUNT__|$latency_calibration_count|g" \

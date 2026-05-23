@@ -28,13 +28,28 @@ from .qwen_quality_search import (
     run_qwen_quality_search,
 )
 from .qwen_tinybenchmarks import DEFAULT_TINYBENCHMARK_TASKS, TinyBenchmarksConfig, TinyBenchmarksReport, run_tinybenchmarks
-from .qwen_width_pruning import discover_qwen_width_pruning_groups, qwen_width_group_map_to_json
+from .qwen_width_pruning import (
+    QwenWidthPruningGroupMap,
+    discover_qwen_width_pruning_groups,
+    load_qwen_width_group_map,
+    qwen_width_group_map_to_json,
+)
 
 
 FAILED_TRIAL_LATENCY_P95_SECONDS = 999999.0
 MATERIALIZATION_POLICY_LEAN = "lean"
 MATERIALIZATION_POLICY_PER_TRIAL = "per-trial"
 MATERIALIZATION_POLICIES = (MATERIALIZATION_POLICY_LEAN, MATERIALIZATION_POLICY_PER_TRIAL)
+
+
+@dataclass(frozen=True)
+class QwenStructuredWidthGroupChoice:
+    """Structured optimizer-facing view of one discovered width-pruning group."""
+
+    group_id: str
+    layer_index: int
+    target: str
+    ordinal: int
 
 
 @dataclass(frozen=True)
@@ -47,6 +62,11 @@ class QwenMultiObjectiveSearchSpace:
     width_keep_ratios: tuple[float, ...] = (1.0,)
     width_targets: tuple[str, ...] = ("self_attn", "mlp")
     width_group_ids: tuple[str, ...] = ()
+    width_group_choices: tuple[QwenStructuredWidthGroupChoice, ...] = ()
+    width_group_layer_min: int | None = None
+    width_group_layer_max: int | None = None
+    width_group_targets: tuple[str, ...] = ()
+    width_group_max_groups_per_trial: int = 1
 
 
 @dataclass(frozen=True)
@@ -324,7 +344,8 @@ def _with_width_pruning_group_preflight(config: QwenMultiObjectiveConfig) -> Qwe
     if not config.width_group_discovery_enabled:
         return config
     if config.width_pruning_group_map_path:
-        return config
+        group_map = load_qwen_width_group_map(config.width_pruning_group_map_path)
+        return _with_structured_width_group_choices(config, group_map)
     if not any(float(ratio) < 1.0 for ratio in config.search_space.width_keep_ratios):
         return config
 
@@ -345,10 +366,36 @@ def _with_width_pruning_group_preflight(config: QwenMultiObjectiveConfig) -> Qwe
     )
     path = config.output_dir / "qwen-width-pruning-group-map.json"
     path.write_text(qwen_width_group_map_to_json(group_map), encoding="utf-8")
+    return _with_structured_width_group_choices(
+        config,
+        group_map,
+        width_pruning_group_map_path=str(path),
+    )
+
+
+def _with_structured_width_group_choices(
+    config: QwenMultiObjectiveConfig,
+    group_map: QwenWidthPruningGroupMap,
+    *,
+    width_pruning_group_map_path: str | None = None,
+) -> QwenMultiObjectiveConfig:
+    choices = tuple(
+        QwenStructuredWidthGroupChoice(
+            group_id=group.group_id,
+            layer_index=group.layer_index,
+            target=group.target,
+            ordinal=index,
+        )
+        for index, group in enumerate(group_map.groups)
+    )
     return replace(
         config,
-        search_space=replace(config.search_space, width_group_ids=tuple(group.group_id for group in group_map.groups)),
-        width_pruning_group_map_path=str(path),
+        search_space=replace(
+            config.search_space,
+            width_group_ids=tuple(choice.group_id for choice in choices),
+            width_group_choices=choices,
+        ),
+        width_pruning_group_map_path=width_pruning_group_map_path or config.width_pruning_group_map_path,
         width_pruning_group_map_hash=group_map.artifact_hash,
     )
 
@@ -394,11 +441,10 @@ def _with_resident_width_pruning_group_map(
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(qwen_width_group_map_to_json(evaluator.width_group_map), encoding="utf-8")
-    return replace(
+    return _with_structured_width_group_choices(
         config,
-        search_space=replace(config.search_space, width_group_ids=tuple(group.group_id for group in evaluator.width_group_map.groups)),
+        evaluator.width_group_map,
         width_pruning_group_map_path=group_map_path,
-        width_pruning_group_map_hash=evaluator.width_group_map.artifact_hash,
     )
 
 
@@ -840,6 +886,8 @@ def sample_qwen_multi_objective_params(trial: object, search_space: QwenMultiObj
     """Sample one Qwen candidate from the constrained Epic 8 search space."""
 
     space = search_space or QwenMultiObjectiveSearchSpace()
+    if _structured_width_sampling_enabled(space):
+        return _sample_structured_width_params(trial, space)
     candidates = _candidate_param_space(space)
     recipe_id = str(trial.suggest_categorical("recipe_id", tuple(candidate["recipe_id"] for candidate in candidates)))
     return dict(_candidate_by_recipe_id(candidates)[recipe_id])
@@ -858,8 +906,147 @@ def _record_qwen_recipe(
 ) -> _RecipeRecord:
     recipe_key = _recipe_key_from_params(params)
     duplicate = recipe_key in seen_recipe_keys
-    exhausted = duplicate and len(seen_recipe_keys) >= len(_candidate_param_space(search_space))
+    exhausted = duplicate and len(seen_recipe_keys) >= _search_space_size(search_space)
     return _RecipeRecord(duplicate=duplicate, exhausted_search_space=exhausted)
+
+
+def _structured_width_sampling_enabled(search_space: QwenMultiObjectiveSearchSpace) -> bool:
+    return any(float(ratio) < 1.0 for ratio in search_space.width_keep_ratios) and bool(search_space.width_group_choices)
+
+
+def _sample_structured_width_params(trial: object, search_space: QwenMultiObjectiveSearchSpace) -> dict[str, object]:
+    depth_count = int(
+        trial.suggest_categorical(
+            "depth_removed_layer_count",
+            tuple(sorted(set(int(count) for count in search_space.depth_layer_counts))),
+        )
+    )
+    depth_layer_max = search_space.depth_layer_max - depth_count + 1
+    if depth_layer_max < search_space.depth_layer_min:
+        raise ValueError("depth_removed_layer_count exceeds available depth layer range")
+    depth_layer = int(trial.suggest_int("depth_layer", search_space.depth_layer_min, depth_layer_max))
+    depth_layers = tuple(range(depth_layer, depth_layer + depth_count))
+    width_keep_ratio = float(trial.suggest_categorical("width_keep_ratio", tuple(search_space.width_keep_ratios)))
+    params: dict[str, object] = {
+        "depth_layer": depth_layer,
+        "depth_layers": depth_layers,
+        "depth_removed_layer_count": depth_count,
+        "width_keep_ratio": width_keep_ratio,
+        "width_targets": tuple(search_space.width_targets),
+    }
+    if width_keep_ratio < 1.0:
+        structured = _sample_width_group_variables(trial, search_space)
+        params.update(structured)
+    else:
+        params.update(
+            {
+                "width_group_ids": (),
+                "width_structured": False,
+            }
+        )
+    params["recipe_id"] = _recipe_id(
+        depth_layers,
+        width_keep_ratio,
+        tuple(str(target) for target in params["width_targets"]),
+        tuple(str(group_id) for group_id in params.get("width_group_ids", ())),
+    )
+    return params
+
+
+def _sample_width_group_variables(trial: object, search_space: QwenMultiObjectiveSearchSpace) -> dict[str, object]:
+    target_choices = _structured_width_target_choices(search_space)
+    if not target_choices:
+        raise ValueError("structured width sampling has no enabled target families")
+    target = str(trial.suggest_categorical("width_target_family", target_choices))
+    layer_choices = _structured_width_layer_choices(search_space, target)
+    if not layer_choices:
+        raise ValueError(f"structured width sampling has no groups for target family {target!r}")
+    layer_index = int(trial.suggest_categorical("width_layer_index", layer_choices))
+    bucket = _structured_width_bucket(search_space, target, layer_index)
+    if not bucket:
+        raise ValueError(f"structured width sampling has no groups for target={target!r} layer={layer_index}")
+    max_group_count = min(search_space.width_group_max_groups_per_trial, len(bucket))
+    group_count = int(trial.suggest_int("width_group_count", 1, max_group_count))
+    selected: list[str] = []
+    for slot in range(group_count):
+        remaining = tuple(choice for choice in bucket if choice.group_id not in selected)
+        selected.append(str(trial.suggest_categorical(f"width_group_id_{slot}", tuple(choice.group_id for choice in remaining))))
+    selected_by_ordinal = {
+        choice.group_id: choice.ordinal
+        for choice in bucket
+    }
+    canonical_selected = tuple(sorted(selected, key=lambda group_id: selected_by_ordinal[group_id]))
+    return {
+        "width_structured": True,
+        "width_target_family": target,
+        "width_layer_index": layer_index,
+        "width_group_count": group_count,
+        "width_group_ids": canonical_selected,
+    }
+
+
+def _structured_width_target_choices(search_space: QwenMultiObjectiveSearchSpace) -> tuple[str, ...]:
+    allowed = set(search_space.width_group_targets or search_space.width_targets)
+    discovered = {choice.target for choice in search_space.width_group_choices}
+    return tuple(sorted(allowed & discovered))
+
+
+def _structured_width_layer_choices(search_space: QwenMultiObjectiveSearchSpace, target: str) -> tuple[int, ...]:
+    lower = search_space.width_group_layer_min
+    upper = search_space.width_group_layer_max
+    layers = {
+        choice.layer_index
+        for choice in search_space.width_group_choices
+        if choice.target == target
+        and (lower is None or choice.layer_index >= lower)
+        and (upper is None or choice.layer_index <= upper)
+    }
+    return tuple(sorted(layers))
+
+
+def _structured_width_bucket(
+    search_space: QwenMultiObjectiveSearchSpace,
+    target: str,
+    layer_index: int,
+) -> tuple[QwenStructuredWidthGroupChoice, ...]:
+    return tuple(
+        choice
+        for choice in search_space.width_group_choices
+        if choice.target == target and choice.layer_index == layer_index
+    )
+
+
+def _search_space_size(search_space: QwenMultiObjectiveSearchSpace) -> int:
+    if not _structured_width_sampling_enabled(search_space):
+        return len(_candidate_param_space(search_space))
+    depth_layer_count = search_space.depth_layer_max - search_space.depth_layer_min + 1
+    depth_choice_count = sum(_contiguous_depth_window_count(depth_layer_count, int(count)) for count in set(search_space.depth_layer_counts))
+    width_choice_count = 0
+    for ratio in search_space.width_keep_ratios:
+        if float(ratio) >= 1.0:
+            width_choice_count += 1
+            continue
+        for target in _structured_width_target_choices(search_space):
+            for layer_index in _structured_width_layer_choices(search_space, target):
+                bucket_size = len(_structured_width_bucket(search_space, target, layer_index))
+                max_count = min(search_space.width_group_max_groups_per_trial, bucket_size)
+                width_choice_count += sum(_combination_count(bucket_size, group_count) for group_count in range(1, max_count + 1))
+    return depth_choice_count * width_choice_count
+
+
+def _contiguous_depth_window_count(total: int, count: int) -> int:
+    if count <= 0 or count > total:
+        return 0
+    return total - count + 1
+
+
+def _combination_count(total: int, count: int) -> int:
+    if count < 0 or count > total:
+        return 0
+    try:
+        return len(tuple(itertools.combinations(range(total), count)))
+    except OverflowError:
+        return 0
 
 
 def _candidate_param_space(search_space: QwenMultiObjectiveSearchSpace) -> tuple[dict[str, object], ...]:
@@ -1144,6 +1331,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--disable-width-group-discovery", action="store_true")
     parser.add_argument("--width-group-discovery-max-workers", type=int)
     parser.add_argument("--width-group-include-weight-magnitude", action="store_true")
+    parser.add_argument("--width-group-layer-min", type=int)
+    parser.add_argument("--width-group-layer-max", type=int)
+    parser.add_argument(
+        "--width-group-targets",
+        default=os.environ.get("SLM_QWEN_WIDTH_GROUP_TARGETS", ""),
+        help="Optional comma-separated target-family constraint for structured width-group sampling.",
+    )
+    parser.add_argument(
+        "--width-group-max-groups-per-trial",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL", "1")),
+    )
     parser.add_argument(
         "--allow-width-dense-fallback",
         action="store_true",
@@ -1183,6 +1382,10 @@ def main(argv: list[str] | None = None) -> int:
             search_space=QwenMultiObjectiveSearchSpace(
                 width_keep_ratios=_parse_width_keep_ratios(args.width_keep_ratios),
                 width_targets=_parse_csv_values(args.width_targets, field_name="width_targets"),
+                width_group_layer_min=args.width_group_layer_min,
+                width_group_layer_max=args.width_group_layer_max,
+                width_group_targets=_parse_optional_csv_values(args.width_group_targets),
+                width_group_max_groups_per_trial=args.width_group_max_groups_per_trial,
             ),
             tinybenchmarks_tasks=tuple(task.strip() for task in args.tinybenchmarks_tasks.split(",") if task.strip()),
             tinybenchmarks_limit=args.tinybenchmarks_limit,
@@ -1213,6 +1416,10 @@ def _parse_csv_values(value: str, *, field_name: str) -> tuple[str, ...]:
     if not values:
         raise ValueError(f"{field_name} cannot be empty")
     return values
+
+
+def _parse_optional_csv_values(value: str) -> tuple[str, ...]:
+    return tuple(item.strip() for item in value.split(",") if item.strip())
 
 
 def _parse_width_keep_ratios(value: str) -> tuple[float, ...]:
@@ -1468,6 +1675,24 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("width_keep_ratios cannot be empty")
     if not config.search_space.width_targets:
         raise ValueError("width_targets cannot be empty")
+    if config.search_space.width_group_max_groups_per_trial <= 0:
+        raise ValueError("width_group_max_groups_per_trial must be positive")
+    if (
+        config.search_space.width_group_layer_min is not None
+        and config.search_space.width_group_layer_max is not None
+        and config.search_space.width_group_layer_min > config.search_space.width_group_layer_max
+    ):
+        raise ValueError("width_group_layer_min cannot exceed width_group_layer_max")
+    if config.search_space.width_group_ids and config.search_space.width_group_choices:
+        known_group_ids = {choice.group_id for choice in config.search_space.width_group_choices}
+        missing = tuple(group_id for group_id in config.search_space.width_group_ids if group_id not in known_group_ids)
+        if missing:
+            raise ValueError(f"unknown width_group_ids not present in width group choices: {', '.join(missing)}")
+    if _structured_width_sampling_enabled(config.search_space):
+        if not _structured_width_target_choices(config.search_space):
+            raise ValueError("structured width group sampling has no enabled target families")
+        if _search_space_size(config.search_space) <= 0:
+            raise ValueError("structured width group search space is empty")
     if config.materialization_policy not in MATERIALIZATION_POLICIES:
         raise ValueError(f"materialization_policy must be one of {', '.join(MATERIALIZATION_POLICIES)}")
 
@@ -1521,6 +1746,10 @@ def _candidate_recipe(candidate_id: str, params: Mapping[str, object], config: Q
             "removed_layer_count": len(depth_layers),
             "width_keep_ratio": float(params["width_keep_ratio"]),
             "width_targets": [str(target) for target in params["width_targets"]],
+            "width_structured": bool(params.get("width_structured", False)),
+            "width_target_family": params.get("width_target_family"),
+            "width_layer_index": params.get("width_layer_index"),
+            "width_group_count": params.get("width_group_count", len(tuple(params.get("width_group_ids", ())))),
             "width_group_ids": [str(group_id) for group_id in params.get("width_group_ids", ())],
             "width_pruning_group_map_path": config.width_pruning_group_map_path,
             "width_pruning_group_map_hash": config.width_pruning_group_map_hash,

@@ -22,6 +22,10 @@ min_cuda_compute_capability="${SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY:-7.0}"
 tinybench_limit="${SLM_QWEN_TINYBENCH_LIMIT:-}"
 width_keep_ratios="${SLM_QWEN_WIDTH_KEEP_RATIOS:-1.0}"
 width_targets="${SLM_QWEN_WIDTH_TARGETS:-self_attn,mlp}"
+width_group_layer_min="${SLM_QWEN_WIDTH_GROUP_LAYER_MIN:-}"
+width_group_layer_max="${SLM_QWEN_WIDTH_GROUP_LAYER_MAX:-}"
+width_group_targets="${SLM_QWEN_WIDTH_GROUP_TARGETS:-}"
+width_group_max_groups_per_trial="${SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL:-1}"
 namespace="${K3S_MLFLOW_NAMESPACE:-mlflow}"
 secret_name="${K3S_MLFLOW_SECRET_NAME:-mlflow-stack-secrets}"
 mlflow_port="${K3S_MLFLOW_PORT:-15000}"
@@ -46,6 +50,10 @@ Environment:
   SLM_QWEN_TINYBENCH_LIMIT           Optional lm-eval limit for quick smoke.
   SLM_QWEN_WIDTH_KEEP_RATIOS         Comma-separated width keep ratios. Default: 1.0
   SLM_QWEN_WIDTH_TARGETS             Comma-separated width targets. Default: self_attn,mlp
+  SLM_QWEN_WIDTH_GROUP_LAYER_MIN     Optional structured width-group minimum layer.
+  SLM_QWEN_WIDTH_GROUP_LAYER_MAX     Optional structured width-group maximum layer.
+  SLM_QWEN_WIDTH_GROUP_TARGETS       Optional structured width-group target-family constraint.
+  SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL Maximum structured width groups per trial. Default: 1
   SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK Set to 1 for smoke-only dense width artifact materialization.
   SLM_QWEN_BENCHMARK_ITERATIONS      Latency benchmark iterations. Default: 3
   SLM_QWEN_MATERIALIZATION_POLICY    lean or per-trial. Default: lean
@@ -200,6 +208,7 @@ args=(
   --tinybenchmarks-tasks "$tasks"
   --width-keep-ratios "$width_keep_ratios"
   --width-targets "$width_targets"
+  --width-group-max-groups-per-trial "$width_group_max_groups_per_trial"
   --benchmark-iterations "$benchmark_iterations"
   --benchmark-max-new-tokens "$benchmark_tokens"
   --materialization-policy "$materialization_policy"
@@ -221,6 +230,18 @@ fi
 
 if [[ -n "$tinybench_limit" ]]; then
   args+=(--tinybenchmarks-limit "$tinybench_limit")
+fi
+
+if [[ -n "$width_group_layer_min" ]]; then
+  args+=(--width-group-layer-min "$width_group_layer_min")
+fi
+
+if [[ -n "$width_group_layer_max" ]]; then
+  args+=(--width-group-layer-max "$width_group_layer_max")
+fi
+
+if [[ -n "$width_group_targets" ]]; then
+  args+=(--width-group-targets "$width_group_targets")
 fi
 
 if [[ -n "$run_until" ]]; then

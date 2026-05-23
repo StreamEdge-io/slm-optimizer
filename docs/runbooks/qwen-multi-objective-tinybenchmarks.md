@@ -12,6 +12,7 @@ Issue #200 adds width keep-ratio and target controls to the multi-objective CLI 
 Issue #202 adds a k3s GPU Job launch path so short soaks execute inside the toaster cluster instead of requiring CUDA-visible shell access on the launcher.
 Issue #210 adds k3s Job safety rails for long soaks: CPU/memory requests and limits, active deadlines, persistent host output roots, and server-side dry-run validation before apply.
 Issue #209 adds lifecycle validation evidence for short soaks so repeated model loads, RSS growth, and Prometheus scrape failures are caught before longer unattended runs.
+Issue #212 changes width-pruned search to sample structured width-group variables from the preflight artifact instead of relying only on one flat `recipe_id` categorical.
 
 The objective tuple is:
 
@@ -87,6 +88,7 @@ The k3s Job resource defaults are intentionally configurable for toaster:
 - `K3S_QWEN_MULTI_OBJECTIVE_MEMORY_REQUEST=32Gi`
 - `K3S_QWEN_MULTI_OBJECTIVE_MEMORY_LIMIT=96Gi`
 - `K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT=/var/lib/slm-optimizer/qwen-multi-objective`
+
 After a successful Job, the launcher runs `scripts/k3s/validate-qwen-multi-objective-soak-lifecycle-toaster.sh` by default. Set `K3S_QWEN_LIFECYCLE_VALIDATE=0` only for local manifest debugging when Prometheus is intentionally unavailable.
 
 ## Host-Local Toaster Command
@@ -127,6 +129,23 @@ Width-pruning group discovery is enabled by default and is skipped when all conf
 - high-level optimizer stage logs with `event=qwen_optimizer_stage`
 
 Use `--disable-width-group-discovery` only for compatibility/debug runs. Use `--width-group-discovery-max-workers` to constrain parallel per-layer discovery, and `--width-group-include-weight-magnitude` to add static weight-magnitude scores to discovered groups.
+
+When width pruning is active and a group map is available, the optimizer samples explicit structured decision variables:
+
+- `width_keep_ratio`
+- `width_target_family`
+- `width_layer_index`
+- `width_group_count`
+- `width_group_id_0`, and additional indexed IDs when `width_group_max_groups_per_trial` is greater than one
+
+The resolved candidate params and recipe still include the exact `width_group_ids` used by the trial. Group IDs are selected only from the discovered dependency-safe map; unknown group references fail validation before objective evaluation. The search space can constrain width group layer range, target family, and maximum groups per trial through `QwenMultiObjectiveSearchSpace`.
+
+The CLI and toaster runners expose the same structured constraints:
+
+- `--width-group-layer-min` / `SLM_QWEN_WIDTH_GROUP_LAYER_MIN`
+- `--width-group-layer-max` / `SLM_QWEN_WIDTH_GROUP_LAYER_MAX`
+- `--width-group-targets` / `SLM_QWEN_WIDTH_GROUP_TARGETS`
+- `--width-group-max-groups-per-trial` / `SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL`
 
 ## Width-Random Short Soak
 
