@@ -10,6 +10,7 @@ Issue #160 adds aggregate MLflow summary fields and a Prometheus textfile metric
 Issue #194 adds an optional width-pruning group discovery preflight. When any configured width keep ratio is below `1.0`, the optimizer loads the model metadata before Optuna starts, discovers dependency-compatible pruning groups, writes `qwen-width-pruning-group-map.json`, and emits structured `qwen_width_pruning_discovery` and `qwen_optimizer_stage` log events for Loki.
 Issue #200 adds width keep-ratio and target controls to the multi-objective CLI and toaster runner so short width-random soaks can be launched through the standard runner.
 Issue #202 adds a k3s GPU Job launch path so short soaks execute inside the toaster cluster instead of requiring CUDA-visible shell access on the launcher.
+Issue #209 adds lifecycle validation evidence for short soaks so repeated model loads, RSS growth, and Prometheus scrape failures are caught before longer unattended runs.
 
 The objective tuple is:
 
@@ -75,6 +76,8 @@ scripts/k3s/run-qwen-multi-objective-job-toaster.sh
 
 The launcher verifies `slm-training/mlflow-stack-secrets` exists with `minio-access-key-id` and `minio-secret-access-key`, renders `infra/k3s/orchestrator/qwen-multi-objective-job.yaml`, applies it to the `slm-training` namespace, waits for completion, and prints pod logs. The default Job performs a CUDA preflight inside the pod before the optimizer starts and fails if any visible GPU is below `SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY`, which defaults to `7.0`.
 
+After a successful Job, the launcher runs `scripts/k3s/validate-qwen-multi-objective-soak-lifecycle-toaster.sh` by default. Set `K3S_QWEN_LIFECYCLE_VALIDATE=0` only for local manifest debugging when Prometheus is intentionally unavailable.
+
 ## Host-Local Toaster Command
 
 ```bash
@@ -135,6 +138,28 @@ SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=1 \
 SLM_QWEN_MIN_FREE_DISK_GB=50 \
 scripts/k3s/run-qwen-multi-objective-job-toaster.sh
 ```
+
+## Short-soak lifecycle gates
+
+A 2-trial width-random short soak is only ready to promote into a longer soak when the k3s Job completes and lifecycle evidence is collected under `K3S_QWEN_LIFECYCLE_EVIDENCE_DIR`, defaulting to `/tmp/slm-optimizer-qwen-soak-lifecycle-evidence`.
+
+The lifecycle validator records:
+
+- `qwen-model-load-evidence.json`: model-load log evidence from the Job pod. Lean search should show at most one load sequence for the resident runtime. Override `K3S_QWEN_MODEL_LOAD_REGEX` if the model runtime changes its log wording.
+- `qwen-pod-rss-trend.json`: `container_memory_rss` samples after dropping warmup samples. Use this to confirm RSS is not climbing unboundedly after warmup.
+- `prometheus-pod-rss-range.json` and `prometheus-pod-working-set-range.json`: raw Prometheus range-query evidence for pod memory.
+- `qwen-prometheus-scrape-health.json`: active Prometheus target health for apiserver, kubelet, node-exporter, DCGM, and kube-state-metrics matching `K3S_QWEN_REQUIRED_PROM_TARGET_REGEX`.
+- `qwen-multi-objective-job.log`: complete pod log evidence for trial count, width-pruning discovery, materialization, tinyBenchmarks, and cleanup review.
+
+Short-soak checklist before scheduling a long soak:
+
+- Model lifecycle: `observed_model_load_count <= K3S_QWEN_EXPECTED_MODEL_LOAD_COUNT_MAX`, default `1`.
+- Memory lifecycle: RSS has enough post-warmup samples and does not show obvious unbounded growth over the short run.
+- Scrape health: required Prometheus targets are present and `up` during the run window.
+- Artifact retention: finalist materialization artifacts are retained and non-finalist calibration artifacts are cleaned according to the materialization policy.
+- Memory cleanup: per-trial mask application and temporary materialization cleanup complete without leaked active trial directories.
+- Output persistence: `qwen-multi-objective-report.json`, `qwen-multi-objective-trials.csv`, Pareto/ranking reports, MLflow runs, and lifecycle evidence are available outside the pod.
+- Kubernetes resources: the Job requests and limits GPU resources, and long-soak resource limits are reviewed before increasing duration.
 
 ## Materialization policies
 
