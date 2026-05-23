@@ -8,6 +8,7 @@ metadata:
     app.kubernetes.io/component: qwen-multi-objective
     slm.streamedge.io/run-type: width-random-short-soak
 spec:
+  __ACTIVE_DEADLINE_SECONDS_BLOCK__
   backoffLimit: 0
   template:
     metadata:
@@ -66,6 +67,13 @@ spec:
               if [[ -n "${SLM_QWEN_WIDTH_GROUP_TARGETS:-}" ]]; then
                 width_group_args+=(--width-group-targets "$SLM_QWEN_WIDTH_GROUP_TARGETS")
               fi
+              deadline_args=()
+              if [[ -n "${SLM_QWEN_RUN_UNTIL:-}" ]]; then
+                deadline_args+=(--run-until "$SLM_QWEN_RUN_UNTIL")
+              fi
+              if [[ -n "${SLM_QWEN_MIN_DURATION_SECONDS:-}" ]]; then
+                deadline_args+=(--min-duration-seconds "$SLM_QWEN_MIN_DURATION_SECONDS")
+              fi
 
               PYTHONPATH="${PYTHONPATH:-src}" python3 -m slm_optimizer.optimization.qwen_multi_objective \
                 --run-id "$SLM_QWEN_MULTI_RUN_ID" \
@@ -83,11 +91,13 @@ spec:
                 --finalist-top-k "$SLM_QWEN_FINALIST_TOP_K" \
                 --latency-calibration-count "$SLM_QWEN_LATENCY_CALIBRATION_COUNT" \
                 --min-free-disk-gb "$SLM_QWEN_MIN_FREE_DISK_GB" \
+                --max-deadline-trials "$SLM_QWEN_MAX_DEADLINE_TRIALS" \
                 --mlflow-tracking-uri "$MLFLOW_TRACKING_URI" \
                 --mlflow-experiment-name "$SLM_QWEN_MULTI_EXPERIMENT" \
                 "${allow_width_dense_fallback_args[@]}" \
                 "${latency_calibration_args[@]}" \
-                "${width_group_args[@]}"
+                "${width_group_args[@]}" \
+                "${deadline_args[@]}"
 
               echo "Qwen multi-objective report: $SLM_QWEN_MULTI_ROOT/qwen-multi-objective-report.json"
           env:
@@ -147,8 +157,26 @@ spec:
               value: "__BENCHMARK_MAX_NEW_TOKENS__"
             - name: SLM_QWEN_MIN_FREE_DISK_GB
               value: "__MIN_FREE_DISK_GB__"
+            - name: SLM_QWEN_RUN_UNTIL
+              value: "__RUN_UNTIL__"
+            - name: SLM_QWEN_MIN_DURATION_SECONDS
+              value: "__MIN_DURATION_SECONDS__"
+            - name: SLM_QWEN_MAX_DEADLINE_TRIALS
+              value: "__MAX_DEADLINE_TRIALS__"
+          volumeMounts:
+            - name: qwen-output-root
+              mountPath: "__HOST_OUTPUT_ROOT__"
           resources:
             requests:
+              cpu: "__CPU_REQUEST__"
+              memory: "__MEMORY_REQUEST__"
               nvidia.com/gpu: "__GPU_COUNT__"
             limits:
+              cpu: "__CPU_LIMIT__"
+              memory: "__MEMORY_LIMIT__"
               nvidia.com/gpu: "__GPU_COUNT__"
+      volumes:
+        - name: qwen-output-root
+          hostPath:
+            path: "__HOST_OUTPUT_ROOT__"
+            type: DirectoryOrCreate

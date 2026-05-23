@@ -54,9 +54,12 @@ class TinyLayer(torch.nn.Module):
 
 class TinyQwen(torch.nn.Module):
     load_kwargs = {}
+    load_count = 0
+    last_instance = None
 
     def __init__(self, losses=None):
         super().__init__()
+        self.forward_count = 0
         self.config = types.SimpleNamespace(
             num_attention_heads=2,
             num_key_value_heads=2,
@@ -70,9 +73,12 @@ class TinyQwen(torch.nn.Module):
     @classmethod
     def from_pretrained(cls, *args, **kwargs):
         cls.load_kwargs = dict(kwargs)
-        return cls(losses=[1.0, 1.03, 1.20])
+        cls.load_count += 1
+        cls.last_instance = cls(losses=[1.0, 1.03, 1.20])
+        return cls.last_instance
 
     def forward(self, **kwargs):
+        self.forward_count += 1
         hidden_states = torch.ones(1, 1, 4)
         for layer in self.model.layers:
             hidden_states = layer(hidden_states)
@@ -88,6 +94,7 @@ class TinyQwen(torch.nn.Module):
 
 class TinyTokenizer:
     load_kwargs = {}
+    load_count = 0
     padding_sides = []
     pad_token_id = 0
 
@@ -97,6 +104,7 @@ class TinyTokenizer:
     @classmethod
     def from_pretrained(cls, *args, **kwargs):
         cls.load_kwargs = dict(kwargs)
+        cls.load_count += 1
         cls.padding_sides = []
         return cls()
 
