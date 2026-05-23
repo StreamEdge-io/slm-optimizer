@@ -192,8 +192,8 @@ sed \
   "$manifest" > "$rendered"
 
 echo "Launching k3s Qwen multi-objective Job $namespace/$job_name"
-kubectl apply --dry-run=server -f "$rendered" >/dev/null
 kubectl delete job -n "$namespace" "$job_name" --ignore-not-found --wait=true
+kubectl apply --dry-run=server -f "$rendered" >/dev/null
 kubectl apply -f "$rendered"
 
 if ! kubectl wait -n "$namespace" --for=condition=complete "job/$job_name" --timeout="$timeout"; then

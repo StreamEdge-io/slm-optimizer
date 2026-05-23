@@ -75,6 +75,10 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("SLM_QWEN_MIN_DURATION_SECONDS", script)
         self.assertIn("K3S_QWEN_MULTI_OBJECTIVE_ACTIVE_DEADLINE_SECONDS", script)
         self.assertNotIn("kubectl port-forward", script)
+        self.assertLess(
+            script.index('kubectl delete job -n "$namespace" "$job_name" --ignore-not-found --wait=true'),
+            script.index('kubectl apply --dry-run=server -f "$rendered"'),
+        )
 
 
 if __name__ == "__main__":
