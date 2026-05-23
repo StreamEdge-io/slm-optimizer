@@ -965,6 +965,114 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertTrue(finalist_dir_exists)
         self.assertFalse(calibration_dir_exists)
 
+    def test_checkpoint_materialization_runs_periodically_and_prunes_old_local_artifacts(self):
+        quality_results = [fake_quality_report(loss_regression) for loss_regression in (0.01, 0.02)]
+        materialization_dirs = []
+
+        def fake_materialize(config):
+            materialization_dirs.append(config.output_dir)
+            candidate_dir = config.output_dir / "candidate"
+            candidate_dir.mkdir(parents=True)
+            manifest = types.SimpleNamespace(candidate_dir=candidate_dir, artifact_uri=f"s3://{config.run_id}")
+            return types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
+
+        def fake_tinybenchmarks(config):
+            return TinyBenchmarksReport(
+                run_id=config.run_id,
+                model_path=config.model_path,
+                tasks=config.tasks,
+                benchmark_score=0.8,
+                task_scores=(TinyBenchmarksTaskScore(task="tinyMMLU", score=0.8, metrics={"acc,none": 0.8}),),
+                raw_results_path=str(config.output_dir / "raw.json"),
+            )
+
+        benchmark_result = types.SimpleNamespace(
+            failed_count=0,
+            candidates=(
+                types.SimpleNamespace(
+                    latency_p95_seconds=0.25,
+                    tokens_per_second=100.0,
+                    quality={"loss_regression": 0.01},
+                ),
+            ),
+        )
+
+        resident_evaluator = FakeResidentQualityEvaluator(quality_results)
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.QwenResidentQualityEvaluator.from_config",
+            return_value=resident_evaluator,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            side_effect=fake_materialize,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+            return_value=benchmark_result,
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="checkpoint-smoke",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=2,
+                    finalist_top_k=0,
+                    latency_calibration_enabled=False,
+                    checkpoint_materialization_enabled=True,
+                    checkpoint_interval_trials=1,
+                    checkpoint_top_k=1,
+                    checkpoint_retention_limit=1,
+                    use_optuna=False,
+                ),
+                tinybenchmarks_runner=fake_tinybenchmarks,
+            )
+            checkpoint_report = json.loads(
+                (Path(directory) / "qwen-checkpoint-materialization-report.json").read_text(encoding="utf-8")
+            )
+            first_checkpoint_dir_exists = any(path.name == "checkpoint-0001-materialization" and path.exists() for path in materialization_dirs)
+            second_checkpoint_dir_exists = any(path.name == "checkpoint-0002-materialization" and path.exists() for path in materialization_dirs)
+
+        self.assertEqual(len(report.checkpoint_materializations), 2)
+        self.assertFalse(report.checkpoint_materializations[0].retained)
+        self.assertTrue(report.checkpoint_materializations[1].retained)
+        self.assertEqual(checkpoint_report["checkpoint_count"], 2)
+        self.assertFalse(checkpoint_report["checkpoints"][0]["retained"])
+        self.assertTrue(checkpoint_report["checkpoints"][1]["retained"])
+        self.assertFalse(first_checkpoint_dir_exists)
+        self.assertTrue(second_checkpoint_dir_exists)
+        self.assertTrue(any(trial.metrics.get("checkpoint.materialized") == 1.0 for trial in report.trials))
+        self.assertTrue(all(not trial.materialized for trial in report.trials if not trial.finalist_candidate))
+
+    def test_checkpoint_materialization_is_disabled_by_default(self):
+        quality_results = [fake_quality_report(loss_regression) for loss_regression in (0.01, 0.02)]
+
+        resident_evaluator = FakeResidentQualityEvaluator(quality_results)
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.QwenResidentQualityEvaluator.from_config",
+            return_value=resident_evaluator,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates"
+        ) as materialize_mock, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._materialize_lean_finalists",
+            side_effect=lambda config, ranked, tinybenchmarks_runner: tuple(ranked),
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="checkpoint-disabled",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=2,
+                    finalist_top_k=0,
+                    latency_calibration_enabled=False,
+                    checkpoint_interval_trials=1,
+                    use_optuna=False,
+                )
+            )
+            checkpoint_report_exists = (Path(directory) / "qwen-checkpoint-materialization-report.json").exists()
+
+        self.assertFalse(report.checkpoint_materialization_enabled)
+        self.assertEqual(report.checkpoint_materializations, ())
+        self.assertFalse(checkpoint_report_exists)
+        materialize_mock.assert_not_called()
+
     def test_latency_calibration_failure_clears_non_finalist_artifact_state(self):
         quality_results = [fake_quality_report(loss_regression) for loss_regression in (0.01, 0.02, 0.03)]
         materialization_dirs = []
@@ -1419,6 +1527,34 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertFalse(config.latency_calibration_enabled)
         self.assertEqual(config.latency_calibration_count, 5)
         self.assertEqual(config.min_free_disk_gb, 12.5)
+
+    def test_cli_accepts_checkpoint_materialization_controls(self):
+        with mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(
+                [
+                    "--run-id",
+                    "checkpoint",
+                    "--deterministic-smoke",
+                    "--enable-checkpoint-materialization",
+                    "--checkpoint-interval-trials",
+                    "10",
+                    "--checkpoint-interval-seconds",
+                    "60",
+                    "--checkpoint-top-k",
+                    "2",
+                    "--checkpoint-retention-limit",
+                    "3",
+                ]
+            )
+
+        self.assertEqual(exit_code, 0)
+        config = run_mock.call_args.args[0]
+        self.assertTrue(config.checkpoint_materialization_enabled)
+        self.assertEqual(config.checkpoint_interval_trials, 10)
+        self.assertEqual(config.checkpoint_interval_seconds, 60)
+        self.assertEqual(config.checkpoint_top_k, 2)
+        self.assertEqual(config.checkpoint_retention_limit, 3)
 
     def test_cli_accepts_width_search_space_and_dense_fallback_controls(self):
         with mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:

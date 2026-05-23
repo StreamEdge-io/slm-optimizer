@@ -13,6 +13,7 @@ Issue #202 adds a k3s GPU Job launch path so short soaks execute inside the toas
 Issue #210 adds k3s Job safety rails for long soaks: CPU/memory requests and limits, active deadlines, persistent host output roots, and server-side dry-run validation before apply.
 Issue #209 adds lifecycle validation evidence for short soaks so repeated model loads, RSS growth, and Prometheus scrape failures are caught before longer unattended runs.
 Issue #212 changes width-pruned search to sample structured width-group variables from the preflight artifact instead of relying only on one flat `recipe_id` categorical.
+Issue #219 adds optional checkpoint finalist materialization for long lean soaks so deployable candidate artifacts can be produced before the final search deadline.
 
 The objective tuple is:
 
@@ -102,6 +103,7 @@ SLM_QWEN_WIDTH_TARGETS=self_attn,mlp \
 SLM_QWEN_MATERIALIZATION_POLICY=lean \
 SLM_QWEN_FINALIST_TOP_K=3 \
 SLM_QWEN_LATENCY_CALIBRATION_COUNT=3 \
+SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION=0 \
 SLM_QWEN_MIN_FREE_DISK_GB=50 \
 scripts/k3s/run-qwen-multi-objective-toaster.sh
 ```
@@ -117,6 +119,7 @@ Set `SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=1` only for smoke validation of width-p
 `SLM_QWEN_FINALIST_TOP_K` controls how many additional top-quality candidates are marked as finalists beyond the Pareto set. The default is `3`.
 `SLM_QWEN_LATENCY_CALIBRATION_COUNT` controls the default calibration sample count. The default is `3`.
 Set `SLM_QWEN_DISABLE_LATENCY_CALIBRATION=1` or pass `--disable-latency-calibration` to disable non-finalist calibration.
+Set `SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION=1` for long lean soaks that should periodically materialize current top candidates before the run finishes. Use `SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS`, `SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS`, `SLM_QWEN_CHECKPOINT_TOP_K`, and `SLM_QWEN_CHECKPOINT_RETENTION_LIMIT` to control trigger frequency, selected candidates, and retained local checkpoint generations.
 `SLM_QWEN_MIN_FREE_DISK_GB` controls the minimum free disk guard. The default is `50` GiB.
 
 ## Width-pruning group discovery
@@ -196,6 +199,32 @@ Short-soak checklist before scheduling a long soak:
 - `lean`: default. Trials run quality search and record recipe/quality metadata without calling candidate materialization for every trial. After search and finalist selection complete, only finalist trials are materialized, evaluated with tinyBenchmarks, and benchmarked for deployable latency. Non-finalist trials keep recipe and metric data with an empty artifact URI.
 - `per-trial`: compatibility/debug mode. Every accepted trial is materialized, evaluated with tinyBenchmarks, and latency benchmarked before the objective returns. This mode can consume substantial disk and should not be used for long toaster runs unless that behavior is intentional.
 
+## Checkpoint finalist materialization
+
+Checkpoint materialization is disabled by default. Enable it for long lean soaks where partial deployable artifacts are useful if the job is interrupted before final finalist materialization.
+
+Example:
+
+```bash
+SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION=1 \
+SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS=25 \
+SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS=1800 \
+SLM_QWEN_CHECKPOINT_TOP_K=2 \
+SLM_QWEN_CHECKPOINT_RETENTION_LIMIT=1 \
+scripts/k3s/run-qwen-multi-objective-job-toaster.sh
+```
+
+Trigger controls are OR conditions: a checkpoint runs when either the completed-trial interval or wall-clock interval is reached. Each checkpoint ranks completed trials with the same Pareto-plus-top-quality policy used for final finalists, materializes the current top-K candidates, evaluates tinyBenchmarks, benchmarks deployment latency, and updates the existing optimizer-owned MLflow candidate run.
+
+Checkpoint outputs are clearly separated from final finalists:
+
+- filesystem directories use `trial-*/checkpoint-XXXX-materialization`, `trial-*/checkpoint-XXXX-tinybenchmarks`, and `trial-*/checkpoint-XXXX-benchmark`
+- aggregate metadata is written to `qwen-checkpoint-materialization-report.json`
+- trial metrics include `checkpoint.materialized`, `checkpoint.rank`, `checkpoint.completed_trial_count`, and `checkpoint.retained`
+- MLflow candidate runs receive the same checkpoint metrics and artifact URI updates without helper-owned duplicate runs
+
+`SLM_QWEN_CHECKPOINT_RETENTION_LIMIT` bounds local checkpoint disk use by retaining only the latest N checkpoint generations. Pruned checkpoints keep their metadata in `qwen-checkpoint-materialization-report.json`, including candidate recipe, trial number, artifact URI/path, rank, trigger, and failure modes.
+
 ## Latency calibration
 
 Latency calibration is enabled by default in lean mode. The calibration sample includes all finalists first, then representative complete non-finalists until `latency_calibration_count` is reached. Calibration materializes and benchmarks one candidate at a time. Finalist model artifacts are retained; non-finalist calibration model artifacts are deleted after benchmarking while their reports and metrics remain available.
@@ -261,6 +290,7 @@ Alternatively, set `SLM_QWEN_INSTALL_BENCHMARK_DEPS=1` for the toaster script to
 - `qwen-multi-objective-trials.csv`
 - `qwen-pareto-front.json`
 - `qwen-ranked-tradeoff-table.json`
+- `qwen-checkpoint-materialization-report.json`: present only when checkpoint materialization is enabled and at least one checkpoint runs
 - lean mode: per-trial quality reports and recipe/metric records for every trial, plus finalist-only materialization, tinyBenchmarks, and latency benchmark reports under each finalist trial directory
 - per-trial mode: per-trial quality, materialization, tinyBenchmarks, and latency benchmark reports
 - `qwen-optimizer-metrics.prom`: Prometheus textfile metrics for trials, finalists, materialized candidates, calibrated candidates, failures, disk free space, and per-trial latency state
@@ -291,6 +321,10 @@ Helper CLIs still support standalone MLflow logging when invoked directly. The o
 - `latency.calibration.search_to_deployment_error_seconds`
 - `latency.calibration.search_to_deployment_error_percent`
 - `latency.calibration.search_to_deployment_rank_correlation`
+- `checkpoint.materialized`
+- `checkpoint.rank`
+- `checkpoint.completed_trial_count`
+- `checkpoint.retained`
 - `quality.proxy_score`
 - `objective.benchmark_score`
 - `objective.latency_p95_seconds`
