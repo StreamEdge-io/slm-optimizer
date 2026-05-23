@@ -22,6 +22,9 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("--width-keep-ratios", manifest)
         self.assertIn("--width-targets", manifest)
         self.assertIn("--allow-width-dense-fallback", manifest)
+        self.assertIn("--max-deadline-trials", manifest)
+        self.assertIn("--run-until", manifest)
+        self.assertIn("--min-duration-seconds", manifest)
 
     def test_job_template_uses_in_cluster_tracking_and_secrets(self):
         manifest = JOB_TEMPLATE.read_text(encoding="utf-8")
@@ -35,6 +38,19 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("key: minio-access-key-id", manifest)
         self.assertIn("key: minio-secret-access-key", manifest)
         self.assertNotIn("port-forward", manifest)
+
+    def test_job_template_declares_safety_resources_deadline_and_output_volume(self):
+        manifest = JOB_TEMPLATE.read_text(encoding="utf-8")
+
+        self.assertIn("__ACTIVE_DEADLINE_SECONDS_BLOCK__", manifest)
+        self.assertIn('cpu: "__CPU_REQUEST__"', manifest)
+        self.assertIn('cpu: "__CPU_LIMIT__"', manifest)
+        self.assertIn('memory: "__MEMORY_REQUEST__"', manifest)
+        self.assertIn('memory: "__MEMORY_LIMIT__"', manifest)
+        self.assertIn('nvidia.com/gpu: "__GPU_COUNT__"', manifest)
+        self.assertIn("hostPath:", manifest)
+        self.assertIn('path: "__HOST_OUTPUT_ROOT__"', manifest)
+        self.assertIn('mountPath: "__HOST_OUTPUT_ROOT__"', manifest)
 
     def test_launch_script_renders_and_waits_for_k3s_job(self):
         script = LAUNCH_SCRIPT.read_text(encoding="utf-8")
@@ -50,9 +66,22 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("kubectl logs -n \"$namespace\" \"job/$job_name\"", script)
         self.assertIn("K3S_MLFLOW_TRACKING_URI", script)
         self.assertIn("K3S_MLFLOW_S3_ENDPOINT_URL", script)
+        self.assertIn("kubectl apply --dry-run=server -f \"$rendered\"", script)
+        self.assertIn("K3S_QWEN_MULTI_OBJECTIVE_CPU_REQUEST:-4", script)
+        self.assertIn("K3S_QWEN_MULTI_OBJECTIVE_CPU_LIMIT:-16", script)
+        self.assertIn("K3S_QWEN_MULTI_OBJECTIVE_MEMORY_REQUEST:-32Gi", script)
+        self.assertIn("K3S_QWEN_MULTI_OBJECTIVE_MEMORY_LIMIT:-96Gi", script)
+        self.assertIn("K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT:-/var/lib/slm-optimizer/qwen-multi-objective", script)
+        self.assertIn("SLM_QWEN_RUN_UNTIL", script)
+        self.assertIn("SLM_QWEN_MIN_DURATION_SECONDS", script)
+        self.assertIn("K3S_QWEN_MULTI_OBJECTIVE_ACTIVE_DEADLINE_SECONDS", script)
         self.assertIn("K3S_QWEN_LIFECYCLE_VALIDATE", script)
         self.assertIn("validate-qwen-multi-objective-soak-lifecycle-toaster.sh", script)
         self.assertNotIn("kubectl port-forward", script)
+        self.assertLess(
+            script.index('kubectl delete job -n "$namespace" "$job_name" --ignore-not-found --wait=true'),
+            script.index('kubectl apply --dry-run=server -f "$rendered"'),
+        )
 
     def test_lifecycle_validation_script_collects_short_soak_evidence(self):
         script = LIFECYCLE_VALIDATION_SCRIPT.read_text(encoding="utf-8")
