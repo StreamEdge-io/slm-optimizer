@@ -173,6 +173,14 @@ class FakeResidentQualityEvaluator:
 
 
 class QwenMultiObjectiveTests(unittest.TestCase):
+    def setUp(self):
+        baseline_patch = mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._run_baseline_evaluation",
+            return_value={},
+        )
+        baseline_patch.start()
+        self.addCleanup(baseline_patch.stop)
+
     def test_samples_qwen_trial_parameters(self):
         params = sample_qwen_multi_objective_params(
             FakeTrial(),
@@ -348,7 +356,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             return_value=(torch, ResidentLeanTokenizer, ResidentLeanQwen),
         ), mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective._materialize_lean_finalists",
-            side_effect=lambda config, ranked, tinybenchmarks_runner: tuple(ranked),
+            side_effect=lambda config, ranked, tinybenchmarks_runner, baseline_metrics: tuple(ranked),
         ):
             report = run_qwen_multi_objective_optimization(
                 QwenMultiObjectiveConfig(
@@ -1540,6 +1548,96 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(metrics["summary.finalist_count"], 1.0)
         self.assertIn("slm_qwen_optimizer_trial_deployment_latency_p95_seconds", prometheus)
         self.assertIn("slm_qwen_optimizer_disk_free_gb", prometheus)
+
+
+class QwenBaselineMetricsTests(unittest.TestCase):
+    def test_original_model_baseline_metrics_and_candidate_deltas_are_reported(self):
+        def quality_report(base_loss, candidate_loss, search_latency):
+            return types.SimpleNamespace(
+                failure_modes=(),
+                accepted_count=1,
+                base_heldout_loss=base_loss,
+                base_perplexity=2.7,
+                wall_clock_seconds=1.0,
+                candidates=(
+                    types.SimpleNamespace(
+                        accepted=True,
+                        loss_regression=max(0.0, candidate_loss - base_loss),
+                        heldout_loss=candidate_loss,
+                        perplexity=2.8,
+                        search_latency_p50_seconds=search_latency,
+                        search_latency_p95_seconds=search_latency,
+                        search_tokens_per_second=100.0,
+                        search_benchmark_iterations=3,
+                        search_benchmark_warmup_iterations=1,
+                    ),
+                ),
+            )
+
+        def benchmark_result(latency):
+            return types.SimpleNamespace(
+                failed_count=0,
+                candidates=(
+                    types.SimpleNamespace(
+                        latency_p50_seconds=latency,
+                        latency_p95_seconds=latency,
+                        tokens_per_second=80.0,
+                        gpu_memory_allocated_mb=1000.0,
+                        gpu_memory_peak_mb=1200.0,
+                        load_time_seconds=1.0,
+                        quality={"loss_regression": 0.02},
+                    ),
+                ),
+            )
+
+        def fake_tinybenchmarks(config):
+            score = 0.9 if config.run_id.endswith("-baseline") else 0.82
+            return TinyBenchmarksReport(
+                run_id=config.run_id,
+                model_path=config.model_path,
+                tasks=config.tasks,
+                benchmark_score=score,
+                task_scores=(TinyBenchmarksTaskScore(task="tinyMMLU", score=score, metrics={"acc,none": score}),),
+                raw_results_path=str(config.output_dir / "raw.json"),
+            )
+
+        manifest = types.SimpleNamespace(candidate_dir=Path("/tmp/candidate"), artifact_uri="s3://candidate")
+        materialization_result = types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+            side_effect=(quality_report(1.0, 1.0, 0.5), quality_report(1.0, 1.02, 0.4)),
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            return_value=materialization_result,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+            side_effect=(benchmark_result(0.5), benchmark_result(0.4)),
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="baseline",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=1,
+                    use_optuna=False,
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    min_free_disk_gb=0.0,
+                ),
+                tinybenchmarks_runner=fake_tinybenchmarks,
+            )
+            baseline_payload = json.loads(
+                (Path(directory) / "baseline" / "qwen-baseline-report.json").read_text(encoding="utf-8")
+            )
+            tradeoff = json.loads((Path(directory) / "qwen-ranked-tradeoff-table.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(report.baseline_metrics["baseline.latency_p95_seconds"], 0.5)
+        self.assertEqual(report.baseline_metrics["baseline.tinybenchmarks.composite_score"], 0.9)
+        self.assertEqual(report.trials[0].metrics["deployment.latency_p95_delta_seconds"], -0.1)
+        self.assertEqual(report.trials[0].metrics["deployment.latency_p95_delta_percent"], -0.2)
+        self.assertEqual(report.trials[0].metrics["tinybenchmarks.composite_score_delta"], -0.08)
+        self.assertEqual(baseline_payload["metrics"]["baseline.latency_p95_seconds"], 0.5)
+        self.assertEqual(tradeoff[0]["deployment_latency_p95_delta_seconds"], -0.1)
 
 
 if __name__ == "__main__":

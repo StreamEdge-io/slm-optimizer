@@ -98,6 +98,7 @@ class QwenMultiObjectiveConfig:
     mlflow_tracking_uri: str | None = None
     mlflow_experiment_name: str = "qwen-multi-objective"
     materialization_policy: str = MATERIALIZATION_POLICY_LEAN
+    baseline_enabled: bool = True
     width_group_discovery_enabled: bool = True
     width_group_discovery_max_workers: int | None = None
     width_group_include_weight_magnitude: bool = False
@@ -184,6 +185,7 @@ class QwenMultiObjectiveReport:
     min_free_disk_gb: float
     width_pruning_group_map_path: str | None = None
     width_pruning_group_map_hash: str | None = None
+    baseline_metrics: Mapping[str, float] = field(default_factory=dict)
     trials: tuple[QwenMultiObjectiveTrialResult, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
@@ -211,6 +213,7 @@ class QwenMultiObjectiveReport:
             "min_free_disk_gb": self.min_free_disk_gb,
             "width_pruning_group_map_path": self.width_pruning_group_map_path,
             "width_pruning_group_map_hash": self.width_pruning_group_map_hash,
+            "baseline_metrics": dict(self.baseline_metrics),
             "trials": [trial.to_dict() for trial in self.trials],
         }
 
@@ -227,6 +230,9 @@ def run_qwen_multi_objective_optimization(
     start = time.monotonic()
     run_config.output_dir.mkdir(parents=True, exist_ok=True)
     _ensure_min_free_disk(run_config.output_dir, run_config.min_free_disk_gb)
+    _emit_optimizer_stage("baseline_evaluation", "start", run_config)
+    baseline_metrics = _run_baseline_evaluation(run_config, tinybenchmarks_runner)
+    _emit_optimizer_stage("baseline_evaluation", "complete", run_config)
     _emit_optimizer_stage("width_group_discovery", "start", run_config)
     resident_quality_evaluator: QwenResidentQualityEvaluator | _ResidentQualityEvaluatorInitFailure | None = None
     if run_config.materialization_policy == MATERIALIZATION_POLICY_LEAN:
@@ -260,6 +266,7 @@ def run_qwen_multi_objective_optimization(
             start,
             deadline_gate,
             resident_quality_evaluator,
+            baseline_metrics,
         )
         _emit_optimizer_stage("optuna_search", "complete", run_config, trial_count=len(trial_results))
     else:
@@ -278,6 +285,7 @@ def run_qwen_multi_objective_optimization(
                 run_config,
                 tinybenchmarks_runner=tinybenchmarks_runner,
                 resident_quality_evaluator=resident_quality_evaluator,
+                baseline_metrics=baseline_metrics,
             )
             result = _annotate_search_space_metrics(result, deduped)
             trial_results.append(result)
@@ -290,7 +298,7 @@ def run_qwen_multi_objective_optimization(
     ranked = _rank_trials(trial_results, pareto_numbers, finalist_numbers)
     if run_config.materialization_policy == MATERIALIZATION_POLICY_LEAN:
         _emit_optimizer_stage("finalist_materialization", "start", run_config, finalist_count=len(finalist_numbers))
-        ranked = _materialize_lean_finalists(run_config, ranked, tinybenchmarks_runner)
+        ranked = _materialize_lean_finalists(run_config, ranked, tinybenchmarks_runner, baseline_metrics)
         _emit_optimizer_stage("finalist_materialization", "complete", run_config, finalist_count=len(finalist_numbers))
 
     wall_clock_seconds = round(time.monotonic() - start, 6)
@@ -316,6 +324,7 @@ def run_qwen_multi_objective_optimization(
         min_free_disk_gb=run_config.min_free_disk_gb,
         width_pruning_group_map_path=run_config.width_pruning_group_map_path,
         width_pruning_group_map_hash=run_config.width_pruning_group_map_hash,
+        baseline_metrics=baseline_metrics,
         trials=ranked,
     )
     _write_reports(run_config.output_dir, report, pareto_front)
@@ -489,6 +498,7 @@ def run_qwen_multi_objective_trial(
     *,
     tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport] = run_tinybenchmarks,
     resident_quality_evaluator: QwenResidentQualityEvaluator | _ResidentQualityEvaluatorInitFailure | None = None,
+    baseline_metrics: Mapping[str, float] | None = None,
 ) -> QwenMultiObjectiveTrialResult:
     """Run one Qwen candidate according to the configured materialization policy."""
 
@@ -578,6 +588,7 @@ def run_qwen_multi_objective_trial(
                     "materialization.retained_artifact": 0.0,
                 }
             )
+            metrics = _metrics_with_baseline_deltas(metrics, baseline_metrics or {})
             mlflow_run_id = _log_trial_to_mlflow(config, candidate_id, params, metrics, artifact_uri, ())
             return QwenMultiObjectiveTrialResult(
                 trial_number=trial_number,
@@ -666,6 +677,7 @@ def run_qwen_multi_objective_trial(
                 "materialization.width_dense_fallback": 1.0 if width_materialization == "dense_mask_fallback" else 0.0,
             }
         )
+        metrics = _metrics_with_baseline_deltas(metrics, baseline_metrics or {})
         mlflow_run_id = _log_trial_to_mlflow(
             config,
             candidate_id,
@@ -718,6 +730,7 @@ def _materialize_lean_finalists(
     config: QwenMultiObjectiveConfig,
     ranked: Sequence[QwenMultiObjectiveTrialResult],
     tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
+    baseline_metrics: Mapping[str, float],
 ) -> tuple[QwenMultiObjectiveTrialResult, ...]:
     sample_numbers = _latency_calibration_sample_numbers(ranked, config.latency_calibration_count)
     calibrated: list[QwenMultiObjectiveTrialResult] = []
@@ -734,6 +747,7 @@ def _materialize_lean_finalists(
                 result,
                 tinybenchmarks_runner,
                 retain_artifact=result.finalist_candidate,
+                baseline_metrics=baseline_metrics,
             )
         )
     return _add_latency_calibration_metrics(tuple(calibrated), enabled=config.latency_calibration_enabled)
@@ -745,6 +759,7 @@ def _materialize_lean_calibration_candidate(
     tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
     *,
     retain_artifact: bool,
+    baseline_metrics: Mapping[str, float],
 ) -> QwenMultiObjectiveTrialResult:
     trial_root = config.output_dir / f"trial-{result.trial_number:04d}"
     quality_dir = trial_root / "quality"
@@ -828,6 +843,7 @@ def _materialize_lean_calibration_candidate(
                 "latency.calibration_sample": 1.0,
             }
         )
+        metrics = _metrics_with_baseline_deltas(metrics, baseline_metrics)
         if not retain_artifact:
             artifact_uri = None
             shutil.rmtree(materialization_dir, ignore_errors=True)
@@ -859,6 +875,7 @@ def _materialize_lean_calibration_candidate(
                 "latency.calibration_sample": 1.0,
             }
         )
+        metrics = _metrics_with_baseline_deltas(metrics, baseline_metrics)
         if not retain_artifact:
             shutil.rmtree(materialization_dir, ignore_errors=True)
         mlflow_run_id = _log_trial_to_mlflow(
@@ -891,6 +908,179 @@ def sample_qwen_multi_objective_params(trial: object, search_space: QwenMultiObj
     candidates = _candidate_param_space(space)
     recipe_id = str(trial.suggest_categorical("recipe_id", tuple(candidate["recipe_id"] for candidate in candidates)))
     return dict(_candidate_by_recipe_id(candidates)[recipe_id])
+
+
+def _run_baseline_evaluation(
+    config: QwenMultiObjectiveConfig,
+    tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
+) -> Mapping[str, float]:
+    if not config.baseline_enabled:
+        return {}
+    baseline_dir = config.output_dir / "baseline"
+    baseline_dir.mkdir(parents=True, exist_ok=True)
+    metrics: dict[str, float] = {}
+
+    try:
+        quality_report = run_qwen_quality_search(
+            QwenQualitySearchConfig(
+                run_id=f"{config.run_id}-baseline",
+                output_dir=baseline_dir / "quality",
+                model_id=config.model_id,
+                local_files_only=config.local_files_only,
+                device=config.device,
+                max_loss_regression=config.max_loss_regression,
+                benchmark_iterations=config.benchmark_iterations,
+                benchmark_max_new_tokens=config.benchmark_max_new_tokens,
+                candidates=(QwenPruningMaskSpec(candidate_id="baseline-original", depth_layers=(), width_keep_ratio=1.0),),
+                mlflow_tracking_uri=config.mlflow_tracking_uri,
+                mlflow_experiment_name=config.mlflow_experiment_name,
+                mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
+                artifact_root=config.artifact_root,
+                width_group_discovery_enabled=False,
+            )
+        )
+        if quality_report.failure_modes:
+            raise RuntimeError(";".join(quality_report.failure_modes))
+        accepted = next((candidate for candidate in quality_report.candidates if candidate.accepted), None)
+        metrics.update(
+            {
+                "baseline.heldout_loss": float(quality_report.base_heldout_loss),
+                "baseline.perplexity": float(quality_report.base_perplexity),
+                "baseline.quality.loss_regression": 0.0,
+                "baseline.search.latency_p50_seconds": float(getattr(accepted, "search_latency_p50_seconds", 0.0)),
+                "baseline.search.latency_p95_seconds": float(getattr(accepted, "search_latency_p95_seconds", 0.0)),
+                "baseline.search.tokens_per_second": float(getattr(accepted, "search_tokens_per_second", 0.0)),
+            }
+        )
+    except Exception:
+        metrics["baseline.quality.failed"] = 1.0
+
+    try:
+        tinybench_report = tinybenchmarks_runner(
+            TinyBenchmarksConfig(
+                run_id=f"{config.run_id}-baseline",
+                model_path=config.model_id,
+                output_dir=baseline_dir / "tinybenchmarks",
+                tasks=config.tinybenchmarks_tasks,
+                device=config.device,
+                batch_size=config.tinybenchmarks_batch_size,
+                local_files_only=config.local_files_only,
+                limit=config.tinybenchmarks_limit,
+            )
+        )
+        if tinybench_report.failure_modes:
+            raise RuntimeError(";".join(tinybench_report.failure_modes))
+        metrics.update(_prefix_metrics(tinybench_report.mlflow_metrics(), "baseline."))
+    except Exception:
+        metrics["baseline.tinybenchmarks.failed"] = 1.0
+
+    baseline_materialization_report = baseline_dir / "baseline-materialization-report.json"
+    baseline_materialization_report.write_text(
+        json.dumps(
+            {
+                "schema_version": "qwen-baseline-materialization-report-v1",
+                "run_id": f"{config.run_id}-baseline",
+                "model_id": config.model_id,
+                "source_quality_run_id": f"{config.run_id}-baseline",
+                "materialized_count": 1,
+                "skipped_count": 0,
+                "wall_clock_seconds": 0.0,
+                "candidates": [
+                    {
+                        "candidate_id": "baseline-original",
+                        "candidate_dir": config.model_id,
+                        "artifact_uri": config.model_id,
+                        "quality": {
+                            "heldout_loss": metrics.get("baseline.heldout_loss", 0.0),
+                            "perplexity": metrics.get("baseline.perplexity", 0.0),
+                            "loss_regression": 0.0,
+                        },
+                        "validation": {
+                            "accepted": True,
+                            "required_files_present": True,
+                            "latency_claim_ready": True,
+                        },
+                    }
+                ],
+                "skipped_candidates": [],
+            },
+            indent=2,
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    try:
+        benchmark_report = benchmark_qwen_candidates(
+            QwenCandidateBenchmarkConfig(
+                run_id=f"{config.run_id}-baseline",
+                materialization_report_path=baseline_materialization_report,
+                output_dir=baseline_dir / "benchmark",
+                device=config.device,
+                benchmark_iterations=config.benchmark_iterations,
+                max_new_tokens=config.benchmark_max_new_tokens,
+                local_files_only=config.local_files_only,
+                mlflow_tracking_uri=config.mlflow_tracking_uri,
+                mlflow_experiment_name=config.mlflow_experiment_name,
+                mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
+            )
+        )
+        if benchmark_report.failed_count:
+            raise RuntimeError(";".join(benchmark_report.candidates[0].failure_modes))
+        benchmark = benchmark_report.candidates[0]
+        metrics.update(
+            {
+                "baseline.latency_p50_seconds": benchmark.latency_p50_seconds,
+                "baseline.latency_p95_seconds": benchmark.latency_p95_seconds,
+                "baseline.tokens_per_second": benchmark.tokens_per_second,
+                "baseline.gpu_memory_peak_mb": benchmark.gpu_memory_peak_mb,
+                "baseline.gpu_memory_allocated_mb": benchmark.gpu_memory_allocated_mb,
+                "baseline.load_time_seconds": benchmark.load_time_seconds,
+            }
+        )
+    except Exception:
+        metrics["baseline.benchmark.failed"] = 1.0
+
+    _write_baseline_report(baseline_dir, metrics)
+    _log_baseline_to_mlflow(config, metrics)
+    return metrics
+
+
+def _write_baseline_report(output_dir: Path, metrics: Mapping[str, float]) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "qwen-baseline-report.json").write_text(
+        json.dumps({"schema_version": "qwen-baseline-report-v1", "metrics": dict(metrics)}, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+
+
+def _metrics_with_baseline_deltas(
+    metrics: Mapping[str, float],
+    baseline_metrics: Mapping[str, float],
+) -> dict[str, float]:
+    enriched = {**dict(baseline_metrics), **dict(metrics)}
+    baseline_latency = baseline_metrics.get("baseline.latency_p95_seconds")
+    deployment_latency = metrics.get("deployment.latency_p95_seconds") or metrics.get("benchmark.latency_p95_seconds")
+    if baseline_latency and deployment_latency:
+        delta = float(deployment_latency) - float(baseline_latency)
+        enriched["deployment.latency_p95_delta_seconds"] = round(delta, 6)
+        enriched["deployment.latency_p95_delta_percent"] = round(delta / float(baseline_latency), 6)
+
+    baseline_score = baseline_metrics.get("baseline.tinybenchmarks.composite_score")
+    candidate_score = metrics.get("tinybenchmarks.composite_score")
+    if baseline_score is not None and candidate_score is not None:
+        enriched["tinybenchmarks.composite_score_delta"] = round(float(candidate_score) - float(baseline_score), 6)
+
+    baseline_loss = baseline_metrics.get("baseline.heldout_loss")
+    candidate_loss = metrics.get("quality.heldout_loss")
+    if baseline_loss and candidate_loss:
+        delta = float(candidate_loss) - float(baseline_loss)
+        enriched["quality.heldout_loss_delta"] = round(delta, 6)
+        enriched["quality.heldout_loss_delta_percent"] = round(delta / float(baseline_loss), 6)
+    return enriched
+
+
+def _prefix_metrics(metrics: Mapping[str, float], prefix: str) -> dict[str, float]:
+    return {f"{prefix}{key}": float(value) for key, value in metrics.items()}
 
 
 @dataclass(frozen=True)
@@ -1125,6 +1315,7 @@ def _run_optuna_trials(
     start_monotonic: float,
     deadline_gate: _DeadlineGate | None,
     resident_quality_evaluator: QwenResidentQualityEvaluator | _ResidentQualityEvaluatorInitFailure | None,
+    baseline_metrics: Mapping[str, float],
 ) -> tuple[int, bool]:
     try:
         import optuna
@@ -1156,6 +1347,7 @@ def _run_optuna_trials(
             config,
             tinybenchmarks_runner=tinybenchmarks_runner,
             resident_quality_evaluator=resident_quality_evaluator,
+            baseline_metrics=baseline_metrics,
         )
         result = _annotate_search_space_metrics(result, deduped)
         trial_results.append(result)
@@ -1173,20 +1365,24 @@ def _run_trial_with_resident_quality_evaluator(
     *,
     tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
     resident_quality_evaluator: QwenResidentQualityEvaluator | _ResidentQualityEvaluatorInitFailure | None,
+    baseline_metrics: Mapping[str, float],
 ) -> QwenMultiObjectiveTrialResult:
+    trial_kwargs = {"tinybenchmarks_runner": tinybenchmarks_runner}
+    if baseline_metrics:
+        trial_kwargs["baseline_metrics"] = baseline_metrics
     if resident_quality_evaluator is None:
         return run_qwen_multi_objective_trial(
             trial_number,
             params,
             config,
-            tinybenchmarks_runner=tinybenchmarks_runner,
+            **trial_kwargs,
         )
     return run_qwen_multi_objective_trial(
         trial_number,
         params,
         config,
-        tinybenchmarks_runner=tinybenchmarks_runner,
         resident_quality_evaluator=resident_quality_evaluator,
+        **trial_kwargs,
     )
 
 
@@ -1479,6 +1675,38 @@ def _log_trial_to_mlflow(
         return run.info.run_id
 
 
+def _log_baseline_to_mlflow(config: QwenMultiObjectiveConfig, metrics: Mapping[str, float]) -> None:
+    if not config.mlflow_tracking_uri:
+        return
+    try:
+        import mlflow
+    except ImportError as exc:  # pragma: no cover - optional dependency surface
+        raise RuntimeError("install tracking optional dependencies to log Qwen baseline metrics") from exc
+    mlflow.set_tracking_uri(config.mlflow_tracking_uri)
+    mlflow.set_experiment(config.mlflow_experiment_name)
+    with mlflow.start_run(run_name=f"{config.run_id}-baseline-original"):
+        mlflow.log_params(
+            {
+                "schema.version": "qwen-baseline-original-v1",
+                "candidate_id": "baseline-original",
+                "base_model_id": config.model_id,
+                "tinybenchmarks.tasks": ",".join(config.tinybenchmarks_tasks),
+                "benchmark_iterations": str(config.benchmark_iterations),
+                "benchmark_max_new_tokens": str(config.benchmark_max_new_tokens),
+            }
+        )
+        mlflow.log_metrics(dict(metrics))
+        mlflow.set_tags(
+            {
+                "slm.schema.version": "qwen-baseline-original-v1",
+                "slm.base_model": config.model_id,
+                "slm.candidate_id": "baseline-original",
+                "slm.run_type": "baseline",
+                "slm.stage": "qwen_baseline",
+            }
+        )
+
+
 def _log_report_summary_to_mlflow(config: QwenMultiObjectiveConfig, report: QwenMultiObjectiveReport) -> None:
     if not config.mlflow_tracking_uri:
         return
@@ -1546,6 +1774,7 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
     usage = shutil.disk_usage(output_dir)
     metrics["disk.free_gb"] = usage.free / (1024**3)
     metrics["disk.min_free_gb"] = report.min_free_disk_gb
+    metrics.update({f"summary.{key}": value for key, value in report.baseline_metrics.items()})
     return metrics
 
 
@@ -1577,6 +1806,9 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "search_wall_clock_seconds",
                 "search_latency_p95_seconds",
                 "deployment_latency_p95_seconds",
+                "deployment_latency_p95_delta_seconds",
+                "deployment_latency_p95_delta_percent",
+                "tinybenchmarks_composite_score_delta",
                 "artifact_uri",
                 "failure_modes",
             ),
@@ -1598,6 +1830,9 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "search_wall_clock_seconds": trial.metrics.get("search.wall_clock_seconds", ""),
                     "search_latency_p95_seconds": trial.metrics.get("search.latency_p95_seconds", ""),
                     "deployment_latency_p95_seconds": trial.metrics.get("deployment.latency_p95_seconds", ""),
+                    "deployment_latency_p95_delta_seconds": trial.metrics.get("deployment.latency_p95_delta_seconds", ""),
+                    "deployment_latency_p95_delta_percent": trial.metrics.get("deployment.latency_p95_delta_percent", ""),
+                    "tinybenchmarks_composite_score_delta": trial.metrics.get("tinybenchmarks.composite_score_delta", ""),
                     "artifact_uri": trial.artifact_uri or "",
                     "failure_modes": "|".join(trial.failure_modes),
                 }
@@ -1616,6 +1851,10 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
             "search_wall_clock_seconds": trial.metrics.get("search.wall_clock_seconds"),
             "search_latency_p95_seconds": trial.metrics.get("search.latency_p95_seconds"),
             "deployment_latency_p95_seconds": trial.metrics.get("deployment.latency_p95_seconds"),
+            "deployment_latency_p95_delta_seconds": trial.metrics.get("deployment.latency_p95_delta_seconds"),
+            "deployment_latency_p95_delta_percent": trial.metrics.get("deployment.latency_p95_delta_percent"),
+            "tinybenchmarks_composite_score_delta": trial.metrics.get("tinybenchmarks.composite_score_delta"),
+            "quality_heldout_loss_delta_percent": trial.metrics.get("quality.heldout_loss_delta_percent"),
             "objective_latency_source": _objective_latency_source(trial.metrics),
             "artifact_uri": trial.artifact_uri,
         }
