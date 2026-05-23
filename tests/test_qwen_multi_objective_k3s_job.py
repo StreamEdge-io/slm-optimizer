@@ -20,6 +20,10 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertNotIn(" python -m slm_optimizer.optimization.qwen_multi_objective", manifest)
         self.assertIn("--width-keep-ratios", manifest)
         self.assertIn("--width-targets", manifest)
+        self.assertIn("--width-group-max-groups-per-trial", manifest)
+        self.assertIn("--width-group-layer-min", manifest)
+        self.assertIn("--width-group-layer-max", manifest)
+        self.assertIn("--width-group-targets", manifest)
         self.assertIn("--allow-width-dense-fallback", manifest)
 
     def test_job_template_uses_in_cluster_tracking_and_secrets(self):
@@ -49,6 +53,10 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("kubectl logs -n \"$namespace\" \"job/$job_name\"", script)
         self.assertIn("K3S_MLFLOW_TRACKING_URI", script)
         self.assertIn("K3S_MLFLOW_S3_ENDPOINT_URL", script)
+        self.assertIn("SLM_QWEN_WIDTH_GROUP_LAYER_MIN", script)
+        self.assertIn("SLM_QWEN_WIDTH_GROUP_LAYER_MAX", script)
+        self.assertIn("SLM_QWEN_WIDTH_GROUP_TARGETS", script)
+        self.assertIn("SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL", script)
         self.assertNotIn("kubectl port-forward", script)
 
 

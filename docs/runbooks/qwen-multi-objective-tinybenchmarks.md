@@ -10,6 +10,7 @@ Issue #160 adds aggregate MLflow summary fields and a Prometheus textfile metric
 Issue #194 adds an optional width-pruning group discovery preflight. When any configured width keep ratio is below `1.0`, the optimizer loads the model metadata before Optuna starts, discovers dependency-compatible pruning groups, writes `qwen-width-pruning-group-map.json`, and emits structured `qwen_width_pruning_discovery` and `qwen_optimizer_stage` log events for Loki.
 Issue #200 adds width keep-ratio and target controls to the multi-objective CLI and toaster runner so short width-random soaks can be launched through the standard runner.
 Issue #202 adds a k3s GPU Job launch path so short soaks execute inside the toaster cluster instead of requiring CUDA-visible shell access on the launcher.
+Issue #212 changes width-pruned search to sample structured width-group variables from the preflight artifact instead of relying only on one flat `recipe_id` categorical.
 
 The objective tuple is:
 
@@ -113,6 +114,23 @@ Width-pruning group discovery is enabled by default and is skipped when all conf
 - high-level optimizer stage logs with `event=qwen_optimizer_stage`
 
 Use `--disable-width-group-discovery` only for compatibility/debug runs. Use `--width-group-discovery-max-workers` to constrain parallel per-layer discovery, and `--width-group-include-weight-magnitude` to add static weight-magnitude scores to discovered groups.
+
+When width pruning is active and a group map is available, the optimizer samples explicit structured decision variables:
+
+- `width_keep_ratio`
+- `width_target_family`
+- `width_layer_index`
+- `width_group_count`
+- `width_group_id_0`, and additional indexed IDs when `width_group_max_groups_per_trial` is greater than one
+
+The resolved candidate params and recipe still include the exact `width_group_ids` used by the trial. Group IDs are selected only from the discovered dependency-safe map; unknown group references fail validation before objective evaluation. The search space can constrain width group layer range, target family, and maximum groups per trial through `QwenMultiObjectiveSearchSpace`.
+
+The CLI and toaster runners expose the same structured constraints:
+
+- `--width-group-layer-min` / `SLM_QWEN_WIDTH_GROUP_LAYER_MIN`
+- `--width-group-layer-max` / `SLM_QWEN_WIDTH_GROUP_LAYER_MAX`
+- `--width-group-targets` / `SLM_QWEN_WIDTH_GROUP_TARGETS`
+- `--width-group-max-groups-per-trial` / `SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL`
 
 ## Width-Random Short Soak
 

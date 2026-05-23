@@ -56,6 +56,16 @@ spec:
               else
                 latency_calibration_args=()
               fi
+              width_group_args=()
+              if [[ -n "${SLM_QWEN_WIDTH_GROUP_LAYER_MIN:-}" ]]; then
+                width_group_args+=(--width-group-layer-min "$SLM_QWEN_WIDTH_GROUP_LAYER_MIN")
+              fi
+              if [[ -n "${SLM_QWEN_WIDTH_GROUP_LAYER_MAX:-}" ]]; then
+                width_group_args+=(--width-group-layer-max "$SLM_QWEN_WIDTH_GROUP_LAYER_MAX")
+              fi
+              if [[ -n "${SLM_QWEN_WIDTH_GROUP_TARGETS:-}" ]]; then
+                width_group_args+=(--width-group-targets "$SLM_QWEN_WIDTH_GROUP_TARGETS")
+              fi
 
               PYTHONPATH="${PYTHONPATH:-src}" python3 -m slm_optimizer.optimization.qwen_multi_objective \
                 --run-id "$SLM_QWEN_MULTI_RUN_ID" \
@@ -66,6 +76,7 @@ spec:
                 --tinybenchmarks-tasks "$SLM_QWEN_TINYBENCH_TASKS" \
                 --width-keep-ratios "$SLM_QWEN_WIDTH_KEEP_RATIOS" \
                 --width-targets "$SLM_QWEN_WIDTH_TARGETS" \
+                --width-group-max-groups-per-trial "$SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL" \
                 --benchmark-iterations "$SLM_QWEN_BENCHMARK_ITERATIONS" \
                 --benchmark-max-new-tokens "$SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS" \
                 --materialization-policy "$SLM_QWEN_MATERIALIZATION_POLICY" \
@@ -75,7 +86,8 @@ spec:
                 --mlflow-tracking-uri "$MLFLOW_TRACKING_URI" \
                 --mlflow-experiment-name "$SLM_QWEN_MULTI_EXPERIMENT" \
                 "${allow_width_dense_fallback_args[@]}" \
-                "${latency_calibration_args[@]}"
+                "${latency_calibration_args[@]}" \
+                "${width_group_args[@]}"
 
               echo "Qwen multi-objective report: $SLM_QWEN_MULTI_ROOT/qwen-multi-objective-report.json"
           env:
@@ -111,6 +123,14 @@ spec:
               value: "__WIDTH_KEEP_RATIOS__"
             - name: SLM_QWEN_WIDTH_TARGETS
               value: "__WIDTH_TARGETS__"
+            - name: SLM_QWEN_WIDTH_GROUP_LAYER_MIN
+              value: "__WIDTH_GROUP_LAYER_MIN__"
+            - name: SLM_QWEN_WIDTH_GROUP_LAYER_MAX
+              value: "__WIDTH_GROUP_LAYER_MAX__"
+            - name: SLM_QWEN_WIDTH_GROUP_TARGETS
+              value: "__WIDTH_GROUP_TARGETS__"
+            - name: SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL
+              value: "__WIDTH_GROUP_MAX_GROUPS_PER_TRIAL__"
             - name: SLM_QWEN_MATERIALIZATION_POLICY
               value: "__MATERIALIZATION_POLICY__"
             - name: SLM_QWEN_FINALIST_TOP_K
