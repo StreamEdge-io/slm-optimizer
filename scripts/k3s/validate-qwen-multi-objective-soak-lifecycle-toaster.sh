@@ -57,9 +57,30 @@ mkdir -p "$evidence_dir"
 exec > >(tee "$evidence_dir/qwen-soak-lifecycle-validate.log") 2>&1
 
 run kubectl get job -n "$namespace" "$job_name" -o wide
-pod_name="$(kubectl get pod -n "$namespace" -l "job-name=$job_name" -o jsonpath='{.items[0].metadata.name}')"
+pod_name="$(
+  kubectl get pod -n "$namespace" -l "job-name=$job_name" -o json | python3 - <<'PY'
+import json
+import sys
+
+payload = json.load(sys.stdin)
+succeeded = [
+    pod
+    for pod in payload.get("items", [])
+    if pod.get("status", {}).get("phase") == "Succeeded"
+]
+if not succeeded:
+    raise SystemExit("No succeeded pod found for the completed Job")
+succeeded.sort(
+    key=lambda pod: (
+        pod.get("status", {}).get("startTime", ""),
+        pod.get("metadata", {}).get("name", ""),
+    )
+)
+print(succeeded[-1]["metadata"]["name"])
+PY
+)"
 if [[ -z "$pod_name" ]]; then
-  echo "No pod found for job $namespace/$job_name" >&2
+  echo "No succeeded pod found for job $namespace/$job_name" >&2
   exit 1
 fi
 
@@ -123,7 +144,7 @@ values = []
 for sample in series[0].get("values", []):
     values.append({"timestamp": float(sample[0]), "rss_bytes": float(sample[1])})
 
-post_warmup = values[warmup_samples:] if len(values) > warmup_samples else values
+post_warmup = values[warmup_samples:]
 if len(post_warmup) < 2:
     raise SystemExit("Not enough RSS samples after warmup to establish a trend")
 

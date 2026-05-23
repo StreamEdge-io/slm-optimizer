@@ -66,6 +66,10 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("qwen-prometheus-scrape-health.json", script)
         self.assertIn("apiserver|kubelet|node-exporter|dcgm|kube-state-metrics", script)
         self.assertIn("qwen-multi-objective-job.log", script)
+        self.assertIn('"phase") == "Succeeded"', script)
+        self.assertNotIn(".items[0].metadata.name", script)
+        self.assertIn("post_warmup = values[warmup_samples:]", script)
+        self.assertNotIn("if len(values) > warmup_samples else values", script)
 
 
 if __name__ == "__main__":
