@@ -69,6 +69,10 @@ This repository uses GitHub Projects, issues, and draft PRs as the operating sys
 
 - Use the toaster k3s cluster for POC validation when the issue concerns k3s, GPU workloads, monitoring, Kueue, MLflow, Kubeflow Pipelines, Loki, Grafana, or related platform services.
 - Prefer checked-in scripts for repeatable installs and validation. If a manual command is needed, turn it into a script or runbook when it is part of the acceptance path.
+- For toaster k3s image testing, prefer build/tag plus direct import into k3s containerd over pushing large GPU images to a local registry. Docker and k3s use separate image stores on toaster, and local registries create another copy of large CUDA/vLLM layers. Use a direct import path such as `docker save <image>:<tag> | sudo k3s ctr images import -` when sudo/containerd access is available, then reference the imported image from the Job with `imagePullPolicy: IfNotPresent` or `Never` as appropriate.
+- Do not use mutable tags such as `latest` for k3s validation Jobs. Use a unique content-oriented tag, for example `<component>:<issue>-<YYYYMMDDHHMM>-<short-sha>`, or a digest-pinned image reference. Record the exact image reference and image ID/digest in validation notes.
+- Do not start or push large GPU images to ad hoc local registries on toaster unless direct k3s containerd import is unavailable and the user explicitly approves the extra disk usage.
+- After importing a large image into k3s containerd, inspect Docker, registry, and k3s image stores and remove duplicate local copies that are no longer needed before continuing long soak validation.
 - Use port-forwarding for local access unless ingress has been explicitly installed and documented.
 - Do not assume ingress exists. The toaster k3s config disables Traefik by default.
 - Do not commit kubeconfigs, tokens, decoded secrets, or evidence directories.

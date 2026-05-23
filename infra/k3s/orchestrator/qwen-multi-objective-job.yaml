@@ -28,7 +28,7 @@ spec:
           args:
             - |
               set -euo pipefail
-              python - <<'PY'
+              python3 - <<'PY'
               import torch
 
               print(f"torch_version={torch.__version__}")
@@ -57,7 +57,7 @@ spec:
                 latency_calibration_args=()
               fi
 
-              PYTHONPATH="${PYTHONPATH:-src}" python -m slm_optimizer.optimization.qwen_multi_objective \
+              PYTHONPATH="${PYTHONPATH:-src}" python3 -m slm_optimizer.optimization.qwen_multi_objective \
                 --run-id "$SLM_QWEN_MULTI_RUN_ID" \
                 --output-dir "$SLM_QWEN_MULTI_ROOT" \
                 --device cuda \
