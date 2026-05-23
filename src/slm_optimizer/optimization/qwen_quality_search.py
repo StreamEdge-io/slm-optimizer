@@ -195,119 +195,156 @@ class AppliedQwenMasks:
         self.restore()
 
 
+@dataclass
+class QwenResidentQualityEvaluator:
+    """Long-lived Qwen runtime for lean search across many masked candidates."""
+
+    config: QwenQualitySearchConfig
+    torch: Any
+    tokenizer: Any
+    model: Any
+    device: str
+    base_loss: float
+    base_perplexity: float
+    width_group_map: QwenWidthPruningGroupMap | None = None
+
+    @classmethod
+    def from_config(cls, config: QwenQualitySearchConfig) -> "QwenResidentQualityEvaluator":
+        _validate_quality_config(config)
+        torch, tokenizer_cls, model_cls = _require_hf_runtime()
+        device = _resolve_device(torch, config.device)
+        if device == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("cuda_unavailable")
+
+        tokenizer = tokenizer_cls.from_pretrained(
+            config.model_id,
+            local_files_only=config.local_files_only,
+            trust_remote_code=True,
+        )
+        dtype = torch.float16 if device == "cuda" else torch.float32
+        model = model_cls.from_pretrained(
+            config.model_id,
+            local_files_only=config.local_files_only,
+            trust_remote_code=True,
+            dtype=dtype,
+        )
+        model.to(device)
+        model.eval()
+        width_group_map = _discover_width_group_map(config, model)
+        base_loss = _heldout_next_token_loss(torch, model, tokenizer, config.heldout_prompts, device)
+        return cls(
+            config=config,
+            torch=torch,
+            tokenizer=tokenizer,
+            model=model,
+            device=device,
+            base_loss=base_loss,
+            base_perplexity=_perplexity(base_loss),
+            width_group_map=width_group_map,
+        )
+
+    def evaluate(self, config: QwenQualitySearchConfig) -> QwenQualitySearchReport:
+        _validate_quality_config(config)
+        start = time.monotonic()
+        config.output_dir.mkdir(parents=True, exist_ok=True)
+        for candidate in config.candidates:
+            candidate.validate()
+
+        max_loss = self.base_loss * config.max_candidate_loss
+        results: list[QwenCandidateQualityResult] = []
+        for candidate in config.candidates:
+            with apply_qwen_pruning_masks(
+                self.torch,
+                self.model,
+                candidate,
+                device=self.device,
+                width_group_map=self.width_group_map,
+            ) as masks:
+                candidate_loss = _heldout_next_token_loss(
+                    self.torch,
+                    self.model,
+                    self.tokenizer,
+                    config.heldout_prompts,
+                    self.device,
+                )
+                search_latencies, search_generated_tokens = _masked_generation_latency(
+                    self.torch,
+                    self.model,
+                    self.tokenizer,
+                    config,
+                    self.device,
+                )
+                candidate_perplexity = _perplexity(candidate_loss)
+                loss_regression = (candidate_loss - self.base_loss) / self.base_loss if self.base_loss else math.inf
+                accepted = candidate_loss <= max_loss
+                mlflow_payload: Mapping[str, object] = {}
+                if accepted:
+                    mlflow_payload = _log_candidate_to_mlflow(
+                        config,
+                        candidate,
+                        base_loss=self.base_loss,
+                        candidate_loss=candidate_loss,
+                        candidate_perplexity=candidate_perplexity,
+                        loss_regression=loss_regression,
+                        masks_applied=masks.count,
+                        width_mask_metadata=masks.width_mask_metadata,
+                        search_latency_p95_seconds=_percentile(search_latencies, 95),
+                        search_tokens_per_second=_tokens_per_second(search_generated_tokens, search_latencies),
+                    )
+            results.append(
+                QwenCandidateQualityResult(
+                    candidate_id=candidate.candidate_id,
+                    accepted=accepted,
+                    heldout_loss=round(candidate_loss, 6),
+                    perplexity=round(candidate_perplexity, 6),
+                    loss_regression=round(loss_regression, 6),
+                    depth_layers=candidate.depth_layers,
+                    width_keep_ratio=candidate.width_keep_ratio,
+                    width_targets=candidate.width_targets,
+                    masks_applied=masks.count,
+                    masks_restored=masks.restored,
+                    search_latency_p50_seconds=round(_percentile(search_latencies, 50), 6),
+                    search_latency_p95_seconds=round(_percentile(search_latencies, 95), 6),
+                    search_tokens_per_second=round(_tokens_per_second(search_generated_tokens, search_latencies), 6),
+                    search_benchmark_iterations=config.benchmark_iterations,
+                    search_benchmark_warmup_iterations=config.benchmark_warmup_iterations,
+                    width_mask_metadata=masks.width_mask_metadata,
+                    mlflow=mlflow_payload,
+                )
+            )
+
+        report = QwenQualitySearchReport(
+            run_id=config.run_id,
+            model_id=config.model_id,
+            device=self.device,
+            local_files_only=config.local_files_only,
+            base_heldout_loss=round(self.base_loss, 6),
+            base_perplexity=round(self.base_perplexity, 6),
+            max_loss_regression=config.max_loss_regression,
+            accepted_count=sum(1 for result in results if result.accepted),
+            rejected_count=sum(1 for result in results if not result.accepted),
+            wall_clock_seconds=round(time.monotonic() - start, 6),
+            candidates=tuple(results),
+            width_pruning_group_map=_group_map_report_payload(self.width_group_map),
+        )
+        _write_report(config.output_dir, report)
+        return report
+
+
 def run_qwen_quality_search(config: QwenQualitySearchConfig | None = None) -> QwenQualitySearchReport:
     """Load Qwen once, run masked candidates, and log accepted candidates."""
 
     search_config = config or QwenQualitySearchConfig()
     start = time.monotonic()
     search_config.output_dir.mkdir(parents=True, exist_ok=True)
-    if search_config.benchmark_warmup_iterations < 0:
-        raise ValueError("benchmark_warmup_iterations must be non-negative")
-    if search_config.benchmark_iterations <= 0:
-        raise ValueError("benchmark_iterations must be positive")
-    if search_config.benchmark_max_new_tokens <= 0:
-        raise ValueError("benchmark_max_new_tokens must be positive")
-    if not search_config.benchmark_prompts:
-        raise ValueError("benchmark_prompts cannot be empty")
-    if search_config.mlflow_logging_mode not in MLFLOW_LOGGING_MODES:
-        raise ValueError(f"mlflow_logging_mode must be one of {', '.join(MLFLOW_LOGGING_MODES)}")
-    for candidate in search_config.candidates:
-        candidate.validate()
-
-    torch, tokenizer_cls, model_cls = _require_hf_runtime()
-    device = _resolve_device(torch, search_config.device)
-    if device == "cuda" and not torch.cuda.is_available():
-        return _failure_report(search_config, start, device, ("cuda_unavailable",))
-
+    _validate_quality_config(search_config)
     try:
-        tokenizer = tokenizer_cls.from_pretrained(
-            search_config.model_id,
-            local_files_only=search_config.local_files_only,
-            trust_remote_code=True,
-        )
-        dtype = torch.float16 if device == "cuda" else torch.float32
-        model = model_cls.from_pretrained(
-            search_config.model_id,
-            local_files_only=search_config.local_files_only,
-            trust_remote_code=True,
-            dtype=dtype,
-        )
+        evaluator = QwenResidentQualityEvaluator.from_config(search_config)
     except Exception as exc:  # pragma: no cover - live dependency/environment surface
-        return _failure_report(search_config, start, device, (f"qwen_load_failed: {exc}",))
-
-    model.to(device)
-    model.eval()
-    width_group_map = _discover_width_group_map(search_config, model)
-    base_loss = _heldout_next_token_loss(torch, model, tokenizer, search_config.heldout_prompts, device)
-    base_perplexity = _perplexity(base_loss)
-    max_loss = base_loss * search_config.max_candidate_loss
-    results: list[QwenCandidateQualityResult] = []
-
-    for candidate in search_config.candidates:
-        with apply_qwen_pruning_masks(torch, model, candidate, device=device, width_group_map=width_group_map) as masks:
-            candidate_loss = _heldout_next_token_loss(torch, model, tokenizer, search_config.heldout_prompts, device)
-            search_latencies, search_generated_tokens = _masked_generation_latency(
-                torch,
-                model,
-                tokenizer,
-                search_config,
-                device,
-            )
-            candidate_perplexity = _perplexity(candidate_loss)
-            loss_regression = (candidate_loss - base_loss) / base_loss if base_loss else math.inf
-            accepted = candidate_loss <= max_loss
-            mlflow_payload: Mapping[str, object] = {}
-            if accepted:
-                mlflow_payload = _log_candidate_to_mlflow(
-                    search_config,
-                    candidate,
-                    base_loss=base_loss,
-                    candidate_loss=candidate_loss,
-                    candidate_perplexity=candidate_perplexity,
-                    loss_regression=loss_regression,
-                    masks_applied=masks.count,
-                    width_mask_metadata=masks.width_mask_metadata,
-                    search_latency_p95_seconds=_percentile(search_latencies, 95),
-                    search_tokens_per_second=_tokens_per_second(search_generated_tokens, search_latencies),
-                )
-        results.append(
-            QwenCandidateQualityResult(
-                candidate_id=candidate.candidate_id,
-                accepted=accepted,
-                heldout_loss=round(candidate_loss, 6),
-                perplexity=round(candidate_perplexity, 6),
-                loss_regression=round(loss_regression, 6),
-                depth_layers=candidate.depth_layers,
-                width_keep_ratio=candidate.width_keep_ratio,
-                width_targets=candidate.width_targets,
-                masks_applied=masks.count,
-                masks_restored=masks.restored,
-                search_latency_p50_seconds=round(_percentile(search_latencies, 50), 6),
-                search_latency_p95_seconds=round(_percentile(search_latencies, 95), 6),
-                search_tokens_per_second=round(_tokens_per_second(search_generated_tokens, search_latencies), 6),
-                search_benchmark_iterations=search_config.benchmark_iterations,
-                search_benchmark_warmup_iterations=search_config.benchmark_warmup_iterations,
-                width_mask_metadata=masks.width_mask_metadata,
-                mlflow=mlflow_payload,
-            )
-        )
-
-    report = QwenQualitySearchReport(
-        run_id=search_config.run_id,
-        model_id=search_config.model_id,
-        device=device,
-        local_files_only=search_config.local_files_only,
-        base_heldout_loss=round(base_loss, 6),
-        base_perplexity=round(base_perplexity, 6),
-        max_loss_regression=search_config.max_loss_regression,
-        accepted_count=sum(1 for result in results if result.accepted),
-        rejected_count=sum(1 for result in results if not result.accepted),
-        wall_clock_seconds=round(time.monotonic() - start, 6),
-        candidates=tuple(results),
-        width_pruning_group_map=_group_map_report_payload(width_group_map),
-    )
-    _write_report(search_config.output_dir, report)
-    return report
+        device = search_config.device if search_config.device != "auto" else "unknown"
+        failure = "cuda_unavailable" if str(exc) == "cuda_unavailable" else f"qwen_load_failed: {exc}"
+        return _failure_report(search_config, start, device, (failure,))
+    return evaluator.evaluate(search_config)
 
 
 def apply_qwen_pruning_masks(
@@ -748,6 +785,19 @@ def _discover_width_group_map(config: QwenQualitySearchConfig, model: Any) -> Qw
     path = config.output_dir / "qwen-width-pruning-group-map.json"
     path.write_text(qwen_width_group_map_to_json(group_map), encoding="utf-8")
     return group_map
+
+
+def _validate_quality_config(config: QwenQualitySearchConfig) -> None:
+    if config.benchmark_warmup_iterations < 0:
+        raise ValueError("benchmark_warmup_iterations must be non-negative")
+    if config.benchmark_iterations <= 0:
+        raise ValueError("benchmark_iterations must be positive")
+    if config.benchmark_max_new_tokens <= 0:
+        raise ValueError("benchmark_max_new_tokens must be positive")
+    if not config.benchmark_prompts:
+        raise ValueError("benchmark_prompts cannot be empty")
+    if config.mlflow_logging_mode not in MLFLOW_LOGGING_MODES:
+        raise ValueError(f"mlflow_logging_mode must be one of {', '.join(MLFLOW_LOGGING_MODES)}")
 
 
 def _group_map_report_payload(group_map: QwenWidthPruningGroupMap | None) -> Mapping[str, object] | None:

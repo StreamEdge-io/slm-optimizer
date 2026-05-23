@@ -23,6 +23,7 @@ from .qwen_quality_search import (
     MLFLOW_LOGGING_CALLER_OWNED,
     QwenPruningMaskSpec,
     QwenQualitySearchConfig,
+    QwenResidentQualityEvaluator,
     _require_hf_runtime,
     run_qwen_quality_search,
 )
@@ -196,7 +197,12 @@ def run_qwen_multi_objective_optimization(
     run_config.output_dir.mkdir(parents=True, exist_ok=True)
     _ensure_min_free_disk(run_config.output_dir, run_config.min_free_disk_gb)
     _emit_optimizer_stage("width_group_discovery", "start", run_config)
-    run_config = _with_width_pruning_group_preflight(run_config)
+    resident_quality_evaluator: QwenResidentQualityEvaluator | None = None
+    if run_config.materialization_policy == MATERIALIZATION_POLICY_LEAN:
+        resident_quality_evaluator = _resident_quality_evaluator_for_lean(run_config)
+        run_config = _with_resident_width_pruning_group_map(run_config, resident_quality_evaluator)
+    else:
+        run_config = _with_width_pruning_group_preflight(run_config)
     _emit_optimizer_stage(
         "width_group_discovery",
         "complete",
@@ -218,6 +224,7 @@ def run_qwen_multi_objective_optimization(
             seen_recipe_keys,
             start,
             deadline_gate,
+            resident_quality_evaluator,
         )
         _emit_optimizer_stage("optuna_search", "complete", run_config, trial_count=len(trial_results))
     else:
@@ -230,11 +237,12 @@ def run_qwen_multi_objective_optimization(
             duplicate_candidate_count += int(deduped.duplicate)
             exhausted_search_space = exhausted_search_space or deduped.exhausted_search_space
             seen_recipe_keys.add(_recipe_key_from_params(params))
-            result = run_qwen_multi_objective_trial(
+            result = _run_trial_with_resident_quality_evaluator(
                 trial_number,
                 params,
                 run_config,
                 tinybenchmarks_runner=tinybenchmarks_runner,
+                resident_quality_evaluator=resident_quality_evaluator,
             )
             result = _annotate_search_space_metrics(result, deduped)
             trial_results.append(result)
@@ -330,6 +338,55 @@ def _with_width_pruning_group_preflight(config: QwenMultiObjectiveConfig) -> Qwe
     )
 
 
+def _resident_quality_evaluator_for_lean(config: QwenMultiObjectiveConfig) -> QwenResidentQualityEvaluator:
+    discovery_ratio = min(float(ratio) for ratio in config.search_space.width_keep_ratios)
+    evaluator_config = QwenQualitySearchConfig(
+        run_id=f"{config.run_id}-resident-quality-runtime",
+        output_dir=config.output_dir,
+        model_id=config.model_id,
+        local_files_only=config.local_files_only,
+        device=config.device,
+        max_loss_regression=config.max_loss_regression,
+        benchmark_iterations=config.benchmark_iterations,
+        benchmark_max_new_tokens=config.benchmark_max_new_tokens,
+        candidates=(
+            QwenPruningMaskSpec(
+                candidate_id="resident-width-discovery",
+                width_keep_ratio=discovery_ratio,
+                width_targets=config.search_space.width_targets,
+            ),
+        ),
+        mlflow_tracking_uri=config.mlflow_tracking_uri,
+        mlflow_experiment_name=config.mlflow_experiment_name,
+        mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
+        artifact_root=config.artifact_root,
+        width_group_discovery_enabled=config.width_group_discovery_enabled,
+        width_group_discovery_max_workers=config.width_group_discovery_max_workers,
+        width_group_include_weight_magnitude=config.width_group_include_weight_magnitude,
+        width_pruning_group_map_path=config.width_pruning_group_map_path,
+    )
+    return QwenResidentQualityEvaluator.from_config(evaluator_config)
+
+
+def _with_resident_width_pruning_group_map(
+    config: QwenMultiObjectiveConfig,
+    evaluator: QwenResidentQualityEvaluator,
+) -> QwenMultiObjectiveConfig:
+    if evaluator.width_group_map is None:
+        return config
+    group_map_path = config.width_pruning_group_map_path or str(config.output_dir / "qwen-width-pruning-group-map.json")
+    path = Path(group_map_path)
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(qwen_width_group_map_to_json(evaluator.width_group_map), encoding="utf-8")
+    return replace(
+        config,
+        search_space=replace(config.search_space, width_group_ids=tuple(group.group_id for group in evaluator.width_group_map.groups)),
+        width_pruning_group_map_path=group_map_path,
+        width_pruning_group_map_hash=evaluator.width_group_map.artifact_hash,
+    )
+
+
 def _rank_trials(
     trial_results: Sequence[QwenMultiObjectiveTrialResult],
     pareto_numbers: set[int],
@@ -370,6 +427,7 @@ def run_qwen_multi_objective_trial(
     config: QwenMultiObjectiveConfig,
     *,
     tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport] = run_tinybenchmarks,
+    resident_quality_evaluator: QwenResidentQualityEvaluator | None = None,
 ) -> QwenMultiObjectiveTrialResult:
     """Run one Qwen candidate according to the configured materialization policy."""
 
@@ -387,33 +445,35 @@ def run_qwen_multi_objective_trial(
     recipe = _candidate_recipe(candidate_id, params, config)
 
     try:
-        quality_report = run_qwen_quality_search(
-            QwenQualitySearchConfig(
-                run_id=f"{config.run_id}-{candidate_id}",
-                output_dir=quality_dir,
-                model_id=config.model_id,
-                local_files_only=config.local_files_only,
-                device=config.device,
-                max_loss_regression=config.max_loss_regression,
-                benchmark_iterations=config.benchmark_iterations,
-                benchmark_max_new_tokens=config.benchmark_max_new_tokens,
-                candidates=(
-                    QwenPruningMaskSpec(
-                        candidate_id=candidate_id,
-                        depth_layers=depth_layers,
-                        width_keep_ratio=float(params["width_keep_ratio"]),
-                        width_targets=tuple(str(target) for target in params["width_targets"]),
-                        width_group_ids=tuple(str(group_id) for group_id in params.get("width_group_ids", ())),
-                    ),
+        quality_config = QwenQualitySearchConfig(
+            run_id=f"{config.run_id}-{candidate_id}",
+            output_dir=quality_dir,
+            model_id=config.model_id,
+            local_files_only=config.local_files_only,
+            device=config.device,
+            max_loss_regression=config.max_loss_regression,
+            benchmark_iterations=config.benchmark_iterations,
+            benchmark_max_new_tokens=config.benchmark_max_new_tokens,
+            candidates=(
+                QwenPruningMaskSpec(
+                    candidate_id=candidate_id,
+                    depth_layers=depth_layers,
+                    width_keep_ratio=float(params["width_keep_ratio"]),
+                    width_targets=tuple(str(target) for target in params["width_targets"]),
+                    width_group_ids=tuple(str(group_id) for group_id in params.get("width_group_ids", ())),
                 ),
-                mlflow_tracking_uri=config.mlflow_tracking_uri,
-                mlflow_experiment_name=config.mlflow_experiment_name,
-                mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
-                artifact_root=config.artifact_root,
-                width_group_discovery_enabled=False,
-                width_pruning_group_map_path=config.width_pruning_group_map_path,
-            )
+            ),
+            mlflow_tracking_uri=config.mlflow_tracking_uri,
+            mlflow_experiment_name=config.mlflow_experiment_name,
+            mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
+            artifact_root=config.artifact_root,
+            width_group_discovery_enabled=False,
+            width_pruning_group_map_path=config.width_pruning_group_map_path,
         )
+        if resident_quality_evaluator is not None and config.materialization_policy == MATERIALIZATION_POLICY_LEAN:
+            quality_report = resident_quality_evaluator.evaluate(quality_config)
+        else:
+            quality_report = run_qwen_quality_search(quality_config)
         if quality_report.failure_modes:
             raise RuntimeError(";".join(quality_report.failure_modes))
         if quality_report.accepted_count == 0:
@@ -862,6 +922,7 @@ def _run_optuna_trials(
     seen_recipe_keys: set[str],
     start_monotonic: float,
     deadline_gate: _DeadlineGate | None,
+    resident_quality_evaluator: QwenResidentQualityEvaluator | None,
 ) -> tuple[int, bool]:
     try:
         import optuna
@@ -887,11 +948,12 @@ def _run_optuna_trials(
         duplicate_candidate_count += int(deduped.duplicate)
         exhausted_search_space = exhausted_search_space or deduped.exhausted_search_space
         seen_recipe_keys.add(_recipe_key_from_params(params))
-        result = run_qwen_multi_objective_trial(
+        result = _run_trial_with_resident_quality_evaluator(
             int(getattr(trial, "number")),
             params,
             config,
             tinybenchmarks_runner=tinybenchmarks_runner,
+            resident_quality_evaluator=resident_quality_evaluator,
         )
         result = _annotate_search_space_metrics(result, deduped)
         trial_results.append(result)
@@ -900,6 +962,30 @@ def _run_optuna_trials(
     while _should_start_next_trial(config, start_monotonic, deadline_gate, len(trial_results), exhausted_search_space):
         study.optimize(objective, n_trials=1)
     return duplicate_candidate_count, exhausted_search_space
+
+
+def _run_trial_with_resident_quality_evaluator(
+    trial_number: int,
+    params: Mapping[str, object],
+    config: QwenMultiObjectiveConfig,
+    *,
+    tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
+    resident_quality_evaluator: QwenResidentQualityEvaluator | None,
+) -> QwenMultiObjectiveTrialResult:
+    if resident_quality_evaluator is None:
+        return run_qwen_multi_objective_trial(
+            trial_number,
+            params,
+            config,
+            tinybenchmarks_runner=tinybenchmarks_runner,
+        )
+    return run_qwen_multi_objective_trial(
+        trial_number,
+        params,
+        config,
+        tinybenchmarks_runner=tinybenchmarks_runner,
+        resident_quality_evaluator=resident_quality_evaluator,
+    )
 
 
 def _annotate_search_space_metrics(
