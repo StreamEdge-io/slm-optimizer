@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import itertools
 import json
 import os
@@ -40,6 +41,8 @@ FAILED_TRIAL_LATENCY_P95_SECONDS = 999999.0
 MATERIALIZATION_POLICY_LEAN = "lean"
 MATERIALIZATION_POLICY_PER_TRIAL = "per-trial"
 MATERIALIZATION_POLICIES = (MATERIALIZATION_POLICY_LEAN, MATERIALIZATION_POLICY_PER_TRIAL)
+ARCHITECTURE_DESCRIPTOR_VERSION = "qwen-architecture-changes-v1"
+WIDTH_MASK_SEED_DESCRIPTOR_VERSION = "qwen-width-mask-seed-v1"
 
 
 @dataclass(frozen=True)
@@ -140,6 +143,9 @@ class QwenMultiObjectiveTrialResult:
     recipe: Mapping[str, object] = field(default_factory=dict)
     metrics: Mapping[str, float] = field(default_factory=dict)
     failure_modes: tuple[str, ...] = ()
+    architecture_hash: str = ""
+    architecture_hash_suffix: str = ""
+    architecture_descriptor: Mapping[str, object] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -158,6 +164,9 @@ class QwenMultiObjectiveTrialResult:
             "recipe": dict(self.recipe),
             "metrics": dict(self.metrics),
             "failure_modes": list(self.failure_modes),
+            "architecture_hash": self.architecture_hash,
+            "architecture_hash_suffix": self.architecture_hash_suffix,
+            "architecture_descriptor": dict(self.architecture_descriptor),
         }
 
 
@@ -470,6 +479,9 @@ def _rank_trials(
             recipe=result.recipe,
             metrics=result.metrics,
             failure_modes=result.failure_modes,
+            architecture_hash=result.architecture_hash,
+            architecture_hash_suffix=result.architecture_hash_suffix,
+            architecture_descriptor=result.architecture_descriptor,
         )
         for result in sorted(
             trial_results,
@@ -493,8 +505,8 @@ def run_qwen_multi_objective_trial(
     """Run one Qwen candidate according to the configured materialization policy."""
 
     depth_layers = _depth_layers_from_params(params)
-    depth_suffix = "-".join(str(index) for index in depth_layers)
-    candidate_id = f"trial-{trial_number:04d}-depth{depth_suffix}-width{str(params['width_keep_ratio']).replace('.', '')}"
+    architecture = _trial_architecture_identity(params, config)
+    candidate_id = f"trial-{trial_number:04d}-{architecture['hash_suffix']}"
     trial_root = config.output_dir / f"trial-{trial_number:04d}"
     quality_dir = trial_root / "quality"
     materialization_dir = trial_root / "materialization"
@@ -503,7 +515,7 @@ def run_qwen_multi_objective_trial(
     failure_modes: list[str] = []
     artifact_uri: str | None = None
     metrics: dict[str, float] = {}
-    recipe = _candidate_recipe(candidate_id, params, config)
+    recipe = _candidate_recipe(candidate_id, params, config, architecture=architecture)
 
     try:
         quality_config = QwenQualitySearchConfig(
@@ -522,6 +534,7 @@ def run_qwen_multi_objective_trial(
                     width_keep_ratio=float(params["width_keep_ratio"]),
                     width_targets=tuple(str(target) for target in params["width_targets"]),
                     width_group_ids=tuple(str(group_id) for group_id in params.get("width_group_ids", ())),
+                    width_mask_seed=int(architecture["width_mask_seed"]),
                 ),
             ),
             mlflow_tracking_uri=config.mlflow_tracking_uri,
@@ -578,7 +591,16 @@ def run_qwen_multi_objective_trial(
                     "materialization.retained_artifact": 0.0,
                 }
             )
-            mlflow_run_id = _log_trial_to_mlflow(config, candidate_id, params, metrics, artifact_uri, ())
+            mlflow_run_id = _log_trial_to_mlflow(
+                config,
+                candidate_id,
+                params,
+                metrics,
+                artifact_uri,
+                (),
+                architecture=architecture,
+                trial_number=trial_number,
+            )
             return QwenMultiObjectiveTrialResult(
                 trial_number=trial_number,
                 candidate_id=candidate_id,
@@ -594,6 +616,9 @@ def run_qwen_multi_objective_trial(
                 mlflow_run_id=mlflow_run_id,
                 recipe=recipe,
                 metrics=metrics,
+                architecture_hash=str(architecture["hash"]),
+                architecture_hash_suffix=str(architecture["hash_suffix"]),
+                architecture_descriptor=dict(architecture["descriptor"]),
             )
 
         materialization_report = materialize_qwen_candidates(
@@ -674,6 +699,8 @@ def run_qwen_multi_objective_trial(
             artifact_uri,
             (),
             artifact_paths=(Path(candidate_manifest.candidate_dir),),
+            architecture=architecture,
+            trial_number=trial_number,
         )
         return QwenMultiObjectiveTrialResult(
             trial_number=trial_number,
@@ -690,11 +717,23 @@ def run_qwen_multi_objective_trial(
             mlflow_run_id=mlflow_run_id,
             recipe=recipe,
             metrics=metrics,
+            architecture_hash=str(architecture["hash"]),
+            architecture_hash_suffix=str(architecture["hash_suffix"]),
+            architecture_descriptor=dict(architecture["descriptor"]),
         )
     except Exception as exc:
         failure_modes.append(str(exc))
         metrics.update({"objective.benchmark_score": 0.0, "objective.latency_p95_seconds": FAILED_TRIAL_LATENCY_P95_SECONDS})
-        mlflow_run_id = _log_trial_to_mlflow(config, candidate_id, params, metrics, artifact_uri, tuple(failure_modes))
+        mlflow_run_id = _log_trial_to_mlflow(
+            config,
+            candidate_id,
+            params,
+            metrics,
+            artifact_uri,
+            tuple(failure_modes),
+            architecture=architecture,
+            trial_number=trial_number,
+        )
         return QwenMultiObjectiveTrialResult(
             trial_number=trial_number,
             candidate_id=candidate_id,
@@ -711,6 +750,9 @@ def run_qwen_multi_objective_trial(
             recipe=recipe,
             metrics=metrics,
             failure_modes=tuple(failure_modes),
+            architecture_hash=str(architecture["hash"]),
+            architecture_hash_suffix=str(architecture["hash_suffix"]),
+            architecture_descriptor=dict(architecture["descriptor"]),
         )
 
 
@@ -840,6 +882,8 @@ def _materialize_lean_calibration_candidate(
             tuple(failure_modes),
             mlflow_run_id=result.mlflow_run_id,
             artifact_paths=(Path(candidate_manifest.candidate_dir),) if retain_artifact else (),
+            architecture=_architecture_from_result(result),
+            trial_number=result.trial_number,
         )
         return replace(
             result,
@@ -869,6 +913,8 @@ def _materialize_lean_calibration_candidate(
             artifact_uri if retain_artifact else None,
             tuple(failure_modes),
             mlflow_run_id=result.mlflow_run_id,
+            architecture=_architecture_from_result(result),
+            trial_number=result.trial_number,
         )
         return replace(
             result,
@@ -1110,6 +1156,86 @@ def _recipe_key_from_params(params: Mapping[str, object]) -> str:
     )
 
 
+def _trial_architecture_identity(params: Mapping[str, object], config: QwenMultiObjectiveConfig) -> dict[str, object]:
+    width_mask_seed = _architecture_width_mask_seed(params, config)
+    descriptor = _architecture_descriptor(params, config, width_mask_seed)
+    architecture_hash = _stable_architecture_hash(descriptor)
+    return {
+        "descriptor": descriptor,
+        "hash": architecture_hash,
+        "hash_suffix": architecture_hash[-7:],
+        "width_mask_seed": width_mask_seed,
+    }
+
+
+def _architecture_width_mask_seed(params: Mapping[str, object], config: QwenMultiObjectiveConfig) -> int:
+    seed_hash = _stable_architecture_hash(_width_mask_seed_descriptor(params, config))
+    return int(seed_hash[:16], 16)
+
+
+def _architecture_descriptor(
+    params: Mapping[str, object],
+    config: QwenMultiObjectiveConfig,
+    width_mask_seed: int,
+) -> dict[str, object]:
+    return {
+        "schema_version": ARCHITECTURE_DESCRIPTOR_VERSION,
+        "model_id": config.model_id,
+        "depth_layers": list(_depth_layers_from_params(params)),
+        "width_keep_ratio": float(params["width_keep_ratio"]),
+        "width_targets": sorted(str(target) for target in params["width_targets"]),
+        "width_selection_strategy": _width_selection_strategy(params),
+        "width_mask_seed": int(width_mask_seed),
+        "width_structured": bool(params.get("width_structured", False)),
+        "width_target_family": _optional_string(params.get("width_target_family")),
+        "width_layer_index": _optional_int(params.get("width_layer_index")),
+        "width_group_count": int(params.get("width_group_count", len(tuple(params.get("width_group_ids", ()))))),
+        "width_group_ids": sorted(str(group_id) for group_id in params.get("width_group_ids", ())),
+        "width_pruning_group_map_hash": config.width_pruning_group_map_hash or "",
+    }
+
+
+def _width_mask_seed_descriptor(params: Mapping[str, object], config: QwenMultiObjectiveConfig) -> dict[str, object]:
+    descriptor = _architecture_descriptor(params, config, width_mask_seed=0)
+    descriptor["schema_version"] = WIDTH_MASK_SEED_DESCRIPTOR_VERSION
+    descriptor.pop("width_mask_seed")
+    return descriptor
+
+
+def _width_selection_strategy(params: Mapping[str, object]) -> str:
+    if params.get("width_group_ids"):
+        return "structured_groups" if params.get("width_structured") else "explicit_groups"
+    if float(params["width_keep_ratio"]) < 1.0:
+        return "ratio_random"
+    return "none"
+
+
+def _optional_string(value: object) -> str | None:
+    if value is None:
+        return None
+    return str(value)
+
+
+def _optional_int(value: object) -> int | None:
+    if value is None:
+        return None
+    return int(value)
+
+
+def _stable_architecture_hash(payload: Mapping[str, object]) -> str:
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _architecture_from_result(result: QwenMultiObjectiveTrialResult) -> dict[str, object]:
+    return {
+        "descriptor": dict(result.architecture_descriptor),
+        "hash": result.architecture_hash,
+        "hash_suffix": result.architecture_hash_suffix,
+        "width_mask_seed": int(dict(result.architecture_descriptor).get("width_mask_seed", 0) or 0),
+    }
+
+
 def _depth_layers_from_params(params: Mapping[str, object]) -> tuple[int, ...]:
     raw_depth_layers = params.get("depth_layers")
     if raw_depth_layers is None:
@@ -1216,6 +1342,9 @@ def _annotate_search_space_metrics(
         recipe=result.recipe,
         metrics=metrics,
         failure_modes=result.failure_modes,
+        architecture_hash=getattr(result, "architecture_hash", ""),
+        architecture_hash_suffix=getattr(result, "architecture_hash_suffix", ""),
+        architecture_descriptor=getattr(result, "architecture_descriptor", {}),
     )
 
 
@@ -1439,6 +1568,8 @@ def _log_trial_to_mlflow(
     *,
     mlflow_run_id: str | None = None,
     artifact_paths: Sequence[Path] = (),
+    architecture: Mapping[str, object] | None = None,
+    trial_number: int | None = None,
 ) -> str | None:
     if not config.mlflow_tracking_uri:
         return None
@@ -1448,11 +1579,18 @@ def _log_trial_to_mlflow(
         raise RuntimeError("install tracking optional dependencies to log Qwen multi-objective trials") from exc
     mlflow.set_tracking_uri(config.mlflow_tracking_uri)
     mlflow.set_experiment(config.mlflow_experiment_name)
+    architecture_hash = str((architecture or {}).get("hash", ""))
+    architecture_hash_suffix = str((architecture or {}).get("hash_suffix", ""))
+    architecture_descriptor = dict((architecture or {}).get("descriptor", {}))
     with mlflow.start_run(run_id=mlflow_run_id, run_name=f"{config.run_id}-{candidate_id}") as run:
         mlflow.log_params(
             {
                 "schema.version": "qwen-multi-objective-v1",
                 "candidate_id": candidate_id,
+                "architecture_hash": architecture_hash,
+                "architecture_hash_suffix": architecture_hash_suffix,
+                "architecture.descriptor_schema_version": architecture_descriptor.get("schema_version", ""),
+                "architecture.trial_number": "" if trial_number is None else str(trial_number),
                 "base_model_id": config.model_id,
                 "tinybenchmarks.tasks": ",".join(config.tinybenchmarks_tasks),
                 "materialization_policy": config.materialization_policy,
@@ -1466,6 +1604,8 @@ def _log_trial_to_mlflow(
                 "slm.schema.version": "qwen-multi-objective-v1",
                 "slm.base_model": config.model_id,
                 "slm.candidate_id": candidate_id,
+                "slm.architecture_hash": architecture_hash,
+                "slm.architecture_hash_suffix": architecture_hash_suffix,
                 "slm.run_type": "candidate",
                 "slm.stage": "qwen_multi_objective",
                 "slm.materialization_policy": config.materialization_policy,
@@ -1473,6 +1613,8 @@ def _log_trial_to_mlflow(
                 "slm.failure_modes": "|".join(failure_modes),
             }
         )
+        if architecture_descriptor and hasattr(mlflow, "log_dict"):
+            mlflow.log_dict(architecture_descriptor, "architecture-descriptor.json")
         for artifact_path in artifact_paths:
             if artifact_path.exists():
                 mlflow.log_artifacts(str(artifact_path), artifact_path=f"qwen-candidates/{candidate_id}")
@@ -1733,11 +1875,21 @@ def _emit_optimizer_stage(stage: str, state: str, config: QwenMultiObjectiveConf
     print(json.dumps(payload, sort_keys=True), file=sys.stderr, flush=True)
 
 
-def _candidate_recipe(candidate_id: str, params: Mapping[str, object], config: QwenMultiObjectiveConfig) -> dict[str, object]:
+def _candidate_recipe(
+    candidate_id: str,
+    params: Mapping[str, object],
+    config: QwenMultiObjectiveConfig,
+    *,
+    architecture: Mapping[str, object] | None = None,
+) -> dict[str, object]:
     depth_layers = _depth_layers_from_params(params)
+    architecture = architecture or {}
     return {
         "schema_version": "qwen-candidate-recipe-v1",
         "candidate_id": candidate_id,
+        "architecture_hash": architecture.get("hash", ""),
+        "architecture_hash_suffix": architecture.get("hash_suffix", ""),
+        "architecture_descriptor": dict(architecture.get("descriptor", {})),
         "base_model_id": config.model_id,
         "local_files_only": config.local_files_only,
         "materialization_policy": config.materialization_policy,
