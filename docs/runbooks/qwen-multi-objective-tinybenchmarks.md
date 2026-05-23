@@ -10,6 +10,7 @@ Issue #160 adds aggregate MLflow summary fields and a Prometheus textfile metric
 Issue #194 adds an optional width-pruning group discovery preflight. When any configured width keep ratio is below `1.0`, the optimizer loads the model metadata before Optuna starts, discovers dependency-compatible pruning groups, writes `qwen-width-pruning-group-map.json`, and emits structured `qwen_width_pruning_discovery` and `qwen_optimizer_stage` log events for Loki.
 Issue #200 adds width keep-ratio and target controls to the multi-objective CLI and toaster runner so short width-random soaks can be launched through the standard runner.
 Issue #202 adds a k3s GPU Job launch path so short soaks execute inside the toaster cluster instead of requiring CUDA-visible shell access on the launcher.
+Issue #210 adds k3s Job safety rails for long soaks: CPU/memory requests and limits, active deadlines, persistent host output roots, and server-side dry-run validation before apply.
 
 The objective tuple is:
 
@@ -74,6 +75,17 @@ scripts/k3s/run-qwen-multi-objective-job-toaster.sh
 ```
 
 The launcher verifies `slm-training/mlflow-stack-secrets` exists with `minio-access-key-id` and `minio-secret-access-key`, renders `infra/k3s/orchestrator/qwen-multi-objective-job.yaml`, applies it to the `slm-training` namespace, waits for completion, and prints pod logs. The default Job performs a CUDA preflight inside the pod before the optimizer starts and fails if any visible GPU is below `SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY`, which defaults to `7.0`.
+
+Before replacing the Job, the launcher runs `kubectl apply --dry-run=server -f <rendered-manifest>` so resource, deadline, volume, and Secret wiring issues fail before execution starts.
+
+The k3s Job resource defaults are intentionally configurable for toaster:
+
+- `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT=1`
+- `K3S_QWEN_MULTI_OBJECTIVE_CPU_REQUEST=4`
+- `K3S_QWEN_MULTI_OBJECTIVE_CPU_LIMIT=16`
+- `K3S_QWEN_MULTI_OBJECTIVE_MEMORY_REQUEST=32Gi`
+- `K3S_QWEN_MULTI_OBJECTIVE_MEMORY_LIMIT=96Gi`
+- `K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT=/var/lib/slm-optimizer/qwen-multi-objective`
 
 ## Host-Local Toaster Command
 
@@ -177,6 +189,10 @@ The optimizer tracks recipe uniqueness across a run. If Optuna or deterministic 
 ## Deadline and minimum-duration soaks
 
 Fixed trial-count mode remains the default. For long toaster soaks, set `SLM_QWEN_RUN_UNTIL` to an ISO-8601 timestamp or epoch seconds, or set `SLM_QWEN_MIN_DURATION_SECONDS` to keep launching additional trials until the requested duration is satisfied. `SLM_QWEN_MAX_DEADLINE_TRIALS` is a safety cap for deadline/min-duration runs.
+
+For k3s long soaks, if `SLM_QWEN_MULTI_ROOT` is unset and either `SLM_QWEN_RUN_UNTIL` or `SLM_QWEN_MIN_DURATION_SECONDS` is set, the launcher defaults the output root to `$K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT/$SLM_QWEN_MULTI_RUN_ID` instead of `/tmp`. The manifest mounts `K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT` as a hostPath `DirectoryOrCreate` volume.
+
+When a deadline or minimum duration is configured, the launcher renders `activeDeadlineSeconds` automatically from the requested duration plus `K3S_QWEN_ACTIVE_DEADLINE_BUFFER_SECONDS`, default `1800`. Set `K3S_QWEN_MULTI_OBJECTIVE_ACTIVE_DEADLINE_SECONDS` to override this value for a specific soak.
 
 The optimizer finishes the current trial before stopping and still writes a complete report. Deadline reports include `requested_duration_seconds`, `effective_duration_gate`, `actual_duration_seconds`, `stop_reason`, `completed_count`, finalist count, and materialized count. If both `SLM_QWEN_RUN_UNTIL` and `SLM_QWEN_MIN_DURATION_SECONDS` are set, the later gate controls the run and `effective_duration_gate` records which gate was controlling. Expected stop reasons include `trial_count_reached`, `deadline_reached`, `min_duration_satisfied`, `search_space_exhausted`, and `max_deadline_trials_reached`.
 

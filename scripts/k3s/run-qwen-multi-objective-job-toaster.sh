@@ -13,7 +13,16 @@ mlflow_tracking_uri="${K3S_MLFLOW_TRACKING_URI:-http://mlflow.mlflow.svc.cluster
 mlflow_s3_endpoint_url="${K3S_MLFLOW_S3_ENDPOINT_URL:-http://minio.mlflow.svc.cluster.local:9000}"
 
 run_id="${SLM_QWEN_MULTI_RUN_ID:-width-random-k3s-short-soak}"
-output_root="${SLM_QWEN_MULTI_ROOT:-/tmp/slm-optimizer-width-random-k3s-short-soak}"
+run_until="${SLM_QWEN_RUN_UNTIL:-}"
+min_duration_seconds="${SLM_QWEN_MIN_DURATION_SECONDS:-}"
+host_output_root="${K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT:-/var/lib/slm-optimizer/qwen-multi-objective}"
+if [[ -n "${SLM_QWEN_MULTI_ROOT:-}" ]]; then
+  output_root="$SLM_QWEN_MULTI_ROOT"
+elif [[ -n "$run_until" || -n "$min_duration_seconds" ]]; then
+  output_root="$host_output_root/$run_id"
+else
+  output_root="/tmp/slm-optimizer-width-random-k3s-short-soak"
+fi
 experiment="${SLM_QWEN_MULTI_EXPERIMENT:-width-random-k3s-short-soak}"
 study="${SLM_QWEN_MULTI_STUDY:-width-random-k3s-short-soak}"
 trial_count="${SLM_QWEN_MULTI_TRIALS:-2}"
@@ -28,8 +37,15 @@ disable_latency_calibration="${SLM_QWEN_DISABLE_LATENCY_CALIBRATION:-0}"
 benchmark_iterations="${SLM_QWEN_BENCHMARK_ITERATIONS:-2}"
 benchmark_max_new_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
 min_free_disk_gb="${SLM_QWEN_MIN_FREE_DISK_GB:-50}"
+max_deadline_trials="${SLM_QWEN_MAX_DEADLINE_TRIALS:-100000}"
 min_cuda_compute_capability="${SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY:-7.0}"
 gpu_count="${K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT:-1}"
+cpu_request="${K3S_QWEN_MULTI_OBJECTIVE_CPU_REQUEST:-4}"
+cpu_limit="${K3S_QWEN_MULTI_OBJECTIVE_CPU_LIMIT:-16}"
+memory_request="${K3S_QWEN_MULTI_OBJECTIVE_MEMORY_REQUEST:-32Gi}"
+memory_limit="${K3S_QWEN_MULTI_OBJECTIVE_MEMORY_LIMIT:-96Gi}"
+active_deadline_buffer_seconds="${K3S_QWEN_ACTIVE_DEADLINE_BUFFER_SECONDS:-1800}"
+active_deadline_seconds="${K3S_QWEN_MULTI_OBJECTIVE_ACTIVE_DEADLINE_SECONDS:-}"
 
 usage() {
   cat <<USAGE
@@ -46,7 +62,17 @@ Environment:
   K3S_MLFLOW_SECRET_NAME               Same-namespace Secret with MinIO keys. Default: mlflow-stack-secrets
   K3S_MLFLOW_TRACKING_URI              In-cluster MLflow URI. Default: http://mlflow.mlflow.svc.cluster.local:5000
   K3S_MLFLOW_S3_ENDPOINT_URL           In-cluster MinIO URI. Default: http://minio.mlflow.svc.cluster.local:9000
+  K3S_QWEN_MULTI_OBJECTIVE_CPU_REQUEST CPU request. Default: 4
+  K3S_QWEN_MULTI_OBJECTIVE_CPU_LIMIT   CPU limit. Default: 16
+  K3S_QWEN_MULTI_OBJECTIVE_MEMORY_REQUEST Memory request. Default: 32Gi
+  K3S_QWEN_MULTI_OBJECTIVE_MEMORY_LIMIT Memory limit. Default: 96Gi
+  K3S_QWEN_MULTI_OBJECTIVE_ACTIVE_DEADLINE_SECONDS Override Job activeDeadlineSeconds.
+  K3S_QWEN_ACTIVE_DEADLINE_BUFFER_SECONDS Buffer added to deadline/min-duration active deadline. Default: 1800
+  K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT Persistent host output root for long soaks. Default: /var/lib/slm-optimizer/qwen-multi-objective
   SLM_QWEN_MULTI_TRIALS                Trial count. Default: 2
+  SLM_QWEN_RUN_UNTIL                   Optional ISO-8601 or epoch deadline for long soak mode.
+  SLM_QWEN_MIN_DURATION_SECONDS        Optional minimum runtime for long soak mode.
+  SLM_QWEN_MAX_DEADLINE_TRIALS         Safety cap for deadline/min-duration mode. Default: 100000
   SLM_QWEN_WIDTH_KEEP_RATIOS           Width keep ratios. Default: 0.95
   SLM_QWEN_WIDTH_TARGETS               Width targets. Default: self_attn,mlp
   SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK  Dense fallback for smoke materialization. Default: 1
@@ -83,6 +109,45 @@ for key in minio-access-key-id minio-secret-access-key; do
   fi
 done
 
+if [[ -z "$active_deadline_seconds" && ( -n "$run_until" || -n "$min_duration_seconds" ) ]]; then
+  active_deadline_seconds="$(
+    SLM_QWEN_RUN_UNTIL="$run_until" \
+    SLM_QWEN_MIN_DURATION_SECONDS="$min_duration_seconds" \
+    K3S_QWEN_ACTIVE_DEADLINE_BUFFER_SECONDS="$active_deadline_buffer_seconds" \
+    python3 - <<'PY'
+from __future__ import annotations
+
+import datetime as dt
+import os
+
+durations: list[float] = []
+run_until = os.environ.get("SLM_QWEN_RUN_UNTIL", "")
+if run_until:
+    now = dt.datetime.now(dt.timezone.utc)
+    try:
+        target = dt.datetime.fromtimestamp(float(run_until), tz=dt.timezone.utc)
+    except ValueError:
+        value = run_until[:-1] + "+00:00" if run_until.endswith("Z") else run_until
+        target = dt.datetime.fromisoformat(value)
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=dt.timezone.utc)
+        else:
+            target = target.astimezone(dt.timezone.utc)
+    durations.append(max(0.0, (target - now).total_seconds()))
+min_duration = os.environ.get("SLM_QWEN_MIN_DURATION_SECONDS", "")
+if min_duration:
+    durations.append(float(min_duration))
+buffer_seconds = int(float(os.environ["K3S_QWEN_ACTIVE_DEADLINE_BUFFER_SECONDS"]))
+print(max(60, int(max(durations) + buffer_seconds)))
+PY
+  )"
+fi
+
+active_deadline_seconds_block=""
+if [[ -n "$active_deadline_seconds" ]]; then
+  active_deadline_seconds_block="activeDeadlineSeconds: $active_deadline_seconds"
+fi
+
 rendered="$(mktemp)"
 cleanup() {
   rm -f "$rendered"
@@ -90,6 +155,7 @@ cleanup() {
 trap cleanup EXIT
 
 sed \
+  -e "s|__ACTIVE_DEADLINE_SECONDS_BLOCK__|$active_deadline_seconds_block|g" \
   -e "s|__NAMESPACE__|$namespace|g" \
   -e "s|__JOB_NAME__|$job_name|g" \
   -e "s|__IMAGE__|$image|g" \
@@ -113,11 +179,20 @@ sed \
   -e "s|__BENCHMARK_ITERATIONS__|$benchmark_iterations|g" \
   -e "s|__BENCHMARK_MAX_NEW_TOKENS__|$benchmark_max_new_tokens|g" \
   -e "s|__MIN_FREE_DISK_GB__|$min_free_disk_gb|g" \
+  -e "s|__RUN_UNTIL__|$run_until|g" \
+  -e "s|__MIN_DURATION_SECONDS__|$min_duration_seconds|g" \
+  -e "s|__MAX_DEADLINE_TRIALS__|$max_deadline_trials|g" \
   -e "s|__MIN_CUDA_COMPUTE_CAPABILITY__|$min_cuda_compute_capability|g" \
   -e "s|__GPU_COUNT__|$gpu_count|g" \
+  -e "s|__CPU_REQUEST__|$cpu_request|g" \
+  -e "s|__CPU_LIMIT__|$cpu_limit|g" \
+  -e "s|__MEMORY_REQUEST__|$memory_request|g" \
+  -e "s|__MEMORY_LIMIT__|$memory_limit|g" \
+  -e "s|__HOST_OUTPUT_ROOT__|$host_output_root|g" \
   "$manifest" > "$rendered"
 
 echo "Launching k3s Qwen multi-objective Job $namespace/$job_name"
+kubectl apply --dry-run=server -f "$rendered" >/dev/null
 kubectl delete job -n "$namespace" "$job_name" --ignore-not-found --wait=true
 kubectl apply -f "$rendered"
 
