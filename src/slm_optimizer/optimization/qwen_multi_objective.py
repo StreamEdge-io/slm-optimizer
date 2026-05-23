@@ -441,11 +441,10 @@ def _with_resident_width_pruning_group_map(
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(qwen_width_group_map_to_json(evaluator.width_group_map), encoding="utf-8")
-    return replace(
+    return _with_structured_width_group_choices(
         config,
-        search_space=replace(config.search_space, width_group_ids=tuple(group.group_id for group in evaluator.width_group_map.groups)),
+        evaluator.width_group_map,
         width_pruning_group_map_path=group_map_path,
-        width_pruning_group_map_hash=evaluator.width_group_map.artifact_hash,
     )
 
 
@@ -970,15 +969,19 @@ def _sample_width_group_variables(trial: object, search_space: QwenMultiObjectiv
     group_count = int(trial.suggest_int("width_group_count", 1, max_group_count))
     selected: list[str] = []
     for slot in range(group_count):
-        selected.append(str(trial.suggest_categorical(f"width_group_id_{slot}", tuple(choice.group_id for choice in bucket))))
-    if len(set(selected)) != len(selected):
-        raise ValueError(f"duplicate structured width group selected: {selected}")
+        remaining = tuple(choice for choice in bucket if choice.group_id not in selected)
+        selected.append(str(trial.suggest_categorical(f"width_group_id_{slot}", tuple(choice.group_id for choice in remaining))))
+    selected_by_ordinal = {
+        choice.group_id: choice.ordinal
+        for choice in bucket
+    }
+    canonical_selected = tuple(sorted(selected, key=lambda group_id: selected_by_ordinal[group_id]))
     return {
         "width_structured": True,
         "width_target_family": target,
         "width_layer_index": layer_index,
         "width_group_count": group_count,
-        "width_group_ids": tuple(selected),
+        "width_group_ids": canonical_selected,
     }
 
 
@@ -1017,7 +1020,7 @@ def _search_space_size(search_space: QwenMultiObjectiveSearchSpace) -> int:
     if not _structured_width_sampling_enabled(search_space):
         return len(_candidate_param_space(search_space))
     depth_layer_count = search_space.depth_layer_max - search_space.depth_layer_min + 1
-    depth_choice_count = sum(_combination_count(depth_layer_count, int(count)) for count in set(search_space.depth_layer_counts))
+    depth_choice_count = sum(_contiguous_depth_window_count(depth_layer_count, int(count)) for count in set(search_space.depth_layer_counts))
     width_choice_count = 0
     for ratio in search_space.width_keep_ratios:
         if float(ratio) >= 1.0:
@@ -1027,8 +1030,14 @@ def _search_space_size(search_space: QwenMultiObjectiveSearchSpace) -> int:
             for layer_index in _structured_width_layer_choices(search_space, target):
                 bucket_size = len(_structured_width_bucket(search_space, target, layer_index))
                 max_count = min(search_space.width_group_max_groups_per_trial, bucket_size)
-                width_choice_count += sum(bucket_size**group_count for group_count in range(1, max_count + 1))
+                width_choice_count += sum(_combination_count(bucket_size, group_count) for group_count in range(1, max_count + 1))
     return depth_choice_count * width_choice_count
+
+
+def _contiguous_depth_window_count(total: int, count: int) -> int:
+    if count <= 0 or count > total:
+        return 0
+    return total - count + 1
 
 
 def _combination_count(total: int, count: int) -> int:
