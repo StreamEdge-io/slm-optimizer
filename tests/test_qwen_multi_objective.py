@@ -1032,6 +1032,34 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertGreater(report.trials[0].latency_p95_seconds, 1000.0)
         self.assertIn("cuda_unavailable", report.trials[0].failure_modes[0])
 
+    def test_resident_runtime_init_failure_is_reported_as_trial_failure(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.QwenResidentQualityEvaluator.from_config",
+            side_effect=RuntimeError("missing_local_model_files"),
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="resident-init-failure",
+                    output_dir=Path(directory),
+                    device="cuda",
+                    trial_count=2,
+                    use_optuna=False,
+                    materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                    finalist_top_k=0,
+                    latency_calibration_enabled=False,
+                )
+            )
+            payload = json.loads((Path(directory) / "qwen-multi-objective-report.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(report.failed_count, 2)
+        self.assertEqual(report.completed_count, 0)
+        self.assertEqual(payload["failed_count"], 2)
+        self.assertEqual(payload["trial_count"], 2)
+        self.assertTrue(
+            all("resident_quality_runtime_init_failed" in trial.failure_modes[0] for trial in report.trials)
+        )
+        self.assertTrue(all("missing_local_model_files" in trial.failure_modes[0] for trial in report.trials))
+
     def test_optuna_path_creates_nsga_ii_study_with_multi_objective_directions(self):
         class FakeSampler:
             def __init__(self, population_size, seed):

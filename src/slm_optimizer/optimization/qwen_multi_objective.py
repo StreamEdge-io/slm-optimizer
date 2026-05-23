@@ -93,6 +93,17 @@ class _DeadlineGate:
 
 
 @dataclass(frozen=True)
+class _ResidentQualityEvaluatorInitFailure:
+    """Defers resident runtime setup failures into normal trial failure accounting."""
+
+    error: Exception
+    width_group_map: object | None = None
+
+    def evaluate(self, config: QwenQualitySearchConfig) -> object:
+        raise RuntimeError(f"resident_quality_runtime_init_failed: {self.error}") from self.error
+
+
+@dataclass(frozen=True)
 class QwenMultiObjectiveTrialResult:
     trial_number: int
     candidate_id: str
@@ -197,10 +208,14 @@ def run_qwen_multi_objective_optimization(
     run_config.output_dir.mkdir(parents=True, exist_ok=True)
     _ensure_min_free_disk(run_config.output_dir, run_config.min_free_disk_gb)
     _emit_optimizer_stage("width_group_discovery", "start", run_config)
-    resident_quality_evaluator: QwenResidentQualityEvaluator | None = None
+    resident_quality_evaluator: QwenResidentQualityEvaluator | _ResidentQualityEvaluatorInitFailure | None = None
     if run_config.materialization_policy == MATERIALIZATION_POLICY_LEAN:
-        resident_quality_evaluator = _resident_quality_evaluator_for_lean(run_config)
-        run_config = _with_resident_width_pruning_group_map(run_config, resident_quality_evaluator)
+        try:
+            resident_quality_evaluator = _resident_quality_evaluator_for_lean(run_config)
+        except Exception as exc:
+            resident_quality_evaluator = _ResidentQualityEvaluatorInitFailure(exc)
+        else:
+            run_config = _with_resident_width_pruning_group_map(run_config, resident_quality_evaluator)
     else:
         run_config = _with_width_pruning_group_preflight(run_config)
     _emit_optimizer_stage(
@@ -427,7 +442,7 @@ def run_qwen_multi_objective_trial(
     config: QwenMultiObjectiveConfig,
     *,
     tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport] = run_tinybenchmarks,
-    resident_quality_evaluator: QwenResidentQualityEvaluator | None = None,
+    resident_quality_evaluator: QwenResidentQualityEvaluator | _ResidentQualityEvaluatorInitFailure | None = None,
 ) -> QwenMultiObjectiveTrialResult:
     """Run one Qwen candidate according to the configured materialization policy."""
 
@@ -922,7 +937,7 @@ def _run_optuna_trials(
     seen_recipe_keys: set[str],
     start_monotonic: float,
     deadline_gate: _DeadlineGate | None,
-    resident_quality_evaluator: QwenResidentQualityEvaluator | None,
+    resident_quality_evaluator: QwenResidentQualityEvaluator | _ResidentQualityEvaluatorInitFailure | None,
 ) -> tuple[int, bool]:
     try:
         import optuna
@@ -970,7 +985,7 @@ def _run_trial_with_resident_quality_evaluator(
     config: QwenMultiObjectiveConfig,
     *,
     tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
-    resident_quality_evaluator: QwenResidentQualityEvaluator | None,
+    resident_quality_evaluator: QwenResidentQualityEvaluator | _ResidentQualityEvaluatorInitFailure | None,
 ) -> QwenMultiObjectiveTrialResult:
     if resident_quality_evaluator is None:
         return run_qwen_multi_objective_trial(
