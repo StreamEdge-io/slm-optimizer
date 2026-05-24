@@ -68,6 +68,7 @@ Do not point the Job at `mlflow/mlflow-stack-secrets`; Kubernetes Secrets are na
 K3S_QWEN_MULTI_OBJECTIVE_IMAGE=slm-optimizer:local \
 SLM_QWEN_MULTI_RUN_ID=width-random-k3s-short-soak-$(date -u +%Y%m%dT%H%M%SZ) \
 SLM_QWEN_MULTI_TRIALS=2 \
+SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS=256 \
 SLM_QWEN_WIDTH_KEEP_RATIOS=0.95 \
 SLM_QWEN_WIDTH_TARGETS=self_attn,mlp \
 SLM_QWEN_MATERIALIZATION_POLICY=lean \
@@ -98,6 +99,7 @@ After a successful Job, the launcher runs `scripts/k3s/validate-qwen-multi-objec
 CUDA_VISIBLE_DEVICES=1,2 \
 SLM_QWEN_MULTI_TRIALS=2 \
 SLM_QWEN_TINYBENCH_TASKS=tinyBenchmarks \
+SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS=256 \
 SLM_QWEN_WIDTH_KEEP_RATIOS=1.0 \
 SLM_QWEN_WIDTH_TARGETS=self_attn,mlp \
 SLM_QWEN_MATERIALIZATION_POLICY=lean \
@@ -118,6 +120,7 @@ Set `SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=1` only for smoke validation of width-p
 `SLM_QWEN_FINALIST_TOP_K` controls how many additional top-quality candidates are marked as finalists beyond the Pareto set. The default is `3`.
 `SLM_QWEN_LATENCY_CALIBRATION_COUNT` controls the default calibration sample count. The default is `3`.
 Set `SLM_QWEN_DISABLE_LATENCY_CALIBRATION=1` or pass `--disable-latency-calibration` to disable non-finalist calibration.
+Set `SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS` for short soaks to bound `generate_until` tasks such as `tinyGSM8k`. Leave it unset when preserving the tinyBenchmarks task defaults is more important than predictable soak duration.
 `SLM_QWEN_MIN_FREE_DISK_GB` controls the minimum free disk guard. The default is `50` GiB.
 
 ## Width-pruning group discovery
@@ -160,6 +163,7 @@ SLM_QWEN_MULTI_EXPERIMENT=width-random-short-soak \
 SLM_QWEN_MULTI_STUDY=width-random-short-soak \
 SLM_QWEN_MULTI_TRIALS=2 \
 SLM_QWEN_TINYBENCH_TASKS=tinyBenchmarks \
+SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS=256 \
 SLM_QWEN_WIDTH_KEEP_RATIOS=0.95 \
 SLM_QWEN_WIDTH_TARGETS=self_attn,mlp \
 SLM_QWEN_MATERIALIZATION_POLICY=lean \
@@ -245,6 +249,8 @@ The optimizer checks free space under the output root before starting and again 
 Lean calibration materializes candidates sequentially, so only one temporary model materialization is active at a time. Finalist model artifacts are retained. Non-finalist calibration materialization directories are deleted after success or failure; their tinyBenchmarks and benchmark reports remain for diagnostics.
 
 Do not set `SLM_QWEN_TINYBENCH_LIMIT` for tinyBenchmarks tasks. The IRT aggregation requires the full selected item set.
+
+For pipeline validation soaks, set `SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS` to cap `lm-eval --gen_kwargs max_gen_toks=<value>`. This avoids one masked finalist consuming most of the Job deadline when a generative task does not emit its stop string promptly. The tinyBenchmarks report includes `wall_clock_seconds`, `raw_total_evaluation_time_seconds`, and parsed runtime observations from the `lm-eval` progress log to help identify future duration outliers.
 
 ## Search space uniqueness
 

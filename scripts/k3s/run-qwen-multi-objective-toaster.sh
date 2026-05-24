@@ -20,6 +20,7 @@ min_duration_seconds="${SLM_QWEN_MIN_DURATION_SECONDS:-}"
 max_deadline_trials="${SLM_QWEN_MAX_DEADLINE_TRIALS:-100000}"
 min_cuda_compute_capability="${SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY:-7.0}"
 tinybench_limit="${SLM_QWEN_TINYBENCH_LIMIT:-}"
+tinybench_generation_max_tokens="${SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS:-}"
 width_keep_ratios="${SLM_QWEN_WIDTH_KEEP_RATIOS:-1.0}"
 width_targets="${SLM_QWEN_WIDTH_TARGETS:-self_attn,mlp}"
 width_group_layer_min="${SLM_QWEN_WIDTH_GROUP_LAYER_MIN:-}"
@@ -48,6 +49,7 @@ Environment:
   SLM_QWEN_MULTI_TRIALS              Trial count. Default: 2
   SLM_QWEN_TINYBENCH_TASKS           tinyBenchmarks task group/list. Default: tinyBenchmarks
   SLM_QWEN_TINYBENCH_LIMIT           Optional lm-eval limit for quick smoke.
+  SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS Optional max generated tokens for tinyBenchmarks generate_until tasks.
   SLM_QWEN_WIDTH_KEEP_RATIOS         Comma-separated width keep ratios. Default: 1.0
   SLM_QWEN_WIDTH_TARGETS             Comma-separated width targets. Default: self_attn,mlp
   SLM_QWEN_WIDTH_GROUP_LAYER_MIN     Optional structured width-group minimum layer.
@@ -230,6 +232,10 @@ fi
 
 if [[ -n "$tinybench_limit" ]]; then
   args+=(--tinybenchmarks-limit "$tinybench_limit")
+fi
+
+if [[ -n "$tinybench_generation_max_tokens" ]]; then
+  args+=(--tinybenchmarks-generation-max-tokens "$tinybench_generation_max_tokens")
 fi
 
 if [[ -n "$width_group_layer_min" ]]; then

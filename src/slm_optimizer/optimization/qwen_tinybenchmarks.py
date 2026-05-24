@@ -8,6 +8,7 @@ import math
 import os
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -29,6 +30,7 @@ class TinyBenchmarksConfig:
     local_files_only: bool = True
     limit: int | None = None
     num_fewshot: int | None = None
+    generation_max_tokens: int | None = None
     extra_model_args: Mapping[str, str] = field(default_factory=dict)
 
 
@@ -51,6 +53,11 @@ class TinyBenchmarksReport:
     task_scores: tuple[TinyBenchmarksTaskScore, ...]
     raw_results_path: str
     failure_modes: tuple[str, ...] = ()
+    stdout_path: str = ""
+    stderr_path: str = ""
+    wall_clock_seconds: float = 0.0
+    raw_total_evaluation_time_seconds: float | None = None
+    runtime_observations: tuple[Mapping[str, object], ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -62,13 +69,21 @@ class TinyBenchmarksReport:
             "task_scores": [score.to_dict() for score in self.task_scores],
             "raw_results_path": self.raw_results_path,
             "failure_modes": list(self.failure_modes),
+            "stdout_path": self.stdout_path,
+            "stderr_path": self.stderr_path,
+            "wall_clock_seconds": self.wall_clock_seconds,
+            "raw_total_evaluation_time_seconds": self.raw_total_evaluation_time_seconds,
+            "runtime_observations": [dict(observation) for observation in self.runtime_observations],
         }
 
     def mlflow_metrics(self) -> dict[str, float]:
         metrics = {
             "tinybenchmarks.composite_score": self.benchmark_score,
             "objective.benchmark_score": self.benchmark_score,
+            "tinybenchmarks.wall_clock_seconds": self.wall_clock_seconds,
         }
+        if self.raw_total_evaluation_time_seconds is not None:
+            metrics["tinybenchmarks.raw_total_evaluation_time_seconds"] = self.raw_total_evaluation_time_seconds
         for score in self.task_scores:
             safe_task = _safe_metric_key(score.task)
             metrics[f"tinybenchmarks.{safe_task}.score"] = score.score
@@ -88,6 +103,7 @@ def run_tinybenchmarks(config: TinyBenchmarksConfig) -> TinyBenchmarksReport:
     hf_home = config.output_dir / "hf-cache"
     hf_home.mkdir(parents=True, exist_ok=True)
     command = build_tinybenchmarks_command(config, raw_results_path)
+    start = time.monotonic()
     try:
         completed = subprocess.run(
             command,
@@ -102,6 +118,7 @@ def run_tinybenchmarks(config: TinyBenchmarksConfig) -> TinyBenchmarksReport:
         )
         stdout_path.write_text(completed.stdout or "", encoding="utf-8")
         stderr_path.write_text(completed.stderr or "", encoding="utf-8")
+        wall_clock_seconds = time.monotonic() - start
     except FileNotFoundError as exc:
         raise RuntimeError("install benchmark optional dependencies to run lm-eval tinyBenchmarks") from exc
     except subprocess.CalledProcessError as exc:
@@ -117,6 +134,10 @@ def run_tinybenchmarks(config: TinyBenchmarksConfig) -> TinyBenchmarksReport:
             task_scores=(),
             raw_results_path=str(raw_results_path),
             failure_modes=(failure,),
+            stdout_path=str(stdout_path),
+            stderr_path=str(stderr_path),
+            wall_clock_seconds=round(time.monotonic() - start, 6),
+            runtime_observations=_runtime_observations(exc.stderr or ""),
         )
         _write_report(config.output_dir, report)
         return report
@@ -125,7 +146,15 @@ def run_tinybenchmarks(config: TinyBenchmarksConfig) -> TinyBenchmarksReport:
     if resolved_results_path is None:
         raise FileNotFoundError(f"lm-eval did not write a JSON result under {config.output_dir}")
     payload = json.loads(resolved_results_path.read_text(encoding="utf-8"))
-    report = parse_tinybenchmarks_results(payload, config, resolved_results_path)
+    report = parse_tinybenchmarks_results(
+        payload,
+        config,
+        resolved_results_path,
+        wall_clock_seconds=wall_clock_seconds,
+        runtime_observations=_runtime_observations(stderr_path.read_text(encoding="utf-8")),
+        stdout_path=stdout_path,
+        stderr_path=stderr_path,
+    )
     _write_report(config.output_dir, report)
     return report
 
@@ -161,6 +190,8 @@ def build_tinybenchmarks_command(config: TinyBenchmarksConfig, raw_results_path:
         command.extend(("--limit", str(config.limit)))
     if config.num_fewshot is not None:
         command.extend(("--num_fewshot", str(config.num_fewshot)))
+    if config.generation_max_tokens is not None:
+        command.extend(("--gen_kwargs", f"max_gen_toks={config.generation_max_tokens}"))
     return command
 
 
@@ -168,6 +199,11 @@ def parse_tinybenchmarks_results(
     payload: Mapping[str, object],
     config: TinyBenchmarksConfig,
     raw_results_path: Path,
+    *,
+    wall_clock_seconds: float = 0.0,
+    runtime_observations: Sequence[Mapping[str, object]] = (),
+    stdout_path: Path | None = None,
+    stderr_path: Path | None = None,
 ) -> TinyBenchmarksReport:
     """Normalize lm-eval tinyBenchmarks JSON into objective metrics."""
 
@@ -201,6 +237,11 @@ def parse_tinybenchmarks_results(
         benchmark_score=round(composite, 6),
         task_scores=tuple(sorted(task_scores, key=lambda item: item.task)),
         raw_results_path=str(raw_results_path),
+        stdout_path=str(stdout_path or ""),
+        stderr_path=str(stderr_path or ""),
+        wall_clock_seconds=round(wall_clock_seconds, 6),
+        raw_total_evaluation_time_seconds=_optional_float(payload.get("total_evaluation_time_seconds")),
+        runtime_observations=tuple(runtime_observations),
     )
 
 
@@ -215,6 +256,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-downloads", action="store_true")
     parser.add_argument("--limit", type=int)
     parser.add_argument("--num-fewshot", type=int)
+    parser.add_argument("--generation-max-tokens", type=int)
     args = parser.parse_args(argv)
     report = run_tinybenchmarks(
         TinyBenchmarksConfig(
@@ -227,6 +269,7 @@ def main(argv: list[str] | None = None) -> int:
             local_files_only=not args.allow_downloads,
             limit=args.limit,
             num_fewshot=args.num_fewshot,
+            generation_max_tokens=args.generation_max_tokens,
         )
     )
     print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
@@ -251,6 +294,55 @@ def _validate_config(config: TinyBenchmarksConfig) -> None:
         raise ValueError("tasks cannot be empty")
     if config.limit is not None and any(task.lower().startswith("tiny") for task in config.tasks):
         raise ValueError("tinyBenchmarks IRT aggregation requires the full selected item set; do not use --limit")
+    if config.generation_max_tokens is not None and config.generation_max_tokens <= 0:
+        raise ValueError("generation_max_tokens must be positive")
+
+
+def _optional_float(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and math.isfinite(float(value)):
+        return round(float(value), 6)
+    return None
+
+
+def _runtime_observations(stderr: str) -> tuple[Mapping[str, object], ...]:
+    observations: list[Mapping[str, object]] = []
+    for line in stderr.splitlines():
+        if " requests:" not in line or "it/s" not in line and "s/it" not in line:
+            continue
+        label, _, tail = line.partition(" requests:")
+        count = _extract_progress_count(tail)
+        if count is None:
+            continue
+        seconds_per_item = _extract_seconds_per_item(tail)
+        observation: dict[str, object] = {"operation": label.strip(), "completed_items": count}
+        if seconds_per_item is not None:
+            observation["seconds_per_item"] = seconds_per_item
+        observations.append(observation)
+    return tuple(observations[-20:])
+
+
+def _extract_progress_count(value: str) -> int | None:
+    for token in value.replace("|", " ").split():
+        if "/" not in token:
+            continue
+        current, _, total = token.partition("/")
+        if current.isdigit() and total.isdigit():
+            return int(current)
+    return None
+
+
+def _extract_seconds_per_item(value: str) -> float | None:
+    marker = "s/it"
+    if marker not in value:
+        return None
+    prefix = value[: value.rfind(marker)]
+    token = prefix.replace(",", " ").split()[-1] if prefix.split() else ""
+    try:
+        return round(float(token), 6)
+    except ValueError:
+        return None
 
 
 def _select_task_score(metrics: Mapping[str, float]) -> float | None:
