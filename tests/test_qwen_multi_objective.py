@@ -284,8 +284,59 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         self.assertEqual(trial.params["width_group_count"], 2)
         self.assertEqual(trial.params["width_group_id_0"], "layer20-attn-head0")
-        self.assertEqual(trial.params["width_group_id_1"], "layer20-attn-head1")
         self.assertEqual(params["width_group_ids"], ("layer20-attn-head0", "layer20-attn-head1"))
+
+    def test_structured_width_group_sampling_uses_stable_optuna_distributions(self):
+        try:
+            import optuna
+        except ModuleNotFoundError:
+            self.skipTest("optuna is not installed")
+
+        search_space = QwenMultiObjectiveSearchSpace(
+            depth_layer_min=20,
+            depth_layer_max=22,
+            depth_layer_counts=(1,),
+            width_keep_ratios=(0.95,),
+            width_targets=("self_attn", "mlp"),
+            width_group_choices=(
+                QwenStructuredWidthGroupChoice("layer20-attn-head0", 20, "self_attn", 0),
+                QwenStructuredWidthGroupChoice("layer21-mlp-channel0", 21, "mlp", 1),
+            ),
+            width_group_max_groups_per_trial=1,
+        )
+        study = optuna.create_study(directions=["maximize", "minimize"])
+        study.enqueue_trial(
+            {
+                "depth_removed_layer_count": 1,
+                "depth_layer": 20,
+                "width_keep_ratio": 0.95,
+                "width_target_family": "self_attn",
+                "width_layer_index": 20,
+                "width_group_count": 1,
+                "width_group_id_0": "layer20-attn-head0",
+            }
+        )
+        study.enqueue_trial(
+            {
+                "depth_removed_layer_count": 1,
+                "depth_layer": 20,
+                "width_keep_ratio": 0.95,
+                "width_target_family": "mlp",
+                "width_layer_index": 21,
+                "width_group_count": 1,
+                "width_group_id_0": "layer21-mlp-channel0",
+            }
+        )
+
+        def objective(trial):
+            params = sample_qwen_multi_objective_params(trial, search_space)
+            self.assertIn(params["width_group_ids"][0], {"layer20-attn-head0", "layer21-mlp-channel0"})
+            return 1.0, 1.0
+
+        study.optimize(objective, n_trials=2)
+
+        self.assertEqual(len(study.trials), 2)
+        self.assertTrue(all(trial.state == optuna.trial.TrialState.COMPLETE for trial in study.trials))
 
     def test_structured_width_group_slots_canonicalize_equivalent_sets(self):
         search_space = QwenMultiObjectiveSearchSpace(

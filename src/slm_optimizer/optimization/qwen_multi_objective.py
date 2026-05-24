@@ -1445,19 +1445,25 @@ def _sample_width_group_variables(trial: object, search_space: QwenMultiObjectiv
     if not target_choices:
         raise ValueError("structured width sampling has no enabled target families")
     target = str(trial.suggest_categorical("width_target_family", target_choices))
-    layer_choices = _structured_width_layer_choices(search_space, target)
-    if not layer_choices:
+    target_layer_choices = _structured_width_layer_choices(search_space, target)
+    if not target_layer_choices:
         raise ValueError(f"structured width sampling has no groups for target family {target!r}")
-    layer_index = int(trial.suggest_categorical("width_layer_index", layer_choices))
+    layer_index = int(trial.suggest_categorical("width_layer_index", _structured_width_all_layer_choices(search_space)))
+    if layer_index not in target_layer_choices:
+        layer_index = target_layer_choices[0]
     bucket = _structured_width_bucket(search_space, target, layer_index)
     if not bucket:
         raise ValueError(f"structured width sampling has no groups for target={target!r} layer={layer_index}")
-    max_group_count = min(search_space.width_group_max_groups_per_trial, len(bucket))
-    group_count = int(trial.suggest_int("width_group_count", 1, max_group_count))
+    group_choices = _structured_width_group_id_choices(search_space)
+    max_group_count = min(search_space.width_group_max_groups_per_trial, len(group_choices))
+    group_count = min(int(trial.suggest_int("width_group_count", 1, max_group_count)), len(bucket))
     selected: list[str] = []
     for slot in range(group_count):
-        remaining = tuple(choice for choice in bucket if choice.group_id not in selected)
-        selected.append(str(trial.suggest_categorical(f"width_group_id_{slot}", tuple(choice.group_id for choice in remaining))))
+        sampled_group_id = str(trial.suggest_categorical(f"width_group_id_{slot}", group_choices))
+        bucket_group_ids = {choice.group_id for choice in bucket}
+        if sampled_group_id not in bucket_group_ids or sampled_group_id in selected:
+            sampled_group_id = next(choice.group_id for choice in bucket if choice.group_id not in selected)
+        selected.append(sampled_group_id)
     selected_by_ordinal = {
         choice.group_id: choice.ordinal
         for choice in bucket
@@ -1489,6 +1495,33 @@ def _structured_width_layer_choices(search_space: QwenMultiObjectiveSearchSpace,
         and (upper is None or choice.layer_index <= upper)
     }
     return tuple(sorted(layers))
+
+
+def _structured_width_all_layer_choices(search_space: QwenMultiObjectiveSearchSpace) -> tuple[int, ...]:
+    target_choices = set(_structured_width_target_choices(search_space))
+    lower = search_space.width_group_layer_min
+    upper = search_space.width_group_layer_max
+    layers = {
+        choice.layer_index
+        for choice in search_space.width_group_choices
+        if choice.target in target_choices
+        and (lower is None or choice.layer_index >= lower)
+        and (upper is None or choice.layer_index <= upper)
+    }
+    return tuple(sorted(layers))
+
+
+def _structured_width_group_id_choices(search_space: QwenMultiObjectiveSearchSpace) -> tuple[str, ...]:
+    target_choices = set(_structured_width_target_choices(search_space))
+    lower = search_space.width_group_layer_min
+    upper = search_space.width_group_layer_max
+    return tuple(
+        choice.group_id
+        for choice in sorted(search_space.width_group_choices, key=lambda item: item.ordinal)
+        if choice.target in target_choices
+        and (lower is None or choice.layer_index >= lower)
+        and (upper is None or choice.layer_index <= upper)
+    )
 
 
 def _structured_width_bucket(
