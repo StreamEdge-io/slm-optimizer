@@ -37,6 +37,11 @@ width_group_max_groups_per_trial="${SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL:-1
 materialization_policy="${SLM_QWEN_MATERIALIZATION_POLICY:-lean}"
 finalist_top_k="${SLM_QWEN_FINALIST_TOP_K:-2}"
 latency_calibration_count="${SLM_QWEN_LATENCY_CALIBRATION_COUNT:-2}"
+enable_checkpoint_materialization="${SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION:-0}"
+checkpoint_interval_trials="${SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS:-0}"
+checkpoint_interval_seconds="${SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS:-0}"
+checkpoint_top_k="${SLM_QWEN_CHECKPOINT_TOP_K:-1}"
+checkpoint_retention_limit="${SLM_QWEN_CHECKPOINT_RETENTION_LIMIT:-1}"
 allow_width_dense_fallback="${SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK:-1}"
 disable_latency_calibration="${SLM_QWEN_DISABLE_LATENCY_CALIBRATION:-0}"
 benchmark_iterations="${SLM_QWEN_BENCHMARK_ITERATIONS:-2}"
@@ -83,6 +88,11 @@ Environment:
   SLM_QWEN_RUN_UNTIL                   Optional ISO-8601 or epoch deadline for long soak mode.
   SLM_QWEN_MIN_DURATION_SECONDS        Optional minimum runtime for long soak mode.
   SLM_QWEN_MAX_DEADLINE_TRIALS         Safety cap for deadline/min-duration mode. Default: 100000
+  SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION Set to 1 for periodic checkpoint finalist materialization.
+  SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS  Completed-trial interval for checkpoints. Default: 0
+  SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS Wall-clock interval for checkpoints. Default: 0
+  SLM_QWEN_CHECKPOINT_TOP_K            Current top-K candidates to materialize per checkpoint. Default: 1
+  SLM_QWEN_CHECKPOINT_RETENTION_LIMIT  Local checkpoint generations to retain. Default: 1
   SLM_QWEN_WIDTH_KEEP_RATIOS           Width keep ratios. Default: 0.95
   SLM_QWEN_WIDTH_TARGETS               Width targets. Default: self_attn,mlp
   SLM_QWEN_WIDTH_GROUP_LAYER_MIN       Optional structured width-group minimum layer.
@@ -193,6 +203,11 @@ sed \
   -e "s|__MATERIALIZATION_POLICY__|$materialization_policy|g" \
   -e "s|__FINALIST_TOP_K__|$finalist_top_k|g" \
   -e "s|__LATENCY_CALIBRATION_COUNT__|$latency_calibration_count|g" \
+  -e "s|__ENABLE_CHECKPOINT_MATERIALIZATION__|$enable_checkpoint_materialization|g" \
+  -e "s|__CHECKPOINT_INTERVAL_TRIALS__|$checkpoint_interval_trials|g" \
+  -e "s|__CHECKPOINT_INTERVAL_SECONDS__|$checkpoint_interval_seconds|g" \
+  -e "s|__CHECKPOINT_TOP_K__|$checkpoint_top_k|g" \
+  -e "s|__CHECKPOINT_RETENTION_LIMIT__|$checkpoint_retention_limit|g" \
   -e "s|__ALLOW_WIDTH_DENSE_FALLBACK__|$allow_width_dense_fallback|g" \
   -e "s|__DISABLE_LATENCY_CALIBRATION__|$disable_latency_calibration|g" \
   -e "s|__BENCHMARK_ITERATIONS__|$benchmark_iterations|g" \

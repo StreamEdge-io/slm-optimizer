@@ -94,6 +94,11 @@ class QwenMultiObjectiveConfig:
     finalist_top_k: int = 3
     latency_calibration_enabled: bool = True
     latency_calibration_count: int = 3
+    checkpoint_materialization_enabled: bool = False
+    checkpoint_interval_trials: int = 0
+    checkpoint_interval_seconds: float = 0.0
+    checkpoint_top_k: int = 1
+    checkpoint_retention_limit: int = 1
     min_free_disk_gb: float = 50.0
     run_until: str | None = None
     min_duration_seconds: float | None = None
@@ -173,6 +178,26 @@ class QwenMultiObjectiveTrialResult:
 
 
 @dataclass(frozen=True)
+class QwenCheckpointMaterializationRecord:
+    checkpoint_id: str
+    trigger: str
+    completed_trial_count: int
+    wall_clock_seconds: float
+    retained: bool
+    selected_trials: tuple[Mapping[str, object], ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "checkpoint_id": self.checkpoint_id,
+            "trigger": self.trigger,
+            "completed_trial_count": self.completed_trial_count,
+            "wall_clock_seconds": self.wall_clock_seconds,
+            "retained": self.retained,
+            "selected_trials": [dict(trial) for trial in self.selected_trials],
+        }
+
+
+@dataclass(frozen=True)
 class QwenMultiObjectiveReport:
     run_id: str
     study_name: str
@@ -192,9 +217,15 @@ class QwenMultiObjectiveReport:
     finalist_top_k: int
     latency_calibration_enabled: bool
     latency_calibration_count: int
-    min_free_disk_gb: float
+    checkpoint_materialization_enabled: bool = False
+    checkpoint_interval_trials: int = 0
+    checkpoint_interval_seconds: float = 0.0
+    checkpoint_top_k: int = 1
+    checkpoint_retention_limit: int = 1
+    min_free_disk_gb: float = 50.0
     width_pruning_group_map_path: str | None = None
     width_pruning_group_map_hash: str | None = None
+    checkpoint_materializations: tuple[QwenCheckpointMaterializationRecord, ...] = ()
     baseline_metrics: Mapping[str, float] = field(default_factory=dict)
     trials: tuple[QwenMultiObjectiveTrialResult, ...] = ()
 
@@ -220,12 +251,25 @@ class QwenMultiObjectiveReport:
             "finalist_top_k": self.finalist_top_k,
             "latency_calibration_enabled": self.latency_calibration_enabled,
             "latency_calibration_count": self.latency_calibration_count,
+            "checkpoint_materialization_enabled": self.checkpoint_materialization_enabled,
+            "checkpoint_interval_trials": self.checkpoint_interval_trials,
+            "checkpoint_interval_seconds": self.checkpoint_interval_seconds,
+            "checkpoint_top_k": self.checkpoint_top_k,
+            "checkpoint_retention_limit": self.checkpoint_retention_limit,
             "min_free_disk_gb": self.min_free_disk_gb,
             "width_pruning_group_map_path": self.width_pruning_group_map_path,
             "width_pruning_group_map_hash": self.width_pruning_group_map_hash,
+            "checkpoint_materializations": [checkpoint.to_dict() for checkpoint in self.checkpoint_materializations],
             "baseline_metrics": dict(self.baseline_metrics),
             "trials": [trial.to_dict() for trial in self.trials],
         }
+
+
+@dataclass
+class _CheckpointState:
+    records: list[QwenCheckpointMaterializationRecord] = field(default_factory=list)
+    last_trial_count: int = 0
+    last_monotonic: float = 0.0
 
 
 def run_qwen_multi_objective_optimization(
@@ -265,6 +309,7 @@ def run_qwen_multi_objective_optimization(
     duplicate_candidate_count = 0
     exhausted_search_space = False
     deadline_gate = _deadline_gate(run_config, start)
+    checkpoint_state = _CheckpointState(last_monotonic=start)
 
     if run_config.use_optuna:
         _emit_optimizer_stage("optuna_search", "start", run_config)
@@ -276,6 +321,7 @@ def run_qwen_multi_objective_optimization(
             start,
             deadline_gate,
             resident_quality_evaluator,
+            checkpoint_state,
             baseline_metrics,
         )
         _emit_optimizer_stage("optuna_search", "complete", run_config, trial_count=len(trial_results))
@@ -299,6 +345,14 @@ def run_qwen_multi_objective_optimization(
             )
             result = _annotate_search_space_metrics(result, deduped)
             trial_results.append(result)
+            _maybe_materialize_checkpoint(
+                run_config,
+                trial_results,
+                checkpoint_state,
+                tinybenchmarks_runner,
+                start,
+                baseline_metrics,
+            )
             trial_number += 1
         _emit_optimizer_stage("deterministic_search", "complete", run_config, trial_count=len(trial_results))
 
@@ -331,9 +385,15 @@ def run_qwen_multi_objective_optimization(
         finalist_top_k=run_config.finalist_top_k,
         latency_calibration_enabled=run_config.latency_calibration_enabled,
         latency_calibration_count=run_config.latency_calibration_count,
+        checkpoint_materialization_enabled=run_config.checkpoint_materialization_enabled,
+        checkpoint_interval_trials=run_config.checkpoint_interval_trials,
+        checkpoint_interval_seconds=run_config.checkpoint_interval_seconds,
+        checkpoint_top_k=run_config.checkpoint_top_k,
+        checkpoint_retention_limit=run_config.checkpoint_retention_limit,
         min_free_disk_gb=run_config.min_free_disk_gb,
         width_pruning_group_map_path=run_config.width_pruning_group_map_path,
         width_pruning_group_map_hash=run_config.width_pruning_group_map_hash,
+        checkpoint_materializations=tuple(checkpoint_state.records),
         baseline_metrics=baseline_metrics,
         trials=ranked,
     )
@@ -796,6 +856,170 @@ def _materialize_lean_finalists(
     return _add_latency_calibration_metrics(tuple(calibrated), enabled=config.latency_calibration_enabled)
 
 
+def _maybe_materialize_checkpoint(
+    config: QwenMultiObjectiveConfig,
+    trial_results: list[QwenMultiObjectiveTrialResult],
+    checkpoint_state: _CheckpointState,
+    tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
+    start_monotonic: float,
+    baseline_metrics: Mapping[str, float],
+) -> None:
+    trigger = _checkpoint_trigger(config, trial_results, checkpoint_state)
+    if trigger is None:
+        return
+    checkpoint_id = f"checkpoint-{len(checkpoint_state.records) + 1:04d}"
+    _emit_optimizer_stage(
+        "checkpoint_materialization",
+        "start",
+        config,
+        checkpoint_id=checkpoint_id,
+        trigger=trigger,
+        trial_count=len(trial_results),
+        completed_trial_count=_completed_trial_count(trial_results),
+    )
+    ranked = _rank_current_trials_for_checkpoint(trial_results, config.checkpoint_top_k)
+    selected_trials: list[Mapping[str, object]] = []
+    for rank, trial in enumerate(ranked[: config.checkpoint_top_k], start=1):
+        materialized = _materialize_lean_calibration_candidate(
+            config,
+            replace(trial, finalist_candidate=False),
+            tinybenchmarks_runner,
+            retain_artifact=True,
+            stage=checkpoint_id,
+            checkpoint_rank=rank,
+            checkpoint_trial_count=_completed_trial_count(trial_results),
+            baseline_metrics=baseline_metrics,
+        )
+        checkpoint_artifact_uri = materialized.artifact_uri
+        checkpoint_metrics = {key: value for key, value in materialized.metrics.items() if key.startswith("checkpoint.")}
+        updated_trial = replace(
+            trial,
+            mlflow_run_id=materialized.mlflow_run_id or trial.mlflow_run_id,
+            metrics={**trial.metrics, **checkpoint_metrics},
+        )
+        _replace_trial_result(trial_results, updated_trial)
+        selected_trials.append(
+            {
+                "rank": rank,
+                "trial_number": updated_trial.trial_number,
+                "candidate_id": updated_trial.candidate_id,
+                "artifact_uri": checkpoint_artifact_uri,
+                "recipe": dict(updated_trial.recipe),
+                "metrics": {
+                    key: value
+                    for key, value in materialized.metrics.items()
+                    if key.startswith("checkpoint.")
+                },
+                "failure_modes": list(materialized.failure_modes),
+            }
+        )
+    record = QwenCheckpointMaterializationRecord(
+        checkpoint_id=checkpoint_id,
+        trigger=trigger,
+        completed_trial_count=_completed_trial_count(trial_results),
+        wall_clock_seconds=round(time.monotonic() - start_monotonic, 6),
+        retained=True,
+        selected_trials=tuple(selected_trials),
+    )
+    checkpoint_state.records.append(record)
+    checkpoint_state.last_trial_count = record.completed_trial_count
+    checkpoint_state.last_monotonic = time.monotonic()
+    _prune_checkpoint_materializations(config.output_dir, checkpoint_state, config.checkpoint_retention_limit)
+    _write_checkpoint_report(config.output_dir, checkpoint_state.records)
+    _emit_optimizer_stage(
+        "checkpoint_materialization",
+        "complete",
+        config,
+        checkpoint_id=checkpoint_id,
+        trigger=trigger,
+        selected_count=len(selected_trials),
+    )
+
+
+def _checkpoint_trigger(
+    config: QwenMultiObjectiveConfig,
+    trial_results: Sequence[QwenMultiObjectiveTrialResult],
+    checkpoint_state: _CheckpointState,
+) -> str | None:
+    if (
+        not config.checkpoint_materialization_enabled
+        or config.materialization_policy != MATERIALIZATION_POLICY_LEAN
+        or config.checkpoint_top_k <= 0
+    ):
+        return None
+    completed_count = _completed_trial_count(trial_results)
+    if completed_count == 0:
+        return None
+    if config.checkpoint_interval_trials > 0 and completed_count - checkpoint_state.last_trial_count >= config.checkpoint_interval_trials:
+        return f"trials:{config.checkpoint_interval_trials}"
+    if config.checkpoint_interval_seconds > 0 and time.monotonic() - checkpoint_state.last_monotonic >= config.checkpoint_interval_seconds:
+        return f"seconds:{config.checkpoint_interval_seconds:g}"
+    return None
+
+
+def _completed_trial_count(trial_results: Sequence[QwenMultiObjectiveTrialResult]) -> int:
+    return len([trial for trial in trial_results if trial.state == "COMPLETE"])
+
+
+def _rank_current_trials_for_checkpoint(
+    trial_results: Sequence[QwenMultiObjectiveTrialResult],
+    top_k: int,
+) -> tuple[QwenMultiObjectiveTrialResult, ...]:
+    pareto_front = _compute_pareto_front(trial_results)
+    pareto_numbers = {point.trial_number for point in pareto_front}
+    finalist_numbers = _select_finalist_trial_numbers(trial_results, pareto_numbers, max(0, top_k - len(pareto_numbers)))
+    return tuple(trial for trial in _rank_trials(trial_results, pareto_numbers, finalist_numbers) if trial.state == "COMPLETE")
+
+
+def _replace_trial_result(
+    trial_results: list[QwenMultiObjectiveTrialResult],
+    updated: QwenMultiObjectiveTrialResult,
+) -> None:
+    for index, trial in enumerate(trial_results):
+        if trial.trial_number == updated.trial_number:
+            trial_results[index] = updated
+            return
+    trial_results.append(updated)
+
+
+def _write_checkpoint_report(output_dir: Path, records: Sequence[QwenCheckpointMaterializationRecord]) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "qwen-checkpoint-materialization-report.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "qwen-checkpoint-materialization-report-v1",
+                "checkpoint_count": len(records),
+                "checkpoints": [record.to_dict() for record in records],
+            },
+            indent=2,
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _prune_checkpoint_materializations(
+    output_dir: Path,
+    checkpoint_state: _CheckpointState,
+    retention_limit: int,
+) -> None:
+    records = checkpoint_state.records
+    if not records:
+        return
+    retain_ids = {record.checkpoint_id for record in records[-max(0, retention_limit):]} if retention_limit else set()
+    for index, record in enumerate(tuple(records)):
+        if record.checkpoint_id in retain_ids:
+            continue
+        for selected in record.selected_trials:
+            trial_number = selected.get("trial_number")
+            if trial_number is None:
+                continue
+            trial_root = output_dir / f"trial-{int(trial_number):04d}"
+            for suffix in ("materialization", "tinybenchmarks", "benchmark"):
+                shutil.rmtree(trial_root / f"{record.checkpoint_id}-{suffix}", ignore_errors=True)
+        records[index] = replace(record, retained=False)
+
+
 def _materialize_lean_calibration_candidate(
     config: QwenMultiObjectiveConfig,
     result: QwenMultiObjectiveTrialResult,
@@ -803,13 +1027,16 @@ def _materialize_lean_calibration_candidate(
     *,
     retain_artifact: bool,
     baseline_metrics: Mapping[str, float],
+    stage: str | None = None,
+    checkpoint_rank: int | None = None,
+    checkpoint_trial_count: int | None = None,
 ) -> QwenMultiObjectiveTrialResult:
     trial_root = config.output_dir / f"trial-{result.trial_number:04d}"
     quality_dir = trial_root / "quality"
-    stage = "finalist" if retain_artifact else "calibration"
-    materialization_dir = trial_root / f"{stage}-materialization"
-    tinybench_dir = trial_root / f"{stage}-tinybenchmarks"
-    benchmark_dir = trial_root / f"{stage}-benchmark"
+    stage_name = stage or ("finalist" if retain_artifact else "calibration")
+    materialization_dir = trial_root / f"{stage_name}-materialization"
+    tinybench_dir = trial_root / f"{stage_name}-tinybenchmarks"
+    benchmark_dir = trial_root / f"{stage_name}-benchmark"
     artifact_uri: str | None = None
     metrics = dict(result.metrics)
     failure_modes = list(result.failure_modes)
@@ -817,7 +1044,7 @@ def _materialize_lean_calibration_candidate(
         _ensure_min_free_disk(config.output_dir, config.min_free_disk_gb)
         materialization_report = materialize_qwen_candidates(
             QwenCandidateMaterializationConfig(
-                run_id=f"{config.run_id}-{result.candidate_id}-{stage}",
+                run_id=f"{config.run_id}-{result.candidate_id}-{stage_name}",
                 quality_report_path=quality_dir / "qwen-quality-search-report.json",
                 output_dir=materialization_dir,
                 model_id=config.model_id,
@@ -838,7 +1065,7 @@ def _materialize_lean_calibration_candidate(
 
         tinybench_report = tinybenchmarks_runner(
             TinyBenchmarksConfig(
-                run_id=f"{config.run_id}-{result.candidate_id}-{stage}",
+                run_id=f"{config.run_id}-{result.candidate_id}-{stage_name}",
                 model_path=str(candidate_manifest.candidate_dir),
                 output_dir=tinybench_dir,
                 tasks=config.tinybenchmarks_tasks,
@@ -854,7 +1081,7 @@ def _materialize_lean_calibration_candidate(
 
         benchmark_report = benchmark_qwen_candidates(
             QwenCandidateBenchmarkConfig(
-                run_id=f"{config.run_id}-{result.candidate_id}-{stage}",
+                run_id=f"{config.run_id}-{result.candidate_id}-{stage_name}",
                 materialization_report_path=materialization_dir / "qwen-candidate-materialization-report.json",
                 output_dir=benchmark_dir,
                 device=config.device,
@@ -887,6 +1114,15 @@ def _materialize_lean_calibration_candidate(
                 "latency.calibration_sample": 1.0,
             }
         )
+        if checkpoint_rank is not None:
+            metrics.update(
+                {
+                    "checkpoint.materialized": 1.0,
+                    "checkpoint.rank": float(checkpoint_rank),
+                    "checkpoint.completed_trial_count": float(checkpoint_trial_count or 0),
+                    "checkpoint.retained": 1.0,
+                }
+            )
         metrics = _metrics_with_baseline_deltas(metrics, baseline_metrics)
         if not retain_artifact:
             artifact_uri = None
@@ -921,6 +1157,15 @@ def _materialize_lean_calibration_candidate(
                 "latency.calibration_sample": 1.0,
             }
         )
+        if checkpoint_rank is not None:
+            metrics.update(
+                {
+                    "checkpoint.materialized": 0.0,
+                    "checkpoint.rank": float(checkpoint_rank),
+                    "checkpoint.completed_trial_count": float(checkpoint_trial_count or 0),
+                    "checkpoint.retained": 0.0,
+                }
+            )
         metrics = _metrics_with_baseline_deltas(metrics, baseline_metrics)
         if not retain_artifact:
             shutil.rmtree(materialization_dir, ignore_errors=True)
@@ -1447,6 +1692,7 @@ def _run_optuna_trials(
     start_monotonic: float,
     deadline_gate: _DeadlineGate | None,
     resident_quality_evaluator: QwenResidentQualityEvaluator | _ResidentQualityEvaluatorInitFailure | None,
+    checkpoint_state: _CheckpointState,
     baseline_metrics: Mapping[str, float],
 ) -> tuple[int, bool]:
     try:
@@ -1487,6 +1733,14 @@ def _run_optuna_trials(
 
     while _should_start_next_trial(config, start_monotonic, deadline_gate, len(trial_results), exhausted_search_space):
         study.optimize(objective, n_trials=1)
+        _maybe_materialize_checkpoint(
+            config,
+            trial_results,
+            checkpoint_state,
+            tinybenchmarks_runner,
+            start_monotonic,
+            baseline_metrics,
+        )
     return duplicate_candidate_count, exhausted_search_space
 
 
@@ -1657,6 +1911,27 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=int(os.environ.get("SLM_QWEN_LATENCY_CALIBRATION_COUNT", "3")),
     )
+    parser.add_argument(
+        "--enable-checkpoint-materialization",
+        action="store_true",
+        default=os.environ.get("SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION", "0") == "1",
+    )
+    parser.add_argument(
+        "--checkpoint-interval-trials",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS", "0")),
+    )
+    parser.add_argument(
+        "--checkpoint-interval-seconds",
+        type=float,
+        default=float(os.environ.get("SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS", "0")),
+    )
+    parser.add_argument("--checkpoint-top-k", type=int, default=int(os.environ.get("SLM_QWEN_CHECKPOINT_TOP_K", "1")))
+    parser.add_argument(
+        "--checkpoint-retention-limit",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_CHECKPOINT_RETENTION_LIMIT", "1")),
+    )
     parser.add_argument("--min-free-disk-gb", type=float, default=float(os.environ.get("SLM_QWEN_MIN_FREE_DISK_GB", "50")))
     parser.add_argument("--mlflow-tracking-uri")
     parser.add_argument("--mlflow-experiment-name", default="qwen-multi-objective")
@@ -1727,6 +2002,11 @@ def main(argv: list[str] | None = None) -> int:
             finalist_top_k=args.finalist_top_k,
             latency_calibration_enabled=not args.disable_latency_calibration,
             latency_calibration_count=args.latency_calibration_count,
+            checkpoint_materialization_enabled=args.enable_checkpoint_materialization,
+            checkpoint_interval_trials=args.checkpoint_interval_trials,
+            checkpoint_interval_seconds=args.checkpoint_interval_seconds,
+            checkpoint_top_k=args.checkpoint_top_k,
+            checkpoint_retention_limit=args.checkpoint_retention_limit,
             min_free_disk_gb=args.min_free_disk_gb,
             run_until=args.run_until,
             min_duration_seconds=args.min_duration_seconds,
@@ -1799,6 +2079,7 @@ def _log_trial_to_mlflow(
                 "tinybenchmarks.tasks": ",".join(config.tinybenchmarks_tasks),
                 "materialization_policy": config.materialization_policy,
                 "finalist_top_k": str(config.finalist_top_k),
+                "checkpoint_materialization_enabled": str(config.checkpoint_materialization_enabled).lower(),
                 **{f"trial.{key}": str(value) for key, value in params.items()},
             }
         )
@@ -1886,6 +2167,11 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "latency_calibration_enabled": str(report.latency_calibration_enabled).lower(),
         "latency_calibration_count": str(report.latency_calibration_count),
         "finalist_top_k": str(report.finalist_top_k),
+        "checkpoint_materialization_enabled": str(report.checkpoint_materialization_enabled).lower(),
+        "checkpoint_interval_trials": str(report.checkpoint_interval_trials),
+        "checkpoint_interval_seconds": str(report.checkpoint_interval_seconds),
+        "checkpoint_top_k": str(report.checkpoint_top_k),
+        "checkpoint_retention_limit": str(report.checkpoint_retention_limit),
         "width_pruning_group_map_path": report.width_pruning_group_map_path or "",
         "width_pruning_group_map_hash": report.width_pruning_group_map_hash or "",
         "exhausted_search_space": str(report.exhausted_search_space).lower(),
@@ -1920,6 +2206,8 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
             sum(1 for trial in report.trials if trial.metrics.get("materialization.retained_artifact") == 1.0)
         ),
         "summary.calibrated_count": float(sum(1 for trial in report.trials if "deployment.latency_p95_seconds" in trial.metrics)),
+        "summary.checkpoint_count": float(len(report.checkpoint_materializations)),
+        "summary.checkpoint_retained_count": float(sum(1 for checkpoint in report.checkpoint_materializations if checkpoint.retained)),
     }
     usage = shutil.disk_usage(output_dir)
     metrics["disk.free_gb"] = usage.free / (1024**3)
@@ -1956,6 +2244,8 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "search_wall_clock_seconds",
                 "search_latency_p95_seconds",
                 "deployment_latency_p95_seconds",
+                "checkpoint_materialized",
+                "checkpoint_rank",
                 "deployment_latency_p95_delta_seconds",
                 "deployment_latency_p95_delta_percent",
                 "tinybenchmarks_composite_score_delta",
@@ -1980,6 +2270,8 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "search_wall_clock_seconds": trial.metrics.get("search.wall_clock_seconds", ""),
                     "search_latency_p95_seconds": trial.metrics.get("search.latency_p95_seconds", ""),
                     "deployment_latency_p95_seconds": trial.metrics.get("deployment.latency_p95_seconds", ""),
+                    "checkpoint_materialized": trial.metrics.get("checkpoint.materialized", ""),
+                    "checkpoint_rank": trial.metrics.get("checkpoint.rank", ""),
                     "deployment_latency_p95_delta_seconds": trial.metrics.get("deployment.latency_p95_delta_seconds", ""),
                     "deployment_latency_p95_delta_percent": trial.metrics.get("deployment.latency_p95_delta_percent", ""),
                     "tinybenchmarks_composite_score_delta": trial.metrics.get("tinybenchmarks.composite_score_delta", ""),
@@ -2001,6 +2293,9 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
             "search_wall_clock_seconds": trial.metrics.get("search.wall_clock_seconds"),
             "search_latency_p95_seconds": trial.metrics.get("search.latency_p95_seconds"),
             "deployment_latency_p95_seconds": trial.metrics.get("deployment.latency_p95_seconds"),
+            "checkpoint_materialized": trial.metrics.get("checkpoint.materialized"),
+            "checkpoint_rank": trial.metrics.get("checkpoint.rank"),
+            "checkpoint_completed_trial_count": trial.metrics.get("checkpoint.completed_trial_count"),
             "deployment_latency_p95_delta_seconds": trial.metrics.get("deployment.latency_p95_delta_seconds"),
             "deployment_latency_p95_delta_percent": trial.metrics.get("deployment.latency_p95_delta_percent"),
             "tinybenchmarks_composite_score_delta": trial.metrics.get("tinybenchmarks.composite_score_delta"),
@@ -2045,6 +2340,20 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("finalist_top_k cannot be negative")
     if config.latency_calibration_count < 0:
         raise ValueError("latency_calibration_count cannot be negative")
+    if config.checkpoint_interval_trials < 0:
+        raise ValueError("checkpoint_interval_trials cannot be negative")
+    if config.checkpoint_interval_seconds < 0:
+        raise ValueError("checkpoint_interval_seconds cannot be negative")
+    if config.checkpoint_top_k < 0:
+        raise ValueError("checkpoint_top_k cannot be negative")
+    if config.checkpoint_retention_limit < 0:
+        raise ValueError("checkpoint_retention_limit cannot be negative")
+    if (
+        config.checkpoint_materialization_enabled
+        and config.checkpoint_interval_trials == 0
+        and config.checkpoint_interval_seconds == 0
+    ):
+        raise ValueError("checkpoint materialization requires a trial or seconds interval")
     if config.min_free_disk_gb < 0:
         raise ValueError("min_free_disk_gb cannot be negative")
     if config.min_duration_seconds is not None and config.min_duration_seconds < 0:
@@ -2282,6 +2591,12 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_duplicate_candidates Duplicate Qwen optimizer recipes sampled in the run.",
         "# TYPE slm_qwen_optimizer_duplicate_candidates gauge",
         f"slm_qwen_optimizer_duplicate_candidates {summary_metrics['summary.duplicate_candidate_count']}",
+        "# HELP slm_qwen_optimizer_checkpoints Qwen optimizer checkpoint materialization attempts.",
+        "# TYPE slm_qwen_optimizer_checkpoints gauge",
+        f"slm_qwen_optimizer_checkpoints {summary_metrics['summary.checkpoint_count']}",
+        "# HELP slm_qwen_optimizer_checkpoints_retained Retained Qwen optimizer checkpoint materializations.",
+        "# TYPE slm_qwen_optimizer_checkpoints_retained gauge",
+        f"slm_qwen_optimizer_checkpoints_retained {summary_metrics['summary.checkpoint_retained_count']}",
         "# HELP slm_qwen_optimizer_actual_duration_seconds Qwen optimizer run wall-clock duration.",
         "# TYPE slm_qwen_optimizer_actual_duration_seconds gauge",
         f"slm_qwen_optimizer_actual_duration_seconds {summary_metrics['summary.actual_duration_seconds']}",
@@ -2299,6 +2614,8 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
                 f"slm_qwen_optimizer_trial_finalist{{{labels}}} {1.0 if trial.finalist_candidate else 0.0}",
                 f"slm_qwen_optimizer_trial_materialized{{{labels}}} {1.0 if trial.materialized else 0.0}",
                 f"slm_qwen_optimizer_trial_calibrated{{{labels}}} {1.0 if 'deployment.latency_p95_seconds' in trial.metrics else 0.0}",
+                f"slm_qwen_optimizer_trial_checkpoint_materialized{{{labels}}} "
+                f"{float(trial.metrics.get('checkpoint.materialized', 0.0))}",
                 f"slm_qwen_optimizer_trial_search_latency_p95_seconds{{{labels}}} "
                 f"{float(trial.metrics.get('search.latency_p95_seconds', 0.0))}",
                 f"slm_qwen_optimizer_trial_deployment_latency_p95_seconds{{{labels}}} "

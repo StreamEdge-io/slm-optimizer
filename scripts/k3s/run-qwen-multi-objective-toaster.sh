@@ -14,6 +14,11 @@ benchmark_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
 materialization_policy="${SLM_QWEN_MATERIALIZATION_POLICY:-lean}"
 finalist_top_k="${SLM_QWEN_FINALIST_TOP_K:-3}"
 latency_calibration_count="${SLM_QWEN_LATENCY_CALIBRATION_COUNT:-3}"
+enable_checkpoint_materialization="${SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION:-0}"
+checkpoint_interval_trials="${SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS:-0}"
+checkpoint_interval_seconds="${SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS:-0}"
+checkpoint_top_k="${SLM_QWEN_CHECKPOINT_TOP_K:-1}"
+checkpoint_retention_limit="${SLM_QWEN_CHECKPOINT_RETENTION_LIMIT:-1}"
 min_free_disk_gb="${SLM_QWEN_MIN_FREE_DISK_GB:-50}"
 run_until="${SLM_QWEN_RUN_UNTIL:-}"
 min_duration_seconds="${SLM_QWEN_MIN_DURATION_SECONDS:-}"
@@ -62,6 +67,11 @@ Environment:
   SLM_QWEN_FINALIST_TOP_K            Additional top quality finalists. Default: 3
   SLM_QWEN_LATENCY_CALIBRATION_COUNT Calibration sample count. Default: 3
   SLM_QWEN_DISABLE_LATENCY_CALIBRATION Set to 1 to disable non-finalist calibration.
+  SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION Set to 1 to enable periodic checkpoint materialization.
+  SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS Completed-trial interval for checkpoints. Default: 0
+  SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS Wall-clock interval for checkpoints. Default: 0
+  SLM_QWEN_CHECKPOINT_TOP_K          Current top-K candidates to materialize per checkpoint. Default: 1
+  SLM_QWEN_CHECKPOINT_RETENTION_LIMIT Local checkpoint generations to retain. Default: 1
   SLM_QWEN_MIN_FREE_DISK_GB          Minimum free disk guard in GiB. Default: 50
   SLM_QWEN_RUN_UNTIL                 Optional ISO-8601 or epoch deadline for soak mode.
   SLM_QWEN_MIN_DURATION_SECONDS      Optional minimum runtime for soak mode.
@@ -216,6 +226,10 @@ args=(
   --materialization-policy "$materialization_policy"
   --finalist-top-k "$finalist_top_k"
   --latency-calibration-count "$latency_calibration_count"
+  --checkpoint-interval-trials "$checkpoint_interval_trials"
+  --checkpoint-interval-seconds "$checkpoint_interval_seconds"
+  --checkpoint-top-k "$checkpoint_top_k"
+  --checkpoint-retention-limit "$checkpoint_retention_limit"
   --min-free-disk-gb "$min_free_disk_gb"
   --max-deadline-trials "$max_deadline_trials"
   --mlflow-tracking-uri "http://127.0.0.1:$mlflow_port"
@@ -224,6 +238,10 @@ args=(
 
 if [[ "${SLM_QWEN_DISABLE_LATENCY_CALIBRATION:-0}" == "1" ]]; then
   args+=(--disable-latency-calibration)
+fi
+
+if [[ "$enable_checkpoint_materialization" == "1" ]]; then
+  args+=(--enable-checkpoint-materialization)
 fi
 
 if [[ "${SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK:-0}" == "1" ]]; then
