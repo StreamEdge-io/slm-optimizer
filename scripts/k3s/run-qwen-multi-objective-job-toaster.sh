@@ -27,6 +27,7 @@ experiment="${SLM_QWEN_MULTI_EXPERIMENT:-width-random-k3s-short-soak}"
 study="${SLM_QWEN_MULTI_STUDY:-width-random-k3s-short-soak}"
 trial_count="${SLM_QWEN_MULTI_TRIALS:-2}"
 tinybench_tasks="${SLM_QWEN_TINYBENCH_TASKS:-tinyBenchmarks}"
+tinybench_generation_max_tokens="${SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS:-}"
 width_keep_ratios="${SLM_QWEN_WIDTH_KEEP_RATIOS:-0.95}"
 width_targets="${SLM_QWEN_WIDTH_TARGETS:-self_attn,mlp}"
 width_group_layer_min="${SLM_QWEN_WIDTH_GROUP_LAYER_MIN:-}"
@@ -83,6 +84,7 @@ Environment:
   K3S_QWEN_LIFECYCLE_VALIDATE          Run post-job lifecycle validation. Default: 1
   K3S_QWEN_LIFECYCLE_EVIDENCE_DIR      Evidence output directory for lifecycle validation.
   SLM_QWEN_MULTI_TRIALS                Trial count. Default: 2
+  SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS Optional max generated tokens for tinyBenchmarks generate_until tasks.
   SLM_QWEN_RUN_UNTIL                   Optional ISO-8601 or epoch deadline for long soak mode.
   SLM_QWEN_MIN_DURATION_SECONDS        Optional minimum runtime for long soak mode.
   SLM_QWEN_MAX_DEADLINE_TRIALS         Safety cap for deadline/min-duration mode. Default: 100000
@@ -191,6 +193,7 @@ sed \
   -e "s|__STUDY__|$study|g" \
   -e "s|__TRIAL_COUNT__|$trial_count|g" \
   -e "s|__TINYBENCH_TASKS__|$tinybench_tasks|g" \
+  -e "s|__TINYBENCH_GENERATION_MAX_TOKENS__|$tinybench_generation_max_tokens|g" \
   -e "s|__WIDTH_KEEP_RATIOS__|$width_keep_ratios|g" \
   -e "s|__WIDTH_TARGETS__|$width_targets|g" \
   -e "s|__WIDTH_GROUP_LAYER_MIN__|$width_group_layer_min|g" \

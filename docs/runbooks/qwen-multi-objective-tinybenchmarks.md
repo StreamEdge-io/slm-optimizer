@@ -14,6 +14,7 @@ Issue #210 adds k3s Job safety rails for long soaks: CPU/memory requests and lim
 Issue #209 adds lifecycle validation evidence for short soaks so repeated model loads, RSS growth, and Prometheus scrape failures are caught before longer unattended runs.
 Issue #212 changes width-pruned search to sample structured width-group variables from the preflight artifact instead of relying only on one flat `recipe_id` categorical.
 Issue #219 adds optional checkpoint finalist materialization for long lean soaks so deployable candidate artifacts can be produced before the final search deadline.
+Issue #222 adds an original-model baseline pass so every run records unmodified Qwen quality and latency metrics before candidate search.
 
 The objective tuple is:
 
@@ -68,6 +69,7 @@ Do not point the Job at `mlflow/mlflow-stack-secrets`; Kubernetes Secrets are na
 K3S_QWEN_MULTI_OBJECTIVE_IMAGE=slm-optimizer:local \
 SLM_QWEN_MULTI_RUN_ID=width-random-k3s-short-soak-$(date -u +%Y%m%dT%H%M%SZ) \
 SLM_QWEN_MULTI_TRIALS=2 \
+SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS=256 \
 SLM_QWEN_WIDTH_KEEP_RATIOS=0.95 \
 SLM_QWEN_WIDTH_TARGETS=self_attn,mlp \
 SLM_QWEN_MATERIALIZATION_POLICY=lean \
@@ -98,6 +100,7 @@ After a successful Job, the launcher runs `scripts/k3s/validate-qwen-multi-objec
 CUDA_VISIBLE_DEVICES=1,2 \
 SLM_QWEN_MULTI_TRIALS=2 \
 SLM_QWEN_TINYBENCH_TASKS=tinyBenchmarks \
+SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS=256 \
 SLM_QWEN_WIDTH_KEEP_RATIOS=1.0 \
 SLM_QWEN_WIDTH_TARGETS=self_attn,mlp \
 SLM_QWEN_MATERIALIZATION_POLICY=lean \
@@ -120,6 +123,7 @@ Set `SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=1` only for smoke validation of width-p
 `SLM_QWEN_LATENCY_CALIBRATION_COUNT` controls the default calibration sample count. The default is `3`.
 Set `SLM_QWEN_DISABLE_LATENCY_CALIBRATION=1` or pass `--disable-latency-calibration` to disable non-finalist calibration.
 Set `SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION=1` for long lean soaks that should periodically materialize current top candidates before the run finishes. Use `SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS`, `SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS`, `SLM_QWEN_CHECKPOINT_TOP_K`, and `SLM_QWEN_CHECKPOINT_RETENTION_LIMIT` to control trigger frequency, selected candidates, and retained local checkpoint generations.
+Set `SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS` for short soaks to bound `generate_until` tasks such as `tinyGSM8k`. Leave it unset when preserving the tinyBenchmarks task defaults is more important than predictable soak duration.
 `SLM_QWEN_MIN_FREE_DISK_GB` controls the minimum free disk guard. The default is `50` GiB.
 
 ## Width-pruning group discovery
@@ -162,6 +166,7 @@ SLM_QWEN_MULTI_EXPERIMENT=width-random-short-soak \
 SLM_QWEN_MULTI_STUDY=width-random-short-soak \
 SLM_QWEN_MULTI_TRIALS=2 \
 SLM_QWEN_TINYBENCH_TASKS=tinyBenchmarks \
+SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS=256 \
 SLM_QWEN_WIDTH_KEEP_RATIOS=0.95 \
 SLM_QWEN_WIDTH_TARGETS=self_attn,mlp \
 SLM_QWEN_MATERIALIZATION_POLICY=lean \
@@ -231,18 +236,40 @@ Latency calibration is enabled by default in lean mode. The calibration sample i
 
 Reports distinguish masked search latency, stage wall-clock time, and deployment latency with these fields:
 
+- `baseline.latency_p95_seconds`
 - `search_wall_clock_seconds`
 - `search_latency_p95_seconds`
 - `deployment_latency_p95_seconds`
 
 The metric semantics are:
 
+- `baseline.latency_p95_seconds`: p95 latency of the original, unmodified model. It is measured once before search with the same benchmark prompts, warmup behavior, `SLM_QWEN_BENCHMARK_ITERATIONS`, and `SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS` used for candidates.
 - `search.latency_p95_seconds`: p95 latency of the masked, GPU-resident model during search. It uses the same benchmark prompts, warmup behavior, `SLM_QWEN_BENCHMARK_ITERATIONS`, and `SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS` as materialized candidate benchmarking.
 - `deployment.latency_p95_seconds`: p95 latency of the materialized optimized model artifact after it is loaded from the candidate directory and benchmarked.
 - `objective.latency_p95_seconds`: the latency value currently used by the optimizer objective. In lean search before materialization this is masked-search latency; after finalist materialization, and in `per-trial` mode, this is deployment latency. Source flags are logged with `objective.latency_source.search_masked` and `objective.latency_source.deployment`.
 - `search.wall_clock_seconds`: operational stage duration for quality search. It includes setup and quality-evaluation work and is not a latency objective.
 
 Calibration metrics include search-to-deployment error seconds, search-to-deployment error percent, and search-to-deployment rank correlation when at least two calibrated samples are available.
+
+## Baseline comparison
+
+Each optimizer run first evaluates `baseline-original`, the unmodified `Qwen/Qwen2-1.5B` model. The baseline uses the same model ID, local-files policy, device, tinyBenchmarks task list, benchmark iteration count, and generation token count as the candidate run.
+
+The baseline output is written under `baseline/`, including `baseline/qwen-baseline-report.json`, and is also included in `qwen-multi-objective-report.json` as `baseline_metrics`.
+
+Baseline metrics include:
+
+- `baseline.heldout_loss` and `baseline.perplexity`
+- `baseline.tinybenchmarks.composite_score`
+- `baseline.latency_p50_seconds` and `baseline.latency_p95_seconds`
+- `baseline.tokens_per_second`, `baseline.gpu_memory_peak_mb`, and `baseline.load_time_seconds`
+
+Candidate records include baseline-relative deltas when the paired metrics are available:
+
+- `deployment.latency_p95_delta_seconds`: candidate deployment p95 latency minus original-model p95 latency
+- `deployment.latency_p95_delta_percent`: latency delta divided by original-model p95 latency
+- `tinybenchmarks.composite_score_delta`: candidate task score minus original-model task score
+- `quality.heldout_loss_delta_percent`: candidate heldout-loss change divided by original-model heldout loss
 
 ## Disk guard and cleanup
 
@@ -251,6 +278,8 @@ The optimizer checks free space under the output root before starting and again 
 Lean calibration materializes candidates sequentially, so only one temporary model materialization is active at a time. Finalist model artifacts are retained. Non-finalist calibration materialization directories are deleted after success or failure; their tinyBenchmarks and benchmark reports remain for diagnostics.
 
 Do not set `SLM_QWEN_TINYBENCH_LIMIT` for tinyBenchmarks tasks. The IRT aggregation requires the full selected item set.
+
+For pipeline validation soaks, set `SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS` to cap `lm-eval --gen_kwargs max_gen_toks=<value>`. This avoids one masked finalist consuming most of the Job deadline when a generative task does not emit its stop string promptly. The tinyBenchmarks report includes `wall_clock_seconds`, `raw_total_evaluation_time_seconds`, and parsed runtime observations from the `lm-eval` progress log to help identify future duration outliers.
 
 ## Search space uniqueness
 
@@ -291,6 +320,7 @@ Alternatively, set `SLM_QWEN_INSTALL_BENCHMARK_DEPS=1` for the toaster script to
 - `qwen-pareto-front.json`
 - `qwen-ranked-tradeoff-table.json`
 - `qwen-checkpoint-materialization-report.json`: present only when checkpoint materialization is enabled and at least one checkpoint runs
+- `baseline/qwen-baseline-report.json`: original-model quality, tinyBenchmarks, latency, throughput, and memory metrics
 - lean mode: per-trial quality reports and recipe/metric records for every trial, plus finalist-only materialization, tinyBenchmarks, and latency benchmark reports under each finalist trial directory
 - per-trial mode: per-trial quality, materialization, tinyBenchmarks, and latency benchmark reports
 - `qwen-optimizer-metrics.prom`: Prometheus textfile metrics for trials, finalists, materialized candidates, calibrated candidates, failures, disk free space, and per-trial latency state
@@ -315,7 +345,12 @@ Helper CLIs still support standalone MLflow logging when invoked directly. The o
 - `materialization.retained_artifact`
 - `search.latency_p95_seconds`
 - `search.wall_clock_seconds`
+- `baseline.latency_p95_seconds`
+- `baseline.tinybenchmarks.composite_score`
+- `baseline.heldout_loss`
 - `deployment.latency_p95_seconds`
+- `deployment.latency_p95_delta_seconds`
+- `deployment.latency_p95_delta_percent`
 - `objective.latency_source.search_masked`
 - `objective.latency_source.deployment`
 - `latency.calibration.search_to_deployment_error_seconds`
@@ -329,10 +364,12 @@ Helper CLIs still support standalone MLflow logging when invoked directly. The o
 - `objective.benchmark_score`
 - `objective.latency_p95_seconds`
 - `tinybenchmarks.composite_score`
+- `tinybenchmarks.composite_score_delta`
 - `tinybenchmarks.<task>.score`
 - `benchmark.latency_p95_seconds`
 - `benchmark.tokens_per_second`
 - `quality.loss_regression`
+- `quality.heldout_loss_delta_percent`
 
 Heldout loss/perplexity is diagnostic telemetry only and is not the task-quality objective.
 

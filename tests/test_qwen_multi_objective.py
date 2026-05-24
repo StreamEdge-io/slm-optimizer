@@ -19,6 +19,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     QwenMultiObjectiveSearchSpace,
     QwenMultiObjectiveTrialResult,
     QwenStructuredWidthGroupChoice,
+    _log_trial_to_mlflow,
     _log_report_summary_to_mlflow,
     _prometheus_metrics,
     _record_qwen_recipe,
@@ -173,6 +174,14 @@ class FakeResidentQualityEvaluator:
 
 
 class QwenMultiObjectiveTests(unittest.TestCase):
+    def setUp(self):
+        baseline_patch = mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._run_baseline_evaluation",
+            return_value={},
+        )
+        baseline_patch.start()
+        self.addCleanup(baseline_patch.stop)
+
     def test_samples_qwen_trial_parameters(self):
         params = sample_qwen_multi_objective_params(
             FakeTrial(),
@@ -348,7 +357,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             return_value=(torch, ResidentLeanTokenizer, ResidentLeanQwen),
         ), mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective._materialize_lean_finalists",
-            side_effect=lambda config, ranked, tinybenchmarks_runner: tuple(ranked),
+            side_effect=lambda config, ranked, tinybenchmarks_runner, baseline_metrics: tuple(ranked),
         ):
             report = run_qwen_multi_objective_optimization(
                 QwenMultiObjectiveConfig(
@@ -1152,7 +1161,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             return_value=benchmark_result,
         ), mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective._materialize_lean_finalists",
-            side_effect=lambda config, ranked, tinybenchmarks_runner: tuple(ranked),
+            side_effect=lambda config, ranked, tinybenchmarks_runner, baseline_metrics: tuple(ranked),
         ):
             report = run_qwen_multi_objective_optimization(
                 QwenMultiObjectiveConfig(
@@ -1188,7 +1197,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates"
         ) as materialize_mock, mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective._materialize_lean_finalists",
-            side_effect=lambda config, ranked, tinybenchmarks_runner: tuple(ranked),
+            side_effect=lambda config, ranked, tinybenchmarks_runner, baseline_metrics: tuple(ranked),
         ):
             report = run_qwen_multi_objective_optimization(
                 QwenMultiObjectiveConfig(
@@ -1739,6 +1748,86 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(candidate.width_keep_ratio, 0.95)
         self.assertEqual(candidate.width_targets, ("self_attn", "mlp"))
         self.assertEqual(candidate.width_group_ids, ("layer0-self_attn-out4",))
+        self.assertEqual(candidate.width_mask_seed, report.architecture_descriptor["width_mask_seed"])
+
+    def test_architecture_hash_label_is_stable_and_distinguishes_width_selection(self):
+        def run_trial(trial_number, width_group_ids):
+            with mock.patch(
+                "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+                return_value=fake_quality_report(0.01),
+            ):
+                return run_qwen_multi_objective_trial(
+                    trial_number,
+                    {
+                        "depth_layer": 20,
+                        "depth_layers": (20,),
+                        "depth_removed_layer_count": 1,
+                        "width_keep_ratio": 0.95,
+                        "width_targets": ("mlp", "self_attn"),
+                        "width_group_ids": width_group_ids,
+                        "recipe_id": "test",
+                    },
+                    QwenMultiObjectiveConfig(
+                        run_id="width",
+                        device="cpu",
+                        materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                        width_pruning_group_map_hash="group-map-hash",
+                    ),
+                )
+
+        first = run_trial(2, ("layer0.self_attn.head0",))
+        repeated = run_trial(1178, ("layer0.self_attn.head0",))
+        changed = run_trial(1179, ("layer0.self_attn.head1",))
+
+        self.assertEqual(first.architecture_hash, repeated.architecture_hash)
+        self.assertEqual(first.architecture_hash_suffix, repeated.architecture_hash_suffix)
+        self.assertNotEqual(first.architecture_hash_suffix, changed.architecture_hash_suffix)
+        self.assertEqual(first.candidate_id, f"trial-0002-{first.architecture_hash[-7:]}")
+        self.assertEqual(repeated.candidate_id, f"trial-1178-{first.architecture_hash[-7:]}")
+        self.assertEqual(first.recipe["architecture_hash"], first.architecture_hash)
+        self.assertEqual(first.architecture_descriptor["schema_version"], "qwen-architecture-changes-v1")
+        self.assertEqual(first.architecture_descriptor["width_group_ids"], ["layer0.self_attn.head0"])
+
+    def test_trial_mlflow_persists_architecture_hash_and_descriptor(self):
+        fake_run = mock.MagicMock()
+        fake_run.info.run_id = "mlflow-run"
+        fake_run.__enter__.return_value = fake_run
+        fake_mlflow = types.SimpleNamespace(
+            set_tracking_uri=mock.MagicMock(),
+            set_experiment=mock.MagicMock(),
+            start_run=mock.MagicMock(return_value=fake_run),
+            log_params=mock.MagicMock(),
+            log_metrics=mock.MagicMock(),
+            set_tags=mock.MagicMock(),
+            log_dict=mock.MagicMock(),
+        )
+        descriptor = {
+            "schema_version": "qwen-architecture-changes-v1",
+            "model_id": "Qwen/Qwen2-1.5B",
+            "depth_layers": [20],
+            "width_keep_ratio": 0.95,
+        }
+
+        with mock.patch.dict(sys.modules, {"mlflow": fake_mlflow}):
+            run_id = _log_trial_to_mlflow(
+                QwenMultiObjectiveConfig(run_id="trial-logging", mlflow_tracking_uri="http://mlflow"),
+                "trial-0002-abcdef0",
+                {"width_keep_ratio": 0.95},
+                {"objective.benchmark_score": 1.0},
+                "s3://candidate",
+                (),
+                architecture={"hash": "123456789abcdef0", "hash_suffix": "abcdef0", "descriptor": descriptor},
+                trial_number=2,
+            )
+
+        params = fake_mlflow.log_params.call_args.args[0]
+        tags = fake_mlflow.set_tags.call_args.args[0]
+        self.assertEqual(run_id, "mlflow-run")
+        self.assertEqual(params["architecture_hash"], "123456789abcdef0")
+        self.assertEqual(params["architecture_hash_suffix"], "abcdef0")
+        self.assertEqual(params["architecture.trial_number"], "2")
+        self.assertEqual(tags["slm.architecture_hash"], "123456789abcdef0")
+        fake_mlflow.log_dict.assert_called_once_with(descriptor, "architecture-descriptor.json")
 
     def test_summary_mlflow_and_prometheus_metrics_include_lean_state(self):
         trial = QwenMultiObjectiveTrialResult(
@@ -1812,6 +1901,168 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(metrics["summary.finalist_count"], 1.0)
         self.assertIn("slm_qwen_optimizer_trial_deployment_latency_p95_seconds", prometheus)
         self.assertIn("slm_qwen_optimizer_disk_free_gb", prometheus)
+
+
+class QwenBaselineMetricsTests(unittest.TestCase):
+    def test_rejected_original_model_baseline_marks_quality_failed_without_search_metrics(self):
+        quality_result = types.SimpleNamespace(
+            failure_modes=(),
+            accepted_count=0,
+            base_heldout_loss=1.0,
+            base_perplexity=2.7,
+            wall_clock_seconds=1.0,
+            candidates=(
+                types.SimpleNamespace(
+                    accepted=False,
+                    loss_regression=1.0,
+                    heldout_loss=2.0,
+                    perplexity=7.4,
+                    search_latency_p50_seconds=0.5,
+                    search_latency_p95_seconds=0.5,
+                    search_tokens_per_second=100.0,
+                ),
+            ),
+        )
+
+        def fake_tinybenchmarks(config):
+            return TinyBenchmarksReport(
+                run_id=config.run_id,
+                model_path=config.model_path,
+                tasks=config.tasks,
+                benchmark_score=0.9,
+                task_scores=(TinyBenchmarksTaskScore(task="tinyMMLU", score=0.9, metrics={"acc,none": 0.9}),),
+                raw_results_path=str(config.output_dir / "raw.json"),
+            )
+
+        benchmark_result = types.SimpleNamespace(
+            failed_count=0,
+            candidates=(
+                types.SimpleNamespace(
+                    latency_p50_seconds=0.5,
+                    latency_p95_seconds=0.5,
+                    tokens_per_second=80.0,
+                    gpu_memory_allocated_mb=1000.0,
+                    gpu_memory_peak_mb=1200.0,
+                    load_time_seconds=1.0,
+                    quality={"loss_regression": 0.0},
+                ),
+            ),
+        )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+            return_value=quality_result,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+            return_value=benchmark_result,
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="baseline-rejected",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=1,
+                    use_optuna=False,
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    min_free_disk_gb=0.0,
+                ),
+                tinybenchmarks_runner=fake_tinybenchmarks,
+            )
+            baseline_payload = json.loads(
+                (Path(directory) / "baseline" / "qwen-baseline-report.json").read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(report.baseline_metrics["baseline.quality.failed"], 1.0)
+        self.assertNotIn("baseline.search.latency_p95_seconds", report.baseline_metrics)
+        self.assertNotIn("baseline.search.latency_p95_seconds", baseline_payload["metrics"])
+
+    def test_original_model_baseline_metrics_and_candidate_deltas_are_reported(self):
+        def quality_report(base_loss, candidate_loss, search_latency):
+            return types.SimpleNamespace(
+                failure_modes=(),
+                accepted_count=1,
+                base_heldout_loss=base_loss,
+                base_perplexity=2.7,
+                wall_clock_seconds=1.0,
+                candidates=(
+                    types.SimpleNamespace(
+                        accepted=True,
+                        loss_regression=max(0.0, candidate_loss - base_loss),
+                        heldout_loss=candidate_loss,
+                        perplexity=2.8,
+                        search_latency_p50_seconds=search_latency,
+                        search_latency_p95_seconds=search_latency,
+                        search_tokens_per_second=100.0,
+                        search_benchmark_iterations=3,
+                        search_benchmark_warmup_iterations=1,
+                    ),
+                ),
+            )
+
+        def benchmark_result(latency):
+            return types.SimpleNamespace(
+                failed_count=0,
+                candidates=(
+                    types.SimpleNamespace(
+                        latency_p50_seconds=latency,
+                        latency_p95_seconds=latency,
+                        tokens_per_second=80.0,
+                        gpu_memory_allocated_mb=1000.0,
+                        gpu_memory_peak_mb=1200.0,
+                        load_time_seconds=1.0,
+                        quality={"loss_regression": 0.02},
+                    ),
+                ),
+            )
+
+        def fake_tinybenchmarks(config):
+            score = 0.9 if config.run_id.endswith("-baseline") else 0.82
+            return TinyBenchmarksReport(
+                run_id=config.run_id,
+                model_path=config.model_path,
+                tasks=config.tasks,
+                benchmark_score=score,
+                task_scores=(TinyBenchmarksTaskScore(task="tinyMMLU", score=score, metrics={"acc,none": score}),),
+                raw_results_path=str(config.output_dir / "raw.json"),
+            )
+
+        manifest = types.SimpleNamespace(candidate_dir=Path("/tmp/candidate"), artifact_uri="s3://candidate")
+        materialization_result = types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+            side_effect=(quality_report(1.0, 1.0, 0.5), quality_report(1.0, 1.02, 0.4)),
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            return_value=materialization_result,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+            side_effect=(benchmark_result(0.5), benchmark_result(0.4)),
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="baseline",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=1,
+                    use_optuna=False,
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    min_free_disk_gb=0.0,
+                ),
+                tinybenchmarks_runner=fake_tinybenchmarks,
+            )
+            baseline_payload = json.loads(
+                (Path(directory) / "baseline" / "qwen-baseline-report.json").read_text(encoding="utf-8")
+            )
+            tradeoff = json.loads((Path(directory) / "qwen-ranked-tradeoff-table.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(report.baseline_metrics["baseline.latency_p95_seconds"], 0.5)
+        self.assertEqual(report.baseline_metrics["baseline.tinybenchmarks.composite_score"], 0.9)
+        self.assertEqual(report.trials[0].metrics["deployment.latency_p95_delta_seconds"], -0.1)
+        self.assertEqual(report.trials[0].metrics["deployment.latency_p95_delta_percent"], -0.2)
+        self.assertEqual(report.trials[0].metrics["tinybenchmarks.composite_score_delta"], -0.08)
+        self.assertEqual(baseline_payload["metrics"]["baseline.latency_p95_seconds"], 0.5)
+        self.assertEqual(tradeoff[0]["deployment_latency_p95_delta_seconds"], -0.1)
 
 
 if __name__ == "__main__":

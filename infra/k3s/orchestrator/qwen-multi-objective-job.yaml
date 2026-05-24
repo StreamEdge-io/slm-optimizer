@@ -83,6 +83,10 @@ spec:
               if [[ -n "${SLM_QWEN_MIN_DURATION_SECONDS:-}" ]]; then
                 deadline_args+=(--min-duration-seconds "$SLM_QWEN_MIN_DURATION_SECONDS")
               fi
+              tinybench_args=()
+              if [[ -n "${SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS:-}" ]]; then
+                tinybench_args+=(--tinybenchmarks-generation-max-tokens "$SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS")
+              fi
 
               PYTHONPATH="${PYTHONPATH:-src}" python3 -m slm_optimizer.optimization.qwen_multi_objective \
                 --run-id "$SLM_QWEN_MULTI_RUN_ID" \
@@ -106,6 +110,7 @@ spec:
                 "${allow_width_dense_fallback_args[@]}" \
                 "${latency_calibration_args[@]}" \
                 "${checkpoint_args[@]}" \
+                "${tinybench_args[@]}" \
                 "${width_group_args[@]}" \
                 "${deadline_args[@]}"
 
@@ -139,6 +144,8 @@ spec:
               value: "__TRIAL_COUNT__"
             - name: SLM_QWEN_TINYBENCH_TASKS
               value: "__TINYBENCH_TASKS__"
+            - name: SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS
+              value: "__TINYBENCH_GENERATION_MAX_TOKENS__"
             - name: SLM_QWEN_WIDTH_KEEP_RATIOS
               value: "__WIDTH_KEEP_RATIOS__"
             - name: SLM_QWEN_WIDTH_TARGETS
