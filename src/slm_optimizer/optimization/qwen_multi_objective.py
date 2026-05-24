@@ -831,14 +831,11 @@ def _maybe_materialize_checkpoint(
             checkpoint_trial_count=_completed_trial_count(trial_results),
         )
         checkpoint_artifact_uri = materialized.artifact_uri
+        checkpoint_metrics = {key: value for key, value in materialized.metrics.items() if key.startswith("checkpoint.")}
         updated_trial = replace(
-            materialized,
-            state=trial.state,
-            benchmark_score=trial.benchmark_score,
-            latency_p95_seconds=trial.latency_p95_seconds,
-            finalist_candidate=trial.finalist_candidate,
-            materialized=trial.materialized,
-            artifact_uri=trial.artifact_uri,
+            trial,
+            mlflow_run_id=materialized.mlflow_run_id or trial.mlflow_run_id,
+            metrics={**trial.metrics, **checkpoint_metrics},
         )
         _replace_trial_result(trial_results, updated_trial)
         selected_trials.append(
@@ -850,10 +847,10 @@ def _maybe_materialize_checkpoint(
                 "recipe": dict(updated_trial.recipe),
                 "metrics": {
                     key: value
-                    for key, value in updated_trial.metrics.items()
-                    if key.startswith("checkpoint.") or key in ("quality.proxy_score", "deployment.latency_p95_seconds")
+                    for key, value in materialized.metrics.items()
+                    if key.startswith("checkpoint.")
                 },
-                "failure_modes": list(updated_trial.failure_modes),
+                "failure_modes": list(materialized.failure_modes),
             }
         )
     record = QwenCheckpointMaterializationRecord(
