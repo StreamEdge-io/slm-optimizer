@@ -7,6 +7,7 @@ import csv
 import hashlib
 import itertools
 import json
+import math
 import os
 import shutil
 import sys
@@ -1448,27 +1449,33 @@ def _sample_width_group_variables(trial: object, search_space: QwenMultiObjectiv
     target_layer_choices = _structured_width_layer_choices(search_space, target)
     if not target_layer_choices:
         raise ValueError(f"structured width sampling has no groups for target family {target!r}")
-    layer_index = int(trial.suggest_categorical("width_layer_index", _structured_width_all_layer_choices(search_space)))
-    if layer_index not in target_layer_choices:
-        layer_index = target_layer_choices[0]
+    layer_index = int(
+        trial.suggest_categorical(
+            _structured_width_layer_param_name(target),
+            target_layer_choices,
+        )
+    )
     bucket = _structured_width_bucket(search_space, target, layer_index)
     if not bucket:
         raise ValueError(f"structured width sampling has no groups for target={target!r} layer={layer_index}")
-    group_choices = _structured_width_group_id_choices(search_space)
-    max_group_count = min(search_space.width_group_max_groups_per_trial, len(group_choices))
-    group_count = min(int(trial.suggest_int("width_group_count", 1, max_group_count)), len(bucket))
-    selected: list[str] = []
-    for slot in range(group_count):
-        sampled_group_id = str(trial.suggest_categorical(f"width_group_id_{slot}", group_choices))
-        bucket_group_ids = {choice.group_id for choice in bucket}
-        if sampled_group_id not in bucket_group_ids or sampled_group_id in selected:
-            sampled_group_id = next(choice.group_id for choice in bucket if choice.group_id not in selected)
-        selected.append(sampled_group_id)
-    selected_by_ordinal = {
-        choice.group_id: choice.ordinal
-        for choice in bucket
-    }
-    canonical_selected = tuple(sorted(selected, key=lambda group_id: selected_by_ordinal[group_id]))
+    max_group_count = min(search_space.width_group_max_groups_per_trial, len(bucket))
+    group_count = int(
+        trial.suggest_int(
+            _structured_width_group_count_param_name(search_space, target, layer_index),
+            1,
+            max_group_count,
+        )
+    )
+    combination_total = _combination_count(len(bucket), group_count)
+    combination_index = int(
+        trial.suggest_int(
+            _structured_width_group_combo_index_param_name(search_space, target, layer_index, group_count),
+            0,
+            combination_total - 1,
+        )
+    )
+    selected = _structured_width_group_combination(bucket, group_count, combination_index)
+    canonical_selected = tuple(choice.group_id for choice in selected)
     return {
         "width_structured": True,
         "width_target_family": target,
@@ -1497,43 +1504,94 @@ def _structured_width_layer_choices(search_space: QwenMultiObjectiveSearchSpace,
     return tuple(sorted(layers))
 
 
-def _structured_width_all_layer_choices(search_space: QwenMultiObjectiveSearchSpace) -> tuple[int, ...]:
-    target_choices = set(_structured_width_target_choices(search_space))
-    lower = search_space.width_group_layer_min
-    upper = search_space.width_group_layer_max
-    layers = {
-        choice.layer_index
-        for choice in search_space.width_group_choices
-        if choice.target in target_choices
-        and (lower is None or choice.layer_index >= lower)
-        and (upper is None or choice.layer_index <= upper)
-    }
-    return tuple(sorted(layers))
-
-
-def _structured_width_group_id_choices(search_space: QwenMultiObjectiveSearchSpace) -> tuple[str, ...]:
-    target_choices = set(_structured_width_target_choices(search_space))
-    lower = search_space.width_group_layer_min
-    upper = search_space.width_group_layer_max
-    return tuple(
-        choice.group_id
-        for choice in sorted(search_space.width_group_choices, key=lambda item: item.ordinal)
-        if choice.target in target_choices
-        and (lower is None or choice.layer_index >= lower)
-        and (upper is None or choice.layer_index <= upper)
-    )
-
-
 def _structured_width_bucket(
     search_space: QwenMultiObjectiveSearchSpace,
     target: str,
     layer_index: int,
 ) -> tuple[QwenStructuredWidthGroupChoice, ...]:
     return tuple(
-        choice
-        for choice in search_space.width_group_choices
-        if choice.target == target and choice.layer_index == layer_index
+        sorted(
+            (
+                choice
+                for choice in search_space.width_group_choices
+                if choice.target == target and choice.layer_index == layer_index
+            ),
+            key=lambda item: item.ordinal,
+        )
     )
+
+
+def _structured_width_layer_param_name(target: str) -> str:
+    return f"width_layer_index__target_{target}"
+
+
+def _structured_width_group_count_param_name(
+    search_space: QwenMultiObjectiveSearchSpace,
+    target: str,
+    layer_index: int,
+) -> str:
+    layer = _padded_structured_width_layer(search_space, layer_index)
+    return f"width_group_count__target_{target}__layer_{layer}"
+
+
+def _structured_width_group_combo_index_param_name(
+    search_space: QwenMultiObjectiveSearchSpace,
+    target: str,
+    layer_index: int,
+    group_count: int,
+) -> str:
+    layer = _padded_structured_width_layer(search_space, layer_index)
+    count = _padded_structured_width_group_count(search_space, group_count)
+    return f"width_group_combo_index__target_{target}__layer_{layer}__count_{count}"
+
+
+def _padded_structured_width_layer(search_space: QwenMultiObjectiveSearchSpace, layer_index: int) -> str:
+    width = _structured_width_layer_pad_width(search_space)
+    return f"{layer_index:0{width}d}"
+
+
+def _structured_width_layer_pad_width(search_space: QwenMultiObjectiveSearchSpace) -> int:
+    max_layer = max(
+        (
+            abs(layer_index)
+            for target in _structured_width_target_choices(search_space)
+            for layer_index in _structured_width_layer_choices(search_space, target)
+        ),
+        default=0,
+    )
+    return max(1, len(str(max_layer)))
+
+
+def _padded_structured_width_group_count(search_space: QwenMultiObjectiveSearchSpace, group_count: int) -> str:
+    width = max(1, len(str(max(1, int(search_space.width_group_max_groups_per_trial)))))
+    return f"{group_count:0{width}d}"
+
+
+def _structured_width_group_combination(
+    bucket: Sequence[QwenStructuredWidthGroupChoice],
+    group_count: int,
+    combination_index: int,
+) -> tuple[QwenStructuredWidthGroupChoice, ...]:
+    if group_count <= 0 or group_count > len(bucket):
+        raise ValueError("structured width group_count is outside the selected bucket")
+    total = _combination_count(len(bucket), group_count)
+    if combination_index < 0 or combination_index >= total:
+        raise ValueError("structured width group combination_index is outside the selected bucket")
+
+    selected: list[QwenStructuredWidthGroupChoice] = []
+    start = 0
+    remaining = group_count
+    index = combination_index
+    while remaining:
+        for item_index in range(start, len(bucket)):
+            combinations_with_item = _combination_count(len(bucket) - item_index - 1, remaining - 1)
+            if index < combinations_with_item:
+                selected.append(bucket[item_index])
+                start = item_index + 1
+                remaining -= 1
+                break
+            index -= combinations_with_item
+    return tuple(selected)
 
 
 def _search_space_size(search_space: QwenMultiObjectiveSearchSpace) -> int:
@@ -1563,10 +1621,7 @@ def _contiguous_depth_window_count(total: int, count: int) -> int:
 def _combination_count(total: int, count: int) -> int:
     if count < 0 or count > total:
         return 0
-    try:
-        return len(tuple(itertools.combinations(range(total), count)))
-    except OverflowError:
-        return 0
+    return math.comb(total, count)
 
 
 def _candidate_param_space(search_space: QwenMultiObjectiveSearchSpace) -> tuple[dict[str, object], ...]:
