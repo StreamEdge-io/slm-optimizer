@@ -232,6 +232,126 @@ Checkpoint outputs are clearly separated from final finalists:
 
 `SLM_QWEN_CHECKPOINT_RETENTION_LIMIT` bounds local checkpoint disk use by retaining only the latest N checkpoint generations. Pruned checkpoints keep their metadata in `qwen-checkpoint-materialization-report.json`, including candidate recipe, trial number, artifact URI/path, rank, trigger, and failure modes.
 
+
+## Standalone tinyBenchmarks for materialized candidates
+
+Use this path when candidate models already exist and only the task-quality benchmark stage needs to be rerun. This is useful after a long lean search has produced checkpoint or finalist artifacts, or after the Hugging Face dataset cache has been repaired. Running this stage independently does not restart Optuna search, does not create new pruning recipes, and does not disturb the end-to-end optimization Job.
+
+Prerequisites:
+
+- The candidate directory exists on the node and contains `config.json`, tokenizer files, `model.safetensors` or model shards, `manifest.json`, and `pruning_metadata.json`.
+- The pod can see a CUDA-capable GPU that satisfies the same compute-capability requirement as optimizer jobs. On toaster, expose only Titan RTX GPUs and do not expose the GT 1030 display GPU.
+- The model cache and datasets cache are mounted into the pod. For offline/reproducible runs, pre-populate `/home/streamedge/.cache/huggingface/datasets` with all tinyBenchmarks datasets.
+- Leave `SLM_QWEN_TINYBENCH_LIMIT` unset. tinyBenchmarks IRT aggregation requires the full selected item set.
+
+The helper CLI is:
+
+```bash
+PYTHONPATH=src python3 -m slm_optimizer.optimization.qwen_tinybenchmarks \
+  --run-id <candidate-run-id>-tinybenchmarks \
+  --model-path <candidate-dir> \
+  --output-dir <candidate-output-dir>/tinybenchmarks-rerun \
+  --tasks tinyBenchmarks \
+  --device cuda \
+  --generation-max-tokens 256
+```
+
+By default, `--model-path` is treated as a local path with `local_files_only=True`. Do not pass `--allow-downloads` when benchmarking a materialized candidate directory; some `lm-eval` and `transformers` versions can then treat an absolute local path as a Hub repo ID. If the benchmark datasets need to be downloaded, enable network access through the environment and cache mount, but keep the model path local-files-only.
+
+For toaster k3s, run the benchmark as a separate Job so it can use the second Titan RTX while a long optimizer Job continues on the first Titan RTX. This example benchmarks the two retained checkpoint candidates from one run and writes reports next to their trial artifacts:
+
+```bash
+ROOT=/var/lib/slm-optimizer/qwen-multi-objective/<run-id>
+JOB=qwen-checkpoint-tinybench-retry-$(date -u +%Y%m%d%H%M%S)
+
+kubectl delete job -n slm-training "$JOB" --ignore-not-found --wait=true
+cat <<YAML | kubectl apply -f -
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: $JOB
+  namespace: slm-training
+  labels:
+    app.kubernetes.io/name: slm-optimizer
+    app.kubernetes.io/component: qwen-tinybenchmarks-retry
+    slm.streamedge.io/run-type: checkpoint-tinybenchmarks-retry
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      runtimeClassName: nvidia
+      nodeSelector:
+        nvidia.com/gpu.present: "true"
+      containers:
+        - name: tinybenchmarks-retry
+          image: localhost:5000/slm-optimizer:<tag>
+          imagePullPolicy: IfNotPresent
+          command: ["bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              export HF_HOME=/root/.cache/huggingface
+              export HF_DATASETS_CACHE=/root/.cache/huggingface/datasets
+              unset HF_HUB_OFFLINE TRANSFORMERS_OFFLINE HF_DATASETS_OFFLINE
+              common=(--tasks tinyBenchmarks --device cuda --generation-max-tokens 256)
+
+              PYTHONPATH=src python3 -m slm_optimizer.optimization.qwen_tinybenchmarks \
+                --run-id <run-id>-trial-0542-7388d64-checkpoint-0003-rerun \
+                --model-path "$ROOT/trial-0542/checkpoint-0003-materialization/trial-0542-7388d64" \
+                --output-dir "$ROOT/trial-0542/checkpoint-0003-tinybenchmarks-rerun" \
+                "${common[@]}"
+
+              PYTHONPATH=src python3 -m slm_optimizer.optimization.qwen_tinybenchmarks \
+                --run-id <run-id>-trial-0610-b5f07b7-checkpoint-0003-rerun \
+                --model-path "$ROOT/trial-0610/checkpoint-0003-materialization/trial-0610-b5f07b7" \
+                --output-dir "$ROOT/trial-0610/checkpoint-0003-tinybenchmarks-rerun" \
+                "${common[@]}"
+          env:
+            - name: NVIDIA_VISIBLE_DEVICES
+              value: GPU-d7dee215-0252-e4c1-0fee-7adfcbb754f8
+            - name: NVIDIA_DRIVER_CAPABILITIES
+              value: compute,utility
+            - name: PYTHONPATH
+              value: src
+          volumeMounts:
+            - name: qwen-output-root
+              mountPath: /var/lib/slm-optimizer/qwen-multi-objective
+            - name: hf-cache
+              mountPath: /root/.cache/huggingface
+          resources:
+            requests:
+              cpu: "4"
+              memory: 24Gi
+            limits:
+              cpu: "12"
+              memory: 64Gi
+      volumes:
+        - name: qwen-output-root
+          hostPath:
+            path: /var/lib/slm-optimizer/qwen-multi-objective
+            type: DirectoryOrCreate
+        - name: hf-cache
+          hostPath:
+            path: /home/streamedge/.cache/huggingface
+            type: DirectoryOrCreate
+YAML
+
+kubectl get job -n slm-training "$JOB" -o wide
+kubectl logs -n slm-training "job/$JOB" --tail=120 -f
+```
+
+If this stage fails with `Couldn't reach 'tinyBenchmarks/...' on the Hub (OfflineModeIsEnabled)`, populate or mount the Hugging Face datasets cache and rerun only this standalone stage. Once cached, future checkpoint and finalist tinyBenchmarks phases can run with offline mode enabled.
+
+Outputs for each candidate are written under the supplied `--output-dir`:
+
+- `qwen-tinybenchmarks-report.json`: normalized score, task scores, failure modes, runtime observations, and paths
+- `qwen-tinybenchmarks-raw-results.json` or an lm-eval result subdirectory
+- `qwen-tinybenchmarks-stdout.log`
+- `qwen-tinybenchmarks-stderr.log`
+
+Use `benchmark_score` and per-task entries in `task_scores` as candidate task-quality metrics. A non-empty `failure_modes` list means the candidate does not yet have valid task-quality evidence, even if the materialized model artifact itself exists.
+
 ## Latency calibration
 
 Latency calibration is enabled by default in lean mode. The calibration sample includes all finalists first, then representative complete non-finalists until `latency_calibration_count` is reached. Calibration materializes and benchmarks one candidate at a time. Finalist model artifacts are retained; non-finalist calibration model artifacts are deleted after benchmarking while their reports and metrics remain available.
