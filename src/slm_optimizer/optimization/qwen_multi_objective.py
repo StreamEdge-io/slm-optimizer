@@ -941,7 +941,11 @@ def _run_baseline_evaluation(
         )
         if quality_report.failure_modes:
             raise RuntimeError(";".join(quality_report.failure_modes))
+        if quality_report.accepted_count == 0:
+            raise RuntimeError("baseline_quality_gate_rejected")
         accepted = next((candidate for candidate in quality_report.candidates if candidate.accepted), None)
+        if accepted is None:
+            raise RuntimeError("baseline_accepted_candidate_missing")
         metrics.update(
             {
                 "baseline.heldout_loss": float(quality_report.base_heldout_loss),

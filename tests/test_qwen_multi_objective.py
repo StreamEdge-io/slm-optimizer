@@ -1551,6 +1551,78 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
 
 class QwenBaselineMetricsTests(unittest.TestCase):
+    def test_rejected_original_model_baseline_marks_quality_failed_without_search_metrics(self):
+        quality_result = types.SimpleNamespace(
+            failure_modes=(),
+            accepted_count=0,
+            base_heldout_loss=1.0,
+            base_perplexity=2.7,
+            wall_clock_seconds=1.0,
+            candidates=(
+                types.SimpleNamespace(
+                    accepted=False,
+                    loss_regression=1.0,
+                    heldout_loss=2.0,
+                    perplexity=7.4,
+                    search_latency_p50_seconds=0.5,
+                    search_latency_p95_seconds=0.5,
+                    search_tokens_per_second=100.0,
+                ),
+            ),
+        )
+
+        def fake_tinybenchmarks(config):
+            return TinyBenchmarksReport(
+                run_id=config.run_id,
+                model_path=config.model_path,
+                tasks=config.tasks,
+                benchmark_score=0.9,
+                task_scores=(TinyBenchmarksTaskScore(task="tinyMMLU", score=0.9, metrics={"acc,none": 0.9}),),
+                raw_results_path=str(config.output_dir / "raw.json"),
+            )
+
+        benchmark_result = types.SimpleNamespace(
+            failed_count=0,
+            candidates=(
+                types.SimpleNamespace(
+                    latency_p50_seconds=0.5,
+                    latency_p95_seconds=0.5,
+                    tokens_per_second=80.0,
+                    gpu_memory_allocated_mb=1000.0,
+                    gpu_memory_peak_mb=1200.0,
+                    load_time_seconds=1.0,
+                    quality={"loss_regression": 0.0},
+                ),
+            ),
+        )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+            return_value=quality_result,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+            return_value=benchmark_result,
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="baseline-rejected",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=1,
+                    use_optuna=False,
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    min_free_disk_gb=0.0,
+                ),
+                tinybenchmarks_runner=fake_tinybenchmarks,
+            )
+            baseline_payload = json.loads(
+                (Path(directory) / "baseline" / "qwen-baseline-report.json").read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(report.baseline_metrics["baseline.quality.failed"], 1.0)
+        self.assertNotIn("baseline.search.latency_p95_seconds", report.baseline_metrics)
+        self.assertNotIn("baseline.search.latency_p95_seconds", baseline_payload["metrics"])
+
     def test_original_model_baseline_metrics_and_candidate_deltas_are_reported(self):
         def quality_report(base_loss, candidate_loss, search_latency):
             return types.SimpleNamespace(
