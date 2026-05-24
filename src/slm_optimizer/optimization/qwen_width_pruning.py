@@ -34,10 +34,11 @@ class QwenWidthPruningGroup:
             "layer_index": self.layer_index,
             "target": self.target,
             "kind": self.kind,
-            "module_names": list(self.module_names),
-            "channel_indices": list(self.channel_indices),
+            "module_names": sorted(str(name) for name in self.module_names),
+            "channel_indices": sorted(int(index) for index in self.channel_indices),
             "module_channel_indices": {
-                name: list(indices) for name, indices in sorted(self.module_channel_indices.items())
+                str(name): sorted(int(index) for index in indices)
+                for name, indices in sorted(self.module_channel_indices.items(), key=lambda item: str(item[0]))
             },
         }
         if self.score is not None:
@@ -62,12 +63,7 @@ class QwenWidthPruningGroupMap:
             object.__setattr__(self, "artifact_hash", _stable_hash(self._payload_without_hash()))
 
     def to_dict(self) -> dict[str, object]:
-        payload = self._payload_without_hash()
-        payload["artifact_hash"] = self.artifact_hash
-        return payload
-
-    def _payload_without_hash(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema_version": self.discovery_version,
             "model_id": self.model_id,
             "width_targets": list(self.width_targets),
@@ -75,6 +71,20 @@ class QwenWidthPruningGroupMap:
             "group_count": len(self.groups),
             "config": dict(self.config),
             "groups": [group.to_dict() for group in self.groups],
+        }
+        payload["artifact_hash"] = self.artifact_hash
+        return payload
+
+    def _payload_without_hash(self) -> dict[str, object]:
+        groups = sorted((group.to_dict() for group in self.groups), key=lambda group: str(group["group_id"]))
+        return {
+            "schema_version": self.discovery_version,
+            "model_id": self.model_id,
+            "width_targets": sorted({str(target) for target in self.width_targets}),
+            "layers": sorted({int(layer) for layer in self.layers}),
+            "group_count": len(self.groups),
+            "config": _canonical_json_value(dict(self.config)),
+            "groups": [_canonical_json_value(group) for group in groups],
         }
 
 
@@ -85,11 +95,13 @@ def qwen_width_group_map_from_dict(payload: Mapping[str, object]) -> QwenWidthPr
             layer_index=int(group["layer_index"]),
             target=str(group["target"]),
             kind=str(group["kind"]),
-            module_names=tuple(str(name) for name in group["module_names"]),
-            channel_indices=tuple(int(index) for index in group["channel_indices"]),
+            module_names=tuple(sorted(str(name) for name in group["module_names"])),
+            channel_indices=tuple(sorted(int(index) for index in group["channel_indices"])),
             module_channel_indices={
-                str(name): tuple(int(index) for index in indices)
-                for name, indices in dict(group.get("module_channel_indices", {})).items()
+                str(name): tuple(sorted(int(index) for index in indices))
+                for name, indices in sorted(
+                    dict(group.get("module_channel_indices", {})).items(), key=lambda item: str(item[0])
+                )
             },
             score=float(group["score"]) if "score" in group else None,
         )
@@ -98,8 +110,8 @@ def qwen_width_group_map_from_dict(payload: Mapping[str, object]) -> QwenWidthPr
     return QwenWidthPruningGroupMap(
         model_id=str(payload["model_id"]),
         discovery_version=str(payload.get("schema_version", DISCOVERY_VERSION)),
-        width_targets=tuple(str(target) for target in payload["width_targets"]),
-        layers=tuple(int(index) for index in payload["layers"]),
+        width_targets=tuple(sorted({str(target) for target in payload["width_targets"]})),
+        layers=tuple(sorted({int(index) for index in payload["layers"]})),
         groups=groups,
         config=dict(payload.get("config", {})),
         artifact_hash=str(payload.get("artifact_hash", "")),
@@ -109,8 +121,14 @@ def qwen_width_group_map_from_dict(payload: Mapping[str, object]) -> QwenWidthPr
 def load_qwen_width_group_map(path: str) -> QwenWidthPruningGroupMap:
     with open(path, encoding="utf-8") as handle:
         payload = json.load(handle)
+    supplied_hash = str(payload.get("artifact_hash", ""))
     group_map = qwen_width_group_map_from_dict(payload)
     validate_qwen_width_pruning_group_map(group_map)
+    expected_hash = _stable_hash(group_map._payload_without_hash())
+    if supplied_hash and supplied_hash != expected_hash:
+        raise ValueError(
+            f"width-pruning group map artifact_hash mismatch: expected {expected_hash}, found {supplied_hash}"
+        )
     return group_map
 
 
@@ -416,6 +434,16 @@ def _group_score_by_module(module_indices: Iterable[tuple[Any, Sequence[int]]], 
 def _stable_hash(payload: Mapping[str, object]) -> str:
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _canonical_json_value(value: object) -> object:
+    if isinstance(value, Mapping):
+        return {str(key): _canonical_json_value(value[key]) for key in sorted(value, key=str)}
+    if isinstance(value, tuple):
+        return [_canonical_json_value(item) for item in value]
+    if isinstance(value, list):
+        return [_canonical_json_value(item) for item in value]
+    return value
 
 
 def _emit_discovery_log(state: str, **fields: object) -> None:
