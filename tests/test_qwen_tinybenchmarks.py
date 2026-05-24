@@ -11,6 +11,7 @@ from slm_optimizer.optimization.qwen_tinybenchmarks import (
     build_tinybenchmarks_command,
     parse_tinybenchmarks_results,
     run_tinybenchmarks,
+    _runtime_observations,
     _resolve_results_path,
 )
 
@@ -25,6 +26,7 @@ class QwenTinyBenchmarksTests(unittest.TestCase):
                 tasks=("tinyMMLU", "tinyHellaswag"),
                 device="cuda",
                 limit=10,
+                generation_max_tokens=128,
             )
             command = build_tinybenchmarks_command(config, Path(directory) / "raw.json")
 
@@ -35,6 +37,8 @@ class QwenTinyBenchmarksTests(unittest.TestCase):
         self.assertIn("pretrained=/tmp/candidate", model_args)
         self.assertIn("local_files_only=True", model_args)
         self.assertIn("--limit", command)
+        self.assertIn("--gen_kwargs", command)
+        self.assertIn("max_gen_toks=128", command)
 
     def test_parses_tinybenchmarks_scores_and_mlflow_metrics(self):
         payload = {
@@ -53,14 +57,49 @@ class QwenTinyBenchmarksTests(unittest.TestCase):
                     tasks=("tinyMMLU", "tinyHellaswag"),
                 ),
                 Path(directory) / "raw.json",
+                wall_clock_seconds=12.3456789,
+                stdout_path=Path(directory) / "stdout.log",
+                stderr_path=Path(directory) / "stderr.log",
             )
 
         self.assertEqual(report.benchmark_score, 0.665)
+        self.assertEqual(report.wall_clock_seconds, 12.345679)
+        self.assertTrue(report.stdout_path.endswith("stdout.log"))
+        self.assertTrue(report.stderr_path.endswith("stderr.log"))
         self.assertEqual(len(report.task_scores), 2)
         metrics = report.mlflow_metrics()
         self.assertEqual(metrics["objective.benchmark_score"], 0.665)
+        self.assertEqual(metrics["tinybenchmarks.wall_clock_seconds"], 12.345679)
         self.assertIn("tinybenchmarks.tinymmlu.score", metrics)
         self.assertNotIn("tinybenchmarks.tinymmlu.irt_score_stderr_none", metrics)
+
+    def test_parses_total_eval_time_and_runtime_observations(self):
+        payload = {
+            "total_evaluation_time_seconds": 42.75,
+            "results": {
+                "tinyGSM8k": {"exact_match,none": 0.33},
+            },
+        }
+        observations = _runtime_observations(
+            "Running generate_until requests: 100%|##########| 100/100 [53:15<00:00, 31.96s/it]\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report = parse_tinybenchmarks_results(
+                payload,
+                TinyBenchmarksConfig(
+                    run_id="tinybench",
+                    model_path="/tmp/candidate",
+                    output_dir=Path(directory),
+                    tasks=("tinyGSM8k",),
+                ),
+                Path(directory) / "raw.json",
+                runtime_observations=observations,
+            )
+
+        self.assertEqual(report.raw_total_evaluation_time_seconds, 42.75)
+        self.assertEqual(report.runtime_observations[0]["operation"], "Running generate_until")
+        self.assertEqual(report.runtime_observations[0]["completed_items"], 100)
+        self.assertEqual(report.runtime_observations[0]["seconds_per_item"], 31.96)
 
     def test_uses_requested_group_score_instead_of_averaging_flat_results(self):
         payload = {
@@ -130,6 +169,18 @@ class QwenTinyBenchmarksTests(unittest.TestCase):
                         output_dir=Path(directory),
                         tasks=("tinyMMLU",),
                         limit=1,
+                    )
+                )
+
+    def test_rejects_non_positive_generation_max_tokens(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, "generation_max_tokens must be positive"):
+                run_tinybenchmarks(
+                    TinyBenchmarksConfig(
+                        run_id="tinybench",
+                        model_path="/tmp/candidate",
+                        output_dir=Path(directory),
+                        generation_max_tokens=0,
                     )
                 )
 
