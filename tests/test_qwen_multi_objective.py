@@ -19,6 +19,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     QwenMultiObjectiveSearchSpace,
     QwenMultiObjectiveTrialResult,
     QwenStructuredWidthGroupChoice,
+    _log_trial_to_mlflow,
     _log_report_summary_to_mlflow,
     _prometheus_metrics,
     _record_qwen_recipe,
@@ -1467,6 +1468,86 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(candidate.width_keep_ratio, 0.95)
         self.assertEqual(candidate.width_targets, ("self_attn", "mlp"))
         self.assertEqual(candidate.width_group_ids, ("layer0-self_attn-out4",))
+        self.assertEqual(candidate.width_mask_seed, report.architecture_descriptor["width_mask_seed"])
+
+    def test_architecture_hash_label_is_stable_and_distinguishes_width_selection(self):
+        def run_trial(trial_number, width_group_ids):
+            with mock.patch(
+                "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+                return_value=fake_quality_report(0.01),
+            ):
+                return run_qwen_multi_objective_trial(
+                    trial_number,
+                    {
+                        "depth_layer": 20,
+                        "depth_layers": (20,),
+                        "depth_removed_layer_count": 1,
+                        "width_keep_ratio": 0.95,
+                        "width_targets": ("mlp", "self_attn"),
+                        "width_group_ids": width_group_ids,
+                        "recipe_id": "test",
+                    },
+                    QwenMultiObjectiveConfig(
+                        run_id="width",
+                        device="cpu",
+                        materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                        width_pruning_group_map_hash="group-map-hash",
+                    ),
+                )
+
+        first = run_trial(2, ("layer0.self_attn.head0",))
+        repeated = run_trial(1178, ("layer0.self_attn.head0",))
+        changed = run_trial(1179, ("layer0.self_attn.head1",))
+
+        self.assertEqual(first.architecture_hash, repeated.architecture_hash)
+        self.assertEqual(first.architecture_hash_suffix, repeated.architecture_hash_suffix)
+        self.assertNotEqual(first.architecture_hash_suffix, changed.architecture_hash_suffix)
+        self.assertEqual(first.candidate_id, f"trial-0002-{first.architecture_hash[-7:]}")
+        self.assertEqual(repeated.candidate_id, f"trial-1178-{first.architecture_hash[-7:]}")
+        self.assertEqual(first.recipe["architecture_hash"], first.architecture_hash)
+        self.assertEqual(first.architecture_descriptor["schema_version"], "qwen-architecture-changes-v1")
+        self.assertEqual(first.architecture_descriptor["width_group_ids"], ["layer0.self_attn.head0"])
+
+    def test_trial_mlflow_persists_architecture_hash_and_descriptor(self):
+        fake_run = mock.MagicMock()
+        fake_run.info.run_id = "mlflow-run"
+        fake_run.__enter__.return_value = fake_run
+        fake_mlflow = types.SimpleNamespace(
+            set_tracking_uri=mock.MagicMock(),
+            set_experiment=mock.MagicMock(),
+            start_run=mock.MagicMock(return_value=fake_run),
+            log_params=mock.MagicMock(),
+            log_metrics=mock.MagicMock(),
+            set_tags=mock.MagicMock(),
+            log_dict=mock.MagicMock(),
+        )
+        descriptor = {
+            "schema_version": "qwen-architecture-changes-v1",
+            "model_id": "Qwen/Qwen2-1.5B",
+            "depth_layers": [20],
+            "width_keep_ratio": 0.95,
+        }
+
+        with mock.patch.dict(sys.modules, {"mlflow": fake_mlflow}):
+            run_id = _log_trial_to_mlflow(
+                QwenMultiObjectiveConfig(run_id="trial-logging", mlflow_tracking_uri="http://mlflow"),
+                "trial-0002-abcdef0",
+                {"width_keep_ratio": 0.95},
+                {"objective.benchmark_score": 1.0},
+                "s3://candidate",
+                (),
+                architecture={"hash": "123456789abcdef0", "hash_suffix": "abcdef0", "descriptor": descriptor},
+                trial_number=2,
+            )
+
+        params = fake_mlflow.log_params.call_args.args[0]
+        tags = fake_mlflow.set_tags.call_args.args[0]
+        self.assertEqual(run_id, "mlflow-run")
+        self.assertEqual(params["architecture_hash"], "123456789abcdef0")
+        self.assertEqual(params["architecture_hash_suffix"], "abcdef0")
+        self.assertEqual(params["architecture.trial_number"], "2")
+        self.assertEqual(tags["slm.architecture_hash"], "123456789abcdef0")
+        fake_mlflow.log_dict.assert_called_once_with(descriptor, "architecture-descriptor.json")
 
     def test_summary_mlflow_and_prometheus_metrics_include_lean_state(self):
         trial = QwenMultiObjectiveTrialResult(
