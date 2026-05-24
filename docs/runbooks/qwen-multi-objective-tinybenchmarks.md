@@ -291,13 +291,33 @@ The optimizer tracks recipe uniqueness across a run. If Optuna or deterministic 
 
 ## Deadline and minimum-duration soaks
 
-Fixed trial-count mode remains the default. For long toaster soaks, set `SLM_QWEN_RUN_UNTIL` to an ISO-8601 timestamp or epoch seconds, or set `SLM_QWEN_MIN_DURATION_SECONDS` to keep launching additional trials until the requested duration is satisfied. `SLM_QWEN_MAX_DEADLINE_TRIALS` is a safety cap for deadline/min-duration runs.
+Fixed trial-count mode remains the default. If `--trial-count` / `SLM_QWEN_MULTI_TRIALS` is not set, the optimizer runs `2` trials and stops with `stop_reason=trial_count_reached` after finalist materialization and reporting complete. For long toaster soaks, set `SLM_QWEN_RUN_UNTIL` to an ISO-8601 timestamp or epoch seconds, or set `SLM_QWEN_MIN_DURATION_SECONDS` to keep launching additional trials until the requested duration is satisfied. `SLM_QWEN_MAX_DEADLINE_TRIALS` is a safety cap for deadline/min-duration runs.
 
 For k3s long soaks, if `SLM_QWEN_MULTI_ROOT` is unset and either `SLM_QWEN_RUN_UNTIL` or `SLM_QWEN_MIN_DURATION_SECONDS` is set, the launcher defaults the output root to `$K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT/$SLM_QWEN_MULTI_RUN_ID` instead of `/tmp`. The manifest mounts `K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT` as a hostPath `DirectoryOrCreate` volume.
 
 When a deadline or minimum duration is configured, the launcher renders `activeDeadlineSeconds` automatically from the requested duration plus `K3S_QWEN_ACTIVE_DEADLINE_BUFFER_SECONDS`, default `1800`. Set `K3S_QWEN_MULTI_OBJECTIVE_ACTIVE_DEADLINE_SECONDS` to override this value for a specific soak.
 
 The optimizer finishes the current trial before stopping and still writes a complete report. Deadline reports include `requested_duration_seconds`, `effective_duration_gate`, `actual_duration_seconds`, `stop_reason`, `completed_count`, finalist count, and materialized count. If both `SLM_QWEN_RUN_UNTIL` and `SLM_QWEN_MIN_DURATION_SECONDS` are set, the later gate controls the run and `effective_duration_gate` records which gate was controlling. Expected stop reasons include `trial_count_reached`, `deadline_reached`, `min_duration_satisfied`, `search_space_exhausted`, and `max_deadline_trials_reached`.
+
+## Stage success and stopping conditions
+
+For a run with no configured time limit, `SLM_QWEN_MULTI_TRIALS` / `--trial-count` controls search duration. The default is `2` trials. The normal successful stop reason is `trial_count_reached`; `search_space_exhausted` is also a successful early stop when all available recipes have already been sampled.
+
+Startup and validation conclude successfully when config validation passes, the output directory exists, and free disk is at or above `SLM_QWEN_MIN_FREE_DISK_GB`. The run fails before search if config validation fails, the output root cannot be created, or the disk guard writes `qwen-disk-guard-failure.json`.
+
+`baseline_evaluation` concludes successfully when the baseline helper returns metrics and emits `baseline_evaluation complete`. Baseline quality, tinyBenchmarks, or latency failures are recorded as `baseline.*.failed` metrics when handled by the helper; only uncaught setup/runtime errors stop the run.
+
+`width_group_discovery` concludes successfully when discovery is disabled, no width pruning is needed, an existing group map loads and validates, or model-based discovery writes `qwen-width-pruning-group-map.json` and records its hash. The run stops if group-map validation fails, configured group IDs are unknown, or structured width search space validation finds no enabled target/layer/group choices.
+
+`optuna_search` or `deterministic_search` concludes successfully when the configured trial count is reached or search space exhaustion is detected. Each successful trial samples params, records recipe uniqueness, passes the quality gate, logs MLflow metrics, and appends a `COMPLETE` trial result. A trial can fail without stopping the stage when its failure is captured in `failure_modes` and appended as a `FAIL` result; uncaught sampler, Optuna, process, or pod failures stop the job.
+
+`checkpoint_materialization` is skipped successfully unless checkpoint materialization is enabled, policy is `lean`, `checkpoint_top_k` is positive, at least one completed trial exists, and a trial-count or seconds interval has elapsed. When triggered, it concludes successfully after ranking current completed trials, materializing the selected top candidates or recording their failures, writing `qwen-checkpoint-materialization-report.json`, pruning old checkpoint generations according to retention, and emitting `checkpoint_materialization complete`.
+
+Ranking and finalist selection conclude successfully when the Pareto front is computed, finalist trial numbers are selected, and ranked trial results are produced. Unexpected ranking/frontier exceptions stop the run.
+
+`finalist_materialization` runs only in lean mode and concludes successfully when selected finalists are materialized, tinyBenchmarks and deployment latency benchmarking are attempted, retained finalist artifacts are preserved, non-finalist calibration materializations are cleaned up, failures are attached to affected trial results, and `finalist_materialization complete` is emitted. In per-trial mode this stage is skipped because candidates were already materialized during trial execution.
+
+`reporting` concludes successfully when the final report, Pareto/trade-off artifacts, Prometheus metrics, and MLflow summary are written, `reporting complete` is emitted, and the command returns a `QwenMultiObjectiveReport`.
 
 If `optuna` or `lm_eval` is missing, install dependencies first:
 
