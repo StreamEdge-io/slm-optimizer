@@ -11,6 +11,8 @@ tasks="${SLM_QWEN_TINYBENCH_TASKS:-tinyBenchmarks}"
 device="${SLM_QWEN_MULTI_DEVICE:-cuda}"
 benchmark_iterations="${SLM_QWEN_BENCHMARK_ITERATIONS:-3}"
 benchmark_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
+benchmark_gpu_devices="${SLM_QWEN_BENCHMARK_GPU_DEVICES:-}"
+benchmark_max_parallelism="${SLM_QWEN_BENCHMARK_MAX_PARALLELISM:-1}"
 materialization_policy="${SLM_QWEN_MATERIALIZATION_POLICY:-lean}"
 finalist_top_k="${SLM_QWEN_FINALIST_TOP_K:-3}"
 latency_calibration_count="${SLM_QWEN_LATENCY_CALIBRATION_COUNT:-3}"
@@ -63,6 +65,8 @@ Environment:
   SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL Maximum structured width groups per trial. Default: 1
   SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK Set to 1 for smoke-only dense width artifact materialization.
   SLM_QWEN_BENCHMARK_ITERATIONS      Latency benchmark iterations. Default: 3
+  SLM_QWEN_BENCHMARK_GPU_DEVICES     Optional comma-separated GPU IDs for parallel finalist benchmarking.
+  SLM_QWEN_BENCHMARK_MAX_PARALLELISM Max concurrent benchmark workers. Default: 1
   SLM_QWEN_MATERIALIZATION_POLICY    lean or per-trial. Default: lean
   SLM_QWEN_FINALIST_TOP_K            Additional top quality finalists. Default: 3
   SLM_QWEN_LATENCY_CALIBRATION_COUNT Calibration sample count. Default: 3
@@ -223,6 +227,7 @@ args=(
   --width-group-max-groups-per-trial "$width_group_max_groups_per_trial"
   --benchmark-iterations "$benchmark_iterations"
   --benchmark-max-new-tokens "$benchmark_tokens"
+  --benchmark-max-parallelism "$benchmark_max_parallelism"
   --materialization-policy "$materialization_policy"
   --finalist-top-k "$finalist_top_k"
   --latency-calibration-count "$latency_calibration_count"
@@ -238,6 +243,10 @@ args=(
 
 if [[ "${SLM_QWEN_DISABLE_LATENCY_CALIBRATION:-0}" == "1" ]]; then
   args+=(--disable-latency-calibration)
+fi
+
+if [[ -n "$benchmark_gpu_devices" ]]; then
+  args+=(--benchmark-gpu-devices "$benchmark_gpu_devices")
 fi
 
 if [[ "$enable_checkpoint_materialization" == "1" ]]; then
