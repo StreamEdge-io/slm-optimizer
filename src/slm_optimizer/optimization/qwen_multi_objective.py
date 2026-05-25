@@ -123,6 +123,7 @@ class QwenMultiObjectiveConfig:
     checkpoint_top_k: int = 1
     checkpoint_retention_limit: int = 1
     checkpoint_selection_mode: str = CHECKPOINT_SELECTION_BEST_SO_FAR
+    checkpoint_tinybenchmarks_enabled: bool = True
     min_free_disk_gb: float = 50.0
     run_until: str | None = None
     min_duration_seconds: float | None = None
@@ -283,6 +284,7 @@ class QwenMultiObjectiveReport:
     checkpoint_top_k: int = 1
     checkpoint_retention_limit: int = 1
     checkpoint_selection_mode: str = CHECKPOINT_SELECTION_BEST_SO_FAR
+    checkpoint_tinybenchmarks_enabled: bool = True
     min_free_disk_gb: float = 50.0
     width_pruning_group_map_path: str | None = None
     width_pruning_group_map_hash: str | None = None
@@ -326,6 +328,7 @@ class QwenMultiObjectiveReport:
             "checkpoint_top_k": self.checkpoint_top_k,
             "checkpoint_retention_limit": self.checkpoint_retention_limit,
             "checkpoint_selection_mode": self.checkpoint_selection_mode,
+            "checkpoint_tinybenchmarks_enabled": self.checkpoint_tinybenchmarks_enabled,
             "min_free_disk_gb": self.min_free_disk_gb,
             "width_pruning_group_map_path": self.width_pruning_group_map_path,
             "width_pruning_group_map_hash": self.width_pruning_group_map_hash,
@@ -488,6 +491,7 @@ def run_qwen_multi_objective_optimization(
         checkpoint_top_k=run_config.checkpoint_top_k,
         checkpoint_retention_limit=run_config.checkpoint_retention_limit,
         checkpoint_selection_mode=run_config.checkpoint_selection_mode,
+        checkpoint_tinybenchmarks_enabled=run_config.checkpoint_tinybenchmarks_enabled,
         min_free_disk_gb=run_config.min_free_disk_gb,
         width_pruning_group_map_path=run_config.width_pruning_group_map_path,
         width_pruning_group_map_hash=run_config.width_pruning_group_map_hash,
@@ -1136,6 +1140,7 @@ def _maybe_materialize_checkpoint(
             checkpoint_rank=rank,
             checkpoint_trial_count=_completed_trial_count(trial_results),
             baseline_metrics=baseline_metrics,
+            skip_tinybenchmarks=not config.checkpoint_tinybenchmarks_enabled,
         )
         checkpoint_artifact_uri = materialized.artifact_uri
         checkpoint_metrics = {key: value for key, value in materialized.metrics.items() if key.startswith("checkpoint.")}
@@ -1207,8 +1212,12 @@ def _checkpoint_trigger(
     if not trial_results:
         return None
     latest_trial_number = trial_results[-1].trial_number
+    completed_count = _completed_trial_count(trial_results)
+    if completed_count == 0:
+        return None
     if (
         config.checkpoint_interval_trials > 0
+        and config.checkpoint_selection_mode == CHECKPOINT_SELECTION_INTERVAL_ALIGNED
         and latest_trial_number > 0
         and latest_trial_number % config.checkpoint_interval_trials == 0
         and latest_trial_number != checkpoint_state.last_trial_interval_boundary
@@ -1224,9 +1233,16 @@ def _checkpoint_trigger(
             interval_boundary=latest_trial_number,
             target_trial_number=target_trial_number,
         )
-    completed_count = _completed_trial_count(trial_results)
-    if completed_count == 0:
-        return None
+    if (
+        config.checkpoint_interval_trials > 0
+        and config.checkpoint_selection_mode == CHECKPOINT_SELECTION_BEST_SO_FAR
+        and completed_count - checkpoint_state.last_trial_count >= config.checkpoint_interval_trials
+    ):
+        return _CheckpointTrigger(
+            label=f"trials:{config.checkpoint_interval_trials}",
+            trigger_type="trials",
+            interval_boundary=completed_count,
+        )
     if config.checkpoint_interval_seconds > 0 and time.monotonic() - checkpoint_state.last_monotonic >= config.checkpoint_interval_seconds:
         return _CheckpointTrigger(
             label=f"seconds:{config.checkpoint_interval_seconds:g}",
@@ -1361,6 +1377,7 @@ def _materialize_lean_calibration_candidate(
     checkpoint_rank: int | None = None,
     checkpoint_trial_count: int | None = None,
     benchmark_gpu_device: str | None = None,
+    skip_tinybenchmarks: bool = False,
 ) -> QwenMultiObjectiveTrialResult:
     trial_root = config.output_dir / f"trial-{result.trial_number:04d}"
     quality_dir = trial_root / "quality"
@@ -1397,21 +1414,29 @@ def _materialize_lean_calibration_candidate(
         if retain_artifact and stage_name == "finalist" and tinybenchmarks_runner is run_tinybenchmarks:
             metrics.update(_run_candidate_kd(config, candidate_manifest.candidate_dir, result))
 
-        tinybench_report = tinybenchmarks_runner(
-            TinyBenchmarksConfig(
-                run_id=f"{config.run_id}-{result.candidate_id}-{stage_name}",
-                model_path=str(candidate_manifest.candidate_dir),
-                output_dir=tinybench_dir,
-                tasks=config.tinybenchmarks_tasks,
-                device=config.device,
-                batch_size=config.tinybenchmarks_batch_size,
-                local_files_only=config.local_files_only,
-                limit=config.tinybenchmarks_limit,
-                generation_max_tokens=config.tinybenchmarks_generation_max_tokens,
+        if skip_tinybenchmarks:
+            tinybench_score = result.benchmark_score
+            tinybench_ran = 0.0
+            metrics["tinybenchmarks.skipped"] = 1.0
+        else:
+            tinybench_report = tinybenchmarks_runner(
+                TinyBenchmarksConfig(
+                    run_id=f"{config.run_id}-{result.candidate_id}-{stage_name}",
+                    model_path=str(candidate_manifest.candidate_dir),
+                    output_dir=tinybench_dir,
+                    tasks=config.tinybenchmarks_tasks,
+                    device=config.device,
+                    batch_size=config.tinybenchmarks_batch_size,
+                    local_files_only=config.local_files_only,
+                    limit=config.tinybenchmarks_limit,
+                    generation_max_tokens=config.tinybenchmarks_generation_max_tokens,
+                )
             )
-        )
-        if tinybench_report.failure_modes:
-            raise RuntimeError(";".join(tinybench_report.failure_modes))
+            if tinybench_report.failure_modes:
+                raise RuntimeError(";".join(tinybench_report.failure_modes))
+            tinybench_score = tinybench_report.benchmark_score
+            tinybench_ran = 1.0
+            metrics.update(tinybench_report.mlflow_metrics())
 
         benchmark_report = benchmark_qwen_candidates(
             QwenCandidateBenchmarkConfig(
@@ -1431,10 +1456,9 @@ def _materialize_lean_calibration_candidate(
             raise RuntimeError(";".join(benchmark_report.candidates[0].failure_modes))
         benchmark = benchmark_report.candidates[0]
         width_materialization = dict(getattr(candidate_manifest, "pruning", {})).get("width_materialization")
-        metrics.update(tinybench_report.mlflow_metrics())
         metrics.update(
             {
-                "objective.benchmark_score": tinybench_report.benchmark_score,
+                "objective.benchmark_score": tinybench_score,
                 "objective.latency_p95_seconds": benchmark.latency_p95_seconds,
                 "objective.latency_source.search_masked": 0.0,
                 "objective.latency_source.deployment": 1.0,
@@ -1457,6 +1481,9 @@ def _materialize_lean_calibration_candidate(
                     "checkpoint.rank": float(checkpoint_rank),
                     "checkpoint.completed_trial_count": float(checkpoint_trial_count or 0),
                     "checkpoint.retained": 1.0,
+                    "checkpoint.tinybenchmarks_enabled": 0.0 if skip_tinybenchmarks else 1.0,
+                    "checkpoint.tinybenchmarks_ran": tinybench_ran,
+                    "checkpoint.tinybenchmarks_skipped": 1.0 if skip_tinybenchmarks else 0.0,
                 }
             )
         metrics = _metrics_with_baseline_deltas(metrics, baseline_metrics)
@@ -1478,7 +1505,7 @@ def _materialize_lean_calibration_candidate(
         )
         return replace(
             result,
-            benchmark_score=tinybench_report.benchmark_score,
+            benchmark_score=tinybench_score,
             latency_p95_seconds=benchmark.latency_p95_seconds,
             benchmark_gpu_device=benchmark_gpu_device,
             benchmark_started_at=metrics["benchmark.started_at"],
@@ -1506,6 +1533,9 @@ def _materialize_lean_calibration_candidate(
                     "checkpoint.rank": float(checkpoint_rank),
                     "checkpoint.completed_trial_count": float(checkpoint_trial_count or 0),
                     "checkpoint.retained": 0.0,
+                    "checkpoint.tinybenchmarks_enabled": 0.0 if skip_tinybenchmarks else 1.0,
+                    "checkpoint.tinybenchmarks_ran": 0.0,
+                    "checkpoint.tinybenchmarks_skipped": 1.0 if skip_tinybenchmarks else 0.0,
                 }
             )
         metrics = _metrics_with_baseline_deltas(metrics, baseline_metrics)
@@ -2700,6 +2730,12 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("SLM_QWEN_CHECKPOINT_SELECTION_MODE", CHECKPOINT_SELECTION_BEST_SO_FAR),
         help="Checkpoint candidate selection mode. best_so_far ranks current candidates; interval_aligned targets exact trial-number interval boundaries.",
     )
+    parser.add_argument(
+        "--disable-checkpoint-tinybenchmarks",
+        action="store_true",
+        default=os.environ.get("SLM_QWEN_CHECKPOINT_TINYBENCHMARKS", "1") == "0",
+        help="Skip tinyBenchmarks for periodic checkpoint materializations only.",
+    )
     parser.add_argument("--min-free-disk-gb", type=float, default=float(os.environ.get("SLM_QWEN_MIN_FREE_DISK_GB", "50")))
     parser.add_argument("--mlflow-tracking-uri")
     parser.add_argument("--mlflow-experiment-name", default="qwen-multi-objective")
@@ -2816,6 +2852,7 @@ def main(argv: list[str] | None = None) -> int:
             checkpoint_top_k=args.checkpoint_top_k,
             checkpoint_retention_limit=args.checkpoint_retention_limit,
             checkpoint_selection_mode=args.checkpoint_selection_mode,
+            checkpoint_tinybenchmarks_enabled=not args.disable_checkpoint_tinybenchmarks,
             min_free_disk_gb=args.min_free_disk_gb,
             run_until=args.run_until,
             min_duration_seconds=args.min_duration_seconds,
@@ -2931,6 +2968,7 @@ def _log_trial_to_mlflow(
                 "benchmark.gpu_device": benchmark_gpu_device or "",
                 "checkpoint_materialization_enabled": str(config.checkpoint_materialization_enabled).lower(),
                 "checkpoint.selection_mode": config.checkpoint_selection_mode,
+                "checkpoint_tinybenchmarks_enabled": str(config.checkpoint_tinybenchmarks_enabled).lower(),
                 **{f"trial.{key}": str(value) for key, value in params.items()},
             }
         )
@@ -3029,6 +3067,7 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "checkpoint_top_k": str(report.checkpoint_top_k),
         "checkpoint_retention_limit": str(report.checkpoint_retention_limit),
         "checkpoint_selection_mode": report.checkpoint_selection_mode,
+        "checkpoint_tinybenchmarks_enabled": str(report.checkpoint_tinybenchmarks_enabled).lower(),
         "width_pruning_group_map_path": report.width_pruning_group_map_path or "",
         "width_pruning_group_map_hash": report.width_pruning_group_map_hash or "",
         "exhausted_search_space": str(report.exhausted_search_space).lower(),
