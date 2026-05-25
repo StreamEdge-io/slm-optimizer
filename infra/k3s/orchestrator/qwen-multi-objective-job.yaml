@@ -57,6 +57,10 @@ spec:
               else
                 latency_calibration_args=()
               fi
+              pareto_finalist_args=()
+              if [[ -n "${SLM_QWEN_PARETO_FINALIST_TOP_K:-}" ]]; then
+                pareto_finalist_args+=(--pareto-finalist-top-k "$SLM_QWEN_PARETO_FINALIST_TOP_K")
+              fi
               checkpoint_args=(
                 --checkpoint-interval-trials "$SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS"
                 --checkpoint-interval-seconds "$SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS"
@@ -109,6 +113,7 @@ spec:
                 --mlflow-experiment-name "$SLM_QWEN_MULTI_EXPERIMENT" \
                 "${allow_width_dense_fallback_args[@]}" \
                 "${latency_calibration_args[@]}" \
+                "${pareto_finalist_args[@]}" \
                 "${checkpoint_args[@]}" \
                 "${tinybench_args[@]}" \
                 "${width_group_args[@]}" \
@@ -162,6 +167,8 @@ spec:
               value: "__MATERIALIZATION_POLICY__"
             - name: SLM_QWEN_FINALIST_TOP_K
               value: "__FINALIST_TOP_K__"
+            - name: SLM_QWEN_PARETO_FINALIST_TOP_K
+              value: "__PARETO_FINALIST_TOP_K__"
             - name: SLM_QWEN_LATENCY_CALIBRATION_COUNT
               value: "__LATENCY_CALIBRATION_COUNT__"
             - name: SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION

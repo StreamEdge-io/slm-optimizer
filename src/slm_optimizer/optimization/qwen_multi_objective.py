@@ -93,6 +93,7 @@ class QwenMultiObjectiveConfig:
     benchmark_iterations: int = 3
     benchmark_max_new_tokens: int = 16
     finalist_top_k: int = 3
+    pareto_finalist_top_k: int | None = None
     latency_calibration_enabled: bool = True
     latency_calibration_count: int = 3
     checkpoint_materialization_enabled: bool = False
@@ -145,6 +146,9 @@ class QwenMultiObjectiveTrialResult:
     pareto_candidate: bool
     materialization_policy: str
     finalist_candidate: bool = False
+    pareto_finalist_retained: bool = False
+    pareto_finalist_skipped: bool = False
+    extra_quality_finalist: bool = False
     materialized: bool = False
     artifact_uri: str | None = None
     mlflow_run_id: str | None = None
@@ -166,6 +170,9 @@ class QwenMultiObjectiveTrialResult:
             "pareto_candidate": self.pareto_candidate,
             "materialization_policy": self.materialization_policy,
             "finalist_candidate": self.finalist_candidate,
+            "pareto_finalist_retained": self.pareto_finalist_retained,
+            "pareto_finalist_skipped": self.pareto_finalist_skipped,
+            "extra_quality_finalist": self.extra_quality_finalist,
             "materialized": self.materialized,
             "artifact_uri": self.artifact_uri,
             "mlflow_run_id": self.mlflow_run_id,
@@ -216,6 +223,10 @@ class QwenMultiObjectiveReport:
     wall_clock_seconds: float
     materialization_policy: str
     finalist_top_k: int
+    pareto_finalist_top_k: int | None
+    pareto_retained_count: int
+    pareto_skipped_count: int
+    extra_quality_finalist_count: int
     latency_calibration_enabled: bool
     latency_calibration_count: int
     checkpoint_materialization_enabled: bool = False
@@ -250,6 +261,10 @@ class QwenMultiObjectiveReport:
             "wall_clock_seconds": self.wall_clock_seconds,
             "materialization_policy": self.materialization_policy,
             "finalist_top_k": self.finalist_top_k,
+            "pareto_finalist_top_k": self.pareto_finalist_top_k,
+            "pareto_retained_count": self.pareto_retained_count,
+            "pareto_skipped_count": self.pareto_skipped_count,
+            "extra_quality_finalist_count": self.extra_quality_finalist_count,
             "latency_calibration_enabled": self.latency_calibration_enabled,
             "latency_calibration_count": self.latency_calibration_count,
             "checkpoint_materialization_enabled": self.checkpoint_materialization_enabled,
@@ -359,8 +374,18 @@ def run_qwen_multi_objective_optimization(
 
     pareto_front = _compute_pareto_front(trial_results)
     pareto_numbers = {point.trial_number for point in pareto_front}
-    finalist_numbers = _select_finalist_trial_numbers(trial_results, pareto_numbers, run_config.finalist_top_k)
-    ranked = _rank_trials(trial_results, pareto_numbers, finalist_numbers)
+    retained_pareto_numbers = _select_pareto_finalist_trial_numbers(
+        trial_results,
+        pareto_numbers,
+        run_config.pareto_finalist_top_k,
+    )
+    finalist_numbers = _select_finalist_trial_numbers(
+        trial_results,
+        pareto_numbers,
+        run_config.finalist_top_k,
+        pareto_finalist_top_k=run_config.pareto_finalist_top_k,
+    )
+    ranked = _rank_trials(trial_results, pareto_numbers, finalist_numbers, retained_pareto_numbers)
     if run_config.materialization_policy == MATERIALIZATION_POLICY_LEAN:
         _emit_optimizer_stage("finalist_materialization", "start", run_config, finalist_count=len(finalist_numbers))
         ranked = _materialize_lean_finalists(run_config, ranked, tinybenchmarks_runner, baseline_metrics)
@@ -384,6 +409,10 @@ def run_qwen_multi_objective_optimization(
         wall_clock_seconds=wall_clock_seconds,
         materialization_policy=run_config.materialization_policy,
         finalist_top_k=run_config.finalist_top_k,
+        pareto_finalist_top_k=run_config.pareto_finalist_top_k,
+        pareto_retained_count=len(retained_pareto_numbers),
+        pareto_skipped_count=max(0, len(pareto_numbers) - len(retained_pareto_numbers)),
+        extra_quality_finalist_count=sum(1 for result in ranked if result.extra_quality_finalist),
         latency_calibration_enabled=run_config.latency_calibration_enabled,
         latency_calibration_count=run_config.latency_calibration_count,
         checkpoint_materialization_enabled=run_config.checkpoint_materialization_enabled,
@@ -532,7 +561,9 @@ def _rank_trials(
     trial_results: Sequence[QwenMultiObjectiveTrialResult],
     pareto_numbers: set[int],
     finalist_numbers: set[int],
+    retained_pareto_numbers: set[int] | None = None,
 ) -> tuple[QwenMultiObjectiveTrialResult, ...]:
+    retained_pareto_numbers = set(pareto_numbers if retained_pareto_numbers is None else retained_pareto_numbers)
     return tuple(
         QwenMultiObjectiveTrialResult(
             trial_number=result.trial_number,
@@ -544,6 +575,9 @@ def _rank_trials(
             pareto_candidate=result.trial_number in pareto_numbers,
             materialization_policy=result.materialization_policy,
             finalist_candidate=result.trial_number in finalist_numbers,
+            pareto_finalist_retained=result.trial_number in retained_pareto_numbers,
+            pareto_finalist_skipped=result.trial_number in pareto_numbers and result.trial_number not in retained_pareto_numbers,
+            extra_quality_finalist=result.trial_number in finalist_numbers and result.trial_number not in pareto_numbers,
             materialized=result.materialized,
             artifact_uri=result.artifact_uri,
             mlflow_run_id=getattr(result, "mlflow_run_id", None),
@@ -1993,6 +2027,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--benchmark-iterations", type=int, default=3)
     parser.add_argument("--benchmark-max-new-tokens", type=int, default=16)
     parser.add_argument("--finalist-top-k", type=int, default=int(os.environ.get("SLM_QWEN_FINALIST_TOP_K", "3")))
+    parser.add_argument(
+        "--pareto-finalist-top-k",
+        type=int,
+        default=_parse_optional_int_env("SLM_QWEN_PARETO_FINALIST_TOP_K"),
+        help="Maximum Pareto candidates retained as finalists. Unset or negative keeps all Pareto candidates.",
+    )
     parser.add_argument("--disable-latency-calibration", action="store_true")
     parser.add_argument(
         "--latency-calibration-count",
@@ -2088,6 +2128,7 @@ def main(argv: list[str] | None = None) -> int:
             benchmark_iterations=args.benchmark_iterations,
             benchmark_max_new_tokens=args.benchmark_max_new_tokens,
             finalist_top_k=args.finalist_top_k,
+            pareto_finalist_top_k=args.pareto_finalist_top_k,
             latency_calibration_enabled=not args.disable_latency_calibration,
             latency_calibration_count=args.latency_calibration_count,
             checkpoint_materialization_enabled=args.enable_checkpoint_materialization,
@@ -2121,6 +2162,13 @@ def _parse_csv_values(value: str, *, field_name: str) -> tuple[str, ...]:
 
 def _parse_optional_csv_values(value: str) -> tuple[str, ...]:
     return tuple(item.strip() for item in value.split(",") if item.strip())
+
+
+def _parse_optional_int_env(name: str) -> int | None:
+    value = os.environ.get(name)
+    if value is None or not value.strip():
+        return None
+    return int(value)
 
 
 def _parse_width_keep_ratios(value: str) -> tuple[float, ...]:
@@ -2255,6 +2303,7 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "latency_calibration_enabled": str(report.latency_calibration_enabled).lower(),
         "latency_calibration_count": str(report.latency_calibration_count),
         "finalist_top_k": str(report.finalist_top_k),
+        "pareto_finalist_top_k": "" if report.pareto_finalist_top_k is None else str(report.pareto_finalist_top_k),
         "checkpoint_materialization_enabled": str(report.checkpoint_materialization_enabled).lower(),
         "checkpoint_interval_trials": str(report.checkpoint_interval_trials),
         "checkpoint_interval_seconds": str(report.checkpoint_interval_seconds),
@@ -2272,7 +2321,11 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
     for trial in report.trials:
         prefix = f"trial.{trial.trial_number}"
         params[f"{prefix}.candidate_id"] = trial.candidate_id
+        params[f"{prefix}.pareto_candidate"] = str(trial.pareto_candidate).lower()
         params[f"{prefix}.finalist_candidate"] = str(trial.finalist_candidate).lower()
+        params[f"{prefix}.pareto_finalist_retained"] = str(trial.pareto_finalist_retained).lower()
+        params[f"{prefix}.pareto_finalist_skipped"] = str(trial.pareto_finalist_skipped).lower()
+        params[f"{prefix}.extra_quality_finalist"] = str(trial.extra_quality_finalist).lower()
         params[f"{prefix}.materialized"] = str(trial.materialized).lower()
         params[f"{prefix}.recipe_only"] = str(not trial.materialized).lower()
         params[f"{prefix}.artifact_uri"] = trial.artifact_uri or ""
@@ -2289,6 +2342,10 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
         "summary.exhausted_search_space": float(report.exhausted_search_space),
         "summary.actual_duration_seconds": float(report.wall_clock_seconds),
         "summary.finalist_count": float(sum(1 for trial in report.trials if trial.finalist_candidate)),
+        "summary.pareto_count": float(report.pareto_count),
+        "summary.pareto_retained_count": float(report.pareto_retained_count),
+        "summary.pareto_skipped_count": float(report.pareto_skipped_count),
+        "summary.extra_quality_finalist_count": float(report.extra_quality_finalist_count),
         "summary.materialized_count": float(sum(1 for trial in report.trials if trial.materialized)),
         "summary.retained_artifact_count": float(
             sum(1 for trial in report.trials if trial.metrics.get("materialization.retained_artifact") == 1.0)
@@ -2325,6 +2382,9 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "pareto_candidate",
                 "materialization_policy",
                 "finalist_candidate",
+                "pareto_finalist_retained",
+                "pareto_finalist_skipped",
+                "extra_quality_finalist",
                 "materialized",
                 "benchmark_score",
                 "latency_p95_seconds",
@@ -2351,6 +2411,9 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "pareto_candidate": trial.pareto_candidate,
                     "materialization_policy": trial.materialization_policy,
                     "finalist_candidate": trial.finalist_candidate,
+                    "pareto_finalist_retained": trial.pareto_finalist_retained,
+                    "pareto_finalist_skipped": trial.pareto_finalist_skipped,
+                    "extra_quality_finalist": trial.extra_quality_finalist,
                     "materialized": trial.materialized,
                     "benchmark_score": trial.benchmark_score,
                     "latency_p95_seconds": trial.latency_p95_seconds,
@@ -2374,6 +2437,9 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
             "pareto_candidate": trial.pareto_candidate,
             "materialization_policy": trial.materialization_policy,
             "finalist_candidate": trial.finalist_candidate,
+            "pareto_finalist_retained": trial.pareto_finalist_retained,
+            "pareto_finalist_skipped": trial.pareto_finalist_skipped,
+            "extra_quality_finalist": trial.extra_quality_finalist,
             "materialized": trial.materialized,
             "benchmark_score": trial.benchmark_score,
             "latency_p95_seconds": trial.latency_p95_seconds,
@@ -2560,8 +2626,10 @@ def _select_finalist_trial_numbers(
     trial_results: Sequence[QwenMultiObjectiveTrialResult],
     pareto_numbers: set[int],
     finalist_top_k: int,
+    *,
+    pareto_finalist_top_k: int | None = None,
 ) -> set[int]:
-    finalist_numbers = set(pareto_numbers)
+    finalist_numbers = _select_pareto_finalist_trial_numbers(trial_results, pareto_numbers, pareto_finalist_top_k)
     if finalist_top_k == 0:
         return finalist_numbers
     quality_ranked = sorted(
@@ -2574,6 +2642,27 @@ def _select_finalist_trial_numbers(
     )
     finalist_numbers.update(trial.trial_number for trial in quality_ranked[:finalist_top_k])
     return finalist_numbers
+
+
+def _select_pareto_finalist_trial_numbers(
+    trial_results: Sequence[QwenMultiObjectiveTrialResult],
+    pareto_numbers: set[int],
+    pareto_finalist_top_k: int | None,
+) -> set[int]:
+    if pareto_finalist_top_k is None or pareto_finalist_top_k < 0:
+        return set(pareto_numbers)
+    if pareto_finalist_top_k == 0:
+        return set()
+    by_number = {trial.trial_number: trial for trial in trial_results}
+    ranked = sorted(
+        (by_number[number] for number in pareto_numbers if number in by_number),
+        key=lambda trial: (
+            -_quality_score(trial),
+            trial.latency_p95_seconds,
+            trial.trial_number,
+        ),
+    )
+    return {trial.trial_number for trial in ranked[:pareto_finalist_top_k]}
 
 
 def _quality_score(trial: QwenMultiObjectiveTrialResult) -> float:
