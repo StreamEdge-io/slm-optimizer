@@ -21,7 +21,37 @@ The distillation primitive selects loss behavior from pruning metadata:
 
 ## Metrics
 
-`KDMetadata.mlflow_metrics()` emits:
+`KDMetadata.mlflow_metrics()` emits synthetic/linear KD progress and health metrics:
+
+- `kd.epoch.total`
+- `kd.epoch.completed`
+- `kd.progress.percent`
+- `kd.epoch.duration_seconds_p95`
+- `kd.stage.duration_seconds_p95`
+- `kd.examples.count`
+- `kd.loss.initial`
+- `kd.loss.final`
+- `kd.loss.delta`
+- `kd.quality.final`
+- `kd.quality.target`
+- `kd.quality.gap`
+
+Duration metrics are p95 metrics. For a single observed KD stage in one run, `kd.stage.duration_seconds_p95` equals that observed stage duration.
+
+The true teacher-student HF/Qwen smoke and soak path emits iteration-level KD metrics because it currently runs fixed KD iterations rather than full training epochs:
+
+- `kd.iteration.total`
+- `kd.iteration.completed`
+- `kd.progress.percent`
+- `kd.iteration.duration_seconds_p95`
+- `kd.stage.duration_seconds_p95`
+- `kd.tokens.processed`
+- `kd.loss.initial`
+- `kd.loss.final`
+- `kd.loss.delta`
+- `kd.cuda.memory_allocated_mb.final`
+
+The legacy synthetic/linear KD metric names remain available for compatibility:
 
 - `kd_loss_initial`
 - `kd_loss_final`

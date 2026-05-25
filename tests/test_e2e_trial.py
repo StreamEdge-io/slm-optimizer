@@ -15,6 +15,109 @@ from slm_optimizer.optimization.e2e_trial import (
 )
 
 
+class FakeTensor:
+    def __init__(self, value=1.0):
+        self.value = value
+
+    def to(self, _device):
+        return self
+
+    def clone(self):
+        return self
+
+    def sum(self):
+        return self
+
+    def item(self):
+        return self.value
+
+
+class FakeLoss(FakeTensor):
+    def backward(self):
+        return None
+
+    def detach(self):
+        return self
+
+    def cpu(self):
+        return self
+
+
+class FakeParameter:
+    def __init__(self):
+        self.requires_grad = True
+
+    def requires_grad_(self, value):
+        self.requires_grad = value
+
+
+class FakeOptimizer:
+    def __init__(self, _params, lr):
+        self.lr = lr
+
+    def zero_grad(self, set_to_none=True):
+        return None
+
+    def step(self):
+        return None
+
+
+class FakeTorch:
+    float16 = "float16"
+    float32 = "float32"
+
+    class cuda:
+        @staticmethod
+        def is_available():
+            return False
+
+    class optim:
+        SGD = FakeOptimizer
+
+
+class FakeTokenizer:
+    pad_token_id = None
+
+    @classmethod
+    def from_pretrained(cls, *_args, **_kwargs):
+        return cls()
+
+    def __call__(self, _prompts, return_tensors, padding):
+        return {"input_ids": FakeTensor(11), "attention_mask": FakeTensor(11)}
+
+    def save_pretrained(self, _path):
+        return None
+
+
+class FakeModel:
+    def __init__(self):
+        self.parameter = FakeParameter()
+        self.losses = [0.3, 0.2, 0.1]
+
+    @classmethod
+    def from_pretrained(cls, *_args, **_kwargs):
+        return cls()
+
+    def to(self, _device):
+        return self
+
+    def train(self):
+        return None
+
+    def parameters(self):
+        return [self.parameter]
+
+    def get_output_embeddings(self):
+        return self
+
+    def __call__(self, **_kwargs):
+        value = self.losses.pop(0)
+        return types.SimpleNamespace(loss=FakeLoss(value))
+
+    def save_pretrained(self, _path):
+        return None
+
+
 class E2ETrialTests(unittest.TestCase):
     def test_full_trial_runs_hands_free_in_v5_order_and_writes_report(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -198,6 +301,37 @@ class E2ETrialTests(unittest.TestCase):
         self.assertTrue(report.lora["lora_skipped"])
         self.assertEqual(report.lora["lora_skip_reason"], "no_training_data")
         self.assertEqual(report.iterations, 50)
+
+    def test_qwen_real_model_path_emits_kd_iteration_health_metrics(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.e2e_trial._require_hf_runtime",
+            return_value=(FakeTorch, FakeTokenizer, FakeModel),
+        ):
+            report = run_e2e_trial(
+                E2ETrialConfig(
+                    run_id="qwen-kd-metrics",
+                    output_dir=Path(directory),
+                    model_id="Qwen/Qwen2-1.5B",
+                    local_files_only=True,
+                    device="cpu",
+                    skip_lora=True,
+                    iterations=3,
+                )
+            )
+
+        metrics = report.mlflow["metrics"]
+        self.assertEqual(metrics["kd.iteration.total"], 3.0)
+        self.assertEqual(metrics["kd.iteration.completed"], 3.0)
+        self.assertEqual(metrics["kd.progress.percent"], 100.0)
+        self.assertEqual(metrics["kd.tokens.processed"], 33.0)
+        self.assertGreaterEqual(metrics["kd.iteration.duration_seconds_p95"], 0.0)
+        self.assertGreaterEqual(metrics["kd.stage.duration_seconds_p95"], 0.0)
+        self.assertEqual(metrics["kd.loss.initial"], 0.3)
+        self.assertEqual(metrics["kd.loss.final"], 0.1)
+        self.assertEqual(metrics["kd.loss.delta"], -0.19999999999999998)
+        self.assertEqual(metrics["kd.cuda.memory_allocated_mb.final"], 0.0)
+        self.assertEqual(metrics["kd_proxy_loss_initial"], metrics["kd.loss.initial"])
+        self.assertEqual(metrics["kd_proxy_loss_final"], metrics["kd.loss.final"])
 
     def test_qwen_e2e_pytorchjob_manifest_targets_k3s_gpu_queue(self):
         manifest = build_qwen_e2e_pytorchjob_manifest(iterations=50)

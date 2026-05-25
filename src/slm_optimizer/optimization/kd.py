@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 from math import exp, log
+import time
 from typing import Mapping, Sequence
 
 from .pruning import ArtifactConvention, PruningMetadata
@@ -105,6 +106,7 @@ class KDTrainingResult:
     metadata: KDMetadata
     loss_curve: tuple[float, ...]
     quality_curve: tuple[float, ...]
+    epoch_duration_curve: tuple[float, ...]
     student: LinearStudent = field(repr=False)
 
 
@@ -158,7 +160,10 @@ def run_distillation(
 
     loss_curve: list[float] = []
     quality_curve: list[float] = []
+    epoch_duration_curve: list[float] = []
+    stage_start = time.monotonic()
     for _ in range(config.epochs):
+        epoch_start = time.monotonic()
         total_loss = 0.0
         for index, example in enumerate(examples):
             teacher_logits = teacher.logits(index)
@@ -168,10 +173,14 @@ def run_distillation(
             total_loss += loss
         loss_curve.append(total_loss / len(examples))
         quality_curve.append(_accuracy(student, examples))
+        epoch_duration_curve.append(round(time.monotonic() - epoch_start, 6))
+    stage_duration = round(time.monotonic() - stage_start, 6)
 
     teacher_frozen = teacher.logits_by_example == teacher_before
     final_quality = quality_curve[-1]
     quality_gap = max(0.0, config.target_quality - final_quality)
+    initial_loss = loss_curve[0]
+    final_loss = loss_curve[-1]
     artifact_uri = ArtifactConvention(
         config.artifact_root,
         config.experiment_name,
@@ -187,8 +196,20 @@ def run_distillation(
         quality_gap=quality_gap,
         artifact_uri=artifact_uri,
         metrics={
-            "kd_loss_initial": loss_curve[0],
-            "kd_loss_final": loss_curve[-1],
+            "kd.epoch.total": float(config.epochs),
+            "kd.epoch.completed": float(len(loss_curve)),
+            "kd.progress.percent": round(len(loss_curve) / config.epochs * 100.0, 6),
+            "kd.epoch.duration_seconds_p95": _percentile(epoch_duration_curve, 0.95),
+            "kd.stage.duration_seconds_p95": _percentile([stage_duration], 0.95),
+            "kd.examples.count": float(len(examples)),
+            "kd.loss.initial": initial_loss,
+            "kd.loss.final": final_loss,
+            "kd.loss.delta": final_loss - initial_loss,
+            "kd.quality.final": final_quality,
+            "kd.quality.target": config.target_quality,
+            "kd.quality.gap": quality_gap,
+            "kd_loss_initial": initial_loss,
+            "kd_loss_final": final_loss,
             "benchmark_score": final_quality,
             "accuracy_delta": quality_gap,
         },
@@ -197,6 +218,7 @@ def run_distillation(
         metadata=metadata,
         loss_curve=tuple(loss_curve),
         quality_curve=tuple(quality_curve),
+        epoch_duration_curve=tuple(epoch_duration_curve),
         student=student,
     )
 
@@ -302,6 +324,14 @@ def _kl_divergence(target: Sequence[float], predicted: Sequence[float]) -> float
 
 def _cross_entropy(target: Sequence[float], predicted: Sequence[float]) -> float:
     return -sum(target_value * log(max(pred_value, 1e-12)) for target_value, pred_value in zip(target, predicted))
+
+
+def _percentile(values: Sequence[float], percentile: float) -> float:
+    if not values:
+        return 0.0
+    ranked = sorted(values)
+    index = min(len(ranked) - 1, max(0, int(round((len(ranked) - 1) * percentile))))
+    return round(ranked[index], 6)
 
 
 def _flex_subspace(
