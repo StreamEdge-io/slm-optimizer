@@ -222,6 +222,85 @@ Short-soak checklist before scheduling a long soak:
 - Output persistence: `qwen-multi-objective-report.json`, `qwen-multi-objective-trials.csv`, Pareto/ranking reports, MLflow runs, and lifecycle evidence are available outside the pod.
 - Kubernetes resources: the Job requests and limits GPU resources, and long-soak resource limits are reviewed before increasing duration.
 
+## Thorough 100-Trial E2E Smoke
+
+Use this profile after the 2-trial width-random short soak passes and before scheduling a multi-hour unattended soak. It is intentionally more thorough than the short smoke and is expected to run longer than one hour because it combines 100 search trials, checkpoint materialization, 200 finalist KD epochs, finalist tinyBenchmarks, and 10-iteration deployment latency benchmarking.
+
+The profile keeps checkpoint materialization enabled so the run can preserve deployable best-so-far artifacts before final finalist selection. Checkpoint tinyBenchmarks are intentionally disabled to reduce checkpoint runtime and disk pressure; final finalist tinyBenchmarks remain enabled.
+
+```bash
+RUN_ID=qwen-e2e-100trial-hfcache-$(date -u +%Y%m%dT%H%M%SZ)
+
+K3S_QWEN_MULTI_OBJECTIVE_JOB_NAME="$RUN_ID" \
+SLM_QWEN_MULTI_RUN_ID="$RUN_ID" \
+SLM_QWEN_MULTI_ROOT="/var/lib/slm-optimizer/qwen-multi-objective/$RUN_ID" \
+SLM_QWEN_MULTI_EXPERIMENT="$RUN_ID" \
+SLM_QWEN_MULTI_STUDY="$RUN_ID" \
+SLM_QWEN_MULTI_TRIALS=100 \
+SLM_QWEN_MAX_DEADLINE_TRIALS=100000 \
+SLM_QWEN_MATERIALIZATION_POLICY=lean \
+SLM_QWEN_WIDTH_KEEP_RATIOS=0.90,0.95,0.99 \
+SLM_QWEN_WIDTH_TARGETS=self_attn,mlp \
+SLM_QWEN_WIDTH_GROUP_TARGETS=self_attn,mlp \
+SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL=1 \
+SLM_QWEN_WIDTH_GROUP_LAYER_MIN= \
+SLM_QWEN_WIDTH_GROUP_LAYER_MAX= \
+SLM_QWEN_KD_MODE=qwen-teacher-student \
+SLM_QWEN_KD_EPOCHS=200 \
+SLM_QWEN_KD_DEVICE_STRATEGY=auto \
+SLM_QWEN_KD_TEACHER_DEVICE= \
+SLM_QWEN_KD_STUDENT_DEVICE= \
+SLM_QWEN_KD_OPTIMIZER=sgd \
+SLM_QWEN_KD_TORCH_DTYPE=auto \
+SLM_QWEN_KD_ALLOW_HIGH_MEMORY=0 \
+SLM_QWEN_FINALIST_TOP_K=2 \
+SLM_QWEN_PARETO_FINALIST_TOP_K=2 \
+SLM_QWEN_LATENCY_CALIBRATION_COUNT=2 \
+SLM_QWEN_DISABLE_LATENCY_CALIBRATION=0 \
+SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION=1 \
+SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS=30 \
+SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS=0 \
+SLM_QWEN_CHECKPOINT_TOP_K=1 \
+SLM_QWEN_CHECKPOINT_RETENTION_LIMIT=1 \
+SLM_QWEN_CHECKPOINT_SELECTION_MODE=best_so_far \
+SLM_QWEN_CHECKPOINT_TINYBENCHMARKS=0 \
+SLM_QWEN_TINYBENCH_TASKS=tinyBenchmarks \
+SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS=256 \
+SLM_QWEN_BENCHMARK_ITERATIONS=10 \
+SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS=64 \
+SLM_QWEN_BENCHMARK_GPU_DEVICES=1,2 \
+SLM_QWEN_BENCHMARK_MAX_PARALLELISM=2 \
+SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=1 \
+SLM_QWEN_MIN_FREE_DISK_GB=50 \
+SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY=7.0 \
+SLM_QWEN_RUN_UNTIL= \
+SLM_QWEN_MIN_DURATION_SECONDS= \
+scripts/k3s/run-qwen-multi-objective-job-toaster.sh
+```
+
+Before launch, confirm the rendered k3s Job manifest contains the requested environment values, especially `SLM_QWEN_CHECKPOINT_TINYBENCHMARKS=0`, `SLM_QWEN_KD_EPOCHS=200`, `SLM_QWEN_BENCHMARK_ITERATIONS=10`, and `SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS=64`.
+
+Expected outputs:
+
+- original-model baseline quality and latency metrics before search starts
+- up to 100 search trials unless the run fails or exhausts the configured search space
+- best-so-far checkpoint materialization around completed trials 30, 60, and 90
+- checkpoint metrics showing `checkpoint.tinybenchmarks_skipped=1`
+- finalist Qwen teacher-student KD with 200 epochs
+- finalist tinyBenchmarks results
+- finalist and checkpoint deployment latency benchmarks using 10 measured iterations and 64 max new tokens
+- MLflow candidate runs plus summary metrics for search, checkpoint, finalist, KD, tinyBenchmarks, and latency stages
+- `qwen-multi-objective-report.json`, `qwen-multi-objective-trials.csv`, `qwen-checkpoint-materialization-report.json`, Pareto/ranking reports, and lifecycle evidence
+
+Post-run checklist:
+
+- `kubectl get job -n slm-training "$RUN_ID"` shows a completed Job or the failure is explained by pod logs.
+- The MLflow experiment named by `SLM_QWEN_MULTI_EXPERIMENT` contains the baseline run, candidate runs, and summary metrics.
+- `qwen-checkpoint-materialization-report.json` exists when at least one checkpoint interval is reached.
+- Finalist candidate directories contain deployable artifacts and manifests.
+- Benchmark reports record `max_new_tokens=64` and 10 measured iterations.
+- Local disk remains above the configured free-space guard, and retained checkpoint artifacts are limited by `SLM_QWEN_CHECKPOINT_RETENTION_LIMIT=1`.
+
 ## Materialization policies
 
 - `lean`: default. Trials run quality search and record recipe/quality metadata without calling candidate materialization for every trial. After search and finalist selection complete, only finalist trials are materialized, evaluated with tinyBenchmarks, and benchmarked for deployable latency. Non-finalist trials keep recipe and metric data with an empty artifact URI.
