@@ -47,6 +47,9 @@ FAILED_TRIAL_LATENCY_P95_SECONDS = 999999.0
 MATERIALIZATION_POLICY_LEAN = "lean"
 MATERIALIZATION_POLICY_PER_TRIAL = "per-trial"
 MATERIALIZATION_POLICIES = (MATERIALIZATION_POLICY_LEAN, MATERIALIZATION_POLICY_PER_TRIAL)
+CHECKPOINT_SELECTION_BEST_SO_FAR = "best_so_far"
+CHECKPOINT_SELECTION_INTERVAL_ALIGNED = "interval_aligned"
+CHECKPOINT_SELECTION_MODES = (CHECKPOINT_SELECTION_BEST_SO_FAR, CHECKPOINT_SELECTION_INTERVAL_ALIGNED)
 KD_MODE_QWEN_TEACHER_STUDENT = "qwen-teacher-student"
 KD_MODE_PRIMITIVE = "primitive"
 KD_MODE_DISABLED = "disabled"
@@ -119,6 +122,7 @@ class QwenMultiObjectiveConfig:
     checkpoint_interval_seconds: float = 0.0
     checkpoint_top_k: int = 1
     checkpoint_retention_limit: int = 1
+    checkpoint_selection_mode: str = CHECKPOINT_SELECTION_BEST_SO_FAR
     checkpoint_tinybenchmarks_enabled: bool = True
     min_free_disk_gb: float = 50.0
     run_until: str | None = None
@@ -222,19 +226,27 @@ class QwenMultiObjectiveTrialResult:
 class QwenCheckpointMaterializationRecord:
     checkpoint_id: str
     trigger: str
+    trigger_type: str
+    interval_boundary: int | None
+    target_trial_number: int | None
     completed_trial_count: int
     wall_clock_seconds: float
     retained: bool
     selected_trials: tuple[Mapping[str, object], ...]
+    skipped_trials: tuple[Mapping[str, object], ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return {
             "checkpoint_id": self.checkpoint_id,
             "trigger": self.trigger,
+            "trigger_type": self.trigger_type,
+            "interval_boundary": self.interval_boundary,
+            "target_trial_number": self.target_trial_number,
             "completed_trial_count": self.completed_trial_count,
             "wall_clock_seconds": self.wall_clock_seconds,
             "retained": self.retained,
             "selected_trials": [dict(trial) for trial in self.selected_trials],
+            "skipped_trials": [dict(trial) for trial in self.skipped_trials],
         }
 
 
@@ -271,6 +283,7 @@ class QwenMultiObjectiveReport:
     checkpoint_interval_seconds: float = 0.0
     checkpoint_top_k: int = 1
     checkpoint_retention_limit: int = 1
+    checkpoint_selection_mode: str = CHECKPOINT_SELECTION_BEST_SO_FAR
     checkpoint_tinybenchmarks_enabled: bool = True
     min_free_disk_gb: float = 50.0
     width_pruning_group_map_path: str | None = None
@@ -314,6 +327,7 @@ class QwenMultiObjectiveReport:
             "checkpoint_interval_seconds": self.checkpoint_interval_seconds,
             "checkpoint_top_k": self.checkpoint_top_k,
             "checkpoint_retention_limit": self.checkpoint_retention_limit,
+            "checkpoint_selection_mode": self.checkpoint_selection_mode,
             "checkpoint_tinybenchmarks_enabled": self.checkpoint_tinybenchmarks_enabled,
             "min_free_disk_gb": self.min_free_disk_gb,
             "width_pruning_group_map_path": self.width_pruning_group_map_path,
@@ -324,10 +338,19 @@ class QwenMultiObjectiveReport:
         }
 
 
+@dataclass(frozen=True)
+class _CheckpointTrigger:
+    label: str
+    trigger_type: str
+    interval_boundary: int | None = None
+    target_trial_number: int | None = None
+
+
 @dataclass
 class _CheckpointState:
     records: list[QwenCheckpointMaterializationRecord] = field(default_factory=list)
     last_trial_count: int = 0
+    last_trial_interval_boundary: int | None = None
     last_monotonic: float = 0.0
 
 
@@ -467,6 +490,7 @@ def run_qwen_multi_objective_optimization(
         checkpoint_interval_seconds=run_config.checkpoint_interval_seconds,
         checkpoint_top_k=run_config.checkpoint_top_k,
         checkpoint_retention_limit=run_config.checkpoint_retention_limit,
+        checkpoint_selection_mode=run_config.checkpoint_selection_mode,
         checkpoint_tinybenchmarks_enabled=run_config.checkpoint_tinybenchmarks_enabled,
         min_free_disk_gb=run_config.min_free_disk_gb,
         width_pruning_group_map_path=run_config.width_pruning_group_map_path,
@@ -1096,12 +1120,16 @@ def _maybe_materialize_checkpoint(
         "start",
         config,
         checkpoint_id=checkpoint_id,
-        trigger=trigger,
+        trigger=trigger.label,
+        trigger_type=trigger.trigger_type,
+        interval_boundary=trigger.interval_boundary,
+        target_trial_number=trigger.target_trial_number,
         trial_count=len(trial_results),
         completed_trial_count=_completed_trial_count(trial_results),
     )
-    ranked = _rank_current_trials_for_checkpoint(trial_results, config.checkpoint_top_k)
+    ranked = _checkpoint_selection_for_trigger(trial_results, config, trigger)
     selected_trials: list[Mapping[str, object]] = []
+    skipped_trials = _checkpoint_skips_for_trigger(trial_results, trigger)
     for rank, trial in enumerate(ranked[: config.checkpoint_top_k], start=1):
         materialized = _materialize_lean_calibration_candidate(
             config,
@@ -1139,14 +1167,20 @@ def _maybe_materialize_checkpoint(
         )
     record = QwenCheckpointMaterializationRecord(
         checkpoint_id=checkpoint_id,
-        trigger=trigger,
+        trigger=trigger.label,
+        trigger_type=trigger.trigger_type,
+        interval_boundary=trigger.interval_boundary,
+        target_trial_number=trigger.target_trial_number,
         completed_trial_count=_completed_trial_count(trial_results),
         wall_clock_seconds=round(time.monotonic() - start_monotonic, 6),
         retained=True,
         selected_trials=tuple(selected_trials),
+        skipped_trials=tuple(skipped_trials),
     )
     checkpoint_state.records.append(record)
     checkpoint_state.last_trial_count = record.completed_trial_count
+    if trigger.interval_boundary is not None:
+        checkpoint_state.last_trial_interval_boundary = trigger.interval_boundary
     checkpoint_state.last_monotonic = time.monotonic()
     _prune_checkpoint_materializations(config.output_dir, checkpoint_state, config.checkpoint_retention_limit)
     _write_checkpoint_report(config.output_dir, checkpoint_state.records)
@@ -1155,8 +1189,12 @@ def _maybe_materialize_checkpoint(
         "complete",
         config,
         checkpoint_id=checkpoint_id,
-        trigger=trigger,
+        trigger=trigger.label,
+        trigger_type=trigger.trigger_type,
+        interval_boundary=trigger.interval_boundary,
+        target_trial_number=trigger.target_trial_number,
         selected_count=len(selected_trials),
+        skipped_count=len(skipped_trials),
     )
 
 
@@ -1164,20 +1202,52 @@ def _checkpoint_trigger(
     config: QwenMultiObjectiveConfig,
     trial_results: Sequence[QwenMultiObjectiveTrialResult],
     checkpoint_state: _CheckpointState,
-) -> str | None:
+) -> _CheckpointTrigger | None:
     if (
         not config.checkpoint_materialization_enabled
         or config.materialization_policy != MATERIALIZATION_POLICY_LEAN
         or config.checkpoint_top_k <= 0
     ):
         return None
+    if not trial_results:
+        return None
+    latest_trial_number = trial_results[-1].trial_number
     completed_count = _completed_trial_count(trial_results)
     if completed_count == 0:
         return None
-    if config.checkpoint_interval_trials > 0 and completed_count - checkpoint_state.last_trial_count >= config.checkpoint_interval_trials:
-        return f"trials:{config.checkpoint_interval_trials}"
+    if (
+        config.checkpoint_interval_trials > 0
+        and config.checkpoint_selection_mode == CHECKPOINT_SELECTION_INTERVAL_ALIGNED
+        and latest_trial_number > 0
+        and latest_trial_number % config.checkpoint_interval_trials == 0
+        and latest_trial_number != checkpoint_state.last_trial_interval_boundary
+    ):
+        target_trial_number = (
+            latest_trial_number
+            if config.checkpoint_selection_mode == CHECKPOINT_SELECTION_INTERVAL_ALIGNED
+            else None
+        )
+        return _CheckpointTrigger(
+            label=f"trials:{config.checkpoint_interval_trials}",
+            trigger_type="trials",
+            interval_boundary=latest_trial_number,
+            target_trial_number=target_trial_number,
+        )
+    if (
+        config.checkpoint_interval_trials > 0
+        and config.checkpoint_selection_mode == CHECKPOINT_SELECTION_BEST_SO_FAR
+        and completed_count - checkpoint_state.last_trial_count >= config.checkpoint_interval_trials
+    ):
+        return _CheckpointTrigger(
+            label=f"trials:{config.checkpoint_interval_trials}",
+            trigger_type="trials",
+            interval_boundary=completed_count,
+        )
     if config.checkpoint_interval_seconds > 0 and time.monotonic() - checkpoint_state.last_monotonic >= config.checkpoint_interval_seconds:
-        return f"seconds:{config.checkpoint_interval_seconds:g}"
+        return _CheckpointTrigger(
+            label=f"seconds:{config.checkpoint_interval_seconds:g}",
+            trigger_type="seconds",
+        )
     return None
 
 
@@ -1193,6 +1263,58 @@ def _rank_current_trials_for_checkpoint(
     pareto_numbers = {point.trial_number for point in pareto_front}
     finalist_numbers = _select_finalist_trial_numbers(trial_results, pareto_numbers, max(0, top_k - len(pareto_numbers)))
     return tuple(trial for trial in _rank_trials(trial_results, pareto_numbers, finalist_numbers) if trial.state == "COMPLETE")
+
+
+def _checkpoint_selection_for_trigger(
+    trial_results: Sequence[QwenMultiObjectiveTrialResult],
+    config: QwenMultiObjectiveConfig,
+    trigger: _CheckpointTrigger,
+) -> tuple[QwenMultiObjectiveTrialResult, ...]:
+    if trigger.trigger_type != "trials" or config.checkpoint_selection_mode == CHECKPOINT_SELECTION_BEST_SO_FAR:
+        return _rank_current_trials_for_checkpoint(trial_results, config.checkpoint_top_k)
+    target = _trial_result_by_number(trial_results, trigger.target_trial_number)
+    if target is None or target.state != "COMPLETE":
+        return ()
+    return (target,)
+
+
+def _checkpoint_skips_for_trigger(
+    trial_results: Sequence[QwenMultiObjectiveTrialResult],
+    trigger: _CheckpointTrigger,
+) -> tuple[Mapping[str, object], ...]:
+    if trigger.trigger_type != "trials" or trigger.target_trial_number is None:
+        return ()
+    target = _trial_result_by_number(trial_results, trigger.target_trial_number)
+    if target is None:
+        return (
+            {
+                "trial_number": trigger.target_trial_number,
+                "reason": "interval_trial_not_found",
+            },
+        )
+    if target.state == "COMPLETE":
+        return ()
+    return (
+        {
+            "trial_number": target.trial_number,
+            "candidate_id": target.candidate_id,
+            "state": target.state,
+            "reason": "interval_trial_not_accepted",
+            "failure_modes": list(target.failure_modes),
+        },
+    )
+
+
+def _trial_result_by_number(
+    trial_results: Sequence[QwenMultiObjectiveTrialResult],
+    trial_number: int | None,
+) -> QwenMultiObjectiveTrialResult | None:
+    if trial_number is None:
+        return None
+    for trial in trial_results:
+        if trial.trial_number == trial_number:
+            return trial
+    return None
 
 
 def _replace_trial_result(
@@ -2603,6 +2725,12 @@ def main(argv: list[str] | None = None) -> int:
         default=int(os.environ.get("SLM_QWEN_CHECKPOINT_RETENTION_LIMIT", "1")),
     )
     parser.add_argument(
+        "--checkpoint-selection-mode",
+        choices=CHECKPOINT_SELECTION_MODES,
+        default=os.environ.get("SLM_QWEN_CHECKPOINT_SELECTION_MODE", CHECKPOINT_SELECTION_BEST_SO_FAR),
+        help="Checkpoint candidate selection mode. best_so_far ranks current candidates; interval_aligned targets exact trial-number interval boundaries.",
+    )
+    parser.add_argument(
         "--disable-checkpoint-tinybenchmarks",
         action="store_true",
         default=os.environ.get("SLM_QWEN_CHECKPOINT_TINYBENCHMARKS", "1") == "0",
@@ -2723,6 +2851,7 @@ def main(argv: list[str] | None = None) -> int:
             checkpoint_interval_seconds=args.checkpoint_interval_seconds,
             checkpoint_top_k=args.checkpoint_top_k,
             checkpoint_retention_limit=args.checkpoint_retention_limit,
+            checkpoint_selection_mode=args.checkpoint_selection_mode,
             checkpoint_tinybenchmarks_enabled=not args.disable_checkpoint_tinybenchmarks,
             min_free_disk_gb=args.min_free_disk_gb,
             run_until=args.run_until,
@@ -2838,6 +2967,7 @@ def _log_trial_to_mlflow(
                 "finalist_top_k": str(config.finalist_top_k),
                 "benchmark.gpu_device": benchmark_gpu_device or "",
                 "checkpoint_materialization_enabled": str(config.checkpoint_materialization_enabled).lower(),
+                "checkpoint.selection_mode": config.checkpoint_selection_mode,
                 "checkpoint_tinybenchmarks_enabled": str(config.checkpoint_tinybenchmarks_enabled).lower(),
                 **{f"trial.{key}": str(value) for key, value in params.items()},
             }
@@ -2936,6 +3066,7 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "checkpoint_interval_seconds": str(report.checkpoint_interval_seconds),
         "checkpoint_top_k": str(report.checkpoint_top_k),
         "checkpoint_retention_limit": str(report.checkpoint_retention_limit),
+        "checkpoint_selection_mode": report.checkpoint_selection_mode,
         "checkpoint_tinybenchmarks_enabled": str(report.checkpoint_tinybenchmarks_enabled).lower(),
         "width_pruning_group_map_path": report.width_pruning_group_map_path or "",
         "width_pruning_group_map_hash": report.width_pruning_group_map_hash or "",
@@ -3152,6 +3283,8 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("checkpoint_top_k cannot be negative")
     if config.checkpoint_retention_limit < 0:
         raise ValueError("checkpoint_retention_limit cannot be negative")
+    if config.checkpoint_selection_mode not in CHECKPOINT_SELECTION_MODES:
+        raise ValueError(f"checkpoint_selection_mode must be one of {', '.join(CHECKPOINT_SELECTION_MODES)}")
     if (
         config.checkpoint_materialization_enabled
         and config.checkpoint_interval_trials == 0

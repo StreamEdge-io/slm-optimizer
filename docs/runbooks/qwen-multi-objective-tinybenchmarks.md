@@ -239,15 +239,22 @@ SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS=25 \
 SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS=1800 \
 SLM_QWEN_CHECKPOINT_TOP_K=2 \
 SLM_QWEN_CHECKPOINT_RETENTION_LIMIT=1 \
+SLM_QWEN_CHECKPOINT_SELECTION_MODE=best_so_far \
+SLM_QWEN_CHECKPOINT_TINYBENCHMARKS=1 \
 scripts/k3s/run-qwen-multi-objective-job-toaster.sh
 ```
 
-Trigger controls are OR conditions: a checkpoint runs when either the completed-trial interval or wall-clock interval is reached. Each checkpoint ranks completed trials with the same Pareto-plus-top-quality policy used for final finalists, materializes the current top-K candidates, evaluates tinyBenchmarks unless checkpoint tinyBenchmarks are disabled, benchmarks deployment latency, and updates the existing optimizer-owned MLflow candidate run.
+Trigger controls are OR conditions: a checkpoint runs when either a trial-number interval or wall-clock interval is reached. `SLM_QWEN_CHECKPOINT_SELECTION_MODE` controls what gets materialized when a checkpoint triggers:
+
+- `best_so_far` is the default operational mode. Trial-number and wall-clock checkpoints rank completed trials with the same Pareto-plus-top-quality policy used for final finalists, materialize the current top-K candidates, evaluate tinyBenchmarks, benchmark deployment latency, and update the existing optimizer-owned MLflow candidate run. Use this mode for long unattended soaks where checkpointing should preserve the best deployable candidates found so far.
+- `interval_aligned` is a diagnostic mode for trial-number checkpoints. Trial-number checkpoints are tied to the exact nonzero trial number that is evenly divisible by `SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS`; for example, an interval of `30` targets trials `30`, `60`, `90`, and so on. If that interval-aligned trial produced an accepted candidate, the checkpoint materializes only that trial. If the interval-aligned trial was rejected or failed, the checkpoint records a skipped entry with the target trial number and reason instead of materializing a different top-ranked trial. Wall-clock checkpoints continue to use ranked best-so-far selection.
+
+Set `SLM_QWEN_CHECKPOINT_TINYBENCHMARKS=0` to skip tinyBenchmarks for periodic checkpoint materializations only. Deployment latency benchmarking still runs for checkpoint candidates so retained checkpoint artifacts keep latency evidence.
 
 Checkpoint outputs are clearly separated from final finalists:
 
 - filesystem directories use `trial-*/checkpoint-XXXX-materialization`, `trial-*/checkpoint-XXXX-tinybenchmarks`, and `trial-*/checkpoint-XXXX-benchmark`
-- aggregate metadata is written to `qwen-checkpoint-materialization-report.json`
+- aggregate metadata is written to `qwen-checkpoint-materialization-report.json`, including `trigger_type`, `interval_boundary`, `target_trial_number`, `selected_trials`, and `skipped_trials`; `target_trial_number` is populated only for interval-aligned trial checkpoints
 - trial metrics include `checkpoint.materialized`, `checkpoint.rank`, `checkpoint.completed_trial_count`, and `checkpoint.retained`
 - MLflow candidate runs receive the same checkpoint metrics and artifact URI updates without helper-owned duplicate runs
 
@@ -464,7 +471,7 @@ Startup and validation conclude successfully when config validation passes, the 
 
 `optuna_search` or `deterministic_search` concludes successfully when the configured trial count is reached or search space exhaustion is detected. Each successful trial samples params, records recipe uniqueness, passes the quality gate, logs MLflow metrics, and appends a `COMPLETE` trial result. A trial can fail without stopping the stage when its failure is captured in `failure_modes` and appended as a `FAIL` result; uncaught sampler, Optuna, process, or pod failures stop the job.
 
-`checkpoint_materialization` is skipped successfully unless checkpoint materialization is enabled, policy is `lean`, `checkpoint_top_k` is positive, at least one completed trial exists, and a trial-count or seconds interval has elapsed. When triggered, it concludes successfully after ranking current completed trials, materializing the selected top candidates or recording their failures, writing `qwen-checkpoint-materialization-report.json`, pruning old checkpoint generations according to retention, and emitting `checkpoint_materialization complete`.
+`checkpoint_materialization` is skipped successfully unless checkpoint materialization is enabled, policy is `lean`, `checkpoint_top_k` is positive, at least one trial result exists, and a trial-number or seconds interval has elapsed. In `best_so_far` mode, checkpoints conclude successfully after ranking current completed trials and materializing the selected top candidates or recording their failures. In `interval_aligned` mode, trial-number checkpoints conclude successfully after materializing the exact interval-aligned trial or recording why that trial was skipped; wall-clock checkpoints still use ranked best-so-far selection. Both paths write `qwen-checkpoint-materialization-report.json`, prune old checkpoint generations according to retention, and emit `checkpoint_materialization complete`.
 
 Ranking and finalist selection conclude successfully when the Pareto front is computed, finalist trial numbers are selected, and ranked trial results are produced. Unexpected ranking/frontier exceptions stop the run.
 
