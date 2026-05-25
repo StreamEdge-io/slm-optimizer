@@ -1,0 +1,324 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-kd-health
+  namespace: monitoring
+  labels:
+    grafana_dashboard: "1"
+data:
+  kd-dashboard.json: |-
+    {
+      "annotations": {
+        "list": []
+      },
+      "editable": true,
+      "fiscalYearStartMonth": 0,
+      "graphTooltip": 0,
+      "id": null,
+      "links": [
+        {
+          "title": "MLflow",
+          "type": "link",
+          "url": "http://127.0.0.1:15000"
+        }
+      ],
+      "panels": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 0
+          },
+          "id": 1,
+          "targets": [
+            {
+              "expr": "{namespace=\"slm-training\"} |~ \"kd\\\\.progress\\\\.percent|kd\\\\.epoch\\\\.completed|kd\\\\.iteration\\\\.completed\" | json",
+              "refId": "A"
+            }
+          ],
+          "title": "KD Progress",
+          "type": "logs"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 0
+          },
+          "id": 2,
+          "targets": [
+            {
+              "expr": "{namespace=\"slm-training\"} |~ \"kd\\\\.stage\\\\.duration_seconds_p95|kd\\\\.epoch\\\\.duration_seconds_p95|kd\\\\.iteration\\\\.duration_seconds_p95\" | json",
+              "refId": "A"
+            }
+          ],
+          "title": "KD Duration p95",
+          "type": "logs"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 8
+          },
+          "id": 3,
+          "targets": [
+            {
+              "expr": "{namespace=\"slm-training\"} |~ \"kd\\\\.loss\\\\.initial|kd\\\\.loss\\\\.final|kd\\\\.loss\\\\.delta|kd_proxy_loss\" | json",
+              "refId": "A"
+            }
+          ],
+          "title": "KD Loss Health",
+          "type": "logs"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 8
+          },
+          "id": 4,
+          "targets": [
+            {
+              "expr": "{namespace=\"slm-training\"} |~ \"kd\\\\.quality\\\\.final|kd\\\\.quality\\\\.target|kd\\\\.quality\\\\.gap|accuracy_delta|benchmark_score\" | json",
+              "refId": "A"
+            }
+          ],
+          "title": "KD Quality Gap",
+          "type": "logs"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 16
+          },
+          "id": 5,
+          "targets": [
+            {
+              "expr": "{namespace=\"slm-training\"} |~ \"kd\\\\.epoch\\\\.total|kd\\\\.epoch\\\\.completed|kd\\\\.examples\\\\.count\" | json",
+              "refId": "A"
+            }
+          ],
+          "title": "Synthetic KD Epoch Summary",
+          "type": "logs"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 16
+          },
+          "id": 6,
+          "targets": [
+            {
+              "expr": "{namespace=\"slm-training\"} |~ \"kd\\\\.iteration\\\\.total|kd\\\\.iteration\\\\.completed|kd\\\\.tokens\\\\.processed|kd\\\\.cuda\\\\.memory_allocated_mb\\\\.final\" | json",
+              "refId": "A"
+            }
+          ],
+          "title": "True Teacher-Student Iteration Summary",
+          "type": "logs"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 24
+          },
+          "id": 7,
+          "targets": [
+            {
+              "expr": "DCGM_FI_DEV_GPU_UTIL",
+              "legendFormat": "{{namespace}}/{{pod}} GPU {{gpu}}",
+              "refId": "A"
+            }
+          ],
+          "title": "GPU Utilization During KD",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "bytes"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 24
+          },
+          "id": 8,
+          "targets": [
+            {
+              "expr": "DCGM_FI_DEV_FB_USED * 1024 * 1024",
+              "legendFormat": "{{namespace}}/{{pod}} GPU {{gpu}}",
+              "refId": "A"
+            }
+          ],
+          "title": "GPU Framebuffer During KD",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 0,
+            "y": 32
+          },
+          "id": 9,
+          "targets": [
+            {
+              "expr": "sum by (phase) (kube_pod_status_phase{namespace=\"slm-training\"})",
+              "legendFormat": "{{phase}}",
+              "refId": "A"
+            }
+          ],
+          "title": "KD Pod Phase",
+          "type": "bargauge"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 8,
+            "y": 32
+          },
+          "id": 10,
+          "targets": [
+            {
+              "expr": "time() - kube_job_status_start_time{namespace=\"slm-training\", job_name=~\".*kd.*|.*qwen.*\"}",
+              "legendFormat": "{{job_name}}",
+              "refId": "A"
+            }
+          ],
+          "title": "KD Job Duration",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 16,
+            "y": 32
+          },
+          "id": 11,
+          "targets": [
+            {
+              "expr": "sum by (queue_name) (kueue_admitted_workloads{cluster_queue=~\".*\"})",
+              "legendFormat": "{{queue_name}}",
+              "refId": "A"
+            }
+          ],
+          "title": "KD Queue Admission",
+          "type": "stat"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 24,
+            "x": 0,
+            "y": 40
+          },
+          "id": 12,
+          "targets": [
+            {
+              "expr": "{namespace=\"slm-training\"} |~ \"kd|distillation|hf_runtime_unavailable|cuda_unavailable|no_trainable_kd_proxy_parameters|Traceback|ERROR\"",
+              "refId": "A"
+            }
+          ],
+          "title": "KD Failures And Runtime Events",
+          "type": "logs"
+        }
+      ],
+      "refresh": "30s",
+      "schemaVersion": 42,
+      "tags": [
+        "kd",
+        "distillation",
+        "optimization",
+        "mlflow",
+        "dcgm",
+        "loki",
+        "toaster"
+      ],
+      "templating": {
+        "list": []
+      },
+      "time": {
+        "from": "now-6h",
+        "to": "now"
+      },
+      "timezone": "browser",
+      "title": "KD Progress And Health",
+      "uid": "kd-progress-health",
+      "version": 1
+    }
