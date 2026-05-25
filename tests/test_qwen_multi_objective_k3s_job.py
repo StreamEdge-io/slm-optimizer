@@ -32,6 +32,8 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("--max-deadline-trials", manifest)
         self.assertIn("--run-until", manifest)
         self.assertIn("--min-duration-seconds", manifest)
+        self.assertIn("--pareto-finalist-top-k", manifest)
+        self.assertIn("SLM_QWEN_PARETO_FINALIST_TOP_K", manifest)
 
     def test_job_template_uses_in_cluster_tracking_and_secrets(self):
         manifest = JOB_TEMPLATE.read_text(encoding="utf-8")
@@ -79,6 +81,7 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL", script)
         self.assertIn("SLM_QWEN_BENCHMARK_GPU_DEVICES", script)
         self.assertIn("SLM_QWEN_BENCHMARK_MAX_PARALLELISM", script)
+        self.assertIn("SLM_QWEN_PARETO_FINALIST_TOP_K", script)
         self.assertIn("kubectl apply --dry-run=server -f \"$rendered\"", script)
         self.assertIn("K3S_QWEN_MULTI_OBJECTIVE_CPU_REQUEST:-4", script)
         self.assertIn("K3S_QWEN_MULTI_OBJECTIVE_CPU_LIMIT:-16", script)

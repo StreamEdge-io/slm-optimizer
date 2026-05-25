@@ -36,6 +36,7 @@ width_group_targets="${SLM_QWEN_WIDTH_GROUP_TARGETS:-}"
 width_group_max_groups_per_trial="${SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL:-1}"
 materialization_policy="${SLM_QWEN_MATERIALIZATION_POLICY:-lean}"
 finalist_top_k="${SLM_QWEN_FINALIST_TOP_K:-2}"
+pareto_finalist_top_k="${SLM_QWEN_PARETO_FINALIST_TOP_K:-}"
 latency_calibration_count="${SLM_QWEN_LATENCY_CALIBRATION_COUNT:-2}"
 enable_checkpoint_materialization="${SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION:-0}"
 checkpoint_interval_trials="${SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS:-0}"
@@ -97,6 +98,7 @@ Environment:
   SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS Wall-clock interval for checkpoints. Default: 0
   SLM_QWEN_CHECKPOINT_TOP_K            Current top-K candidates to materialize per checkpoint. Default: 1
   SLM_QWEN_CHECKPOINT_RETENTION_LIMIT  Local checkpoint generations to retain. Default: 1
+  SLM_QWEN_PARETO_FINALIST_TOP_K       Optional cap for retained Pareto finalists. Unset keeps all.
   SLM_QWEN_WIDTH_KEEP_RATIOS           Width keep ratios. Default: 0.95
   SLM_QWEN_WIDTH_TARGETS               Width targets. Default: self_attn,mlp
   SLM_QWEN_WIDTH_GROUP_LAYER_MIN       Optional structured width-group minimum layer.
@@ -206,6 +208,7 @@ sed \
   -e "s|__WIDTH_GROUP_MAX_GROUPS_PER_TRIAL__|$width_group_max_groups_per_trial|g" \
   -e "s|__MATERIALIZATION_POLICY__|$materialization_policy|g" \
   -e "s|__FINALIST_TOP_K__|$finalist_top_k|g" \
+  -e "s|__PARETO_FINALIST_TOP_K__|$pareto_finalist_top_k|g" \
   -e "s|__LATENCY_CALIBRATION_COUNT__|$latency_calibration_count|g" \
   -e "s|__ENABLE_CHECKPOINT_MATERIALIZATION__|$enable_checkpoint_materialization|g" \
   -e "s|__CHECKPOINT_INTERVAL_TRIALS__|$checkpoint_interval_trials|g" \

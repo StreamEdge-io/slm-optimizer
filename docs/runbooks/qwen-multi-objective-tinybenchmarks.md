@@ -120,6 +120,7 @@ On toaster, use physical `nvidia-smi` GPU indices `1,2` for Qwen optimizer runs.
 `SLM_QWEN_WIDTH_TARGETS` accepts comma-separated width targets. The default is `self_attn,mlp`.
 Set `SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=1` only for smoke validation of width-pruned finalist materialization before structural width compaction lands. Dense fallback artifacts are marked as `dense_mask_fallback` and are not deployment-latency claim evidence.
 `SLM_QWEN_FINALIST_TOP_K` controls how many additional top-quality candidates are marked as finalists beyond the Pareto set. The default is `3`.
+`SLM_QWEN_PARETO_FINALIST_TOP_K` optionally caps how many Pareto candidates are retained for final materialization and benchmarking. Leave it unset to keep all Pareto candidates, set it to `0` to retain no Pareto candidates, or set a positive value to retain the top Pareto candidates ranked by quality descending, latency ascending, and trial number ascending.
 `SLM_QWEN_LATENCY_CALIBRATION_COUNT` controls the default calibration sample count. The default is `3`.
 Set `SLM_QWEN_DISABLE_LATENCY_CALIBRATION=1` or pass `--disable-latency-calibration` to disable non-finalist calibration.
 Set `SLM_QWEN_BENCHMARK_GPU_DEVICES=1,2` and `SLM_QWEN_BENCHMARK_MAX_PARALLELISM=2` to benchmark finalist candidates concurrently across toaster's two Titan RTX GPUs. Leave `SLM_QWEN_BENCHMARK_GPU_DEVICES` unset for the current sequential path. Do not include GPU `0` on toaster unless intentionally using the local display GPU.

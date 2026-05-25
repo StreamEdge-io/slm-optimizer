@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import torch
 
 from slm_optimizer.optimization.qwen_multi_objective import (
+    FAILED_TRIAL_LATENCY_P95_SECONDS,
     MATERIALIZATION_POLICY_LEAN,
     MATERIALIZATION_POLICY_PER_TRIAL,
     QwenMultiObjectiveConfig,
@@ -19,11 +20,13 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     QwenMultiObjectiveSearchSpace,
     QwenMultiObjectiveTrialResult,
     QwenStructuredWidthGroupChoice,
+    _benchmark_worker_failure_result,
     _effective_benchmark_parallelism,
     _log_trial_to_mlflow,
     _log_report_summary_to_mlflow,
     _parse_benchmark_gpu_devices,
     _prometheus_metrics,
+    _rank_trials,
     _record_qwen_recipe,
     _search_space_size,
     _select_finalist_trial_numbers,
@@ -1819,6 +1822,96 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         self.assertEqual(finalists, {0, 1, 2})
 
+    def test_pareto_finalist_top_k_caps_pareto_candidates_deterministically(self):
+        trial_results = [
+            QwenMultiObjectiveTrialResult(
+                trial_number=0,
+                candidate_id="pareto-low-quality",
+                params={},
+                benchmark_score=0.7,
+                latency_p95_seconds=1.0,
+                state="COMPLETE",
+                pareto_candidate=True,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                metrics={"quality.proxy_score": 0.7},
+            ),
+            QwenMultiObjectiveTrialResult(
+                trial_number=1,
+                candidate_id="pareto-best-quality",
+                params={},
+                benchmark_score=0.95,
+                latency_p95_seconds=9.0,
+                state="COMPLETE",
+                pareto_candidate=True,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                metrics={"quality.proxy_score": 0.95},
+            ),
+            QwenMultiObjectiveTrialResult(
+                trial_number=2,
+                candidate_id="pareto-tiebreak-latency",
+                params={},
+                benchmark_score=0.95,
+                latency_p95_seconds=2.0,
+                state="COMPLETE",
+                pareto_candidate=True,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                metrics={"quality.proxy_score": 0.95},
+            ),
+            QwenMultiObjectiveTrialResult(
+                trial_number=3,
+                candidate_id="non-pareto-quality",
+                params={},
+                benchmark_score=0.9,
+                latency_p95_seconds=3.0,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                metrics={"quality.proxy_score": 0.9},
+            ),
+        ]
+
+        finalists = _select_finalist_trial_numbers(
+            trial_results,
+            {0, 1, 2},
+            finalist_top_k=1,
+            pareto_finalist_top_k=2,
+        )
+
+        self.assertEqual(finalists, {1, 2, 3})
+
+    def test_pareto_finalist_top_k_zero_keeps_only_extra_quality_finalists(self):
+        trial_results = [
+            QwenMultiObjectiveTrialResult(
+                trial_number=0,
+                candidate_id="pareto",
+                params={},
+                benchmark_score=1.0,
+                latency_p95_seconds=1.0,
+                state="COMPLETE",
+                pareto_candidate=True,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            ),
+            QwenMultiObjectiveTrialResult(
+                trial_number=1,
+                candidate_id="non-pareto",
+                params={},
+                benchmark_score=0.9,
+                latency_p95_seconds=2.0,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            ),
+        ]
+
+        finalists = _select_finalist_trial_numbers(trial_results, {0}, finalist_top_k=1, pareto_finalist_top_k=0)
+        ranked = _rank_trials(trial_results, {0}, finalists, retained_pareto_numbers=set())
+
+        self.assertEqual(finalists, {1})
+        self.assertTrue(ranked[0].pareto_candidate)
+        self.assertTrue(ranked[0].pareto_finalist_skipped)
+        self.assertFalse(ranked[0].finalist_candidate)
+        self.assertTrue(ranked[1].extra_quality_finalist)
+
     def test_cli_materialization_policy_defaults_from_environment(self):
         with mock.patch.dict("os.environ", {"SLM_QWEN_MATERIALIZATION_POLICY": MATERIALIZATION_POLICY_PER_TRIAL}), mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization"
@@ -1865,6 +1958,31 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(_effective_benchmark_parallelism(config, 1), 1)
         self.assertEqual(_effective_benchmark_parallelism(QwenMultiObjectiveConfig(), 3), 1)
 
+    def test_benchmark_worker_failure_marks_trial_failed(self):
+        result = QwenMultiObjectiveTrialResult(
+            trial_number=7,
+            candidate_id="candidate",
+            params={},
+            benchmark_score=0.9,
+            latency_p95_seconds=0.2,
+            state="COMPLETE",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            finalist_candidate=True,
+            materialized=True,
+            artifact_uri="s3://candidate",
+        )
+
+        failed = _benchmark_worker_failure_result(result, "1", RuntimeError("process died"))
+
+        self.assertEqual(failed.state, "FAIL")
+        self.assertEqual(failed.benchmark_score, 0.0)
+        self.assertEqual(failed.latency_p95_seconds, FAILED_TRIAL_LATENCY_P95_SECONDS)
+        self.assertFalse(failed.materialized)
+        self.assertIsNone(failed.artifact_uri)
+        self.assertEqual(failed.benchmark_gpu_device, "1")
+        self.assertIn("benchmark_worker_failed: process died", failed.failure_modes)
+
     def test_cli_accepts_parallel_benchmark_settings_from_environment(self):
         with mock.patch.dict(
             "os.environ",
@@ -1880,6 +1998,23 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         config = run_mock.call_args.args[0]
         self.assertEqual(config.benchmark_gpu_devices, ("1", "2"))
         self.assertEqual(config.benchmark_max_parallelism, 2)
+
+    def test_cli_accepts_pareto_finalist_cap_from_argument_and_environment(self):
+        with mock.patch.dict("os.environ", {"SLM_QWEN_PARETO_FINALIST_TOP_K": "4"}), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization"
+        ) as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(["--run-id", "pareto-cap-env", "--deterministic-smoke"])
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(run_mock.call_args.args[0].pareto_finalist_top_k, 4)
+
+        with mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(["--run-id", "pareto-cap-cli", "--deterministic-smoke", "--pareto-finalist-top-k", "2"])
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(run_mock.call_args.args[0].pareto_finalist_top_k, 2)
 
     def test_cli_accepts_checkpoint_materialization_controls(self):
         with mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
@@ -2051,6 +2186,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             benchmark_gpu_device="1",
             benchmark_started_at=10.0,
             benchmark_finished_at=20.0,
+            pareto_finalist_retained=True,
             materialized=True,
             artifact_uri="s3://candidate",
             recipe={"candidate_id": "trial-0"},
@@ -2079,6 +2215,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             finalist_top_k=3,
             benchmark_gpu_devices=("1", "2"),
             benchmark_max_parallelism=2,
+            pareto_finalist_top_k=1,
+            pareto_retained_count=1,
+            pareto_skipped_count=0,
+            extra_quality_finalist_count=0,
             latency_calibration_enabled=True,
             latency_calibration_count=3,
             min_free_disk_gb=50.0,
@@ -2110,12 +2250,16 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         metrics = fake_mlflow.log_metrics.call_args.args[0]
         self.assertEqual(params["trial.0.finalist_candidate"], "true")
         self.assertEqual(params["trial.0.benchmark_gpu_device"], "1")
+        self.assertEqual(params["trial.0.pareto_finalist_retained"], "true")
         self.assertEqual(params["trial.0.materialized"], "true")
         self.assertEqual(params["trial.0.artifact_uri"], "s3://candidate")
         self.assertEqual(params["benchmark_gpu_devices"], "1,2")
         self.assertEqual(params["benchmark_max_parallelism"], "2")
+        self.assertEqual(params["pareto_finalist_top_k"], "1")
         self.assertEqual(metrics["summary.finalist_count"], 1.0)
         self.assertEqual(metrics["summary.benchmark_parallelism"], 1.0)
+        self.assertEqual(metrics["summary.pareto_retained_count"], 1.0)
+        self.assertEqual(metrics["summary.pareto_skipped_count"], 0.0)
         self.assertIn("slm_qwen_optimizer_trial_deployment_latency_p95_seconds", prometheus)
         self.assertIn("slm_qwen_optimizer_disk_free_gb", prometheus)
 
