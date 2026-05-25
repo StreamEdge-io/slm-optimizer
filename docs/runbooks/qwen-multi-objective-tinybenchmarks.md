@@ -242,7 +242,7 @@ SLM_QWEN_CHECKPOINT_RETENTION_LIMIT=1 \
 scripts/k3s/run-qwen-multi-objective-job-toaster.sh
 ```
 
-Trigger controls are OR conditions: a checkpoint runs when either the completed-trial interval or wall-clock interval is reached. Each checkpoint ranks completed trials with the same Pareto-plus-top-quality policy used for final finalists, materializes the current top-K candidates, evaluates tinyBenchmarks, benchmarks deployment latency, and updates the existing optimizer-owned MLflow candidate run.
+Trigger controls are OR conditions: a checkpoint runs when either the completed-trial interval or wall-clock interval is reached. Each checkpoint ranks completed trials with the same Pareto-plus-top-quality policy used for final finalists, materializes the current top-K candidates, evaluates tinyBenchmarks unless checkpoint tinyBenchmarks are disabled, benchmarks deployment latency, and updates the existing optimizer-owned MLflow candidate run.
 
 Checkpoint outputs are clearly separated from final finalists:
 
@@ -252,6 +252,8 @@ Checkpoint outputs are clearly separated from final finalists:
 - MLflow candidate runs receive the same checkpoint metrics and artifact URI updates without helper-owned duplicate runs
 
 `SLM_QWEN_CHECKPOINT_RETENTION_LIMIT` bounds local checkpoint disk use by retaining only the latest N checkpoint generations. Pruned checkpoints keep their metadata in `qwen-checkpoint-materialization-report.json`, including candidate recipe, trial number, artifact URI/path, rank, trigger, and failure modes.
+
+Set `SLM_QWEN_CHECKPOINT_TINYBENCHMARKS=0` to skip tinyBenchmarks for checkpoint materializations while still materializing checkpoint artifacts and preserving final finalist tinyBenchmarks. Checkpoint trial metrics include `checkpoint.tinybenchmarks_enabled`, `checkpoint.tinybenchmarks_ran`, and `checkpoint.tinybenchmarks_skipped` so MLflow and the checkpoint report show whether the expensive checkpoint quality benchmark was intentionally skipped.
 
 
 ## Standalone tinyBenchmarks for materialized candidates

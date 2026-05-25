@@ -1431,6 +1431,147 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertTrue(all("deployment.latency_p95_seconds" not in trial.metrics for trial in checkpointed))
         self.assertTrue(all(trial.metrics["objective.latency_source.search_masked"] == 1.0 for trial in checkpointed))
 
+    def test_checkpoint_materialization_can_skip_tinybenchmarks(self):
+        quality_results = [fake_quality_report(0.01)]
+        tinybenchmarks_calls = []
+
+        def fake_materialize(config):
+            candidate_dir = config.output_dir / "candidate"
+            candidate_dir.mkdir(parents=True)
+            manifest = types.SimpleNamespace(candidate_dir=candidate_dir, artifact_uri=f"s3://{config.run_id}")
+            return types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
+
+        def fake_tinybenchmarks(config):
+            tinybenchmarks_calls.append(config.run_id)
+            return TinyBenchmarksReport(
+                run_id=config.run_id,
+                model_path=config.model_path,
+                tasks=config.tasks,
+                benchmark_score=0.1,
+                task_scores=(TinyBenchmarksTaskScore(task="tinyMMLU", score=0.1, metrics={"acc,none": 0.1}),),
+                raw_results_path=str(config.output_dir / "raw.json"),
+            )
+
+        benchmark_result = types.SimpleNamespace(
+            failed_count=0,
+            candidates=(
+                types.SimpleNamespace(
+                    latency_p95_seconds=0.25,
+                    tokens_per_second=100.0,
+                    quality={"loss_regression": 0.01},
+                ),
+            ),
+        )
+
+        resident_evaluator = FakeResidentQualityEvaluator(quality_results)
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.QwenResidentQualityEvaluator.from_config",
+            return_value=resident_evaluator,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            side_effect=fake_materialize,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+            return_value=benchmark_result,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._materialize_lean_finalists",
+            side_effect=lambda config, ranked, tinybenchmarks_runner, baseline_metrics: tuple(ranked),
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="checkpoint-skip-tinybenchmarks",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=1,
+                    finalist_top_k=0,
+                    latency_calibration_enabled=False,
+                    checkpoint_materialization_enabled=True,
+                    checkpoint_interval_trials=1,
+                    checkpoint_top_k=1,
+                    checkpoint_retention_limit=1,
+                    checkpoint_tinybenchmarks_enabled=False,
+                    baseline_enabled=False,
+                    use_optuna=False,
+                ),
+                tinybenchmarks_runner=fake_tinybenchmarks,
+            )
+
+        self.assertEqual(tinybenchmarks_calls, [])
+        self.assertFalse(report.checkpoint_tinybenchmarks_enabled)
+        checkpointed = [trial for trial in report.trials if trial.metrics.get("checkpoint.materialized") == 1.0]
+        self.assertEqual(len(checkpointed), 1)
+        self.assertEqual(checkpointed[0].metrics["checkpoint.tinybenchmarks_enabled"], 0.0)
+        self.assertEqual(checkpointed[0].metrics["checkpoint.tinybenchmarks_skipped"], 1.0)
+        self.assertEqual(checkpointed[0].metrics["checkpoint.tinybenchmarks_ran"], 0.0)
+
+    def test_checkpoint_tinybenchmarks_skip_does_not_disable_finalist_tinybenchmarks(self):
+        quality_results = [fake_quality_report(0.01)]
+        tinybenchmarks_calls = []
+
+        def fake_materialize(config):
+            candidate_dir = config.output_dir / "candidate"
+            candidate_dir.mkdir(parents=True)
+            manifest = types.SimpleNamespace(candidate_dir=candidate_dir, artifact_uri=f"s3://{config.run_id}")
+            return types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
+
+        def fake_tinybenchmarks(config):
+            tinybenchmarks_calls.append(config.run_id)
+            return TinyBenchmarksReport(
+                run_id=config.run_id,
+                model_path=config.model_path,
+                tasks=config.tasks,
+                benchmark_score=0.9,
+                task_scores=(TinyBenchmarksTaskScore(task="tinyMMLU", score=0.9, metrics={"acc,none": 0.9}),),
+                raw_results_path=str(config.output_dir / "raw.json"),
+            )
+
+        benchmark_result = types.SimpleNamespace(
+            failed_count=0,
+            candidates=(
+                types.SimpleNamespace(
+                    latency_p95_seconds=0.25,
+                    tokens_per_second=100.0,
+                    quality={"loss_regression": 0.01},
+                ),
+            ),
+        )
+
+        resident_evaluator = FakeResidentQualityEvaluator(quality_results)
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.QwenResidentQualityEvaluator.from_config",
+            return_value=resident_evaluator,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            side_effect=fake_materialize,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+            return_value=benchmark_result,
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="checkpoint-skip-finalist-tinybenchmarks",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=1,
+                    finalist_top_k=1,
+                    latency_calibration_enabled=False,
+                    checkpoint_materialization_enabled=True,
+                    checkpoint_interval_trials=1,
+                    checkpoint_top_k=1,
+                    checkpoint_retention_limit=1,
+                    checkpoint_tinybenchmarks_enabled=False,
+                    baseline_enabled=False,
+                    use_optuna=False,
+                ),
+                tinybenchmarks_runner=fake_tinybenchmarks,
+            )
+
+        self.assertEqual(len(tinybenchmarks_calls), 1)
+        self.assertTrue(tinybenchmarks_calls[0].startswith("checkpoint-skip-finalist-tinybenchmarks-trial-0000-"))
+        self.assertTrue(tinybenchmarks_calls[0].endswith("-finalist"))
+        self.assertEqual(report.trials[0].benchmark_score, 0.9)
+        self.assertEqual(report.trials[0].metrics["tinybenchmarks.composite_score"], 0.9)
+
     def test_checkpoint_materialization_is_disabled_by_default(self):
         quality_results = [fake_quality_report(loss_regression) for loss_regression in (0.01, 0.02)]
 
@@ -2246,6 +2387,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     "2",
                     "--checkpoint-retention-limit",
                     "3",
+                    "--disable-checkpoint-tinybenchmarks",
                 ]
             )
 
@@ -2256,6 +2398,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.checkpoint_interval_seconds, 60)
         self.assertEqual(config.checkpoint_top_k, 2)
         self.assertEqual(config.checkpoint_retention_limit, 3)
+        self.assertFalse(config.checkpoint_tinybenchmarks_enabled)
 
     def test_cli_accepts_width_search_space_and_dense_fallback_controls(self):
         with mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:

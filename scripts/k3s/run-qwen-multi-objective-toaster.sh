@@ -29,6 +29,7 @@ checkpoint_interval_trials="${SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS:-0}"
 checkpoint_interval_seconds="${SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS:-0}"
 checkpoint_top_k="${SLM_QWEN_CHECKPOINT_TOP_K:-1}"
 checkpoint_retention_limit="${SLM_QWEN_CHECKPOINT_RETENTION_LIMIT:-1}"
+checkpoint_tinybenchmarks="${SLM_QWEN_CHECKPOINT_TINYBENCHMARKS:-1}"
 min_free_disk_gb="${SLM_QWEN_MIN_FREE_DISK_GB:-50}"
 run_until="${SLM_QWEN_RUN_UNTIL:-}"
 min_duration_seconds="${SLM_QWEN_MIN_DURATION_SECONDS:-}"
@@ -92,6 +93,7 @@ Environment:
   SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS Wall-clock interval for checkpoints. Default: 0
   SLM_QWEN_CHECKPOINT_TOP_K          Current top-K candidates to materialize per checkpoint. Default: 1
   SLM_QWEN_CHECKPOINT_RETENTION_LIMIT Local checkpoint generations to retain. Default: 1
+  SLM_QWEN_CHECKPOINT_TINYBENCHMARKS Set to 0 to skip tinyBenchmarks for checkpoint materializations. Default: 1
   SLM_QWEN_MIN_FREE_DISK_GB          Minimum free disk guard in GiB. Default: 50
   SLM_QWEN_RUN_UNTIL                 Optional ISO-8601 or epoch deadline for soak mode.
   SLM_QWEN_MIN_DURATION_SECONDS      Optional minimum runtime for soak mode.
@@ -284,6 +286,9 @@ fi
 
 if [[ "$enable_checkpoint_materialization" == "1" ]]; then
   args+=(--enable-checkpoint-materialization)
+fi
+if [[ "$checkpoint_tinybenchmarks" == "0" ]]; then
+  args+=(--disable-checkpoint-tinybenchmarks)
 fi
 
 if [[ "${SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK:-0}" == "1" ]]; then
