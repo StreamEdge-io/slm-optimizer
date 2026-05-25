@@ -318,6 +318,248 @@ data:
           ],
           "title": "Current Optimization Stage",
           "type": "logs"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 56
+          },
+          "id": 14,
+          "targets": [
+            {
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" | json | line_format \"{{.candidate_id}} mode={{.mode}} strategy={{.device_strategy}} optimizer={{.optimizer}} dtype={{.torch_dtype}}\"",
+              "refId": "A"
+            }
+          ],
+          "title": "KD Mode And Device Strategy",
+          "type": "logs"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 56
+          },
+          "id": 15,
+          "targets": [
+            {
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" | json | line_format \"{{.candidate_id}} teacher={{.teacher_device}} student={{.student_device}} same={{.teacher_student_same_device}} peer={{.cuda_peer_access_available}}\"",
+              "refId": "A"
+            }
+          ],
+          "title": "KD Teacher And Student Placement",
+          "type": "logs"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 64
+          },
+          "id": 16,
+          "targets": [
+            {
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" | json | line_format \"{{.candidate_id}} initial={{.loss_initial}} final={{.loss_final}} epochs={{.epochs}}\"",
+              "refId": "A"
+            }
+          ],
+          "title": "KD Loss Progress",
+          "type": "logs"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 64
+          },
+          "id": 17,
+          "targets": [
+            {
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"wall_clock_seconds\" | json | line_format \"{{.candidate_id}} {{.wall_clock_seconds}}s\"",
+              "refId": "A"
+            }
+          ],
+          "title": "KD Duration",
+          "type": "logs"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 72
+          },
+          "id": 18,
+          "targets": [
+            {
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"teacher_logits_transfer_latency_p95_seconds\" | json | line_format \"{{.candidate_id}} p95={{.teacher_logits_transfer_latency_p95_seconds}}s p50={{.teacher_logits_transfer_latency_p50_seconds}}s max={{.teacher_logits_transfer_latency_max_seconds}}s\"",
+              "refId": "A"
+            }
+          ],
+          "title": "KD Teacher Logit Transfer Latency",
+          "type": "logs"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 72
+          },
+          "id": 19,
+          "targets": [
+            {
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"teacher_logits_transfer_count\" | json | line_format \"{{.candidate_id}} count={{.teacher_logits_transfer_count}} bytes={{.teacher_logits_transfer_bytes}}\"",
+              "refId": "A"
+            }
+          ],
+          "title": "KD Teacher Logit Transfer Samples",
+          "type": "logs"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 0,
+            "y": 80
+          },
+          "id": 20,
+          "targets": [
+            {
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"cuda_peer_access_available\" | json | line_format \"{{.candidate_id}} peer_access={{.cuda_peer_access_available}} teacher={{.teacher_device}} student={{.student_device}}\"",
+              "refId": "A"
+            }
+          ],
+          "title": "KD CUDA Peer Access",
+          "type": "logs"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "bytes"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 8,
+            "y": 80
+          },
+          "id": 21,
+          "targets": [
+            {
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"cuda_memory_peak_bytes\" | json | line_format \"{{.candidate_id}} teacher={{.teacher_cuda_memory_peak_bytes}} student={{.student_cuda_memory_peak_bytes}}\"",
+              "refId": "A"
+            }
+          ],
+          "title": "KD GPU Memory Peaks",
+          "type": "logs"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 16,
+            "y": 80
+          },
+          "id": 22,
+          "targets": [
+            {
+              "expr": "DCGM_FI_DEV_GPU_UTIL{namespace=\"slm-training\", pod=~\".*qwen.*\"}",
+              "legendFormat": "{{pod}} GPU {{gpu}}",
+              "refId": "A"
+            }
+          ],
+          "title": "KD GPU Utilization By Pod/GPU",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "bytes"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 24,
+            "x": 0,
+            "y": 88
+          },
+          "id": 23,
+          "targets": [
+            {
+              "expr": "DCGM_FI_DEV_FB_USED{namespace=\"slm-training\", pod=~\".*qwen.*\"} * 1024 * 1024",
+              "legendFormat": "{{pod}} GPU {{gpu}}",
+              "refId": "A"
+            }
+          ],
+          "title": "KD Framebuffer Memory By Pod/GPU",
+          "type": "timeseries"
         }
       ],
       "refresh": "30s",

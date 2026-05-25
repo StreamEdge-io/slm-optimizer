@@ -37,6 +37,12 @@ width_group_max_groups_per_trial="${SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL:-1
 materialization_policy="${SLM_QWEN_MATERIALIZATION_POLICY:-lean}"
 kd_mode="${SLM_QWEN_KD_MODE:-qwen-teacher-student}"
 kd_epochs="${SLM_QWEN_KD_EPOCHS:-100}"
+kd_device_strategy="${SLM_QWEN_KD_DEVICE_STRATEGY:-auto}"
+kd_teacher_device="${SLM_QWEN_KD_TEACHER_DEVICE:-}"
+kd_student_device="${SLM_QWEN_KD_STUDENT_DEVICE:-}"
+kd_optimizer="${SLM_QWEN_KD_OPTIMIZER:-sgd}"
+kd_torch_dtype="${SLM_QWEN_KD_TORCH_DTYPE:-auto}"
+kd_allow_high_memory="${SLM_QWEN_KD_ALLOW_HIGH_MEMORY:-0}"
 finalist_top_k="${SLM_QWEN_FINALIST_TOP_K:-2}"
 pareto_finalist_top_k="${SLM_QWEN_PARETO_FINALIST_TOP_K:-}"
 latency_calibration_count="${SLM_QWEN_LATENCY_CALIBRATION_COUNT:-2}"
@@ -95,6 +101,12 @@ Environment:
   SLM_QWEN_MAX_DEADLINE_TRIALS         Safety cap for deadline/min-duration mode. Default: 100000
   SLM_QWEN_KD_MODE                     qwen-teacher-student, primitive, or disabled. Default: qwen-teacher-student
   SLM_QWEN_KD_EPOCHS                   KD epochs for materialized finalists. Default: 100
+  SLM_QWEN_KD_DEVICE_STRATEGY          auto, single, or split. Default: auto
+  SLM_QWEN_KD_TEACHER_DEVICE           Optional explicit teacher device, for example cuda:0
+  SLM_QWEN_KD_STUDENT_DEVICE           Optional explicit student device, for example cuda:1
+  SLM_QWEN_KD_OPTIMIZER                sgd or adamw. Default: sgd
+  SLM_QWEN_KD_TORCH_DTYPE              auto, default, float16, bfloat16, or float32. Default: auto
+  SLM_QWEN_KD_ALLOW_HIGH_MEMORY        Set to 1 to allow high-memory single-GPU KD modes.
   SLM_QWEN_BENCHMARK_GPU_DEVICES       Optional comma-separated GPU IDs for parallel finalist benchmarking.
   SLM_QWEN_BENCHMARK_MAX_PARALLELISM   Max concurrent benchmark workers. Default: 1
   SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION Set to 1 for periodic checkpoint finalist materialization.
@@ -213,6 +225,12 @@ sed \
   -e "s|__MATERIALIZATION_POLICY__|$materialization_policy|g" \
   -e "s|__KD_MODE__|$kd_mode|g" \
   -e "s|__KD_EPOCHS__|$kd_epochs|g" \
+  -e "s|__KD_DEVICE_STRATEGY__|$kd_device_strategy|g" \
+  -e "s|__KD_TEACHER_DEVICE__|$kd_teacher_device|g" \
+  -e "s|__KD_STUDENT_DEVICE__|$kd_student_device|g" \
+  -e "s|__KD_OPTIMIZER__|$kd_optimizer|g" \
+  -e "s|__KD_TORCH_DTYPE__|$kd_torch_dtype|g" \
+  -e "s|__KD_ALLOW_HIGH_MEMORY__|$kd_allow_high_memory|g" \
   -e "s|__FINALIST_TOP_K__|$finalist_top_k|g" \
   -e "s|__PARETO_FINALIST_TOP_K__|$pareto_finalist_top_k|g" \
   -e "s|__LATENCY_CALIBRATION_COUNT__|$latency_calibration_count|g" \

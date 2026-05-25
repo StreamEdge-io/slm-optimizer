@@ -52,6 +52,17 @@ spec:
               if [[ "${SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK:-0}" == "1" ]]; then
                 allow_width_dense_fallback_args+=(--allow-width-dense-fallback)
               fi
+              kd_device_args=()
+              if [[ -n "${SLM_QWEN_KD_TEACHER_DEVICE:-}" ]]; then
+                kd_device_args+=(--kd-teacher-device "$SLM_QWEN_KD_TEACHER_DEVICE")
+              fi
+              if [[ -n "${SLM_QWEN_KD_STUDENT_DEVICE:-}" ]]; then
+                kd_device_args+=(--kd-student-device "$SLM_QWEN_KD_STUDENT_DEVICE")
+              fi
+              kd_memory_args=()
+              if [[ "${SLM_QWEN_KD_ALLOW_HIGH_MEMORY:-0}" == "1" ]]; then
+                kd_memory_args+=(--kd-allow-high-memory)
+              fi
               if [[ "${SLM_QWEN_DISABLE_LATENCY_CALIBRATION:-0}" == "1" ]]; then
                 latency_calibration_args=(--disable-latency-calibration)
               else
@@ -112,6 +123,9 @@ spec:
                 --materialization-policy "$SLM_QWEN_MATERIALIZATION_POLICY" \
                 --kd-mode "$SLM_QWEN_KD_MODE" \
                 --kd-epochs "$SLM_QWEN_KD_EPOCHS" \
+                --kd-device-strategy "$SLM_QWEN_KD_DEVICE_STRATEGY" \
+                --kd-optimizer "$SLM_QWEN_KD_OPTIMIZER" \
+                --kd-torch-dtype "$SLM_QWEN_KD_TORCH_DTYPE" \
                 --finalist-top-k "$SLM_QWEN_FINALIST_TOP_K" \
                 --latency-calibration-count "$SLM_QWEN_LATENCY_CALIBRATION_COUNT" \
                 --min-free-disk-gb "$SLM_QWEN_MIN_FREE_DISK_GB" \
@@ -119,6 +133,8 @@ spec:
                 --mlflow-tracking-uri "$MLFLOW_TRACKING_URI" \
                 --mlflow-experiment-name "$SLM_QWEN_MULTI_EXPERIMENT" \
                 "${allow_width_dense_fallback_args[@]}" \
+                "${kd_device_args[@]}" \
+                "${kd_memory_args[@]}" \
                 "${latency_calibration_args[@]}" \
                 "${benchmark_gpu_args[@]}" \
                 "${pareto_finalist_args[@]}" \
@@ -177,6 +193,18 @@ spec:
               value: "__KD_MODE__"
             - name: SLM_QWEN_KD_EPOCHS
               value: "__KD_EPOCHS__"
+            - name: SLM_QWEN_KD_DEVICE_STRATEGY
+              value: "__KD_DEVICE_STRATEGY__"
+            - name: SLM_QWEN_KD_TEACHER_DEVICE
+              value: "__KD_TEACHER_DEVICE__"
+            - name: SLM_QWEN_KD_STUDENT_DEVICE
+              value: "__KD_STUDENT_DEVICE__"
+            - name: SLM_QWEN_KD_OPTIMIZER
+              value: "__KD_OPTIMIZER__"
+            - name: SLM_QWEN_KD_TORCH_DTYPE
+              value: "__KD_TORCH_DTYPE__"
+            - name: SLM_QWEN_KD_ALLOW_HIGH_MEMORY
+              value: "__KD_ALLOW_HIGH_MEMORY__"
             - name: SLM_QWEN_FINALIST_TOP_K
               value: "__FINALIST_TOP_K__"
             - name: SLM_QWEN_PARETO_FINALIST_TOP_K

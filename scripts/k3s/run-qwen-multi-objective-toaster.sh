@@ -16,6 +16,12 @@ benchmark_max_parallelism="${SLM_QWEN_BENCHMARK_MAX_PARALLELISM:-1}"
 materialization_policy="${SLM_QWEN_MATERIALIZATION_POLICY:-lean}"
 kd_mode="${SLM_QWEN_KD_MODE:-qwen-teacher-student}"
 kd_epochs="${SLM_QWEN_KD_EPOCHS:-100}"
+kd_device_strategy="${SLM_QWEN_KD_DEVICE_STRATEGY:-auto}"
+kd_teacher_device="${SLM_QWEN_KD_TEACHER_DEVICE:-}"
+kd_student_device="${SLM_QWEN_KD_STUDENT_DEVICE:-}"
+kd_optimizer="${SLM_QWEN_KD_OPTIMIZER:-sgd}"
+kd_torch_dtype="${SLM_QWEN_KD_TORCH_DTYPE:-auto}"
+kd_allow_high_memory="${SLM_QWEN_KD_ALLOW_HIGH_MEMORY:-0}"
 finalist_top_k="${SLM_QWEN_FINALIST_TOP_K:-3}"
 latency_calibration_count="${SLM_QWEN_LATENCY_CALIBRATION_COUNT:-3}"
 enable_checkpoint_materialization="${SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION:-0}"
@@ -72,6 +78,12 @@ Environment:
   SLM_QWEN_MATERIALIZATION_POLICY    lean or per-trial. Default: lean
   SLM_QWEN_KD_MODE                   qwen-teacher-student, primitive, or disabled. Default: qwen-teacher-student
   SLM_QWEN_KD_EPOCHS                 KD epochs for materialized finalists. Default: 100
+  SLM_QWEN_KD_DEVICE_STRATEGY        auto, single, or split. Default: auto
+  SLM_QWEN_KD_TEACHER_DEVICE         Optional explicit teacher device, for example cuda:0
+  SLM_QWEN_KD_STUDENT_DEVICE         Optional explicit student device, for example cuda:1
+  SLM_QWEN_KD_OPTIMIZER              sgd or adamw. Default: sgd
+  SLM_QWEN_KD_TORCH_DTYPE            auto, default, float16, bfloat16, or float32. Default: auto
+  SLM_QWEN_KD_ALLOW_HIGH_MEMORY      Set to 1 to allow high-memory single-GPU KD modes.
   SLM_QWEN_FINALIST_TOP_K            Additional top quality finalists. Default: 3
   SLM_QWEN_LATENCY_CALIBRATION_COUNT Calibration sample count. Default: 3
   SLM_QWEN_DISABLE_LATENCY_CALIBRATION Set to 1 to disable non-finalist calibration.
@@ -235,6 +247,9 @@ args=(
   --materialization-policy "$materialization_policy"
   --kd-mode "$kd_mode"
   --kd-epochs "$kd_epochs"
+  --kd-device-strategy "$kd_device_strategy"
+  --kd-optimizer "$kd_optimizer"
+  --kd-torch-dtype "$kd_torch_dtype"
   --finalist-top-k "$finalist_top_k"
   --latency-calibration-count "$latency_calibration_count"
   --checkpoint-interval-trials "$checkpoint_interval_trials"
@@ -246,6 +261,18 @@ args=(
   --mlflow-tracking-uri "http://127.0.0.1:$mlflow_port"
   --mlflow-experiment-name "$experiment"
 )
+
+if [[ -n "$kd_teacher_device" ]]; then
+  args+=(--kd-teacher-device "$kd_teacher_device")
+fi
+
+if [[ -n "$kd_student_device" ]]; then
+  args+=(--kd-student-device "$kd_student_device")
+fi
+
+if [[ "$kd_allow_high_memory" == "1" ]]; then
+  args+=(--kd-allow-high-memory)
+fi
 
 if [[ "${SLM_QWEN_DISABLE_LATENCY_CALIBRATION:-0}" == "1" ]]; then
   args+=(--disable-latency-calibration)

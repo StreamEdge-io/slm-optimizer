@@ -22,7 +22,7 @@ from typing import Callable, Mapping, Sequence
 from .nas import DeterministicTrial, NASTrial, TrialState, compute_pareto_front
 from .kd import DistillationExample, FrozenTeacher, KDConfig, LinearStudent, run_distillation
 from .pruning import PruningMetadata
-from .qwen_candidate_benchmark import QwenCandidateBenchmarkConfig, benchmark_qwen_candidates
+from .qwen_candidate_benchmark import QwenCandidateBenchmarkConfig, _percentile, benchmark_qwen_candidates
 from .qwen_candidate_materialization import QwenCandidateMaterializationConfig, materialize_qwen_candidates
 from .qwen_quality_search import (
     DEFAULT_HELDOUT_PROMPTS,
@@ -51,6 +51,13 @@ KD_MODE_QWEN_TEACHER_STUDENT = "qwen-teacher-student"
 KD_MODE_PRIMITIVE = "primitive"
 KD_MODE_DISABLED = "disabled"
 KD_MODES = (KD_MODE_QWEN_TEACHER_STUDENT, KD_MODE_PRIMITIVE, KD_MODE_DISABLED)
+KD_DEVICE_STRATEGY_AUTO = "auto"
+KD_DEVICE_STRATEGY_SINGLE = "single"
+KD_DEVICE_STRATEGY_SPLIT = "split"
+KD_DEVICE_STRATEGIES = (KD_DEVICE_STRATEGY_AUTO, KD_DEVICE_STRATEGY_SINGLE, KD_DEVICE_STRATEGY_SPLIT)
+KD_OPTIMIZER_SGD = "sgd"
+KD_OPTIMIZER_ADAMW = "adamw"
+KD_OPTIMIZERS = (KD_OPTIMIZER_SGD, KD_OPTIMIZER_ADAMW)
 ARCHITECTURE_DESCRIPTOR_VERSION = "qwen-architecture-changes-v1"
 WIDTH_MASK_SEED_DESCRIPTOR_VERSION = "qwen-width-mask-seed-v1"
 
@@ -122,6 +129,12 @@ class QwenMultiObjectiveConfig:
     materialization_policy: str = MATERIALIZATION_POLICY_LEAN
     kd_mode: str = KD_MODE_QWEN_TEACHER_STUDENT
     kd_epochs: int = 100
+    kd_device_strategy: str = KD_DEVICE_STRATEGY_AUTO
+    kd_teacher_device: str | None = None
+    kd_student_device: str | None = None
+    kd_optimizer: str = KD_OPTIMIZER_SGD
+    kd_torch_dtype: str = "auto"
+    kd_allow_high_memory: bool = False
     baseline_enabled: bool = True
     width_group_discovery_enabled: bool = True
     width_group_discovery_max_workers: int | None = None
@@ -1433,34 +1446,49 @@ def _run_qwen_teacher_student_kd(
 ) -> dict[str, float]:
     start = time.monotonic()
     torch, tokenizer_cls, model_cls = _require_hf_runtime()
-    device = _resolve_kd_device(torch, config.device)
+    teacher_device, student_device = _resolve_kd_devices(torch, config)
+    same_device = teacher_device == student_device
+    dtype = _resolve_kd_torch_dtype(torch, config.kd_torch_dtype, student_device)
+    peer_access = _cuda_peer_access_available(torch, teacher_device, student_device)
+    _validate_kd_memory_mode(torch, config, teacher_device, student_device)
     tokenizer = tokenizer_cls.from_pretrained(candidate_dir, local_files_only=True)
     if getattr(tokenizer, "pad_token_id", None) is None and getattr(tokenizer, "eos_token", None) is not None:
         tokenizer.pad_token = tokenizer.eos_token
-    teacher = model_cls.from_pretrained(config.model_id, local_files_only=config.local_files_only)
-    student = model_cls.from_pretrained(candidate_dir, local_files_only=True)
-    teacher.to(device)
-    student.to(device)
+    model_kwargs = {"torch_dtype": dtype} if dtype is not None else {}
+    teacher = model_cls.from_pretrained(config.model_id, local_files_only=config.local_files_only, **model_kwargs)
+    student = model_cls.from_pretrained(candidate_dir, local_files_only=True, **model_kwargs)
+    teacher.to(teacher_device)
+    student.to(student_device)
     teacher.eval()
     student.train()
+    for parameter in teacher.parameters():
+        parameter.requires_grad_(False)
     encoded = tokenizer(tuple(DEFAULT_HELDOUT_PROMPTS), return_tensors="pt", padding=True)
-    if hasattr(encoded, "to"):
-        encoded = encoded.to(device)
-    else:
-        encoded = {key: value.to(device) for key, value in dict(encoded).items()}
+    teacher_encoded = _move_batch_to_device(encoded, teacher_device)
+    student_encoded = _move_batch_to_device(encoded, student_device)
     parameters = [parameter for parameter in student.parameters() if parameter.requires_grad]
     if not parameters:
         raise RuntimeError("qwen_kd_no_trainable_student_parameters")
-    optimizer = torch.optim.AdamW(parameters, lr=1e-5)
+    optimizer = _build_kd_optimizer(torch, parameters, config.kd_optimizer)
     temperature = 2.0
     loss_initial: float | None = None
     loss_final = 0.0
+    transfer_latencies: list[float] = []
+    transfer_bytes = 0
+    teacher_memory_peak = 0
+    student_memory_peak = 0
     for _ in range(config.kd_epochs):
         optimizer.zero_grad(set_to_none=True)
         with torch.no_grad():
-            teacher_logits = teacher(**encoded).logits[:, :-1, :]
-        student_logits = student(**encoded).logits[:, :-1, :]
-        mask = encoded.get("attention_mask")
+            teacher_logits = teacher(**teacher_encoded).logits[:, :-1, :]
+        teacher_logits, transfer_latency = _move_teacher_logits_to_student_device(
+            torch, teacher_logits, teacher_device, student_device
+        )
+        if transfer_latency is not None:
+            transfer_latencies.append(transfer_latency)
+            transfer_bytes += int(teacher_logits.numel() * teacher_logits.element_size())
+        student_logits = student(**student_encoded).logits[:, :-1, :]
+        mask = student_encoded.get("attention_mask")
         token_mask = mask[:, 1:].to(student_logits.device).bool() if mask is not None else None
         log_student = torch.nn.functional.log_softmax(student_logits / temperature, dim=-1)
         teacher_probs = torch.nn.functional.softmax(teacher_logits / temperature, dim=-1)
@@ -1476,13 +1504,32 @@ def _run_qwen_teacher_student_kd(
         loss_final = float(loss.detach().cpu().item())
         if loss_initial is None:
             loss_initial = loss_final
+        teacher_memory_peak = max(teacher_memory_peak, _cuda_peak_memory_allocated(torch, teacher_device))
+        student_memory_peak = max(student_memory_peak, _cuda_peak_memory_allocated(torch, student_device))
     student.eval()
     student.save_pretrained(candidate_dir)
+    transfer_p50 = _percentile(transfer_latencies, 50) if transfer_latencies else 0.0
+    transfer_p95 = _percentile(transfer_latencies, 95) if transfer_latencies else 0.0
+    transfer_max = max(transfer_latencies) if transfer_latencies else 0.0
     payload = {
         "schema_version": "qwen-kd-metadata-v1",
         "candidate_id": result.candidate_id,
         "mode": config.kd_mode,
         "epochs": config.kd_epochs,
+        "device_strategy": config.kd_device_strategy,
+        "teacher_device": teacher_device,
+        "student_device": student_device,
+        "teacher_student_same_device": same_device,
+        "optimizer": config.kd_optimizer,
+        "torch_dtype": config.kd_torch_dtype,
+        "cuda_peer_access_available": peer_access,
+        "teacher_logits_transfer_latency_p50_seconds": round(float(transfer_p50), 6),
+        "teacher_logits_transfer_latency_p95_seconds": round(float(transfer_p95), 6),
+        "teacher_logits_transfer_latency_max_seconds": round(float(transfer_max), 6),
+        "teacher_logits_transfer_count": len(transfer_latencies),
+        "teacher_logits_transfer_bytes": transfer_bytes,
+        "teacher_cuda_memory_peak_bytes": teacher_memory_peak,
+        "student_cuda_memory_peak_bytes": student_memory_peak,
         "teacher_model_id": config.model_id,
         "student_candidate_dir": str(candidate_dir),
         "loss_initial": loss_initial,
@@ -1490,7 +1537,7 @@ def _run_qwen_teacher_student_kd(
         "wall_clock_seconds": round(time.monotonic() - start, 6),
     }
     (candidate_dir / "kd_metadata.json").write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-    return {
+    metrics = {
         "kd.enabled": 1.0,
         "kd.mode.qwen_teacher_student": 1.0,
         "kd.mode.primitive": 0.0,
@@ -1499,7 +1546,22 @@ def _run_qwen_teacher_student_kd(
         "kd.loss_final": float(loss_final),
         "kd.loss_delta": float((loss_initial if loss_initial is not None else loss_final) - loss_final),
         "kd.wall_clock_seconds": float(payload["wall_clock_seconds"]),
+        "kd.device_strategy.auto": 1.0 if config.kd_device_strategy == KD_DEVICE_STRATEGY_AUTO else 0.0,
+        "kd.device_strategy.split": 1.0 if not same_device else 0.0,
+        "kd.teacher_student_same_device": 1.0 if same_device else 0.0,
+        "kd.teacher_student_cuda_peer_access_available": 1.0 if peer_access else 0.0,
+        "kd.optimizer.sgd": 1.0 if config.kd_optimizer == KD_OPTIMIZER_SGD else 0.0,
+        "kd.optimizer.adamw": 1.0 if config.kd_optimizer == KD_OPTIMIZER_ADAMW else 0.0,
+        "kd.teacher_logits_transfer_latency_p50_seconds": float(payload["teacher_logits_transfer_latency_p50_seconds"]),
+        "kd.teacher_logits_transfer_latency_p95_seconds": float(payload["teacher_logits_transfer_latency_p95_seconds"]),
+        "kd.teacher_logits_transfer_latency_max_seconds": float(payload["teacher_logits_transfer_latency_max_seconds"]),
+        "kd.teacher_logits_transfer_count": float(payload["teacher_logits_transfer_count"]),
+        "kd.teacher_logits_transfer_bytes": float(payload["teacher_logits_transfer_bytes"]),
+        "kd.teacher_cuda_memory_peak_bytes": float(teacher_memory_peak),
+        "kd.student_cuda_memory_peak_bytes": float(student_memory_peak),
     }
+    _emit_kd_telemetry(config, result, payload)
+    return metrics
 
 
 def _run_primitive_kd(
@@ -1547,6 +1609,135 @@ def _resolve_kd_device(torch: object, requested: str) -> str:
     if requested == "auto":
         return "cuda" if torch.cuda.is_available() else "cpu"
     return requested
+
+
+def _move_batch_to_device(batch: object, device: str) -> object:
+    if hasattr(batch, "to"):
+        return batch.to(device)
+    return {key: value.to(device) for key, value in dict(batch).items()}
+
+
+def _resolve_kd_devices(torch: object, config: QwenMultiObjectiveConfig) -> tuple[str, str]:
+    if config.kd_teacher_device or config.kd_student_device:
+        teacher_device = config.kd_teacher_device or config.kd_student_device or _resolve_kd_device(torch, config.device)
+        student_device = config.kd_student_device or config.kd_teacher_device or _resolve_kd_device(torch, config.device)
+        return teacher_device, student_device
+    default_device = _resolve_kd_device(torch, config.device)
+    if config.kd_device_strategy == KD_DEVICE_STRATEGY_SINGLE:
+        return default_device, default_device
+    if (
+        default_device.startswith("cuda")
+        and _cuda_device_count(torch) >= 2
+        and config.kd_device_strategy in {KD_DEVICE_STRATEGY_AUTO, KD_DEVICE_STRATEGY_SPLIT}
+    ):
+        return "cuda:0", "cuda:1"
+    if config.kd_device_strategy == KD_DEVICE_STRATEGY_SPLIT:
+        raise RuntimeError("qwen_kd_split_device_strategy_requires_two_cuda_devices")
+    return default_device, default_device
+
+
+def _cuda_device_count(torch: object) -> int:
+    cuda = getattr(torch, "cuda", None)
+    if cuda is None or not cuda.is_available():
+        return 0
+    return int(cuda.device_count())
+
+
+def _resolve_kd_torch_dtype(torch: object, requested: str, device: str) -> object | None:
+    if requested in {"", "auto"}:
+        return getattr(torch, "float16", None) if device.startswith("cuda") else None
+    if requested in {"none", "default"}:
+        return None
+    dtype = getattr(torch, requested, None)
+    if dtype is None:
+        raise ValueError(f"unknown kd_torch_dtype: {requested}")
+    return dtype
+
+
+def _build_kd_optimizer(torch: object, parameters: Sequence[object], optimizer_name: str) -> object:
+    if optimizer_name == KD_OPTIMIZER_SGD:
+        return torch.optim.SGD(parameters, lr=1e-5)
+    if optimizer_name == KD_OPTIMIZER_ADAMW:
+        return torch.optim.AdamW(parameters, lr=1e-5)
+    raise ValueError(f"kd_optimizer must be one of {', '.join(KD_OPTIMIZERS)}")
+
+
+def _validate_kd_memory_mode(torch: object, config: QwenMultiObjectiveConfig, teacher_device: str, student_device: str) -> None:
+    if (
+        config.kd_optimizer == KD_OPTIMIZER_ADAMW
+        and teacher_device == student_device
+        and teacher_device.startswith("cuda")
+        and not config.kd_allow_high_memory
+    ):
+        raise RuntimeError("qwen_kd_single_gpu_adamw_requires_slm_qwen_kd_allow_high_memory")
+
+
+def _move_teacher_logits_to_student_device(
+    torch: object,
+    teacher_logits: object,
+    teacher_device: str,
+    student_device: str,
+) -> tuple[object, float | None]:
+    if teacher_device == student_device:
+        return teacher_logits, None
+    _synchronize_cuda_device(torch, teacher_device)
+    _synchronize_cuda_device(torch, student_device)
+    start = time.perf_counter()
+    moved = teacher_logits.to(student_device, non_blocking=student_device.startswith("cuda"))
+    _synchronize_cuda_device(torch, teacher_device)
+    _synchronize_cuda_device(torch, student_device)
+    return moved, time.perf_counter() - start
+
+
+def _cuda_device_index(device: str) -> int | None:
+    if not device.startswith("cuda"):
+        return None
+    if ":" not in device:
+        return 0
+    return int(device.split(":", 1)[1])
+
+
+def _synchronize_cuda_device(torch: object, device: str) -> None:
+    index = _cuda_device_index(device)
+    cuda = getattr(torch, "cuda", None)
+    if cuda is None or index is None or not cuda.is_available():
+        return
+    cuda.synchronize(index)
+
+
+def _cuda_peer_access_available(torch: object, teacher_device: str, student_device: str) -> bool:
+    teacher_index = _cuda_device_index(teacher_device)
+    student_index = _cuda_device_index(student_device)
+    cuda = getattr(torch, "cuda", None)
+    if cuda is None or teacher_index is None or student_index is None or teacher_index == student_index:
+        return False
+    can_access = getattr(cuda, "can_device_access_peer", None)
+    if can_access is None or not cuda.is_available():
+        return False
+    return bool(can_access(teacher_index, student_index) and can_access(student_index, teacher_index))
+
+
+def _cuda_peak_memory_allocated(torch: object, device: str) -> int:
+    index = _cuda_device_index(device)
+    cuda = getattr(torch, "cuda", None)
+    if cuda is None or index is None or not cuda.is_available():
+        return 0
+    return int(cuda.max_memory_allocated(index))
+
+
+def _emit_kd_telemetry(
+    config: QwenMultiObjectiveConfig,
+    result: QwenMultiObjectiveTrialResult,
+    payload: Mapping[str, object],
+) -> None:
+    event = {
+        "event": "qwen_kd_telemetry",
+        "run_id": config.run_id,
+        "candidate_id": result.candidate_id,
+        "trial_number": result.trial_number,
+        **payload,
+    }
+    print(json.dumps(event, sort_keys=True), file=sys.stderr, flush=True)
 
 
 def sample_qwen_multi_objective_params(trial: object, search_space: QwenMultiObjectiveSearchSpace | None = None) -> dict[str, object]:
@@ -2446,6 +2637,31 @@ def main(argv: list[str] | None = None) -> int:
         default=int(os.environ.get("SLM_QWEN_KD_EPOCHS", "100")),
         help="KD epochs for materialized Qwen finalists. Default: 100",
     )
+    parser.add_argument(
+        "--kd-device-strategy",
+        choices=KD_DEVICE_STRATEGIES,
+        default=os.environ.get("SLM_QWEN_KD_DEVICE_STRATEGY", KD_DEVICE_STRATEGY_AUTO),
+        help="KD teacher/student placement strategy. Default: auto",
+    )
+    parser.add_argument("--kd-teacher-device", default=os.environ.get("SLM_QWEN_KD_TEACHER_DEVICE"))
+    parser.add_argument("--kd-student-device", default=os.environ.get("SLM_QWEN_KD_STUDENT_DEVICE"))
+    parser.add_argument(
+        "--kd-optimizer",
+        choices=KD_OPTIMIZERS,
+        default=os.environ.get("SLM_QWEN_KD_OPTIMIZER", KD_OPTIMIZER_SGD),
+        help="Optimizer for Qwen teacher-student KD. Default: sgd",
+    )
+    parser.add_argument(
+        "--kd-torch-dtype",
+        default=os.environ.get("SLM_QWEN_KD_TORCH_DTYPE", "auto"),
+        help="Torch dtype for Qwen KD model loading: auto, default, float16, bfloat16, or float32.",
+    )
+    parser.add_argument(
+        "--kd-allow-high-memory",
+        action="store_true",
+        default=os.environ.get("SLM_QWEN_KD_ALLOW_HIGH_MEMORY", "0") == "1",
+        help="Allow high-memory single-GPU KD modes such as AdamW.",
+    )
     args = parser.parse_args(argv)
     report = run_qwen_multi_objective_optimization(
         QwenMultiObjectiveConfig(
@@ -2491,6 +2707,12 @@ def main(argv: list[str] | None = None) -> int:
             materialization_policy=args.materialization_policy,
             kd_mode=args.kd_mode,
             kd_epochs=args.kd_epochs,
+            kd_device_strategy=args.kd_device_strategy,
+            kd_teacher_device=args.kd_teacher_device,
+            kd_student_device=args.kd_student_device,
+            kd_optimizer=args.kd_optimizer,
+            kd_torch_dtype=args.kd_torch_dtype,
+            kd_allow_high_memory=args.kd_allow_high_memory,
             width_group_discovery_enabled=not args.disable_width_group_discovery,
             width_group_discovery_max_workers=args.width_group_discovery_max_workers,
             width_group_include_weight_magnitude=args.width_group_include_weight_magnitude,
@@ -2581,6 +2803,12 @@ def _log_trial_to_mlflow(
                 "materialization_policy": config.materialization_policy,
                 "kd.mode": config.kd_mode,
                 "kd.epochs": str(config.kd_epochs),
+                "kd.device_strategy": config.kd_device_strategy,
+                "kd.teacher_device": config.kd_teacher_device or "",
+                "kd.student_device": config.kd_student_device or "",
+                "kd.optimizer": config.kd_optimizer,
+                "kd.torch_dtype": config.kd_torch_dtype,
+                "kd.allow_high_memory": str(config.kd_allow_high_memory).lower(),
                 "finalist_top_k": str(config.finalist_top_k),
                 "benchmark.gpu_device": benchmark_gpu_device or "",
                 "checkpoint_materialization_enabled": str(config.checkpoint_materialization_enabled).lower(),
@@ -2945,6 +3173,10 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError(f"kd_mode must be one of {', '.join(KD_MODES)}")
     if config.kd_epochs <= 0:
         raise ValueError("kd_epochs must be positive")
+    if config.kd_device_strategy not in KD_DEVICE_STRATEGIES:
+        raise ValueError(f"kd_device_strategy must be one of {', '.join(KD_DEVICE_STRATEGIES)}")
+    if config.kd_optimizer not in KD_OPTIMIZERS:
+        raise ValueError(f"kd_optimizer must be one of {', '.join(KD_OPTIMIZERS)}")
 
 
 def _ensure_min_free_disk(path: Path, min_free_disk_gb: float) -> None:
@@ -3017,6 +3249,11 @@ def _candidate_recipe(
         "kd": {
             "mode": config.kd_mode,
             "epochs": config.kd_epochs,
+            "device_strategy": config.kd_device_strategy,
+            "teacher_device": config.kd_teacher_device,
+            "student_device": config.kd_student_device,
+            "optimizer": config.kd_optimizer,
+            "torch_dtype": config.kd_torch_dtype,
         },
         "quality_gate": {
             "max_loss_regression": config.max_loss_regression,

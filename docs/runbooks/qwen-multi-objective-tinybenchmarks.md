@@ -121,6 +121,20 @@ On toaster, use physical `nvidia-smi` GPU indices `1,2` for Qwen optimizer runs.
 `SLM_QWEN_MATERIALIZATION_POLICY` accepts `lean` or `per-trial`. If the variable is unset, the script uses `lean`.
 `SLM_QWEN_KD_MODE` accepts `qwen-teacher-student`, `primitive`, or `disabled`. The default is `qwen-teacher-student`. In lean mode, Qwen teacher-student KD runs after retained finalist materialization and before tinyBenchmarks and deployment latency benchmarking. In per-trial mode, it runs after each candidate is materialized and before that trial's benchmarks. `primitive` runs the existing synthetic linear teacher-student KD primitive for regression evidence only and does not modify or validate a deployable Qwen artifact. `disabled` skips KD and preserves the previous search/materialization/benchmark behavior.
 `SLM_QWEN_KD_EPOCHS` controls KD training epochs. The default is `100`.
+`SLM_QWEN_KD_DEVICE_STRATEGY` accepts `auto`, `single`, or `split`. The default is `auto`, which uses split teacher/student placement when two visible CUDA devices are available and otherwise uses single-device KD.
+`SLM_QWEN_KD_TEACHER_DEVICE` and `SLM_QWEN_KD_STUDENT_DEVICE` can explicitly place the teacher and student, for example `cuda:0` and `cuda:1` after `CUDA_VISIBLE_DEVICES=1,2` maps toaster's Titan RTX cards to visible ordinals.
+`SLM_QWEN_KD_OPTIMIZER` accepts `sgd` or `adamw`. The default is `sgd` to avoid allocating full AdamW optimizer state for the student during finalist KD. Use `adamw` only when memory headroom has been validated.
+`SLM_QWEN_KD_TORCH_DTYPE` accepts `auto`, `default`, `float16`, `bfloat16`, or `float32`. `auto` loads KD models in fp16 on CUDA and leaves CPU dtype at the framework default.
+`SLM_QWEN_KD_ALLOW_HIGH_MEMORY=1` is required for high-memory single-GPU KD paths such as single-device AdamW.
+Qwen teacher-student KD emits structured `qwen_kd_telemetry` logs and MLflow metrics for KD mode, device strategy, teacher/student placement, optimizer, dtype, loss progress, wall-clock duration, CUDA memory peaks, CUDA peer-access availability, and teacher-logit transfer latency. Transfer latency metrics are nonzero only when teacher and student are on different devices:
+
+- `kd.teacher_logits_transfer_latency_p50_seconds`
+- `kd.teacher_logits_transfer_latency_p95_seconds`
+- `kd.teacher_logits_transfer_latency_max_seconds`
+- `kd.teacher_logits_transfer_count`
+- `kd.teacher_logits_transfer_bytes`
+
+Use `nvidia-smi topo -m` as validation evidence when evaluating whether NVLink is expected to help. The optimizer reports measured transfer p95 plus CUDA peer-access context; do not infer NVLink usage from GPU model names alone.
 `SLM_QWEN_WIDTH_KEEP_RATIOS` accepts comma-separated width keep ratios. Any value below `1.0` enables width-pruning group discovery before search.
 `SLM_QWEN_WIDTH_TARGETS` accepts comma-separated width targets. The default is `self_attn,mlp`.
 Set `SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=1` only for smoke validation of width-pruned finalist materialization before structural width compaction lands. Dense fallback artifacts are marked as `dense_mask_fallback` and are not deployment-latency claim evidence.
