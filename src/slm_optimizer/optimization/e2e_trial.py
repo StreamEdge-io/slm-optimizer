@@ -345,6 +345,7 @@ def run_hf_model_e2e_trial(config: E2ETrialConfig) -> E2ETrialReport:
 
     stages.append("tinybenchmarks_gate")
     stages.append("kd")
+    kd_stage_start = time.monotonic()
     optimizer = torch.optim.SGD(trainable, lr=1e-5)
     prompts = _hf_smoke_prompts()
     input_batch = tokenizer(prompts, return_tensors="pt", padding=True)
@@ -375,13 +376,16 @@ def run_hf_model_e2e_trial(config: E2ETrialConfig) -> E2ETrialReport:
                 "cuda_memory_allocated_mb": _cuda_memory_allocated_mb(torch, device),
             }
         )
+    kd_stage_duration = round(time.monotonic() - kd_stage_start, 6)
 
     stages.append("vllm_benchmark")
     durations = [float(result["duration_seconds"]) for result in iteration_results]
     latency_p95 = _percentile(durations, 0.95)
+    initial_loss = float(iteration_results[0]["kd_proxy_loss"])
+    final_loss = float(iteration_results[-1]["kd_proxy_loss"])
 
     stages.append("quality_benchmark")
-    benchmark_score = max(0.0, 1.0 - float(iteration_results[-1]["kd_proxy_loss"]))
+    benchmark_score = max(0.0, 1.0 - final_loss)
 
     stages.append("optuna_record")
     optuna_values = (benchmark_score, latency_p95)
@@ -412,8 +416,18 @@ def run_hf_model_e2e_trial(config: E2ETrialConfig) -> E2ETrialReport:
             "iterations_requested": float(config.iterations),
             "iterations_completed": float(len(iteration_results)),
             "iterations_failed": 0.0,
-            "kd_proxy_loss_initial": float(iteration_results[0]["kd_proxy_loss"]),
-            "kd_proxy_loss_final": float(iteration_results[-1]["kd_proxy_loss"]),
+            "kd.iteration.total": float(config.iterations),
+            "kd.iteration.completed": float(len(iteration_results)),
+            "kd.progress.percent": round(len(iteration_results) / config.iterations * 100.0, 6),
+            "kd.iteration.duration_seconds_p95": _percentile(durations, 0.95),
+            "kd.stage.duration_seconds_p95": _percentile([kd_stage_duration], 0.95),
+            "kd.tokens.processed": float(tokens_per_iteration * len(iteration_results)),
+            "kd.loss.initial": initial_loss,
+            "kd.loss.final": final_loss,
+            "kd.loss.delta": final_loss - initial_loss,
+            "kd.cuda.memory_allocated_mb.final": float(iteration_results[-1]["cuda_memory_allocated_mb"]),
+            "kd_proxy_loss_initial": initial_loss,
+            "kd_proxy_loss_final": final_loss,
             "tokens_processed": float(tokens_per_iteration * len(iteration_results)),
             "latency_p95": latency_p95,
             "pareto_points": 1.0,

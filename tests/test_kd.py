@@ -79,7 +79,31 @@ class KnowledgeDistillationTests(unittest.TestCase):
         self.assertTrue(result.metadata.teacher_frozen)
         self.assertLess(result.loss_curve[-1], result.loss_curve[0])
         self.assertGreaterEqual(result.quality_curve[-1], 0.95)
+        self.assertEqual(len(result.epoch_duration_curve), 12)
         self.assertNotEqual(result.student.weights, LinearStudent.zeros(2, 2).weights)
+
+    def test_synthetic_kd_emits_progress_health_and_compatibility_metrics(self):
+        result = run_distillation(
+            teacher(),
+            LinearStudent.zeros(feature_count=2, class_count=2),
+            examples(),
+            KDConfig(kd_temperature=2.0, kd_alpha=1.0, learning_rate=0.4, epochs=4, target_quality=0.95),
+            pruning_metadata("width-only", 0.2),
+        )
+
+        metrics = result.metadata.mlflow_metrics()
+        self.assertEqual(metrics["kd.epoch.total"], 4.0)
+        self.assertEqual(metrics["kd.epoch.completed"], 4.0)
+        self.assertEqual(metrics["kd.progress.percent"], 100.0)
+        self.assertEqual(metrics["kd.examples.count"], 4.0)
+        self.assertGreaterEqual(metrics["kd.epoch.duration_seconds_p95"], 0.0)
+        self.assertGreaterEqual(metrics["kd.stage.duration_seconds_p95"], 0.0)
+        self.assertEqual(metrics["kd.loss.initial"], metrics["kd_loss_initial"])
+        self.assertEqual(metrics["kd.loss.final"], metrics["kd_loss_final"])
+        self.assertEqual(metrics["kd.loss.delta"], metrics["kd.loss.final"] - metrics["kd.loss.initial"])
+        self.assertEqual(metrics["kd.quality.final"], result.metadata.final_quality)
+        self.assertEqual(metrics["kd.quality.target"], result.metadata.target_quality)
+        self.assertEqual(metrics["kd.quality.gap"], result.metadata.quality_gap)
 
     def test_compound_kd_records_quality_gap_when_threshold_not_met(self):
         result = run_distillation(
