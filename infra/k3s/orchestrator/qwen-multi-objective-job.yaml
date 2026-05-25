@@ -57,6 +57,10 @@ spec:
               else
                 latency_calibration_args=()
               fi
+              benchmark_gpu_args=()
+              if [[ -n "${SLM_QWEN_BENCHMARK_GPU_DEVICES:-}" ]]; then
+                benchmark_gpu_args+=(--benchmark-gpu-devices "$SLM_QWEN_BENCHMARK_GPU_DEVICES")
+              fi
               checkpoint_args=(
                 --checkpoint-interval-trials "$SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS"
                 --checkpoint-interval-seconds "$SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS"
@@ -100,6 +104,7 @@ spec:
                 --width-group-max-groups-per-trial "$SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL" \
                 --benchmark-iterations "$SLM_QWEN_BENCHMARK_ITERATIONS" \
                 --benchmark-max-new-tokens "$SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS" \
+                --benchmark-max-parallelism "$SLM_QWEN_BENCHMARK_MAX_PARALLELISM" \
                 --materialization-policy "$SLM_QWEN_MATERIALIZATION_POLICY" \
                 --finalist-top-k "$SLM_QWEN_FINALIST_TOP_K" \
                 --latency-calibration-count "$SLM_QWEN_LATENCY_CALIBRATION_COUNT" \
@@ -109,6 +114,7 @@ spec:
                 --mlflow-experiment-name "$SLM_QWEN_MULTI_EXPERIMENT" \
                 "${allow_width_dense_fallback_args[@]}" \
                 "${latency_calibration_args[@]}" \
+                "${benchmark_gpu_args[@]}" \
                 "${checkpoint_args[@]}" \
                 "${tinybench_args[@]}" \
                 "${width_group_args[@]}" \
@@ -182,6 +188,10 @@ spec:
               value: "__BENCHMARK_ITERATIONS__"
             - name: SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS
               value: "__BENCHMARK_MAX_NEW_TOKENS__"
+            - name: SLM_QWEN_BENCHMARK_GPU_DEVICES
+              value: "__BENCHMARK_GPU_DEVICES__"
+            - name: SLM_QWEN_BENCHMARK_MAX_PARALLELISM
+              value: "__BENCHMARK_MAX_PARALLELISM__"
             - name: SLM_QWEN_MIN_FREE_DISK_GB
               value: "__MIN_FREE_DISK_GB__"
             - name: SLM_QWEN_RUN_UNTIL

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import csv
 import hashlib
 import itertools
 import json
 import math
 import os
+import re
 import shutil
 import sys
 import time
@@ -92,6 +94,8 @@ class QwenMultiObjectiveConfig:
     tinybenchmarks_generation_max_tokens: int | None = None
     benchmark_iterations: int = 3
     benchmark_max_new_tokens: int = 16
+    benchmark_gpu_devices: tuple[str, ...] = ()
+    benchmark_max_parallelism: int = 1
     finalist_top_k: int = 3
     latency_calibration_enabled: bool = True
     latency_calibration_count: int = 3
@@ -145,6 +149,9 @@ class QwenMultiObjectiveTrialResult:
     pareto_candidate: bool
     materialization_policy: str
     finalist_candidate: bool = False
+    benchmark_gpu_device: str | None = None
+    benchmark_started_at: float | None = None
+    benchmark_finished_at: float | None = None
     materialized: bool = False
     artifact_uri: str | None = None
     mlflow_run_id: str | None = None
@@ -166,6 +173,9 @@ class QwenMultiObjectiveTrialResult:
             "pareto_candidate": self.pareto_candidate,
             "materialization_policy": self.materialization_policy,
             "finalist_candidate": self.finalist_candidate,
+            "benchmark_gpu_device": self.benchmark_gpu_device,
+            "benchmark_started_at": self.benchmark_started_at,
+            "benchmark_finished_at": self.benchmark_finished_at,
             "materialized": self.materialized,
             "artifact_uri": self.artifact_uri,
             "mlflow_run_id": self.mlflow_run_id,
@@ -216,6 +226,8 @@ class QwenMultiObjectiveReport:
     wall_clock_seconds: float
     materialization_policy: str
     finalist_top_k: int
+    benchmark_gpu_devices: tuple[str, ...]
+    benchmark_max_parallelism: int
     latency_calibration_enabled: bool
     latency_calibration_count: int
     checkpoint_materialization_enabled: bool = False
@@ -250,6 +262,8 @@ class QwenMultiObjectiveReport:
             "wall_clock_seconds": self.wall_clock_seconds,
             "materialization_policy": self.materialization_policy,
             "finalist_top_k": self.finalist_top_k,
+            "benchmark_gpu_devices": list(self.benchmark_gpu_devices),
+            "benchmark_max_parallelism": self.benchmark_max_parallelism,
             "latency_calibration_enabled": self.latency_calibration_enabled,
             "latency_calibration_count": self.latency_calibration_count,
             "checkpoint_materialization_enabled": self.checkpoint_materialization_enabled,
@@ -384,6 +398,8 @@ def run_qwen_multi_objective_optimization(
         wall_clock_seconds=wall_clock_seconds,
         materialization_policy=run_config.materialization_policy,
         finalist_top_k=run_config.finalist_top_k,
+        benchmark_gpu_devices=run_config.benchmark_gpu_devices,
+        benchmark_max_parallelism=run_config.benchmark_max_parallelism,
         latency_calibration_enabled=run_config.latency_calibration_enabled,
         latency_calibration_count=run_config.latency_calibration_count,
         checkpoint_materialization_enabled=run_config.checkpoint_materialization_enabled,
@@ -544,6 +560,9 @@ def _rank_trials(
             pareto_candidate=result.trial_number in pareto_numbers,
             materialization_policy=result.materialization_policy,
             finalist_candidate=result.trial_number in finalist_numbers,
+            benchmark_gpu_device=result.benchmark_gpu_device,
+            benchmark_started_at=result.benchmark_started_at,
+            benchmark_finished_at=result.benchmark_finished_at,
             materialized=result.materialized,
             artifact_uri=result.artifact_uri,
             mlflow_run_id=getattr(result, "mlflow_run_id", None),
@@ -837,7 +856,8 @@ def _materialize_lean_finalists(
     baseline_metrics: Mapping[str, float],
 ) -> tuple[QwenMultiObjectiveTrialResult, ...]:
     sample_numbers = _latency_calibration_sample_numbers(ranked, config.latency_calibration_count)
-    calibrated: list[QwenMultiObjectiveTrialResult] = []
+    work: list[tuple[int, QwenMultiObjectiveTrialResult, bool]] = []
+    calibrated: list[QwenMultiObjectiveTrialResult | None] = []
     for result in ranked:
         should_calibrate = result.finalist_candidate or (
             config.latency_calibration_enabled and result.trial_number in sample_numbers
@@ -845,16 +865,145 @@ def _materialize_lean_finalists(
         if not should_calibrate or result.state != "COMPLETE":
             calibrated.append(result)
             continue
-        calibrated.append(
-            _materialize_lean_calibration_candidate(
+        index = len(calibrated)
+        calibrated.append(None)
+        work.append((index, result, result.finalist_candidate))
+    if _use_parallel_benchmarking(config, tinybenchmarks_runner, len(work)):
+        for index, materialized in _materialize_lean_calibration_candidates_parallel(
+            config,
+            work,
+            baseline_metrics,
+        ).items():
+            calibrated[index] = materialized
+    else:
+        for index, result, retain_artifact in work:
+            calibrated[index] = _materialize_lean_calibration_candidate(
                 config,
                 result,
                 tinybenchmarks_runner,
-                retain_artifact=result.finalist_candidate,
+                retain_artifact=retain_artifact,
                 baseline_metrics=baseline_metrics,
             )
-        )
-    return _add_latency_calibration_metrics(tuple(calibrated), enabled=config.latency_calibration_enabled)
+    return _add_latency_calibration_metrics(tuple(result for result in calibrated if result is not None), enabled=config.latency_calibration_enabled)
+
+
+def _use_parallel_benchmarking(
+    config: QwenMultiObjectiveConfig,
+    tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
+    candidate_count: int,
+) -> bool:
+    return bool(
+        candidate_count > 1
+        and config.benchmark_gpu_devices
+        and _effective_benchmark_parallelism(config, candidate_count) > 1
+        and tinybenchmarks_runner is run_tinybenchmarks
+    )
+
+
+def _effective_benchmark_parallelism(config: QwenMultiObjectiveConfig, candidate_count: int) -> int:
+    if candidate_count <= 0:
+        return 0
+    if not config.benchmark_gpu_devices:
+        return 1
+    return max(1, min(config.benchmark_max_parallelism, len(config.benchmark_gpu_devices), candidate_count))
+
+
+def _materialize_lean_calibration_candidates_parallel(
+    config: QwenMultiObjectiveConfig,
+    work: Sequence[tuple[int, QwenMultiObjectiveTrialResult, bool]],
+    baseline_metrics: Mapping[str, float],
+) -> dict[int, QwenMultiObjectiveTrialResult]:
+    results: dict[int, QwenMultiObjectiveTrialResult] = {}
+    worker_count = _effective_benchmark_parallelism(config, len(work))
+    devices = config.benchmark_gpu_devices[:worker_count]
+    batches: list[list[tuple[int, QwenMultiObjectiveTrialResult, bool]]] = [[] for _ in devices]
+    for offset, item in enumerate(work):
+        batches[offset % len(devices)].append(item)
+    with concurrent.futures.ProcessPoolExecutor(max_workers=worker_count) as executor:
+        futures = {
+            executor.submit(
+                _materialize_lean_calibration_candidate_worker_batch,
+                config,
+                batch,
+                dict(baseline_metrics),
+                device,
+            ): (batch, device)
+            for batch, device in zip(batches, devices)
+            if batch
+        }
+        for future in concurrent.futures.as_completed(futures):
+            batch, device = futures[future]
+            try:
+                results.update(future.result())
+            except Exception as exc:
+                for index, result, _ in batch:
+                    results[index] = _benchmark_worker_failure_result(result, device, exc)
+    return results
+
+
+def _materialize_lean_calibration_candidate_worker_batch(
+    config: QwenMultiObjectiveConfig,
+    batch: Sequence[tuple[int, QwenMultiObjectiveTrialResult, bool]],
+    baseline_metrics: Mapping[str, float],
+    gpu_device: str,
+) -> dict[int, QwenMultiObjectiveTrialResult]:
+    previous = os.environ.get("CUDA_VISIBLE_DEVICES")
+    os.environ["CUDA_VISIBLE_DEVICES"] = gpu_device
+    try:
+        results: dict[int, QwenMultiObjectiveTrialResult] = {}
+        for index, result, retain_artifact in batch:
+            print(
+                json.dumps(
+                    {
+                        "event": "qwen_benchmark_gpu_assignment",
+                        "run_id": config.run_id,
+                        "candidate_id": result.candidate_id,
+                        "trial_number": result.trial_number,
+                        "gpu_device": gpu_device,
+                    },
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
+            results[index] = _materialize_lean_calibration_candidate(
+                config,
+                result,
+                run_tinybenchmarks,
+                retain_artifact=retain_artifact,
+                baseline_metrics=baseline_metrics,
+                benchmark_gpu_device=gpu_device,
+            )
+        return results
+    finally:
+        if previous is None:
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        else:
+            os.environ["CUDA_VISIBLE_DEVICES"] = previous
+
+
+def _benchmark_worker_failure_result(
+    result: QwenMultiObjectiveTrialResult,
+    gpu_device: str,
+    exc: Exception,
+) -> QwenMultiObjectiveTrialResult:
+    metrics = dict(result.metrics)
+    metrics.update(
+        {
+            "materialization.finalist_retained": 0.0,
+            "materialization.retained_artifact": 0.0,
+            "latency.calibration_sample": 1.0,
+            "benchmark.started_at": time.time(),
+            "benchmark.finished_at": time.time(),
+        }
+    )
+    return replace(
+        result,
+        benchmark_gpu_device=gpu_device,
+        benchmark_started_at=metrics["benchmark.started_at"],
+        benchmark_finished_at=metrics["benchmark.finished_at"],
+        metrics=metrics,
+        failure_modes=tuple([*result.failure_modes, f"benchmark_worker_failed: {exc}"]),
+    )
 
 
 def _maybe_materialize_checkpoint(
@@ -1031,6 +1180,7 @@ def _materialize_lean_calibration_candidate(
     stage: str | None = None,
     checkpoint_rank: int | None = None,
     checkpoint_trial_count: int | None = None,
+    benchmark_gpu_device: str | None = None,
 ) -> QwenMultiObjectiveTrialResult:
     trial_root = config.output_dir / f"trial-{result.trial_number:04d}"
     quality_dir = trial_root / "quality"
@@ -1041,6 +1191,7 @@ def _materialize_lean_calibration_candidate(
     artifact_uri: str | None = None
     metrics = dict(result.metrics)
     failure_modes = list(result.failure_modes)
+    benchmark_started_at = time.time()
     try:
         _ensure_min_free_disk(config.output_dir, config.min_free_disk_gb)
         materialization_report = materialize_qwen_candidates(
@@ -1113,6 +1264,8 @@ def _materialize_lean_calibration_candidate(
                 "materialization.retained_artifact": 1.0 if retain_artifact else 0.0,
                 "materialization.width_dense_fallback": 1.0 if width_materialization == "dense_mask_fallback" else 0.0,
                 "latency.calibration_sample": 1.0,
+                "benchmark.started_at": benchmark_started_at,
+                "benchmark.finished_at": time.time(),
             }
         )
         if checkpoint_rank is not None:
@@ -1139,11 +1292,15 @@ def _materialize_lean_calibration_candidate(
             artifact_paths=(Path(candidate_manifest.candidate_dir),) if retain_artifact else (),
             architecture=_architecture_from_result(result),
             trial_number=result.trial_number,
+            benchmark_gpu_device=benchmark_gpu_device,
         )
         return replace(
             result,
             benchmark_score=tinybench_report.benchmark_score,
             latency_p95_seconds=benchmark.latency_p95_seconds,
+            benchmark_gpu_device=benchmark_gpu_device,
+            benchmark_started_at=metrics["benchmark.started_at"],
+            benchmark_finished_at=metrics["benchmark.finished_at"],
             materialized=retain_artifact,
             artifact_uri=artifact_uri,
             mlflow_run_id=mlflow_run_id or result.mlflow_run_id,
@@ -1156,6 +1313,8 @@ def _materialize_lean_calibration_candidate(
                 "materialization.finalist_retained": 0.0,
                 "materialization.retained_artifact": 0.0,
                 "latency.calibration_sample": 1.0,
+                "benchmark.started_at": benchmark_started_at,
+                "benchmark.finished_at": time.time(),
             }
         )
         if checkpoint_rank is not None:
@@ -1180,11 +1339,15 @@ def _materialize_lean_calibration_candidate(
             mlflow_run_id=result.mlflow_run_id,
             architecture=_architecture_from_result(result),
             trial_number=result.trial_number,
+            benchmark_gpu_device=benchmark_gpu_device,
         )
         return replace(
             result,
             state="FAIL",
             latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+            benchmark_gpu_device=benchmark_gpu_device,
+            benchmark_started_at=metrics["benchmark.started_at"],
+            benchmark_finished_at=metrics["benchmark.finished_at"],
             materialized=retain_artifact and artifact_uri is not None,
             artifact_uri=artifact_uri if retain_artifact else None,
             mlflow_run_id=mlflow_run_id or result.mlflow_run_id,
@@ -1992,6 +2155,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--benchmark-iterations", type=int, default=3)
     parser.add_argument("--benchmark-max-new-tokens", type=int, default=16)
+    parser.add_argument(
+        "--benchmark-gpu-devices",
+        default=os.environ.get("SLM_QWEN_BENCHMARK_GPU_DEVICES", ""),
+        help="Optional comma-separated GPU identifiers for parallel finalist benchmarking.",
+    )
+    parser.add_argument(
+        "--benchmark-max-parallelism",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_BENCHMARK_MAX_PARALLELISM", "1")),
+    )
     parser.add_argument("--finalist-top-k", type=int, default=int(os.environ.get("SLM_QWEN_FINALIST_TOP_K", "3")))
     parser.add_argument("--disable-latency-calibration", action="store_true")
     parser.add_argument(
@@ -2087,6 +2260,8 @@ def main(argv: list[str] | None = None) -> int:
             tinybenchmarks_generation_max_tokens=args.tinybenchmarks_generation_max_tokens,
             benchmark_iterations=args.benchmark_iterations,
             benchmark_max_new_tokens=args.benchmark_max_new_tokens,
+            benchmark_gpu_devices=_parse_benchmark_gpu_devices(args.benchmark_gpu_devices),
+            benchmark_max_parallelism=args.benchmark_max_parallelism,
             finalist_top_k=args.finalist_top_k,
             latency_calibration_enabled=not args.disable_latency_calibration,
             latency_calibration_count=args.latency_calibration_count,
@@ -2123,6 +2298,22 @@ def _parse_optional_csv_values(value: str) -> tuple[str, ...]:
     return tuple(item.strip() for item in value.split(",") if item.strip())
 
 
+def _parse_benchmark_gpu_devices(value: str) -> tuple[str, ...]:
+    devices = _parse_optional_csv_values(value)
+    _validate_benchmark_gpu_devices(devices)
+    return devices
+
+
+def _validate_benchmark_gpu_devices(devices: Sequence[str]) -> None:
+    seen: set[str] = set()
+    for device in devices:
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]+", device):
+            raise ValueError(f"invalid benchmark GPU device identifier: {device!r}")
+        if device in seen:
+            raise ValueError(f"duplicate benchmark GPU device identifier: {device!r}")
+        seen.add(device)
+
+
 def _parse_width_keep_ratios(value: str) -> tuple[float, ...]:
     ratios = tuple(float(item) for item in _parse_csv_values(value, field_name="width_keep_ratios"))
     if any(ratio <= 0.0 or ratio > 1.0 for ratio in ratios):
@@ -2142,6 +2333,7 @@ def _log_trial_to_mlflow(
     artifact_paths: Sequence[Path] = (),
     architecture: Mapping[str, object] | None = None,
     trial_number: int | None = None,
+    benchmark_gpu_device: str | None = None,
 ) -> str | None:
     if not config.mlflow_tracking_uri:
         return None
@@ -2167,6 +2359,7 @@ def _log_trial_to_mlflow(
                 "tinybenchmarks.tasks": ",".join(config.tinybenchmarks_tasks),
                 "materialization_policy": config.materialization_policy,
                 "finalist_top_k": str(config.finalist_top_k),
+                "benchmark.gpu_device": benchmark_gpu_device or "",
                 "checkpoint_materialization_enabled": str(config.checkpoint_materialization_enabled).lower(),
                 **{f"trial.{key}": str(value) for key, value in params.items()},
             }
@@ -2255,6 +2448,8 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "latency_calibration_enabled": str(report.latency_calibration_enabled).lower(),
         "latency_calibration_count": str(report.latency_calibration_count),
         "finalist_top_k": str(report.finalist_top_k),
+        "benchmark_gpu_devices": ",".join(report.benchmark_gpu_devices),
+        "benchmark_max_parallelism": str(report.benchmark_max_parallelism),
         "checkpoint_materialization_enabled": str(report.checkpoint_materialization_enabled).lower(),
         "checkpoint_interval_trials": str(report.checkpoint_interval_trials),
         "checkpoint_interval_seconds": str(report.checkpoint_interval_seconds),
@@ -2273,6 +2468,7 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         prefix = f"trial.{trial.trial_number}"
         params[f"{prefix}.candidate_id"] = trial.candidate_id
         params[f"{prefix}.finalist_candidate"] = str(trial.finalist_candidate).lower()
+        params[f"{prefix}.benchmark_gpu_device"] = trial.benchmark_gpu_device or ""
         params[f"{prefix}.materialized"] = str(trial.materialized).lower()
         params[f"{prefix}.recipe_only"] = str(not trial.materialized).lower()
         params[f"{prefix}.artifact_uri"] = trial.artifact_uri or ""
@@ -2289,6 +2485,15 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
         "summary.exhausted_search_space": float(report.exhausted_search_space),
         "summary.actual_duration_seconds": float(report.wall_clock_seconds),
         "summary.finalist_count": float(sum(1 for trial in report.trials if trial.finalist_candidate)),
+        "summary.benchmark_parallelism": float(
+            _effective_benchmark_parallelism(
+                QwenMultiObjectiveConfig(
+                    benchmark_gpu_devices=report.benchmark_gpu_devices,
+                    benchmark_max_parallelism=report.benchmark_max_parallelism,
+                ),
+                sum(1 for trial in report.trials if trial.benchmark_started_at is not None),
+            )
+        ),
         "summary.materialized_count": float(sum(1 for trial in report.trials if trial.materialized)),
         "summary.retained_artifact_count": float(
             sum(1 for trial in report.trials if trial.metrics.get("materialization.retained_artifact") == 1.0)
@@ -2325,6 +2530,9 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "pareto_candidate",
                 "materialization_policy",
                 "finalist_candidate",
+                "benchmark_gpu_device",
+                "benchmark_started_at",
+                "benchmark_finished_at",
                 "materialized",
                 "benchmark_score",
                 "latency_p95_seconds",
@@ -2351,6 +2559,9 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "pareto_candidate": trial.pareto_candidate,
                     "materialization_policy": trial.materialization_policy,
                     "finalist_candidate": trial.finalist_candidate,
+                    "benchmark_gpu_device": trial.benchmark_gpu_device or "",
+                    "benchmark_started_at": trial.benchmark_started_at or "",
+                    "benchmark_finished_at": trial.benchmark_finished_at or "",
                     "materialized": trial.materialized,
                     "benchmark_score": trial.benchmark_score,
                     "latency_p95_seconds": trial.latency_p95_seconds,
@@ -2374,6 +2585,9 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
             "pareto_candidate": trial.pareto_candidate,
             "materialization_policy": trial.materialization_policy,
             "finalist_candidate": trial.finalist_candidate,
+            "benchmark_gpu_device": trial.benchmark_gpu_device,
+            "benchmark_started_at": trial.benchmark_started_at,
+            "benchmark_finished_at": trial.benchmark_finished_at,
             "materialized": trial.materialized,
             "benchmark_score": trial.benchmark_score,
             "latency_p95_seconds": trial.latency_p95_seconds,
@@ -2424,6 +2638,9 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("tinybenchmarks_tasks cannot be empty")
     if config.benchmark_iterations <= 0:
         raise ValueError("benchmark_iterations must be positive")
+    if config.benchmark_max_parallelism <= 0:
+        raise ValueError("benchmark_max_parallelism must be positive")
+    _validate_benchmark_gpu_devices(config.benchmark_gpu_devices)
     if config.finalist_top_k < 0:
         raise ValueError("finalist_top_k cannot be negative")
     if config.latency_calibration_count < 0:

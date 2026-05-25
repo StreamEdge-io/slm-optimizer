@@ -46,6 +46,8 @@ allow_width_dense_fallback="${SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK:-1}"
 disable_latency_calibration="${SLM_QWEN_DISABLE_LATENCY_CALIBRATION:-0}"
 benchmark_iterations="${SLM_QWEN_BENCHMARK_ITERATIONS:-2}"
 benchmark_max_new_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
+benchmark_gpu_devices="${SLM_QWEN_BENCHMARK_GPU_DEVICES:-}"
+benchmark_max_parallelism="${SLM_QWEN_BENCHMARK_MAX_PARALLELISM:-1}"
 min_free_disk_gb="${SLM_QWEN_MIN_FREE_DISK_GB:-50}"
 max_deadline_trials="${SLM_QWEN_MAX_DEADLINE_TRIALS:-100000}"
 min_cuda_compute_capability="${SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY:-7.0}"
@@ -88,6 +90,8 @@ Environment:
   SLM_QWEN_RUN_UNTIL                   Optional ISO-8601 or epoch deadline for long soak mode.
   SLM_QWEN_MIN_DURATION_SECONDS        Optional minimum runtime for long soak mode.
   SLM_QWEN_MAX_DEADLINE_TRIALS         Safety cap for deadline/min-duration mode. Default: 100000
+  SLM_QWEN_BENCHMARK_GPU_DEVICES       Optional comma-separated GPU IDs for parallel finalist benchmarking.
+  SLM_QWEN_BENCHMARK_MAX_PARALLELISM   Max concurrent benchmark workers. Default: 1
   SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION Set to 1 for periodic checkpoint finalist materialization.
   SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS  Completed-trial interval for checkpoints. Default: 0
   SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS Wall-clock interval for checkpoints. Default: 0
@@ -212,6 +216,8 @@ sed \
   -e "s|__DISABLE_LATENCY_CALIBRATION__|$disable_latency_calibration|g" \
   -e "s|__BENCHMARK_ITERATIONS__|$benchmark_iterations|g" \
   -e "s|__BENCHMARK_MAX_NEW_TOKENS__|$benchmark_max_new_tokens|g" \
+  -e "s|__BENCHMARK_GPU_DEVICES__|$benchmark_gpu_devices|g" \
+  -e "s|__BENCHMARK_MAX_PARALLELISM__|$benchmark_max_parallelism|g" \
   -e "s|__MIN_FREE_DISK_GB__|$min_free_disk_gb|g" \
   -e "s|__RUN_UNTIL__|$run_until|g" \
   -e "s|__MIN_DURATION_SECONDS__|$min_duration_seconds|g" \

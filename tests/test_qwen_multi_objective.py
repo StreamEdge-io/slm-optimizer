@@ -19,8 +19,10 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     QwenMultiObjectiveSearchSpace,
     QwenMultiObjectiveTrialResult,
     QwenStructuredWidthGroupChoice,
+    _effective_benchmark_parallelism,
     _log_trial_to_mlflow,
     _log_report_summary_to_mlflow,
+    _parse_benchmark_gpu_devices,
     _prometheus_metrics,
     _record_qwen_recipe,
     _search_space_size,
@@ -1850,6 +1852,35 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.latency_calibration_count, 5)
         self.assertEqual(config.min_free_disk_gb, 12.5)
 
+    def test_benchmark_gpu_devices_parse_and_parallelism(self):
+        self.assertEqual(_parse_benchmark_gpu_devices("1, 2,GPU-abc:def"), ("1", "2", "GPU-abc:def"))
+        self.assertEqual(_parse_benchmark_gpu_devices(""), ())
+        with self.assertRaises(ValueError):
+            _parse_benchmark_gpu_devices("1,1")
+        with self.assertRaises(ValueError):
+            _parse_benchmark_gpu_devices("1;rm")
+
+        config = QwenMultiObjectiveConfig(benchmark_gpu_devices=("1", "2"), benchmark_max_parallelism=4)
+        self.assertEqual(_effective_benchmark_parallelism(config, 3), 2)
+        self.assertEqual(_effective_benchmark_parallelism(config, 1), 1)
+        self.assertEqual(_effective_benchmark_parallelism(QwenMultiObjectiveConfig(), 3), 1)
+
+    def test_cli_accepts_parallel_benchmark_settings_from_environment(self):
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "SLM_QWEN_BENCHMARK_GPU_DEVICES": "1,2",
+                "SLM_QWEN_BENCHMARK_MAX_PARALLELISM": "2",
+            },
+        ), mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(["--run-id", "parallel-bench", "--deterministic-smoke"])
+
+        self.assertEqual(exit_code, 0)
+        config = run_mock.call_args.args[0]
+        self.assertEqual(config.benchmark_gpu_devices, ("1", "2"))
+        self.assertEqual(config.benchmark_max_parallelism, 2)
+
     def test_cli_accepts_checkpoint_materialization_controls(self):
         with mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
             run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
@@ -2017,6 +2048,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             pareto_candidate=True,
             materialization_policy=MATERIALIZATION_POLICY_LEAN,
             finalist_candidate=True,
+            benchmark_gpu_device="1",
+            benchmark_started_at=10.0,
+            benchmark_finished_at=20.0,
             materialized=True,
             artifact_uri="s3://candidate",
             recipe={"candidate_id": "trial-0"},
@@ -2043,6 +2077,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             wall_clock_seconds=1.0,
             materialization_policy=MATERIALIZATION_POLICY_LEAN,
             finalist_top_k=3,
+            benchmark_gpu_devices=("1", "2"),
+            benchmark_max_parallelism=2,
             latency_calibration_enabled=True,
             latency_calibration_count=3,
             min_free_disk_gb=50.0,
@@ -2073,9 +2109,13 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         params = fake_mlflow.log_params.call_args.args[0]
         metrics = fake_mlflow.log_metrics.call_args.args[0]
         self.assertEqual(params["trial.0.finalist_candidate"], "true")
+        self.assertEqual(params["trial.0.benchmark_gpu_device"], "1")
         self.assertEqual(params["trial.0.materialized"], "true")
         self.assertEqual(params["trial.0.artifact_uri"], "s3://candidate")
+        self.assertEqual(params["benchmark_gpu_devices"], "1,2")
+        self.assertEqual(params["benchmark_max_parallelism"], "2")
         self.assertEqual(metrics["summary.finalist_count"], 1.0)
+        self.assertEqual(metrics["summary.benchmark_parallelism"], 1.0)
         self.assertIn("slm_qwen_optimizer_trial_deployment_latency_p95_seconds", prometheus)
         self.assertIn("slm_qwen_optimizer_disk_free_gb", prometheus)
 
