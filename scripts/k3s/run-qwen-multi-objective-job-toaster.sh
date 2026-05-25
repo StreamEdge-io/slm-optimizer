@@ -35,6 +35,8 @@ width_group_layer_max="${SLM_QWEN_WIDTH_GROUP_LAYER_MAX:-}"
 width_group_targets="${SLM_QWEN_WIDTH_GROUP_TARGETS:-}"
 width_group_max_groups_per_trial="${SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL:-1}"
 materialization_policy="${SLM_QWEN_MATERIALIZATION_POLICY:-lean}"
+kd_mode="${SLM_QWEN_KD_MODE:-qwen-teacher-student}"
+kd_epochs="${SLM_QWEN_KD_EPOCHS:-100}"
 finalist_top_k="${SLM_QWEN_FINALIST_TOP_K:-2}"
 pareto_finalist_top_k="${SLM_QWEN_PARETO_FINALIST_TOP_K:-}"
 latency_calibration_count="${SLM_QWEN_LATENCY_CALIBRATION_COUNT:-2}"
@@ -91,6 +93,8 @@ Environment:
   SLM_QWEN_RUN_UNTIL                   Optional ISO-8601 or epoch deadline for long soak mode.
   SLM_QWEN_MIN_DURATION_SECONDS        Optional minimum runtime for long soak mode.
   SLM_QWEN_MAX_DEADLINE_TRIALS         Safety cap for deadline/min-duration mode. Default: 100000
+  SLM_QWEN_KD_MODE                     qwen-teacher-student, primitive, or disabled. Default: qwen-teacher-student
+  SLM_QWEN_KD_EPOCHS                   KD epochs for materialized finalists. Default: 100
   SLM_QWEN_BENCHMARK_GPU_DEVICES       Optional comma-separated GPU IDs for parallel finalist benchmarking.
   SLM_QWEN_BENCHMARK_MAX_PARALLELISM   Max concurrent benchmark workers. Default: 1
   SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION Set to 1 for periodic checkpoint finalist materialization.
@@ -207,6 +211,8 @@ sed \
   -e "s|__WIDTH_GROUP_TARGETS__|$width_group_targets|g" \
   -e "s|__WIDTH_GROUP_MAX_GROUPS_PER_TRIAL__|$width_group_max_groups_per_trial|g" \
   -e "s|__MATERIALIZATION_POLICY__|$materialization_policy|g" \
+  -e "s|__KD_MODE__|$kd_mode|g" \
+  -e "s|__KD_EPOCHS__|$kd_epochs|g" \
   -e "s|__FINALIST_TOP_K__|$finalist_top_k|g" \
   -e "s|__PARETO_FINALIST_TOP_K__|$pareto_finalist_top_k|g" \
   -e "s|__LATENCY_CALIBRATION_COUNT__|$latency_calibration_count|g" \

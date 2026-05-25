@@ -20,9 +20,12 @@ from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
 from .nas import DeterministicTrial, NASTrial, TrialState, compute_pareto_front
+from .kd import DistillationExample, FrozenTeacher, KDConfig, LinearStudent, run_distillation
+from .pruning import PruningMetadata
 from .qwen_candidate_benchmark import QwenCandidateBenchmarkConfig, benchmark_qwen_candidates
 from .qwen_candidate_materialization import QwenCandidateMaterializationConfig, materialize_qwen_candidates
 from .qwen_quality_search import (
+    DEFAULT_HELDOUT_PROMPTS,
     DEFAULT_QWEN_MODEL_ID,
     MLFLOW_LOGGING_CALLER_OWNED,
     QwenPruningMaskSpec,
@@ -44,6 +47,10 @@ FAILED_TRIAL_LATENCY_P95_SECONDS = 999999.0
 MATERIALIZATION_POLICY_LEAN = "lean"
 MATERIALIZATION_POLICY_PER_TRIAL = "per-trial"
 MATERIALIZATION_POLICIES = (MATERIALIZATION_POLICY_LEAN, MATERIALIZATION_POLICY_PER_TRIAL)
+KD_MODE_QWEN_TEACHER_STUDENT = "qwen-teacher-student"
+KD_MODE_PRIMITIVE = "primitive"
+KD_MODE_DISABLED = "disabled"
+KD_MODES = (KD_MODE_QWEN_TEACHER_STUDENT, KD_MODE_PRIMITIVE, KD_MODE_DISABLED)
 ARCHITECTURE_DESCRIPTOR_VERSION = "qwen-architecture-changes-v1"
 WIDTH_MASK_SEED_DESCRIPTOR_VERSION = "qwen-width-mask-seed-v1"
 
@@ -113,6 +120,8 @@ class QwenMultiObjectiveConfig:
     mlflow_tracking_uri: str | None = None
     mlflow_experiment_name: str = "qwen-multi-objective"
     materialization_policy: str = MATERIALIZATION_POLICY_LEAN
+    kd_mode: str = KD_MODE_QWEN_TEACHER_STUDENT
+    kd_epochs: int = 100
     baseline_enabled: bool = True
     width_group_discovery_enabled: bool = True
     width_group_discovery_max_workers: int | None = None
@@ -236,6 +245,8 @@ class QwenMultiObjectiveReport:
     benchmark_gpu_devices: tuple[str, ...]
     benchmark_max_parallelism: int
     pareto_finalist_top_k: int | None
+    kd_mode: str
+    kd_epochs: int
     pareto_retained_count: int
     pareto_skipped_count: int
     extra_quality_finalist_count: int
@@ -276,6 +287,8 @@ class QwenMultiObjectiveReport:
             "benchmark_gpu_devices": list(self.benchmark_gpu_devices),
             "benchmark_max_parallelism": self.benchmark_max_parallelism,
             "pareto_finalist_top_k": self.pareto_finalist_top_k,
+            "kd_mode": self.kd_mode,
+            "kd_epochs": self.kd_epochs,
             "pareto_retained_count": self.pareto_retained_count,
             "pareto_skipped_count": self.pareto_skipped_count,
             "extra_quality_finalist_count": self.extra_quality_finalist_count,
@@ -426,6 +439,8 @@ def run_qwen_multi_objective_optimization(
         benchmark_gpu_devices=run_config.benchmark_gpu_devices,
         benchmark_max_parallelism=run_config.benchmark_max_parallelism,
         pareto_finalist_top_k=run_config.pareto_finalist_top_k,
+        kd_mode=run_config.kd_mode,
+        kd_epochs=run_config.kd_epochs,
         pareto_retained_count=len(retained_pareto_numbers),
         pareto_skipped_count=max(0, len(pareto_numbers) - len(retained_pareto_numbers)),
         extra_quality_finalist_count=sum(1 for result in ranked if result.extra_quality_finalist),
@@ -766,6 +781,8 @@ def run_qwen_multi_objective_trial(
             raise RuntimeError(f"materialization_failed: {reasons}")
         candidate_manifest = materialization_report.candidates[0]
         artifact_uri = candidate_manifest.artifact_uri
+        if tinybenchmarks_runner is run_tinybenchmarks:
+            metrics.update(_run_candidate_kd(config, candidate_manifest.candidate_dir, result))
 
         tinybench_report = tinybenchmarks_runner(
             TinyBenchmarksConfig(
@@ -1253,6 +1270,8 @@ def _materialize_lean_calibration_candidate(
             raise RuntimeError(f"finalist_materialization_failed: {reasons}")
         candidate_manifest = materialization_report.candidates[0]
         artifact_uri = candidate_manifest.artifact_uri
+        if retain_artifact and stage_name == "finalist" and tinybenchmarks_runner is run_tinybenchmarks:
+            metrics.update(_run_candidate_kd(config, candidate_manifest.candidate_dir, result))
 
         tinybench_report = tinybenchmarks_runner(
             TinyBenchmarksConfig(
@@ -1393,6 +1412,141 @@ def _materialize_lean_calibration_candidate(
             metrics=metrics,
             failure_modes=tuple(failure_modes),
         )
+
+
+def _run_candidate_kd(
+    config: QwenMultiObjectiveConfig,
+    candidate_dir: Path,
+    result: QwenMultiObjectiveTrialResult,
+) -> dict[str, float]:
+    if config.kd_mode == KD_MODE_DISABLED:
+        return {"kd.enabled": 0.0, "kd.mode.disabled": 1.0}
+    if config.kd_mode == KD_MODE_PRIMITIVE:
+        return _run_primitive_kd(config, result)
+    return _run_qwen_teacher_student_kd(config, candidate_dir, result)
+
+
+def _run_qwen_teacher_student_kd(
+    config: QwenMultiObjectiveConfig,
+    candidate_dir: Path,
+    result: QwenMultiObjectiveTrialResult,
+) -> dict[str, float]:
+    start = time.monotonic()
+    torch, tokenizer_cls, model_cls = _require_hf_runtime()
+    device = _resolve_kd_device(torch, config.device)
+    tokenizer = tokenizer_cls.from_pretrained(candidate_dir, local_files_only=True)
+    if getattr(tokenizer, "pad_token_id", None) is None and getattr(tokenizer, "eos_token", None) is not None:
+        tokenizer.pad_token = tokenizer.eos_token
+    teacher = model_cls.from_pretrained(config.model_id, local_files_only=config.local_files_only)
+    student = model_cls.from_pretrained(candidate_dir, local_files_only=True)
+    teacher.to(device)
+    student.to(device)
+    teacher.eval()
+    student.train()
+    encoded = tokenizer(tuple(DEFAULT_HELDOUT_PROMPTS), return_tensors="pt", padding=True)
+    if hasattr(encoded, "to"):
+        encoded = encoded.to(device)
+    else:
+        encoded = {key: value.to(device) for key, value in dict(encoded).items()}
+    parameters = [parameter for parameter in student.parameters() if parameter.requires_grad]
+    if not parameters:
+        raise RuntimeError("qwen_kd_no_trainable_student_parameters")
+    optimizer = torch.optim.AdamW(parameters, lr=1e-5)
+    temperature = 2.0
+    loss_initial: float | None = None
+    loss_final = 0.0
+    for _ in range(config.kd_epochs):
+        optimizer.zero_grad(set_to_none=True)
+        with torch.no_grad():
+            teacher_logits = teacher(**encoded).logits[:, :-1, :]
+        student_logits = student(**encoded).logits[:, :-1, :]
+        mask = encoded.get("attention_mask")
+        token_mask = mask[:, 1:].to(student_logits.device).bool() if mask is not None else None
+        log_student = torch.nn.functional.log_softmax(student_logits / temperature, dim=-1)
+        teacher_probs = torch.nn.functional.softmax(teacher_logits / temperature, dim=-1)
+        per_token = torch.nn.functional.kl_div(log_student, teacher_probs, reduction="none").sum(dim=-1)
+        if token_mask is not None:
+            denominator = token_mask.sum().clamp_min(1)
+            loss = (per_token * token_mask).sum() / denominator
+        else:
+            loss = per_token.mean()
+        loss = loss * (temperature**2)
+        loss.backward()
+        optimizer.step()
+        loss_final = float(loss.detach().cpu().item())
+        if loss_initial is None:
+            loss_initial = loss_final
+    student.eval()
+    student.save_pretrained(candidate_dir)
+    payload = {
+        "schema_version": "qwen-kd-metadata-v1",
+        "candidate_id": result.candidate_id,
+        "mode": config.kd_mode,
+        "epochs": config.kd_epochs,
+        "teacher_model_id": config.model_id,
+        "student_candidate_dir": str(candidate_dir),
+        "loss_initial": loss_initial,
+        "loss_final": loss_final,
+        "wall_clock_seconds": round(time.monotonic() - start, 6),
+    }
+    (candidate_dir / "kd_metadata.json").write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    return {
+        "kd.enabled": 1.0,
+        "kd.mode.qwen_teacher_student": 1.0,
+        "kd.mode.primitive": 0.0,
+        "kd.epochs": float(config.kd_epochs),
+        "kd.loss_initial": float(loss_initial if loss_initial is not None else loss_final),
+        "kd.loss_final": float(loss_final),
+        "kd.loss_delta": float((loss_initial if loss_initial is not None else loss_final) - loss_final),
+        "kd.wall_clock_seconds": float(payload["wall_clock_seconds"]),
+    }
+
+
+def _run_primitive_kd(
+    config: QwenMultiObjectiveConfig,
+    result: QwenMultiObjectiveTrialResult,
+) -> dict[str, float]:
+    pruning = PruningMetadata(
+        regime="joint" if result.params.get("width_keep_ratio", 1.0) != 1.0 and _depth_layers_from_params(result.params) else "width-only",
+        calibration_dataset="synthetic",
+        precision="fp32",
+        fp8_excluded=False,
+        depth_pruned_layers=tuple(str(index) for index in _depth_layers_from_params(result.params)),
+        width_pruning_target=",".join(str(target) for target in result.params.get("width_targets", ())),
+        width_pruning_ratio=max(0.0, 1.0 - float(result.params.get("width_keep_ratio", 1.0))),
+        parameter_count_before=2,
+        parameter_count_after=2,
+        sparsity=0.0,
+        checkpoint_size_bytes=0,
+        pre_kd_metrics={},
+        artifact_uri=result.artifact_uri or "",
+    )
+    kd_result = run_distillation(
+        FrozenTeacher(((2.0, -1.0), (-1.0, 2.0))),
+        LinearStudent.zeros(feature_count=2, class_count=2),
+        (
+            DistillationExample((1.0, 0.0), 0),
+            DistillationExample((0.0, 1.0), 1),
+        ),
+        KDConfig(kd_temperature=2.0, kd_alpha=1.0, learning_rate=0.4, epochs=config.kd_epochs, run_id=config.run_id),
+        pruning,
+    )
+    return {
+        "kd.enabled": 1.0,
+        "kd.mode.qwen_teacher_student": 0.0,
+        "kd.mode.primitive": 1.0,
+        "kd.epochs": float(config.kd_epochs),
+        "kd.loss_initial": float(kd_result.metadata.metrics["kd_loss_initial"]),
+        "kd.loss_final": float(kd_result.metadata.metrics["kd_loss_final"]),
+        "kd.loss_delta": float(kd_result.metadata.metrics["kd_loss_initial"] - kd_result.metadata.metrics["kd_loss_final"]),
+        "kd.synthetic_benchmark_score": float(kd_result.metadata.final_quality),
+    }
+
+
+def _resolve_kd_device(torch: object, requested: str) -> str:
+    if requested == "auto":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    return requested
 
 
 def sample_qwen_multi_objective_params(trial: object, search_space: QwenMultiObjectiveSearchSpace | None = None) -> dict[str, object]:
@@ -2280,6 +2434,18 @@ def main(argv: list[str] | None = None) -> int:
         choices=MATERIALIZATION_POLICIES,
         default=os.environ.get("SLM_QWEN_MATERIALIZATION_POLICY", MATERIALIZATION_POLICY_LEAN),
     )
+    parser.add_argument(
+        "--kd-mode",
+        choices=KD_MODES,
+        default=os.environ.get("SLM_QWEN_KD_MODE", KD_MODE_QWEN_TEACHER_STUDENT),
+        help="KD mode for materialized Qwen finalists. Default: qwen-teacher-student",
+    )
+    parser.add_argument(
+        "--kd-epochs",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_KD_EPOCHS", "100")),
+        help="KD epochs for materialized Qwen finalists. Default: 100",
+    )
     args = parser.parse_args(argv)
     report = run_qwen_multi_objective_optimization(
         QwenMultiObjectiveConfig(
@@ -2323,6 +2489,8 @@ def main(argv: list[str] | None = None) -> int:
             mlflow_tracking_uri=args.mlflow_tracking_uri,
             mlflow_experiment_name=args.mlflow_experiment_name,
             materialization_policy=args.materialization_policy,
+            kd_mode=args.kd_mode,
+            kd_epochs=args.kd_epochs,
             width_group_discovery_enabled=not args.disable_width_group_discovery,
             width_group_discovery_max_workers=args.width_group_discovery_max_workers,
             width_group_include_weight_magnitude=args.width_group_include_weight_magnitude,
@@ -2411,6 +2579,8 @@ def _log_trial_to_mlflow(
                 "base_model_id": config.model_id,
                 "tinybenchmarks.tasks": ",".join(config.tinybenchmarks_tasks),
                 "materialization_policy": config.materialization_policy,
+                "kd.mode": config.kd_mode,
+                "kd.epochs": str(config.kd_epochs),
                 "finalist_top_k": str(config.finalist_top_k),
                 "benchmark.gpu_device": benchmark_gpu_device or "",
                 "checkpoint_materialization_enabled": str(config.checkpoint_materialization_enabled).lower(),
@@ -2504,6 +2674,8 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "benchmark_gpu_devices": ",".join(report.benchmark_gpu_devices),
         "benchmark_max_parallelism": str(report.benchmark_max_parallelism),
         "pareto_finalist_top_k": "" if report.pareto_finalist_top_k is None else str(report.pareto_finalist_top_k),
+        "kd_mode": report.kd_mode,
+        "kd_epochs": str(report.kd_epochs),
         "checkpoint_materialization_enabled": str(report.checkpoint_materialization_enabled).lower(),
         "checkpoint_interval_trials": str(report.checkpoint_interval_trials),
         "checkpoint_interval_seconds": str(report.checkpoint_interval_seconds),
@@ -2769,6 +2941,10 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
             raise ValueError("structured width group search space is empty")
     if config.materialization_policy not in MATERIALIZATION_POLICIES:
         raise ValueError(f"materialization_policy must be one of {', '.join(MATERIALIZATION_POLICIES)}")
+    if config.kd_mode not in KD_MODES:
+        raise ValueError(f"kd_mode must be one of {', '.join(KD_MODES)}")
+    if config.kd_epochs <= 0:
+        raise ValueError("kd_epochs must be positive")
 
 
 def _ensure_min_free_disk(path: Path, min_free_disk_gb: float) -> None:
@@ -2837,6 +3013,10 @@ def _candidate_recipe(
             "width_group_ids": [str(group_id) for group_id in params.get("width_group_ids", ())],
             "width_pruning_group_map_path": config.width_pruning_group_map_path,
             "width_pruning_group_map_hash": config.width_pruning_group_map_hash,
+        },
+        "kd": {
+            "mode": config.kd_mode,
+            "epochs": config.kd_epochs,
         },
         "quality_gate": {
             "max_loss_regression": config.max_loss_regression,

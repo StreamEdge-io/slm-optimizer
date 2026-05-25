@@ -15,6 +15,7 @@ Issue #209 adds lifecycle validation evidence for short soaks so repeated model 
 Issue #212 changes width-pruned search to sample structured width-group variables from the preflight artifact instead of relying only on one flat `recipe_id` categorical.
 Issue #219 adds optional checkpoint finalist materialization for long lean soaks so deployable candidate artifacts can be produced before the final search deadline.
 Issue #222 adds an original-model baseline pass so every run records unmodified Qwen quality and latency metrics before candidate search.
+Issue #246 adds `SLM_QWEN_KD_MODE` and `SLM_QWEN_KD_EPOCHS` so finalist artifacts can run real Qwen teacher-student KD before tinyBenchmarks and deployment latency benchmarking.
 
 The objective tuple is:
 
@@ -73,6 +74,8 @@ SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS=256 \
 SLM_QWEN_WIDTH_KEEP_RATIOS=0.95 \
 SLM_QWEN_WIDTH_TARGETS=self_attn,mlp \
 SLM_QWEN_MATERIALIZATION_POLICY=lean \
+SLM_QWEN_KD_MODE=qwen-teacher-student \
+SLM_QWEN_KD_EPOCHS=100 \
 SLM_QWEN_FINALIST_TOP_K=2 \
 SLM_QWEN_LATENCY_CALIBRATION_COUNT=2 \
 SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=1 \
@@ -116,6 +119,8 @@ The host-local toaster script starts local MLflow and MinIO port-forwards, reads
 On toaster, use physical `nvidia-smi` GPU indices `1,2` for Qwen optimizer runs. GPU `0` is the local display GPU. The toaster script sets `CUDA_DEVICE_ORDER=PCI_BUS_ID` before Python starts so `CUDA_VISIBLE_DEVICES=1,2` maps to the two Titan RTX cards, then prints the visible CUDA devices and fails early if any visible GPU is below `SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY`, which defaults to `7.0`. The preflight uses compute capability rather than hard-coded GPU model names. When `SLM_QWEN_MULTI_DEVICE=auto` and no CUDA device is available, the preflight is skipped so CPU fallback smoke runs still work.
 
 `SLM_QWEN_MATERIALIZATION_POLICY` accepts `lean` or `per-trial`. If the variable is unset, the script uses `lean`.
+`SLM_QWEN_KD_MODE` accepts `qwen-teacher-student`, `primitive`, or `disabled`. The default is `qwen-teacher-student`. In lean mode, Qwen teacher-student KD runs after retained finalist materialization and before tinyBenchmarks and deployment latency benchmarking. In per-trial mode, it runs after each candidate is materialized and before that trial's benchmarks. `primitive` runs the existing synthetic linear teacher-student KD primitive for regression evidence only and does not modify or validate a deployable Qwen artifact. `disabled` skips KD and preserves the previous search/materialization/benchmark behavior.
+`SLM_QWEN_KD_EPOCHS` controls KD training epochs. The default is `100`.
 `SLM_QWEN_WIDTH_KEEP_RATIOS` accepts comma-separated width keep ratios. Any value below `1.0` enables width-pruning group discovery before search.
 `SLM_QWEN_WIDTH_TARGETS` accepts comma-separated width targets. The default is `self_attn,mlp`.
 Set `SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=1` only for smoke validation of width-pruned finalist materialization before structural width compaction lands. Dense fallback artifacts are marked as `dense_mask_fallback` and are not deployment-latency claim evidence.
@@ -414,6 +419,16 @@ The optimizer tracks recipe uniqueness across a run. If Optuna or deterministic 
 ## Deadline and minimum-duration soaks
 
 Fixed trial-count mode remains the default. If `--trial-count` / `SLM_QWEN_MULTI_TRIALS` is not set, the optimizer runs `2` trials and stops with `stop_reason=trial_count_reached` after finalist materialization and reporting complete. For long toaster soaks, set `SLM_QWEN_RUN_UNTIL` to an ISO-8601 timestamp or epoch seconds, or set `SLM_QWEN_MIN_DURATION_SECONDS` to keep launching additional trials until the requested duration is satisfied. `SLM_QWEN_MAX_DEADLINE_TRIALS` is a safety cap for deadline/min-duration runs.
+
+For a 200-trial Qwen KD run with 100 KD epochs, set both the trial count and deadline safety cap:
+
+```bash
+SLM_QWEN_MULTI_TRIALS=200 \
+SLM_QWEN_MAX_DEADLINE_TRIALS=200 \
+SLM_QWEN_KD_MODE=qwen-teacher-student \
+SLM_QWEN_KD_EPOCHS=100 \
+scripts/k3s/run-qwen-multi-objective-job-toaster.sh
+```
 
 For k3s long soaks, if `SLM_QWEN_MULTI_ROOT` is unset and either `SLM_QWEN_RUN_UNTIL` or `SLM_QWEN_MIN_DURATION_SECONDS` is set, the launcher defaults the output root to `$K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT/$SLM_QWEN_MULTI_RUN_ID` instead of `/tmp`. The manifest mounts `K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT` as a hostPath `DirectoryOrCreate` volume.
 
