@@ -151,6 +151,10 @@ spec:
           env:
             - name: PYTHONPATH
               value: "src"
+            - name: HF_HOME
+              value: "/home/streamedge/.cache/huggingface"
+            - name: HF_DATASETS_CACHE
+              value: "/home/streamedge/.cache/huggingface/datasets"
             - name: MLFLOW_TRACKING_URI
               value: "__MLFLOW_TRACKING_URI__"
             - name: MLFLOW_S3_ENDPOINT_URL
@@ -250,6 +254,8 @@ spec:
             - name: SLM_QWEN_MAX_DEADLINE_TRIALS
               value: "__MAX_DEADLINE_TRIALS__"
           volumeMounts:
+            - name: huggingface-cache
+              mountPath: "/home/streamedge/.cache/huggingface"
             - name: qwen-output-root
               mountPath: "__HOST_OUTPUT_ROOT__"
           resources:
@@ -262,6 +268,10 @@ spec:
               memory: "__MEMORY_LIMIT__"
               nvidia.com/gpu: "__GPU_COUNT__"
       volumes:
+        - name: huggingface-cache
+          hostPath:
+            path: "/home/streamedge/.cache/huggingface"
+            type: Directory
         - name: qwen-output-root
           hostPath:
             path: "__HOST_OUTPUT_ROOT__"
