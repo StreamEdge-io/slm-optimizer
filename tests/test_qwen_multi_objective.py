@@ -13,6 +13,13 @@ import torch
 
 from slm_optimizer.optimization.qwen_multi_objective import (
     FAILED_TRIAL_LATENCY_P95_SECONDS,
+    KD_DEVICE_STRATEGY_AUTO,
+    KD_DEVICE_STRATEGY_SPLIT,
+    KD_MODE_DISABLED,
+    KD_MODE_PRIMITIVE,
+    KD_MODE_QWEN_TEACHER_STUDENT,
+    KD_OPTIMIZER_ADAMW,
+    KD_OPTIMIZER_SGD,
     MATERIALIZATION_POLICY_LEAN,
     MATERIALIZATION_POLICY_PER_TRIAL,
     QwenMultiObjectiveConfig,
@@ -25,6 +32,10 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _log_trial_to_mlflow,
     _log_report_summary_to_mlflow,
     _parse_benchmark_gpu_devices,
+    _move_teacher_logits_to_student_device,
+    _run_primitive_kd,
+    _run_qwen_teacher_student_kd,
+    _validate_kd_memory_mode,
     _prometheus_metrics,
     _rank_trials,
     _record_qwen_recipe,
@@ -103,6 +114,58 @@ class TinyPreflightQwen(torch.nn.Module):
         )
         self.model = torch.nn.Module()
         self.model.layers = torch.nn.ModuleList([TinyPreflightLayer()])
+
+
+class TinyKDTokenizer:
+    pad_token_id = 0
+    eos_token = "<eos>"
+    pad_token = "<pad>"
+
+    @classmethod
+    def from_pretrained(cls, *args, **kwargs):
+        return cls()
+
+    def __call__(self, prompts, return_tensors=None, padding=False):
+        return {
+            "input_ids": torch.tensor([[1, 2, 3], [1, 3, 0], [2, 3, 0]], dtype=torch.long),
+            "attention_mask": torch.tensor([[1, 1, 1], [1, 1, 0], [1, 1, 0]], dtype=torch.long),
+        }
+
+
+class TinyKDModel(torch.nn.Module):
+    @classmethod
+    def from_pretrained(cls, *args, **kwargs):
+        return cls()
+
+    def __init__(self):
+        super().__init__()
+        self.embedding = torch.nn.Embedding(4, 4)
+        self.proj = torch.nn.Linear(4, 4)
+
+    def forward(self, input_ids, attention_mask=None):
+        return types.SimpleNamespace(logits=self.proj(self.embedding(input_ids)))
+
+    def save_pretrained(self, path):
+        Path(path).mkdir(parents=True, exist_ok=True)
+        (Path(path) / "tiny-kd-model.txt").write_text("saved", encoding="utf-8")
+
+
+class FakeLogits:
+    def __init__(self, elements=12, element_size=2):
+        self.device = "teacher"
+        self._elements = elements
+        self._element_size = element_size
+
+    def to(self, device, non_blocking=False):
+        self.device = device
+        self.non_blocking = non_blocking
+        return self
+
+    def numel(self):
+        return self._elements
+
+    def element_size(self):
+        return self._element_size
 
 
 class ResidentLeanTokenizer:
@@ -1923,6 +1986,156 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         config = run_mock.call_args.args[0]
         self.assertEqual(config.materialization_policy, MATERIALIZATION_POLICY_PER_TRIAL)
 
+    def test_cli_accepts_kd_mode_and_epochs_from_environment_and_arguments(self):
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "SLM_QWEN_KD_MODE": KD_MODE_PRIMITIVE,
+                "SLM_QWEN_KD_EPOCHS": "7",
+                "SLM_QWEN_KD_DEVICE_STRATEGY": KD_DEVICE_STRATEGY_SPLIT,
+                "SLM_QWEN_KD_OPTIMIZER": KD_OPTIMIZER_SGD,
+                "SLM_QWEN_KD_TORCH_DTYPE": "float16",
+            },
+        ), mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(["--run-id", "kd-env", "--deterministic-smoke"])
+
+        self.assertEqual(exit_code, 0)
+        config = run_mock.call_args.args[0]
+        self.assertEqual(config.kd_mode, KD_MODE_PRIMITIVE)
+        self.assertEqual(config.kd_epochs, 7)
+        self.assertEqual(config.kd_device_strategy, KD_DEVICE_STRATEGY_SPLIT)
+        self.assertEqual(config.kd_optimizer, KD_OPTIMIZER_SGD)
+        self.assertEqual(config.kd_torch_dtype, "float16")
+
+        with mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(
+                [
+                    "--run-id",
+                    "kd-cli",
+                    "--deterministic-smoke",
+                    "--kd-mode",
+                    KD_MODE_DISABLED,
+                    "--kd-epochs",
+                    "3",
+                    "--kd-device-strategy",
+                    KD_DEVICE_STRATEGY_AUTO,
+                    "--kd-teacher-device",
+                    "cuda:0",
+                    "--kd-student-device",
+                    "cuda:1",
+                    "--kd-optimizer",
+                    KD_OPTIMIZER_ADAMW,
+                    "--kd-torch-dtype",
+                    "default",
+                    "--kd-allow-high-memory",
+                ]
+            )
+
+        self.assertEqual(exit_code, 0)
+        config = run_mock.call_args.args[0]
+        self.assertEqual(config.kd_mode, KD_MODE_DISABLED)
+        self.assertEqual(config.kd_epochs, 3)
+        self.assertEqual(config.kd_teacher_device, "cuda:0")
+        self.assertEqual(config.kd_student_device, "cuda:1")
+        self.assertEqual(config.kd_optimizer, KD_OPTIMIZER_ADAMW)
+        self.assertEqual(config.kd_torch_dtype, "default")
+        self.assertTrue(config.kd_allow_high_memory)
+
+    def test_default_kd_mode_is_qwen_teacher_student(self):
+        config = QwenMultiObjectiveConfig()
+
+        self.assertEqual(config.kd_mode, KD_MODE_QWEN_TEACHER_STUDENT)
+        self.assertEqual(config.kd_epochs, 100)
+
+    def test_primitive_kd_logs_synthetic_metrics_without_qwen_artifact_claim(self):
+        result = QwenMultiObjectiveTrialResult(
+            trial_number=1,
+            candidate_id="trial-0001",
+            params={"width_keep_ratio": 0.95, "width_targets": ("self_attn",), "depth_layers": (20,)},
+            benchmark_score=0.9,
+            latency_p95_seconds=0.2,
+            state="COMPLETE",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+        )
+
+        metrics = _run_primitive_kd(QwenMultiObjectiveConfig(kd_mode=KD_MODE_PRIMITIVE, kd_epochs=3), result)
+
+        self.assertEqual(metrics["kd.enabled"], 1.0)
+        self.assertEqual(metrics["kd.mode.primitive"], 1.0)
+        self.assertEqual(metrics["kd.mode.qwen_teacher_student"], 0.0)
+        self.assertEqual(metrics["kd.epochs"], 3.0)
+        self.assertIn("kd.loss_initial", metrics)
+        self.assertIn("kd.loss_final", metrics)
+
+    def test_qwen_teacher_student_kd_saves_student_and_logs_metrics(self):
+        result = QwenMultiObjectiveTrialResult(
+            trial_number=1,
+            candidate_id="trial-0001",
+            params={"width_keep_ratio": 0.95, "width_targets": ("self_attn",), "depth_layers": (20,)},
+            benchmark_score=0.9,
+            latency_p95_seconds=0.2,
+            state="COMPLETE",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+        )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._require_hf_runtime",
+            return_value=(torch, TinyKDTokenizer, TinyKDModel),
+        ):
+            metrics = _run_qwen_teacher_student_kd(
+                QwenMultiObjectiveConfig(kd_mode=KD_MODE_QWEN_TEACHER_STUDENT, kd_epochs=2, device="cpu"),
+                Path(directory),
+                result,
+            )
+
+            kd_payload = json.loads((Path(directory) / "kd_metadata.json").read_text(encoding="utf-8"))
+            self.assertTrue((Path(directory) / "tiny-kd-model.txt").exists())
+
+        self.assertEqual(metrics["kd.enabled"], 1.0)
+        self.assertEqual(metrics["kd.mode.qwen_teacher_student"], 1.0)
+        self.assertEqual(metrics["kd.epochs"], 2.0)
+        self.assertEqual(metrics["kd.optimizer.sgd"], 1.0)
+        self.assertEqual(metrics["kd.teacher_student_same_device"], 1.0)
+        self.assertEqual(metrics["kd.teacher_logits_transfer_count"], 0.0)
+        self.assertEqual(metrics["kd.teacher_logits_transfer_latency_p95_seconds"], 0.0)
+        self.assertEqual(kd_payload["mode"], KD_MODE_QWEN_TEACHER_STUDENT)
+        self.assertEqual(kd_payload["epochs"], 2)
+        self.assertEqual(kd_payload["optimizer"], KD_OPTIMIZER_SGD)
+        self.assertTrue(kd_payload["teacher_student_same_device"])
+
+    def test_qwen_teacher_student_kd_rejects_single_gpu_adamw_without_override(self):
+        with self.assertRaisesRegex(RuntimeError, "single_gpu_adamw"):
+            _validate_kd_memory_mode(
+                torch,
+                QwenMultiObjectiveConfig(
+                    kd_mode=KD_MODE_QWEN_TEACHER_STUDENT,
+                    kd_epochs=1,
+                    kd_optimizer=KD_OPTIMIZER_ADAMW,
+                ),
+                "cuda:0",
+                "cuda:0",
+            )
+
+    def test_teacher_logit_transfer_timing_records_split_device_samples(self):
+        fake_logits = FakeLogits(elements=10, element_size=4)
+
+        moved, latency = _move_teacher_logits_to_student_device(
+            types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: False)),
+            fake_logits,
+            "teacher-device",
+            "student-device",
+        )
+
+        self.assertIs(moved, fake_logits)
+        self.assertEqual(fake_logits.device, "student-device")
+        self.assertFalse(fake_logits.non_blocking)
+        self.assertIsNotNone(latency)
+        self.assertGreaterEqual(latency, 0.0)
+
     def test_cli_latency_calibration_can_be_disabled_and_count_configured(self):
         with mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
             run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
@@ -2216,6 +2429,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             benchmark_gpu_devices=("1", "2"),
             benchmark_max_parallelism=2,
             pareto_finalist_top_k=1,
+            kd_mode=KD_MODE_QWEN_TEACHER_STUDENT,
+            kd_epochs=100,
             pareto_retained_count=1,
             pareto_skipped_count=0,
             extra_quality_finalist_count=0,

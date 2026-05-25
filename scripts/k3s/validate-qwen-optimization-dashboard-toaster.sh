@@ -85,7 +85,7 @@ echo "Prometheus Kueue query:"
 prom_query "kueue_admitted_workloads" | write_evidence "prometheus-kueue-admitted.json"
 
 echo "Loki Qwen stage query:"
-loki_query '{namespace="slm-training"} |~ "qwen_optimizer_stage|qwen_width_pruning_discovery|quality_search|qwen_materialization|qwen_candidate_benchmark|qwen_soak"' | write_evidence "loki-qwen-stage.json"
+loki_query '{namespace="slm-training"} |~ "qwen_optimizer_stage|qwen_width_pruning_discovery|qwen_kd_telemetry|quality_search|qwen_materialization|qwen_candidate_benchmark|qwen_soak"' | write_evidence "loki-qwen-stage.json"
 
 grafana_user="$(kubectl -n "$monitoring_namespace" get secret kube-prometheus-stack-grafana -o jsonpath='{.data.admin-user}' | base64 -d)"
 grafana_password="$(kubectl -n "$monitoring_namespace" get secret kube-prometheus-stack-grafana -o jsonpath='{.data.admin-password}' | base64 -d)"

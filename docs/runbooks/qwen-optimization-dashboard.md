@@ -29,6 +29,7 @@ The dashboard covers:
 - model quality: heldout loss, perplexity, best/current loss regression
 - candidate progress: candidate count, pass/fail signals, pipeline stage progress, and the current optimization stage
 - candidate performance: latency p95 and throughput
+- Qwen KD: mode, device strategy, teacher/student placement, loss progress, duration, teacher-logit transfer p95/count/bytes, CUDA peer access, and KD memory peaks
 - resource health: GPU utilization and framebuffer memory
 - cluster health: pod phase, job duration, Kueue admission state
 - failures: failure modes, tracebacks, CUDA/load errors

@@ -40,6 +40,16 @@ class QwenOptimizationDashboardTests(unittest.TestCase):
         self.assertIn("Current Optimization Stage", titles)
         self.assertIn("Failures", titles)
         self.assertIn("MLflow Run Links And Artifact URIs", titles)
+        self.assertIn("KD Mode And Device Strategy", titles)
+        self.assertIn("KD Teacher And Student Placement", titles)
+        self.assertIn("KD Loss Progress", titles)
+        self.assertIn("KD Duration", titles)
+        self.assertIn("KD Teacher Logit Transfer Latency", titles)
+        self.assertIn("KD Teacher Logit Transfer Samples", titles)
+        self.assertIn("KD CUDA Peer Access", titles)
+        self.assertIn("KD GPU Memory Peaks", titles)
+        self.assertIn("KD GPU Utilization By Pod/GPU", titles)
+        self.assertIn("KD Framebuffer Memory By Pod/GPU", titles)
 
     def test_dashboard_uses_existing_toaster_datasources(self):
         dashboard = load_dashboard()
@@ -59,6 +69,9 @@ class QwenOptimizationDashboardTests(unittest.TestCase):
         self.assertIn("benchmark.latency_p95_seconds", expressions)
         self.assertIn("qwen_optimizer_stage", expressions)
         self.assertIn("qwen_width_pruning_discovery", expressions)
+        self.assertIn("qwen_kd_telemetry", expressions)
+        self.assertIn("teacher_logits_transfer_latency_p95_seconds", expressions)
+        self.assertIn("cuda_peer_access_available", expressions)
 
 
 if __name__ == "__main__":
