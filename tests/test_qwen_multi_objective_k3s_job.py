@@ -50,6 +50,8 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("--min-duration-seconds", manifest)
         self.assertIn("--pareto-finalist-top-k", manifest)
         self.assertIn("SLM_QWEN_PARETO_FINALIST_TOP_K", manifest)
+        self.assertIn("--disable-checkpoint-tinybenchmarks", manifest)
+        self.assertIn("SLM_QWEN_CHECKPOINT_TINYBENCHMARKS", manifest)
 
     def test_job_template_uses_in_cluster_tracking_and_secrets(self):
         manifest = JOB_TEMPLATE.read_text(encoding="utf-8")
@@ -98,6 +100,8 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("SLM_QWEN_BENCHMARK_GPU_DEVICES", script)
         self.assertIn("SLM_QWEN_BENCHMARK_MAX_PARALLELISM", script)
         self.assertIn("SLM_QWEN_PARETO_FINALIST_TOP_K", script)
+        self.assertIn("SLM_QWEN_CHECKPOINT_TINYBENCHMARKS", script)
+        self.assertIn("__CHECKPOINT_TINYBENCHMARKS__", script)
         self.assertIn("SLM_QWEN_KD_MODE", script)
         self.assertIn("SLM_QWEN_KD_EPOCHS", script)
         self.assertIn("SLM_QWEN_KD_DEVICE_STRATEGY", script)
