@@ -221,19 +221,27 @@ class QwenMultiObjectiveTrialResult:
 class QwenCheckpointMaterializationRecord:
     checkpoint_id: str
     trigger: str
+    trigger_type: str
+    interval_boundary: int | None
+    target_trial_number: int | None
     completed_trial_count: int
     wall_clock_seconds: float
     retained: bool
     selected_trials: tuple[Mapping[str, object], ...]
+    skipped_trials: tuple[Mapping[str, object], ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return {
             "checkpoint_id": self.checkpoint_id,
             "trigger": self.trigger,
+            "trigger_type": self.trigger_type,
+            "interval_boundary": self.interval_boundary,
+            "target_trial_number": self.target_trial_number,
             "completed_trial_count": self.completed_trial_count,
             "wall_clock_seconds": self.wall_clock_seconds,
             "retained": self.retained,
             "selected_trials": [dict(trial) for trial in self.selected_trials],
+            "skipped_trials": [dict(trial) for trial in self.skipped_trials],
         }
 
 
@@ -321,10 +329,19 @@ class QwenMultiObjectiveReport:
         }
 
 
+@dataclass(frozen=True)
+class _CheckpointTrigger:
+    label: str
+    trigger_type: str
+    interval_boundary: int | None = None
+    target_trial_number: int | None = None
+
+
 @dataclass
 class _CheckpointState:
     records: list[QwenCheckpointMaterializationRecord] = field(default_factory=list)
     last_trial_count: int = 0
+    last_trial_interval_boundary: int | None = None
     last_monotonic: float = 0.0
 
 
@@ -1092,12 +1109,16 @@ def _maybe_materialize_checkpoint(
         "start",
         config,
         checkpoint_id=checkpoint_id,
-        trigger=trigger,
+        trigger=trigger.label,
+        trigger_type=trigger.trigger_type,
+        interval_boundary=trigger.interval_boundary,
+        target_trial_number=trigger.target_trial_number,
         trial_count=len(trial_results),
         completed_trial_count=_completed_trial_count(trial_results),
     )
-    ranked = _rank_current_trials_for_checkpoint(trial_results, config.checkpoint_top_k)
+    ranked = _checkpoint_selection_for_trigger(trial_results, config, trigger)
     selected_trials: list[Mapping[str, object]] = []
+    skipped_trials = _checkpoint_skips_for_trigger(trial_results, trigger)
     for rank, trial in enumerate(ranked[: config.checkpoint_top_k], start=1):
         materialized = _materialize_lean_calibration_candidate(
             config,
@@ -1134,14 +1155,20 @@ def _maybe_materialize_checkpoint(
         )
     record = QwenCheckpointMaterializationRecord(
         checkpoint_id=checkpoint_id,
-        trigger=trigger,
+        trigger=trigger.label,
+        trigger_type=trigger.trigger_type,
+        interval_boundary=trigger.interval_boundary,
+        target_trial_number=trigger.target_trial_number,
         completed_trial_count=_completed_trial_count(trial_results),
         wall_clock_seconds=round(time.monotonic() - start_monotonic, 6),
         retained=True,
         selected_trials=tuple(selected_trials),
+        skipped_trials=tuple(skipped_trials),
     )
     checkpoint_state.records.append(record)
     checkpoint_state.last_trial_count = record.completed_trial_count
+    if trigger.interval_boundary is not None:
+        checkpoint_state.last_trial_interval_boundary = trigger.interval_boundary
     checkpoint_state.last_monotonic = time.monotonic()
     _prune_checkpoint_materializations(config.output_dir, checkpoint_state, config.checkpoint_retention_limit)
     _write_checkpoint_report(config.output_dir, checkpoint_state.records)
@@ -1150,8 +1177,12 @@ def _maybe_materialize_checkpoint(
         "complete",
         config,
         checkpoint_id=checkpoint_id,
-        trigger=trigger,
+        trigger=trigger.label,
+        trigger_type=trigger.trigger_type,
+        interval_boundary=trigger.interval_boundary,
+        target_trial_number=trigger.target_trial_number,
         selected_count=len(selected_trials),
+        skipped_count=len(skipped_trials),
     )
 
 
@@ -1159,20 +1190,36 @@ def _checkpoint_trigger(
     config: QwenMultiObjectiveConfig,
     trial_results: Sequence[QwenMultiObjectiveTrialResult],
     checkpoint_state: _CheckpointState,
-) -> str | None:
+) -> _CheckpointTrigger | None:
     if (
         not config.checkpoint_materialization_enabled
         or config.materialization_policy != MATERIALIZATION_POLICY_LEAN
         or config.checkpoint_top_k <= 0
     ):
         return None
+    if not trial_results:
+        return None
+    latest_trial_number = trial_results[-1].trial_number
+    if (
+        config.checkpoint_interval_trials > 0
+        and latest_trial_number > 0
+        and latest_trial_number % config.checkpoint_interval_trials == 0
+        and latest_trial_number != checkpoint_state.last_trial_interval_boundary
+    ):
+        return _CheckpointTrigger(
+            label=f"trials:{config.checkpoint_interval_trials}",
+            trigger_type="trials",
+            interval_boundary=latest_trial_number,
+            target_trial_number=latest_trial_number,
+        )
     completed_count = _completed_trial_count(trial_results)
     if completed_count == 0:
         return None
-    if config.checkpoint_interval_trials > 0 and completed_count - checkpoint_state.last_trial_count >= config.checkpoint_interval_trials:
-        return f"trials:{config.checkpoint_interval_trials}"
     if config.checkpoint_interval_seconds > 0 and time.monotonic() - checkpoint_state.last_monotonic >= config.checkpoint_interval_seconds:
-        return f"seconds:{config.checkpoint_interval_seconds:g}"
+        return _CheckpointTrigger(
+            label=f"seconds:{config.checkpoint_interval_seconds:g}",
+            trigger_type="seconds",
+        )
     return None
 
 
@@ -1188,6 +1235,58 @@ def _rank_current_trials_for_checkpoint(
     pareto_numbers = {point.trial_number for point in pareto_front}
     finalist_numbers = _select_finalist_trial_numbers(trial_results, pareto_numbers, max(0, top_k - len(pareto_numbers)))
     return tuple(trial for trial in _rank_trials(trial_results, pareto_numbers, finalist_numbers) if trial.state == "COMPLETE")
+
+
+def _checkpoint_selection_for_trigger(
+    trial_results: Sequence[QwenMultiObjectiveTrialResult],
+    config: QwenMultiObjectiveConfig,
+    trigger: _CheckpointTrigger,
+) -> tuple[QwenMultiObjectiveTrialResult, ...]:
+    if trigger.trigger_type != "trials":
+        return _rank_current_trials_for_checkpoint(trial_results, config.checkpoint_top_k)
+    target = _trial_result_by_number(trial_results, trigger.target_trial_number)
+    if target is None or target.state != "COMPLETE":
+        return ()
+    return (target,)
+
+
+def _checkpoint_skips_for_trigger(
+    trial_results: Sequence[QwenMultiObjectiveTrialResult],
+    trigger: _CheckpointTrigger,
+) -> tuple[Mapping[str, object], ...]:
+    if trigger.trigger_type != "trials":
+        return ()
+    target = _trial_result_by_number(trial_results, trigger.target_trial_number)
+    if target is None:
+        return (
+            {
+                "trial_number": trigger.target_trial_number,
+                "reason": "interval_trial_not_found",
+            },
+        )
+    if target.state == "COMPLETE":
+        return ()
+    return (
+        {
+            "trial_number": target.trial_number,
+            "candidate_id": target.candidate_id,
+            "state": target.state,
+            "reason": "interval_trial_not_accepted",
+            "failure_modes": list(target.failure_modes),
+        },
+    )
+
+
+def _trial_result_by_number(
+    trial_results: Sequence[QwenMultiObjectiveTrialResult],
+    trial_number: int | None,
+) -> QwenMultiObjectiveTrialResult | None:
+    if trial_number is None:
+        return None
+    for trial in trial_results:
+        if trial.trial_number == trial_number:
+            return trial
+    return None
 
 
 def _replace_trial_result(
