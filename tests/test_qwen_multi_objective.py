@@ -13,6 +13,8 @@ import torch
 
 from slm_optimizer.optimization.qwen_multi_objective import (
     FAILED_TRIAL_LATENCY_P95_SECONDS,
+    CHECKPOINT_SELECTION_BEST_SO_FAR,
+    CHECKPOINT_SELECTION_INTERVAL_ALIGNED,
     KD_DEVICE_STRATEGY_AUTO,
     KD_DEVICE_STRATEGY_SPLIT,
     KD_MODE_DISABLED,
@@ -1314,8 +1316,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(checkpoint_report["checkpoint_count"], 2)
         self.assertFalse(checkpoint_report["checkpoints"][0]["retained"])
         self.assertTrue(checkpoint_report["checkpoints"][1]["retained"])
-        self.assertEqual(checkpoint_report["checkpoints"][0]["target_trial_number"], 1)
-        self.assertEqual(checkpoint_report["checkpoints"][1]["target_trial_number"], 2)
+        self.assertIsNone(checkpoint_report["checkpoints"][0]["target_trial_number"])
+        self.assertIsNone(checkpoint_report["checkpoints"][1]["target_trial_number"])
         self.assertFalse(first_checkpoint_dir_exists)
         self.assertTrue(second_checkpoint_dir_exists)
         self.assertTrue(any(trial.metrics.get("checkpoint.materialized") == 1.0 for trial in report.trials))
@@ -1378,6 +1380,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     pareto_finalist_top_k=0,
                     latency_calibration_enabled=False,
                     checkpoint_materialization_enabled=True,
+                    checkpoint_selection_mode=CHECKPOINT_SELECTION_INTERVAL_ALIGNED,
                     checkpoint_interval_trials=2,
                     checkpoint_top_k=2,
                     checkpoint_retention_limit=1,
@@ -1395,6 +1398,82 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(checkpoint_report["checkpoints"][0]["trigger_type"], "trials")
         self.assertEqual(checkpoint_report["checkpoints"][0]["interval_boundary"], 2)
         self.assertEqual(checkpoint_report["checkpoints"][0]["selected_trials"][0]["trial_number"], 2)
+
+    def test_trial_interval_checkpoint_defaults_to_best_so_far_selection(self):
+        quality_results = [
+            fake_quality_report(0.01, search_latency=0.1),
+            fake_quality_report(0.05, search_latency=0.5),
+            fake_quality_report(0.02, search_latency=0.2),
+        ]
+        materialized_trial_numbers = []
+
+        def fake_materialize(config):
+            materialized_trial_numbers.append(config.output_dir.parent.name)
+            candidate_dir = config.output_dir / "candidate"
+            candidate_dir.mkdir(parents=True)
+            manifest = types.SimpleNamespace(candidate_dir=candidate_dir, artifact_uri=f"s3://{config.run_id}")
+            return types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
+
+        def fake_tinybenchmarks(config):
+            return TinyBenchmarksReport(
+                run_id=config.run_id,
+                model_path=config.model_path,
+                tasks=config.tasks,
+                benchmark_score=0.8,
+                task_scores=(TinyBenchmarksTaskScore(task="tinyMMLU", score=0.8, metrics={"acc,none": 0.8}),),
+                raw_results_path=str(config.output_dir / "raw.json"),
+            )
+
+        benchmark_result = types.SimpleNamespace(
+            failed_count=0,
+            candidates=(
+                types.SimpleNamespace(
+                    latency_p95_seconds=0.25,
+                    tokens_per_second=100.0,
+                    quality={"loss_regression": 0.01},
+                ),
+            ),
+        )
+
+        resident_evaluator = FakeResidentQualityEvaluator(quality_results)
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.QwenResidentQualityEvaluator.from_config",
+            return_value=resident_evaluator,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            side_effect=fake_materialize,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+            return_value=benchmark_result,
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="checkpoint-best-so-far-default",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=3,
+                    finalist_top_k=0,
+                    pareto_finalist_top_k=0,
+                    latency_calibration_enabled=False,
+                    checkpoint_materialization_enabled=True,
+                    checkpoint_interval_trials=2,
+                    checkpoint_top_k=1,
+                    checkpoint_retention_limit=1,
+                    use_optuna=False,
+                ),
+                tinybenchmarks_runner=fake_tinybenchmarks,
+            )
+            checkpoint_report = json.loads(
+                (Path(directory) / "qwen-checkpoint-materialization-report.json").read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(materialized_trial_numbers, ["trial-0000"])
+        self.assertEqual(report.checkpoint_selection_mode, CHECKPOINT_SELECTION_BEST_SO_FAR)
+        self.assertIsNone(report.checkpoint_materializations[0].target_trial_number)
+        self.assertEqual(checkpoint_report["checkpoints"][0]["trigger_type"], "trials")
+        self.assertEqual(checkpoint_report["checkpoints"][0]["interval_boundary"], 2)
+        self.assertIsNone(checkpoint_report["checkpoints"][0]["target_trial_number"])
+        self.assertEqual(checkpoint_report["checkpoints"][0]["selected_trials"][0]["trial_number"], 0)
 
     def test_trial_interval_checkpoint_records_skip_for_rejected_interval_trial(self):
         quality_results = [
@@ -1420,6 +1499,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     pareto_finalist_top_k=0,
                     latency_calibration_enabled=False,
                     checkpoint_materialization_enabled=True,
+                    checkpoint_selection_mode=CHECKPOINT_SELECTION_INTERVAL_ALIGNED,
                     checkpoint_interval_trials=2,
                     checkpoint_top_k=1,
                     checkpoint_retention_limit=1,
@@ -2420,6 +2500,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     "2",
                     "--checkpoint-retention-limit",
                     "3",
+                    "--checkpoint-selection-mode",
+                    "interval_aligned",
                 ]
             )
 
@@ -2430,6 +2512,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.checkpoint_interval_seconds, 60)
         self.assertEqual(config.checkpoint_top_k, 2)
         self.assertEqual(config.checkpoint_retention_limit, 3)
+        self.assertEqual(config.checkpoint_selection_mode, CHECKPOINT_SELECTION_INTERVAL_ALIGNED)
 
     def test_cli_accepts_width_search_space_and_dense_fallback_controls(self):
         with mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:

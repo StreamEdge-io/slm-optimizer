@@ -29,6 +29,7 @@ checkpoint_interval_trials="${SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS:-0}"
 checkpoint_interval_seconds="${SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS:-0}"
 checkpoint_top_k="${SLM_QWEN_CHECKPOINT_TOP_K:-1}"
 checkpoint_retention_limit="${SLM_QWEN_CHECKPOINT_RETENTION_LIMIT:-1}"
+checkpoint_selection_mode="${SLM_QWEN_CHECKPOINT_SELECTION_MODE:-best_so_far}"
 min_free_disk_gb="${SLM_QWEN_MIN_FREE_DISK_GB:-50}"
 run_until="${SLM_QWEN_RUN_UNTIL:-}"
 min_duration_seconds="${SLM_QWEN_MIN_DURATION_SECONDS:-}"
@@ -92,6 +93,7 @@ Environment:
   SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS Wall-clock interval for checkpoints. Default: 0
   SLM_QWEN_CHECKPOINT_TOP_K          Current top-K candidates to materialize per checkpoint. Default: 1
   SLM_QWEN_CHECKPOINT_RETENTION_LIMIT Local checkpoint generations to retain. Default: 1
+  SLM_QWEN_CHECKPOINT_SELECTION_MODE best_so_far or interval_aligned. Default: best_so_far
   SLM_QWEN_MIN_FREE_DISK_GB          Minimum free disk guard in GiB. Default: 50
   SLM_QWEN_RUN_UNTIL                 Optional ISO-8601 or epoch deadline for soak mode.
   SLM_QWEN_MIN_DURATION_SECONDS      Optional minimum runtime for soak mode.
@@ -256,6 +258,7 @@ args=(
   --checkpoint-interval-seconds "$checkpoint_interval_seconds"
   --checkpoint-top-k "$checkpoint_top_k"
   --checkpoint-retention-limit "$checkpoint_retention_limit"
+  --checkpoint-selection-mode "$checkpoint_selection_mode"
   --min-free-disk-gb "$min_free_disk_gb"
   --max-deadline-trials "$max_deadline_trials"
   --mlflow-tracking-uri "http://127.0.0.1:$mlflow_port"

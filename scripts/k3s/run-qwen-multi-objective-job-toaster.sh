@@ -51,6 +51,7 @@ checkpoint_interval_trials="${SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS:-0}"
 checkpoint_interval_seconds="${SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS:-0}"
 checkpoint_top_k="${SLM_QWEN_CHECKPOINT_TOP_K:-1}"
 checkpoint_retention_limit="${SLM_QWEN_CHECKPOINT_RETENTION_LIMIT:-1}"
+checkpoint_selection_mode="${SLM_QWEN_CHECKPOINT_SELECTION_MODE:-best_so_far}"
 allow_width_dense_fallback="${SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK:-1}"
 disable_latency_calibration="${SLM_QWEN_DISABLE_LATENCY_CALIBRATION:-0}"
 benchmark_iterations="${SLM_QWEN_BENCHMARK_ITERATIONS:-2}"
@@ -114,6 +115,7 @@ Environment:
   SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS Wall-clock interval for checkpoints. Default: 0
   SLM_QWEN_CHECKPOINT_TOP_K            Current top-K candidates to materialize per checkpoint. Default: 1
   SLM_QWEN_CHECKPOINT_RETENTION_LIMIT  Local checkpoint generations to retain. Default: 1
+  SLM_QWEN_CHECKPOINT_SELECTION_MODE   best_so_far or interval_aligned. Default: best_so_far
   SLM_QWEN_PARETO_FINALIST_TOP_K       Optional cap for retained Pareto finalists. Unset keeps all.
   SLM_QWEN_WIDTH_KEEP_RATIOS           Width keep ratios. Default: 0.95
   SLM_QWEN_WIDTH_TARGETS               Width targets. Default: self_attn,mlp
@@ -239,6 +241,7 @@ sed \
   -e "s|__CHECKPOINT_INTERVAL_SECONDS__|$checkpoint_interval_seconds|g" \
   -e "s|__CHECKPOINT_TOP_K__|$checkpoint_top_k|g" \
   -e "s|__CHECKPOINT_RETENTION_LIMIT__|$checkpoint_retention_limit|g" \
+  -e "s|__CHECKPOINT_SELECTION_MODE__|$checkpoint_selection_mode|g" \
   -e "s|__ALLOW_WIDTH_DENSE_FALLBACK__|$allow_width_dense_fallback|g" \
   -e "s|__DISABLE_LATENCY_CALIBRATION__|$disable_latency_calibration|g" \
   -e "s|__BENCHMARK_ITERATIONS__|$benchmark_iterations|g" \
