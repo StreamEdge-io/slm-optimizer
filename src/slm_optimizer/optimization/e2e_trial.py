@@ -392,12 +392,19 @@ def run_hf_model_e2e_trial(config: E2ETrialConfig) -> E2ETrialReport:
 
     stages.append("export")
     checkpoint_dir = config.output_dir / "artifacts" / "qwen-kd-smoke-checkpoint"
+    checkpoint_artifact_uri: str | None = ArtifactConvention(
+        "s3://mlflow/artifacts/slm-optimizer",
+        "slm-optimizer",
+        config.run_id,
+        stage="kd",
+    ).uri_for("qwen-kd-smoke-checkpoint")
     try:
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
         model.save_pretrained(checkpoint_dir)
         tokenizer.save_pretrained(checkpoint_dir)
     except Exception as exc:  # pragma: no cover - filesystem failures are surfaced in live validation.
         failure_modes.append(f"hf_checkpoint_save_failed: {exc}")
+        checkpoint_artifact_uri = None
 
     mlflow_payload = _mlflow_payload(
         {
@@ -426,6 +433,7 @@ def run_hf_model_e2e_trial(config: E2ETrialConfig) -> E2ETrialReport:
             "kd.loss.final": final_loss,
             "kd.loss.delta": final_loss - initial_loss,
             "kd.cuda.memory_allocated_mb.final": float(iteration_results[-1]["cuda_memory_allocated_mb"]),
+            "hf.checkpoint_save_failed": 1.0 if checkpoint_artifact_uri is None else 0.0,
             "kd_proxy_loss_initial": initial_loss,
             "kd_proxy_loss_final": final_loss,
             "tokens_processed": float(tokens_per_iteration * len(iteration_results)),
@@ -433,13 +441,12 @@ def run_hf_model_e2e_trial(config: E2ETrialConfig) -> E2ETrialReport:
             "pareto_points": 1.0,
         },
         {
-            "pruned_model": pruning_plan.metadata.artifact_uri,
-            "kd_student": ArtifactConvention(
-                "s3://mlflow/artifacts/slm-optimizer",
-                "slm-optimizer",
-                config.run_id,
-                stage="kd",
-            ).uri_for("qwen-kd-smoke-checkpoint"),
+            key: value
+            for key, value in {
+                "pruned_model": pruning_plan.metadata.artifact_uri,
+                "kd_student": checkpoint_artifact_uri,
+            }.items()
+            if value
         },
     )
 
@@ -456,7 +463,7 @@ def run_hf_model_e2e_trial(config: E2ETrialConfig) -> E2ETrialReport:
         latency_p95=latency_p95,
         optuna_values=optuna_values,
         mlflow=mlflow_payload,
-        export_path=str(checkpoint_dir),
+        export_path=str(checkpoint_dir) if checkpoint_artifact_uri else None,
         failure_modes=tuple(failure_modes),
         iteration_results=tuple(iteration_results),
         lora=lora,

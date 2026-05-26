@@ -118,6 +118,16 @@ class FakeModel:
         return None
 
 
+class FailingSaveModel(FakeModel):
+    def save_pretrained(self, _path):
+        raise OSError("model checkpoint write failed")
+
+
+class FailingSaveTokenizer(FakeTokenizer):
+    def save_pretrained(self, _path):
+        raise OSError("tokenizer checkpoint write failed")
+
+
 class E2ETrialTests(unittest.TestCase):
     def test_full_trial_runs_hands_free_in_v5_order_and_writes_report(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -363,6 +373,54 @@ class E2ETrialTests(unittest.TestCase):
             )
 
         self.assertIsNone(report.export_path)
+
+    def test_qwen_model_save_failure_does_not_claim_checkpoint_artifact(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.e2e_trial._require_hf_runtime",
+            return_value=(FakeTorch, FakeTokenizer, FailingSaveModel),
+        ):
+            report = run_e2e_trial(
+                E2ETrialConfig(
+                    run_id="qwen-model-save-failure",
+                    output_dir=Path(directory),
+                    model_id="Qwen/Qwen2-1.5B",
+                    local_files_only=True,
+                    device="cpu",
+                    skip_lora=True,
+                    iterations=1,
+                )
+            )
+            payload = json.loads((Path(directory) / "validation-report.json").read_text(encoding="utf-8"))
+
+        self.assertIsNone(report.export_path)
+        self.assertIsNone(payload["export_path"])
+        self.assertIn("hf_checkpoint_save_failed", report.failure_modes[0])
+        self.assertNotIn("kd_student", report.mlflow["artifacts"])
+        self.assertIsNone(report.mlflow["lineage"]["kd"])
+        self.assertEqual(report.mlflow["metrics"]["hf.checkpoint_save_failed"], 1.0)
+
+    def test_qwen_tokenizer_save_failure_does_not_claim_checkpoint_artifact(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.e2e_trial._require_hf_runtime",
+            return_value=(FakeTorch, FailingSaveTokenizer, FakeModel),
+        ):
+            report = run_e2e_trial(
+                E2ETrialConfig(
+                    run_id="qwen-tokenizer-save-failure",
+                    output_dir=Path(directory),
+                    model_id="Qwen/Qwen2-1.5B",
+                    local_files_only=True,
+                    device="cpu",
+                    skip_lora=True,
+                    iterations=1,
+                )
+            )
+
+        self.assertIsNone(report.export_path)
+        self.assertIn("hf_checkpoint_save_failed", report.failure_modes[0])
+        self.assertNotIn("kd_student", report.mlflow["artifacts"])
+        self.assertIsNone(report.mlflow["lineage"]["kd"])
+        self.assertEqual(report.mlflow["metrics"]["hf.checkpoint_save_failed"], 1.0)
 
 
 if __name__ == "__main__":
