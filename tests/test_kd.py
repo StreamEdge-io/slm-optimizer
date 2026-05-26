@@ -17,7 +17,13 @@ from slm_optimizer.optimization import (
     run_distillation,
     select_loss_config,
 )
-from slm_optimizer.optimization.kd import KD_LOSS_CURVE_ARTIFACT, KD_TRAIN_LOSS_METRIC, kd_loss_curve_points, log_kd_loss_curve_to_mlflow
+from slm_optimizer.optimization.kd import (
+    KD_LOSS_CURVE_ARTIFACT,
+    KD_MLFLOW_LOG_INTERVAL_MAX,
+    KD_TRAIN_LOSS_METRIC,
+    kd_loss_curve_points,
+    log_kd_loss_curve_to_mlflow,
+)
 
 
 def pruning_metadata(regime="width-only", width_ratio=0.2):
@@ -64,6 +70,10 @@ class KnowledgeDistillationTests(unittest.TestCase):
 
         self.assertEqual([point["epoch"] for point in points], [2, 4, 5])
         self.assertEqual([point["loss"] for point in points], [0.4, 0.2, 0.1])
+
+    def test_kd_loss_curve_rejects_excessive_log_interval(self):
+        with self.assertRaisesRegex(ValueError, str(KD_MLFLOW_LOG_INTERVAL_MAX)):
+            kd_loss_curve_points((0.5,), log_interval=KD_MLFLOW_LOG_INTERVAL_MAX + 1)
 
     def test_kd_loss_curve_mlflow_logs_async_metric_history_and_json_artifact(self):
         class FakeMetric:

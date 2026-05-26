@@ -12,7 +12,15 @@ from pathlib import Path
 from typing import Mapping
 
 from .export import ExportConfig, ExportFormat, export_optimized_model, unsupported_export_error
-from .kd import DistillationExample, FrozenTeacher, KDConfig, LinearStudent, log_kd_loss_curve_to_mlflow, run_distillation
+from .kd import (
+    KD_MLFLOW_LOG_INTERVAL_MAX,
+    DistillationExample,
+    FrozenTeacher,
+    KDConfig,
+    LinearStudent,
+    log_kd_loss_curve_to_mlflow,
+    run_distillation,
+)
 from .lora import BaseLinearModel
 from .nas import NASConfig, NASTrial, compute_pareto_front
 from .pruning import ArtifactConvention, LayerSpec, PruningConfig, apply_pruning
@@ -95,6 +103,8 @@ def run_e2e_trial(config: E2ETrialConfig | None = None) -> E2ETrialReport:
     trial_config = config or E2ETrialConfig()
     if trial_config.kd_mlflow_log_interval <= 0:
         raise ValueError("kd_mlflow_log_interval must be positive")
+    if trial_config.kd_mlflow_log_interval > KD_MLFLOW_LOG_INTERVAL_MAX:
+        raise ValueError(f"kd_mlflow_log_interval cannot exceed {KD_MLFLOW_LOG_INTERVAL_MAX}")
     if trial_config.model_id:
         return run_hf_model_e2e_trial(trial_config)
 

@@ -156,6 +156,18 @@ class E2ETrialTests(unittest.TestCase):
         self.assertTrue(report.export_path and report.export_path.endswith(".onnx"))
         self.assertEqual(payload["run_id"], "issue-60")
 
+    def test_kd_mlflow_log_interval_fails_fast_above_maximum(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, "cannot exceed 1000"):
+                run_e2e_trial(
+                    E2ETrialConfig(
+                        run_id="invalid-kd-interval",
+                        output_dir=Path(directory),
+                        kd_mlflow_log_interval=1001,
+                    )
+                )
+            self.assertFalse((Path(directory) / "validation-report.json").exists())
+
     def test_early_stop_records_pruning_only_baseline_when_tinybench_fails(self):
         with tempfile.TemporaryDirectory() as directory:
             report = run_e2e_trial(

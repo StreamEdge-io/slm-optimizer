@@ -2454,6 +2454,18 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.kd_mode, KD_MODE_QWEN_TEACHER_STUDENT)
         self.assertEqual(config.kd_epochs, 100)
 
+    def test_kd_mlflow_log_interval_fails_fast_above_maximum(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, "cannot exceed 1000"):
+                run_qwen_multi_objective_optimization(
+                    QwenMultiObjectiveConfig(
+                        run_id="invalid-kd-interval",
+                        output_dir=Path(directory),
+                        kd_mlflow_log_interval=1001,
+                    )
+                )
+            self.assertFalse((Path(directory) / "qwen-multi-objective-report.json").exists())
+
     def test_primitive_kd_logs_synthetic_metrics_without_qwen_artifact_claim(self):
         result = QwenMultiObjectiveTrialResult(
             trial_number=1,

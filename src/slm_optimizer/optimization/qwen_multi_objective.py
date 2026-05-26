@@ -21,7 +21,15 @@ from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
 from .nas import DeterministicTrial, NASTrial, TrialState, compute_pareto_front
-from .kd import DistillationExample, FrozenTeacher, KDConfig, LinearStudent, log_kd_loss_curve_to_mlflow, run_distillation
+from .kd import (
+    KD_MLFLOW_LOG_INTERVAL_MAX,
+    DistillationExample,
+    FrozenTeacher,
+    KDConfig,
+    LinearStudent,
+    log_kd_loss_curve_to_mlflow,
+    run_distillation,
+)
 from .pruning import PruningMetadata
 from .qwen_candidate_benchmark import QwenCandidateBenchmarkConfig, _percentile, benchmark_qwen_candidates
 from .qwen_candidate_materialization import QwenCandidateMaterializationConfig, materialize_qwen_candidates
@@ -3639,6 +3647,8 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("kd_epochs must be positive")
     if config.kd_mlflow_log_interval <= 0:
         raise ValueError("kd_mlflow_log_interval must be positive")
+    if config.kd_mlflow_log_interval > KD_MLFLOW_LOG_INTERVAL_MAX:
+        raise ValueError(f"kd_mlflow_log_interval cannot exceed {KD_MLFLOW_LOG_INTERVAL_MAX}")
     if config.kd_device_strategy not in KD_DEVICE_STRATEGIES:
         raise ValueError(f"kd_device_strategy must be one of {', '.join(KD_DEVICE_STRATEGIES)}")
     if config.kd_optimizer not in KD_OPTIMIZERS:

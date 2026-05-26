@@ -12,6 +12,7 @@ from .pruning import ArtifactConvention, PruningMetadata
 
 KD_TRAIN_LOSS_METRIC = "kd.train_loss"
 KD_LOSS_CURVE_ARTIFACT = "kd-loss-curve.json"
+KD_MLFLOW_LOG_INTERVAL_MAX = 1000
 
 
 class KDLossConfig(str, Enum):
@@ -116,6 +117,8 @@ class KDTrainingResult:
 def kd_loss_curve_points(loss_curve: Sequence[float], log_interval: int) -> tuple[dict[str, float | int], ...]:
     if log_interval <= 0:
         raise ValueError("kd mlflow log interval must be positive")
+    if log_interval > KD_MLFLOW_LOG_INTERVAL_MAX:
+        raise ValueError(f"kd mlflow log interval cannot exceed {KD_MLFLOW_LOG_INTERVAL_MAX}")
     final_epoch = len(loss_curve)
     return tuple(
         {"epoch": epoch, "loss": float(loss)}
