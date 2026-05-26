@@ -606,6 +606,29 @@ The multi-objective optimizer owns MLflow candidate runs. In optimizer-driven ru
 
 Helper CLIs still support standalone MLflow logging when invoked directly. The optimizer passes caller-owned MLflow mode to helpers to prevent duplicate candidate-like runs.
 
+Candidate MLflow runs include filterable trial outcome tags:
+
+- `slm.trial.state`: `COMPLETE` or `FAIL`
+- `slm.trial.failed`: `true` or `false`
+- `slm.failure.classification`: normalized failed-trial classification, present for failed trials
+- `slm.failure.category`: broader failed-trial category, present for failed trials
+
+Useful MLflow UI filters:
+
+```sql
+tags.`slm.trial.state` = 'FAIL'
+```
+
+```sql
+tags.`slm.trial.failed` = 'true' AND tags.`slm.failure.category` = 'quality_gate'
+```
+
+```sql
+tags.`slm.trial.state` = 'FAIL' AND tags.`slm.failure.classification` = 'quality_gate_rejection'
+```
+
+Summary MLflow runs include `slm.run_status`, `slm.failed_count`, and `slm.completed_count` tags. `slm.run_status=completed_with_failures` means the optimizer finished reporting but at least one trial failed and was captured as data.
+
 - `materialization.policy.lean`
 - `materialization.policy.per_trial`
 - `materialization.skipped_per_trial`

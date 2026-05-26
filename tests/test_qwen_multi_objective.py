@@ -33,6 +33,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _benchmark_worker_failure_result,
     _CheckpointTrigger,
     _checkpoint_selection_for_trigger,
+    _classify_trial_failure,
     _effective_benchmark_parallelism,
     _log_trial_to_mlflow,
     _log_report_summary_to_mlflow,
@@ -2654,10 +2655,16 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             )
 
         self.assertEqual(failed.failure_details["classification"], "worker_process_abrupt_exit")
+        self.assertEqual(failed.failure_details["category"], "benchmark_worker")
         self.assertEqual(failed.metrics["benchmark.worker_failure_abrupt_exit"], 1.0)
         fake_mlflow.start_run.assert_called_once_with(run_id="existing-run", run_name="worker-failure-candidate-abrupt")
         fake_mlflow.log_dict.assert_called_once()
         self.assertEqual(fake_mlflow.log_dict.call_args.args[1], "failure-details.json")
+        tags = fake_mlflow.set_tags.call_args.args[0]
+        self.assertEqual(tags["slm.trial.state"], "FAIL")
+        self.assertEqual(tags["slm.trial.failed"], "true")
+        self.assertEqual(tags["slm.failure.classification"], "worker_process_abrupt_exit")
+        self.assertEqual(tags["slm.failure.category"], "benchmark_worker")
 
     def test_cli_accepts_parallel_benchmark_settings_from_environment(self):
         with mock.patch.dict(
@@ -2992,7 +2999,115 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(params["architecture_hash_suffix"], "abcdef0")
         self.assertEqual(params["architecture.trial_number"], "2")
         self.assertEqual(tags["slm.architecture_hash"], "123456789abcdef0")
+        self.assertEqual(tags["slm.trial.state"], "COMPLETE")
+        self.assertEqual(tags["slm.trial.failed"], "false")
         fake_mlflow.log_dict.assert_called_once_with(descriptor, "architecture-descriptor.json")
+
+    def test_quality_gate_failure_mlflow_tags_are_filterable(self):
+        fake_run = mock.MagicMock()
+        fake_run.info.run_id = "quality-run"
+        fake_run.__enter__.return_value = fake_run
+        fake_mlflow = types.SimpleNamespace(
+            set_tracking_uri=mock.MagicMock(),
+            set_experiment=mock.MagicMock(),
+            start_run=mock.MagicMock(return_value=fake_run),
+            log_params=mock.MagicMock(),
+            log_metrics=mock.MagicMock(),
+            set_tags=mock.MagicMock(),
+            log_dict=mock.MagicMock(),
+        )
+        params = {
+            "depth_layer": 20,
+            "depth_layers": (20,),
+            "depth_removed_layer_count": 1,
+            "width_keep_ratio": 0.95,
+            "width_targets": ("self_attn",),
+            "recipe_id": "quality-reject",
+        }
+
+        with mock.patch.dict(sys.modules, {"mlflow": fake_mlflow}):
+            trial = run_qwen_multi_objective_trial(
+                5,
+                params,
+                QwenMultiObjectiveConfig(
+                    run_id="quality-reject",
+                    materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                    mlflow_tracking_uri="http://mlflow",
+                ),
+                resident_quality_evaluator=FakeResidentQualityEvaluator(fake_rejected_quality_report()),
+            )
+
+        tags = fake_mlflow.set_tags.call_args.args[0]
+        self.assertEqual(trial.state, "FAIL")
+        self.assertEqual(trial.failure_details["classification"], "quality_gate_rejection")
+        self.assertEqual(trial.failure_details["category"], "quality_gate")
+        self.assertEqual(tags["slm.trial.state"], "FAIL")
+        self.assertEqual(tags["slm.trial.failed"], "true")
+        self.assertEqual(tags["slm.failure.classification"], "quality_gate_rejection")
+        self.assertEqual(tags["slm.failure.category"], "quality_gate")
+        fake_mlflow.log_dict.assert_any_call(trial.failure_details, "failure-details.json")
+
+    def test_per_trial_kd_failure_mlflow_tags_are_filterable(self):
+        fake_run = mock.MagicMock()
+        fake_run.info.run_id = "kd-run"
+        fake_run.__enter__.return_value = fake_run
+        fake_mlflow = types.SimpleNamespace(
+            set_tracking_uri=mock.MagicMock(),
+            set_experiment=mock.MagicMock(),
+            start_run=mock.MagicMock(return_value=fake_run),
+            log_params=mock.MagicMock(),
+            log_metrics=mock.MagicMock(),
+            set_tags=mock.MagicMock(),
+            log_dict=mock.MagicMock(),
+        )
+        candidate_dir = Path(tempfile.gettempdir()) / "qwen-kd-failure-candidate"
+        manifest = types.SimpleNamespace(candidate_dir=candidate_dir, artifact_uri="s3://candidate")
+        materialization_result = types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
+        params = {
+            "depth_layer": 20,
+            "depth_layers": (20,),
+            "depth_removed_layer_count": 1,
+            "width_keep_ratio": 0.95,
+            "width_targets": ("self_attn",),
+            "recipe_id": "kd-failure",
+        }
+
+        with mock.patch.dict(sys.modules, {"mlflow": fake_mlflow}), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+            return_value=fake_quality_report(0.01),
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            return_value=materialization_result,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._run_candidate_kd",
+            side_effect=RuntimeError("kd optimizer failed"),
+        ):
+            trial = run_qwen_multi_objective_trial(
+                6,
+                params,
+                QwenMultiObjectiveConfig(
+                    run_id="kd-failure",
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    mlflow_tracking_uri="http://mlflow",
+                ),
+            )
+
+        tags = fake_mlflow.set_tags.call_args.args[0]
+        self.assertEqual(trial.state, "FAIL")
+        self.assertEqual(trial.failure_details["stage"], "kd")
+        self.assertEqual(trial.failure_details["classification"], "kd_failure")
+        self.assertEqual(trial.failure_details["category"], "kd")
+        self.assertEqual(tags["slm.trial.state"], "FAIL")
+        self.assertEqual(tags["slm.trial.failed"], "true")
+        self.assertEqual(tags["slm.failure.classification"], "kd_failure")
+        self.assertEqual(tags["slm.failure.category"], "kd")
+        fake_mlflow.log_dict.assert_any_call(trial.failure_details, "failure-details.json")
+
+    def test_quality_search_benchmark_text_does_not_override_failure_stage(self):
+        classification, category = _classify_trial_failure("benchmark_iterations must be positive", stage="quality_search")
+
+        self.assertEqual(classification, "model_optimization_runtime_failure")
+        self.assertEqual(category, "model_optimization_runtime")
 
     def test_summary_mlflow_and_prometheus_metrics_include_lean_state(self):
         trial = QwenMultiObjectiveTrialResult(
@@ -3078,6 +3193,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         params = fake_mlflow.log_params.call_args.args[0]
         metrics = fake_mlflow.log_metrics.call_args.args[0]
+        tags = fake_mlflow.set_tags.call_args.args[0]
         self.assertEqual(params["trial.0.finalist_candidate"], "true")
         self.assertEqual(params["trial.0.benchmark_gpu_device"], "1")
         self.assertEqual(params["trial.0.pareto_finalist_retained"], "true")
@@ -3093,6 +3209,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(metrics["summary.pareto_retained_count"], 1.0)
         self.assertEqual(metrics["summary.pareto_skipped_count"], 0.0)
         self.assertEqual(metrics["summary.benchmark_worker_failed_count"], 1.0)
+        self.assertEqual(tags["slm.run_status"], "completed")
+        self.assertEqual(tags["slm.failed_count"], "0")
         self.assertEqual(metrics["summary.pruning_runtime_exception_count"], 1.0)
         self.assertEqual(metrics["summary.quality_gate_rejection_count"], 0.0)
         self.assertIn("slm_qwen_optimizer_trial_deployment_latency_p95_seconds", prometheus)
