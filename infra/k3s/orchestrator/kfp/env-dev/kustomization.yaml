@@ -16,3 +16,17 @@ patches:
           port: 9000
           protocol: TCP
           targetPort: 8333
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: proxy-agent
+      namespace: kubeflow
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: proxy-agent
+        namespace: kubeflow
+      spec:
+        replicas: 0

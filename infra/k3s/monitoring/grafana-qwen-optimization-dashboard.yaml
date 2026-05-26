@@ -270,7 +270,7 @@ data:
           "id": 11,
           "targets": [
             {
-              "expr": "{namespace=\"slm-training\"} |~ \"failure_modes|Traceback|ERROR|cuda_unavailable|qwen_load_failed\"",
+              "expr": "{namespace=\"slm-training\"} |~ \"failure_modes|Traceback|ERROR|cuda_unavailable|qwen_load_failed|qwen_pruning_runtime_exception\"",
               "refId": "A"
             }
           ],
@@ -559,6 +559,33 @@ data:
             }
           ],
           "title": "KD Framebuffer Memory By Pod/GPU",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 24,
+            "x": 0,
+            "y": 96
+          },
+          "id": 24,
+          "targets": [
+            {
+              "expr": "slm_qwen_optimizer_pruning_runtime_exceptions",
+              "legendFormat": "pruning runtime exceptions",
+              "refId": "A"
+            },
+            {
+              "expr": "slm_qwen_optimizer_trial_failure_classifications{category=\"pruning_runtime\"}",
+              "legendFormat": "{{classification}}",
+              "refId": "B"
+            }
+          ],
+          "title": "Pruning Runtime Exceptions",
           "type": "timeseries"
         }
       ],

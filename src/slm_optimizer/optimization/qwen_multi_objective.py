@@ -662,6 +662,7 @@ def _rank_trials(
             recipe=result.recipe,
             metrics=result.metrics,
             failure_modes=result.failure_modes,
+            failure_details=result.failure_details,
             architecture_hash=result.architecture_hash,
             architecture_hash_suffix=result.architecture_hash_suffix,
             architecture_descriptor=result.architecture_descriptor,
@@ -801,6 +802,7 @@ def run_qwen_multi_objective_trial(
                 mlflow_run_id=mlflow_run_id,
                 recipe=recipe,
                 metrics=metrics,
+                failure_details={},
                 architecture_hash=str(architecture["hash"]),
                 architecture_hash_suffix=str(architecture["hash_suffix"]),
                 architecture_descriptor=dict(architecture["descriptor"]),
@@ -921,10 +923,18 @@ def run_qwen_multi_objective_trial(
             trial_number=trial_number,
             candidate_id=candidate_id,
             params=params,
+            recipe=recipe,
             stage=failure_stage,
             exc=exc,
         )
-        metrics.update({"objective.benchmark_score": 0.0, "objective.latency_p95_seconds": FAILED_TRIAL_LATENCY_P95_SECONDS})
+        _emit_trial_failure_event(config, failure_details)
+        metrics.update(
+            {
+                "objective.benchmark_score": 0.0,
+                "objective.latency_p95_seconds": FAILED_TRIAL_LATENCY_P95_SECONDS,
+                **_trial_failure_metrics(failure_details),
+            }
+        )
         mlflow_run_id = _log_trial_to_mlflow(
             config,
             candidate_id,
@@ -3174,6 +3184,10 @@ def _log_trial_to_mlflow(
             "slm.failure_modes": "|".join(failure_modes),
             **_trial_status_tags(state=trial_state, failure_details=normalized_failure_details),
         }
+        if failure_details:
+            tags["slm.failure.classification"] = str(failure_details.get("classification", ""))
+            tags["slm.failure.category"] = str(failure_details.get("category", ""))
+            tags["slm.failure.stage"] = str(failure_details.get("stage", ""))
         mlflow.set_tags(tags)
         if architecture_descriptor and hasattr(mlflow, "log_dict"):
             mlflow.log_dict(architecture_descriptor, "architecture-descriptor.json")
@@ -3321,6 +3335,29 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
         "summary.benchmark_worker_failed_count": float(
             sum(1 for trial in report.trials if trial.metrics.get("benchmark.worker_failed") == 1.0)
         ),
+        "summary.quality_gate_rejection_count": float(
+            sum(
+                1
+                for trial in report.trials
+                if trial.failure_details.get("classification") == "quality_gate_rejection"
+            )
+        ),
+        "summary.pruning_runtime_exception_count": float(
+            sum(
+                1
+                for trial in report.trials
+                if trial.failure_details.get("classification") == "pruning_runtime_exception"
+            )
+        ),
+        "summary.materialization_failure_count": float(
+            sum(1 for trial in report.trials if trial.failure_details.get("category") == "materialization")
+        ),
+        "summary.tinybenchmarks_failure_count": float(
+            sum(1 for trial in report.trials if trial.failure_details.get("category") == "tinybenchmarks")
+        ),
+        "summary.benchmark_failure_count": float(
+            sum(1 for trial in report.trials if trial.failure_details.get("category") == "benchmark")
+        ),
     }
     usage = shutil.disk_usage(output_dir)
     metrics["disk.free_gb"] = usage.free / (1024**3)
@@ -3370,6 +3407,8 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "tinybenchmarks_composite_score_delta",
                 "artifact_uri",
                 "failure_modes",
+                "failure_classification",
+                "failure_category",
             ),
         )
         writer.writeheader()
@@ -3402,6 +3441,8 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "tinybenchmarks_composite_score_delta": trial.metrics.get("tinybenchmarks.composite_score_delta", ""),
                     "artifact_uri": trial.artifact_uri or "",
                     "failure_modes": "|".join(trial.failure_modes),
+                    "failure_classification": trial.failure_details.get("classification", ""),
+                    "failure_category": trial.failure_details.get("category", ""),
                 }
             )
     tradeoff_rows = [
@@ -3433,6 +3474,8 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
             "quality_heldout_loss_delta_percent": trial.metrics.get("quality.heldout_loss_delta_percent"),
             "objective_latency_source": _objective_latency_source(trial.metrics),
             "artifact_uri": trial.artifact_uri,
+            "failure_classification": trial.failure_details.get("classification"),
+            "failure_category": trial.failure_details.get("category"),
         }
         for index, trial in enumerate(report.trials, start=1)
     ]
@@ -3581,10 +3624,12 @@ def _trial_failure_details(
     trial_number: int,
     candidate_id: str,
     params: Mapping[str, object],
+    recipe: Mapping[str, object],
     stage: str,
     exc: Exception,
 ) -> dict[str, object]:
     classification, category = _classify_trial_failure(str(exc), stage=stage)
+    pruning = dict(recipe.get("pruning", {}))
     return {
         "schema_version": "qwen-trial-failure-v1",
         "classification": classification,
@@ -3594,6 +3639,13 @@ def _trial_failure_details(
         "trial_number": trial_number,
         "candidate_id": candidate_id,
         "recipe_id": str(params.get("recipe_id", "")),
+        "depth_layers": list(_depth_layers_from_params(params)),
+        "width_target_family": pruning.get("width_target_family"),
+        "width_layer_index": pruning.get("width_layer_index"),
+        "width_group_count": pruning.get("width_group_count"),
+        "width_group_ids": list(pruning.get("width_group_ids", [])),
+        "width_keep_ratio": pruning.get("width_keep_ratio"),
+        "width_targets": list(pruning.get("width_targets", [])),
         "exception_type": type(exc).__name__,
         "exception_message": str(exc),
         "traceback": traceback.format_exc()[-4000:],
@@ -3607,12 +3659,45 @@ def _classify_trial_failure(message: str, *, stage: str) -> tuple[str, str]:
         return "quality_gate_rejection", "quality_gate"
     if "accepted_candidate_missing" in normalized:
         return "quality_result_inconsistent", "quality_gate"
-    if "cuda_unavailable" in normalized:
-        return "cuda_unavailable", "model_runtime"
-    if "qwen_load_failed" in normalized or "missing_local_model_files" in normalized:
-        return "model_load_failure", "model_load"
-    if "resident_quality_runtime_init_failed" in normalized:
-        return "quality_runtime_init_failure", "model_runtime"
+    if stage == "quality_search":
+        model_optimization_markers = (
+            "cuda_unavailable",
+            "cuda out of memory",
+            "qwen_load_failed",
+            "missing_local_model_files",
+            "resident_quality_runtime_init_failed",
+            "model_load",
+            "model load",
+            "connection",
+            "timeout",
+            "timed out",
+            "file not found",
+            "permission denied",
+            "ioerror",
+            "oserror",
+        )
+        pruning_runtime_markers = (
+            "mat1 and mat2 shapes",
+            "shape mismatch",
+            "shapes cannot",
+            "size mismatch",
+            "sizes must match",
+            "dimension mismatch",
+            "dimensions must match",
+            "index out of bounds",
+            "invalid pruning",
+            "pruning mask",
+            "mask shape",
+            "width_group",
+            "width group",
+            "width-group",
+            "tensor surgery",
+        )
+        if any(marker in normalized for marker in model_optimization_markers):
+            return "model_optimization_runtime_failure", "model_optimization_runtime"
+        if any(marker in normalized for marker in pruning_runtime_markers):
+            return "pruning_runtime_exception", "pruning_runtime"
+        return "model_optimization_runtime_failure", "model_optimization_runtime"
     if stage == "materialization" or "materialization_failed" in normalized:
         return "materialization_failure", "materialization"
     if stage == "tinybenchmarks" or "tinybenchmarks" in normalized:
@@ -3621,9 +3706,7 @@ def _classify_trial_failure(message: str, *, stage: str) -> tuple[str, str]:
         return "kd_failure", "kd"
     if stage == "benchmark":
         return "benchmark_failure", "benchmark"
-    if stage == "quality_search":
-        return "quality_runtime_failure", "quality_runtime"
-    return "unknown_failure", "unknown"
+    return "trial_runtime_failure", "runtime"
 
 
 def _trial_status_tags(
@@ -3647,6 +3730,42 @@ def _summary_run_status(report: QwenMultiObjectiveReport) -> str:
     if report.failed_count > 0:
         return "completed_with_failures"
     return "completed"
+
+
+def _trial_failure_metrics(details: Mapping[str, object]) -> dict[str, float]:
+    classification = str(details.get("classification", "trial_runtime_failure"))
+    category = str(details.get("category", "runtime"))
+    return {
+        "failure.count": 1.0,
+        f"failure.classification.{classification}": 1.0,
+        f"failure.category.{category}": 1.0,
+        "failure.quality_gate_rejection": 1.0 if classification == "quality_gate_rejection" else 0.0,
+        "failure.pruning_runtime_exception": 1.0 if classification == "pruning_runtime_exception" else 0.0,
+    }
+
+
+def _emit_trial_failure_event(config: QwenMultiObjectiveConfig, details: Mapping[str, object]) -> None:
+    payload = {
+        "event": "qwen_trial_failure",
+        "run_id": config.run_id,
+        "trial_number": details.get("trial_number"),
+        "candidate_id": details.get("candidate_id"),
+        "recipe_id": details.get("recipe_id"),
+        "stage": details.get("stage"),
+        "classification": details.get("classification"),
+        "category": details.get("category"),
+        "width_target_family": details.get("width_target_family"),
+        "width_layer_index": details.get("width_layer_index"),
+        "width_group_count": details.get("width_group_count"),
+        "width_group_ids": details.get("width_group_ids"),
+        "exception_type": details.get("exception_type"),
+        "exception_message": details.get("exception_message"),
+    }
+    print(json.dumps(payload, sort_keys=True), file=sys.stderr, flush=True)
+    if details.get("classification") == "pruning_runtime_exception":
+        pruning_payload = dict(payload)
+        pruning_payload["event"] = "qwen_pruning_runtime_exception"
+        print(json.dumps(pruning_payload, sort_keys=True), file=sys.stderr, flush=True)
 
 
 def _candidate_recipe(
@@ -3838,6 +3957,14 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_benchmark_worker_failed Qwen optimizer benchmark worker failures.",
         "# TYPE slm_qwen_optimizer_benchmark_worker_failed gauge",
         f"slm_qwen_optimizer_benchmark_worker_failed {summary_metrics['summary.benchmark_worker_failed_count']}",
+        "# HELP slm_qwen_optimizer_quality_gate_rejections Qwen optimizer quality-gate rejections.",
+        "# TYPE slm_qwen_optimizer_quality_gate_rejections gauge",
+        f"slm_qwen_optimizer_quality_gate_rejections {summary_metrics['summary.quality_gate_rejection_count']}",
+        "# HELP slm_qwen_optimizer_pruning_runtime_exceptions Qwen optimizer pruning runtime exceptions.",
+        "# TYPE slm_qwen_optimizer_pruning_runtime_exceptions gauge",
+        f"slm_qwen_optimizer_pruning_runtime_exceptions {summary_metrics['summary.pruning_runtime_exception_count']}",
+        "# HELP slm_qwen_optimizer_trial_failure_classifications Qwen optimizer failures by normalized classification.",
+        "# TYPE slm_qwen_optimizer_trial_failure_classifications gauge",
         "# HELP slm_qwen_optimizer_unique_candidates Unique Qwen optimizer recipes sampled in the run.",
         "# TYPE slm_qwen_optimizer_unique_candidates gauge",
         f"slm_qwen_optimizer_unique_candidates {summary_metrics['summary.unique_candidate_count']}",
@@ -3860,8 +3987,28 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# TYPE slm_qwen_optimizer_min_free_disk_gb gauge",
         f"slm_qwen_optimizer_min_free_disk_gb {summary_metrics['disk.min_free_gb']}",
     ]
+    classification_counts: dict[tuple[str, str], int] = {}
     for trial in report.trials:
-        labels = f'candidate_id="{_prometheus_label_value(trial.candidate_id)}",trial_number="{trial.trial_number}"'
+        if not trial.failure_details:
+            continue
+        classification = str(trial.failure_details.get("classification", "trial_runtime_failure"))
+        category = str(trial.failure_details.get("category", "runtime"))
+        classification_counts[(classification, category)] = classification_counts.get((classification, category), 0) + 1
+    for (classification, category), count in sorted(classification_counts.items()):
+        labels = (
+            f'classification="{_prometheus_label_value(classification)}",'
+            f'category="{_prometheus_label_value(category)}"'
+        )
+        lines.append(f"slm_qwen_optimizer_trial_failure_classifications{{{labels}}} {float(count)}")
+    for trial in report.trials:
+        failure_classification = str(trial.failure_details.get("classification", ""))
+        failure_category = str(trial.failure_details.get("category", ""))
+        labels = (
+            f'candidate_id="{_prometheus_label_value(trial.candidate_id)}",'
+            f'trial_number="{trial.trial_number}",'
+            f'failure_classification="{_prometheus_label_value(failure_classification)}",'
+            f'failure_category="{_prometheus_label_value(failure_category)}"'
+        )
         lines.extend(
             [
                 f"slm_qwen_optimizer_trial_finalist{{{labels}}} {1.0 if trial.finalist_candidate else 0.0}",

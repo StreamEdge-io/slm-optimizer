@@ -392,12 +392,19 @@ def run_hf_model_e2e_trial(config: E2ETrialConfig) -> E2ETrialReport:
 
     stages.append("export")
     checkpoint_dir = config.output_dir / "artifacts" / "qwen-kd-smoke-checkpoint"
+    checkpoint_artifact_uri: str | None = ArtifactConvention(
+        "s3://mlflow/artifacts/slm-optimizer",
+        "slm-optimizer",
+        config.run_id,
+        stage="kd",
+    ).uri_for("qwen-kd-smoke-checkpoint")
     try:
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
         model.save_pretrained(checkpoint_dir)
         tokenizer.save_pretrained(checkpoint_dir)
     except Exception as exc:  # pragma: no cover - filesystem failures are surfaced in live validation.
         failure_modes.append(f"hf_checkpoint_save_failed: {exc}")
+        checkpoint_artifact_uri = None
 
     mlflow_payload = _mlflow_payload(
         {
@@ -426,6 +433,7 @@ def run_hf_model_e2e_trial(config: E2ETrialConfig) -> E2ETrialReport:
             "kd.loss.final": final_loss,
             "kd.loss.delta": final_loss - initial_loss,
             "kd.cuda.memory_allocated_mb.final": float(iteration_results[-1]["cuda_memory_allocated_mb"]),
+            "hf.checkpoint_save_failed": 1.0 if checkpoint_artifact_uri is None else 0.0,
             "kd_proxy_loss_initial": initial_loss,
             "kd_proxy_loss_final": final_loss,
             "tokens_processed": float(tokens_per_iteration * len(iteration_results)),
@@ -433,13 +441,12 @@ def run_hf_model_e2e_trial(config: E2ETrialConfig) -> E2ETrialReport:
             "pareto_points": 1.0,
         },
         {
-            "pruned_model": pruning_plan.metadata.artifact_uri,
-            "kd_student": ArtifactConvention(
-                "s3://mlflow/artifacts/slm-optimizer",
-                "slm-optimizer",
-                config.run_id,
-                stage="kd",
-            ).uri_for("qwen-kd-smoke-checkpoint"),
+            key: value
+            for key, value in {
+                "pruned_model": pruning_plan.metadata.artifact_uri,
+                "kd_student": checkpoint_artifact_uri,
+            }.items()
+            if value
         },
     )
 
@@ -456,7 +463,7 @@ def run_hf_model_e2e_trial(config: E2ETrialConfig) -> E2ETrialReport:
         latency_p95=latency_p95,
         optuna_values=optuna_values,
         mlflow=mlflow_payload,
-        export_path=str(checkpoint_dir),
+        export_path=str(checkpoint_dir) if checkpoint_artifact_uri else None,
         failure_modes=tuple(failure_modes),
         iteration_results=tuple(iteration_results),
         lora=lora,
@@ -725,6 +732,7 @@ def _log_report_to_mlflow(output_dir: Path, report: E2ETrialReport, config: E2ET
             {
                 "slm.run_id": report.run_id,
                 "slm.stage_order": ",".join(report.stages),
+                "slm.failure_modes": "|".join(report.failure_modes),
                 "slm.lineage.pruning": str(report.mlflow["lineage"].get("pruning") or ""),
                 "slm.lineage.kd": str(report.mlflow["lineage"].get("kd") or ""),
                 "slm.lineage.export": str(report.mlflow["lineage"].get("export") or ""),
@@ -771,6 +779,17 @@ def _v5_mlflow_schema_payload(report: E2ETrialReport, config: E2ETrialConfig) ->
     is_pareto_candidate = report.optuna_values is not None and not report.failure_modes
     should_log_full_lm_eval = is_pareto_candidate or not config.full_lm_eval_for_pareto_only
     model_version = config.model_version_tag or f"run-id:{report.run_id}"
+    benchmark_ran = "vllm_benchmark" in report.stages
+    benchmark_metrics = (
+        {
+            "vllm.ttft_p95": float(report.latency_p95),
+            "vllm.itl_p95": round(float(report.latency_p95) / 16.0, 6),
+            "vllm.tokens_per_second": round(1000.0 / max(float(report.latency_p95), 1.0), 6),
+            "vllm.queue_depth": 0.0,
+        }
+        if benchmark_ran
+        else {}
+    )
 
     return {
         "params": {
@@ -796,11 +815,8 @@ def _v5_mlflow_schema_payload(report: E2ETrialReport, config: E2ETrialConfig) ->
         "metrics": {
             "objective.benchmark_score": float(metrics.get("benchmark_score", report.benchmark_score)),
             "objective.latency_p95": float(metrics.get("latency_p95", report.latency_p95)),
-            "vllm.ttft_p95": float(report.latency_p95),
-            "vllm.itl_p95": round(float(report.latency_p95) / 16.0, 6),
-            "vllm.tokens_per_second": round(1000.0 / max(float(report.latency_p95), 1.0), 6),
-            "vllm.queue_depth": 0.0,
             "lm_eval.finalist_logged": 1.0 if should_log_full_lm_eval else 0.0,
+            **benchmark_metrics,
             **({"lm_eval.score_proxy": float(report.benchmark_score)} if should_log_full_lm_eval else {}),
         },
         "tags": {
