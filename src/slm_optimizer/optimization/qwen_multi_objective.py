@@ -828,6 +828,7 @@ def run_qwen_multi_objective_trial(
         candidate_manifest = materialization_report.candidates[0]
         artifact_uri = candidate_manifest.artifact_uri
         if tinybenchmarks_runner is run_tinybenchmarks:
+            failure_stage = "kd"
             metrics.update(_run_candidate_kd(config, candidate_manifest.candidate_dir, result))
 
         failure_stage = "tinybenchmarks"
@@ -3616,7 +3617,9 @@ def _classify_trial_failure(message: str, *, stage: str) -> tuple[str, str]:
         return "materialization_failure", "materialization"
     if stage == "tinybenchmarks" or "tinybenchmarks" in normalized:
         return "tinybenchmarks_failure", "tinybenchmarks"
-    if stage == "benchmark" or "benchmark" in normalized:
+    if stage == "kd":
+        return "kd_failure", "kd"
+    if stage == "benchmark":
         return "benchmark_failure", "benchmark"
     if stage == "quality_search":
         return "quality_runtime_failure", "quality_runtime"
