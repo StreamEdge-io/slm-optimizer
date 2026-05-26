@@ -550,6 +550,8 @@ Startup and validation conclude successfully when config validation passes, the 
 
 `optuna_search` or `deterministic_search` concludes successfully when the configured trial count is reached or search space exhaustion is detected. Each successful trial samples params, records recipe uniqueness, passes the quality gate, logs MLflow metrics, and appends a `COMPLETE` trial result. A trial can fail without stopping the stage when its failure is captured in `failure_modes` and appended as a `FAIL` result; uncaught sampler, Optuna, process, or pod failures stop the job.
 
+Failed trial classifications distinguish expected search rejection, model-optimization runtime failures, and broken pruning structures. `quality_gate_rejection` means the masked candidate evaluated successfully but exceeded the configured loss/perplexity regression threshold, so the optimizer rejected it as a low-quality candidate. `model_optimization_runtime_failure` means the optimizer runtime failed before a valid candidate-quality decision, for example from CUDA out-of-memory, model load, cache, I/O, or transient evaluator failures. `pruning_runtime_exception` means the masked/pruned structure failed during model optimization with an explicit structural marker, for example tensor shape, dimension, index, mask, width-group, or tensor-surgery errors caused by an invalid pruning recipe. These are operationally different: quality-gate rejections are normal search outcomes, model-optimization runtime failures point at runtime infrastructure or evaluator health, and pruning runtime exceptions indicate pruning guardrails or search-space constraints need attention. The optimizer preserves the original message and traceback in each trial's `failure_details` payload, logs structured `qwen_trial_failure` events for all failed trials, and logs an additional `qwen_pruning_runtime_exception` event only for pruning runtime failures with run ID, trial number, candidate ID, recipe ID, target family, layer, group count, group IDs, and normalized category.
+
 `checkpoint_materialization` is skipped successfully unless checkpoint materialization is enabled, policy is `lean`, `checkpoint_top_k` is positive, at least one trial result exists, and a trial-number or seconds interval has elapsed. In `best_so_far` mode, checkpoints conclude successfully after ranking current completed trials and materializing the selected top candidates or recording their failures. In `interval_aligned` mode, trial-number checkpoints conclude successfully after materializing the exact interval-aligned trial or recording why that trial was skipped; wall-clock checkpoints still use ranked best-so-far selection. Both paths write `qwen-checkpoint-materialization-report.json`, prune old checkpoint generations according to retention, and emit `checkpoint_materialization complete`.
 
 Ranking and finalist selection conclude successfully when the Pareto front is computed, finalist trial numbers are selected, and ranked trial results are produced. Unexpected ranking/frontier exceptions stop the run.
@@ -595,6 +597,8 @@ Each trial record includes:
 - `materialized`: true only when the trial produced a retained model artifact
 - `artifact_uri`: empty for recipe-only trials
 - `failure_details`: structured failure classification, benchmark worker device, batch context, and evidence paths when a benchmark worker failure is captured
+- `failure_details.classification`: normalized failure classification such as `quality_gate_rejection`, `model_optimization_runtime_failure`, `pruning_runtime_exception`, `materialization_failure`, `tinybenchmarks_failure`, or `benchmark_failure`
+- `failure_details.category`: normalized category used for summary and Prometheus metrics, such as `quality_gate`, `model_optimization_runtime`, `pruning_runtime`, `materialization`, `tinybenchmarks`, or `benchmark`
 
 ## MLflow metrics
 
@@ -634,6 +638,11 @@ Helper CLIs still support standalone MLflow logging when invoked directly. The o
 - `benchmark.tokens_per_second`
 - `quality.loss_regression`
 - `quality.heldout_loss_delta_percent`
+- `failure.count`
+- `failure.quality_gate_rejection`
+- `failure.pruning_runtime_exception`
+- `failure.category.<category>`
+- `failure.classification.<classification>`
 
 Heldout loss/perplexity is diagnostic telemetry only and is not the task-quality objective.
 
@@ -649,6 +658,9 @@ The `qwen-optimizer-metrics.prom` artifact can be copied or mounted into a Prome
 - `slm_qwen_optimizer_calibrated`
 - `slm_qwen_optimizer_failed`
 - `slm_qwen_optimizer_benchmark_worker_failed`
+- `slm_qwen_optimizer_quality_gate_rejections`
+- `slm_qwen_optimizer_pruning_runtime_exceptions`
+- `slm_qwen_optimizer_trial_failure_classifications{classification="<classification>",category="<category>"}`
 - `slm_qwen_optimizer_disk_free_gb`
 - `slm_qwen_optimizer_trial_search_latency_p95_seconds`
 - `slm_qwen_optimizer_trial_deployment_latency_p95_seconds`
