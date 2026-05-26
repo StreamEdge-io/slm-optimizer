@@ -700,6 +700,7 @@ def run_qwen_multi_objective_trial(
     artifact_uri: str | None = None
     metrics: dict[str, float] = {}
     recipe = _candidate_recipe(candidate_id, params, config, architecture=architecture)
+    failure_stage = "quality_search"
 
     try:
         quality_config = QwenQualitySearchConfig(
@@ -805,6 +806,7 @@ def run_qwen_multi_objective_trial(
                 architecture_descriptor=dict(architecture["descriptor"]),
             )
 
+        failure_stage = "materialization"
         materialization_report = materialize_qwen_candidates(
             QwenCandidateMaterializationConfig(
                 run_id=f"{config.run_id}-{candidate_id}",
@@ -828,6 +830,7 @@ def run_qwen_multi_objective_trial(
         if tinybenchmarks_runner is run_tinybenchmarks:
             metrics.update(_run_candidate_kd(config, candidate_manifest.candidate_dir, result))
 
+        failure_stage = "tinybenchmarks"
         tinybench_report = tinybenchmarks_runner(
             TinyBenchmarksConfig(
                 run_id=f"{config.run_id}-{candidate_id}",
@@ -844,6 +847,7 @@ def run_qwen_multi_objective_trial(
         if tinybench_report.failure_modes:
             raise RuntimeError(";".join(tinybench_report.failure_modes))
 
+        failure_stage = "benchmark"
         benchmark_report = benchmark_qwen_candidates(
             QwenCandidateBenchmarkConfig(
                 run_id=f"{config.run_id}-{candidate_id}",
@@ -911,6 +915,14 @@ def run_qwen_multi_objective_trial(
         )
     except Exception as exc:
         failure_modes.append(str(exc))
+        failure_details = _trial_failure_details(
+            config,
+            trial_number=trial_number,
+            candidate_id=candidate_id,
+            params=params,
+            stage=failure_stage,
+            exc=exc,
+        )
         metrics.update({"objective.benchmark_score": 0.0, "objective.latency_p95_seconds": FAILED_TRIAL_LATENCY_P95_SECONDS})
         mlflow_run_id = _log_trial_to_mlflow(
             config,
@@ -921,6 +933,7 @@ def run_qwen_multi_objective_trial(
             tuple(failure_modes),
             architecture=architecture,
             trial_number=trial_number,
+            failure_details=failure_details,
         )
         return QwenMultiObjectiveTrialResult(
             trial_number=trial_number,
@@ -938,6 +951,7 @@ def run_qwen_multi_objective_trial(
             recipe=recipe,
             metrics=metrics,
             failure_modes=tuple(failure_modes),
+            failure_details=failure_details,
             architecture_hash=str(architecture["hash"]),
             architecture_hash_suffix=str(architecture["hash_suffix"]),
             architecture_descriptor=dict(architecture["descriptor"]),
@@ -1151,6 +1165,7 @@ def _benchmark_worker_failure_result(
     details: dict[str, object] = {
         "schema_version": "qwen-benchmark-worker-failure-v1",
         "classification": classification,
+        "category": "benchmark_worker",
         "candidate_id": result.candidate_id,
         "trial_number": result.trial_number,
         "gpu_device": gpu_device,
@@ -3140,20 +3155,25 @@ def _log_trial_to_mlflow(
             }
         )
         mlflow.log_metrics(dict(metrics))
-        mlflow.set_tags(
-            {
-                "slm.schema.version": "qwen-multi-objective-v1",
-                "slm.base_model": config.model_id,
-                "slm.candidate_id": candidate_id,
-                "slm.architecture_hash": architecture_hash,
-                "slm.architecture_hash_suffix": architecture_hash_suffix,
-                "slm.run_type": "candidate",
-                "slm.stage": "qwen_multi_objective",
-                "slm.materialization_policy": config.materialization_policy,
-                "slm.artifact.candidate": artifact_uri or "",
-                "slm.failure_modes": "|".join(failure_modes),
-            }
-        )
+        trial_state = "FAIL" if failure_modes or failure_details else "COMPLETE"
+        normalized_failure_details = dict(failure_details or {})
+        if failure_modes and not normalized_failure_details:
+            classification, category = _classify_trial_failure(failure_modes[0], stage="unknown")
+            normalized_failure_details = {"classification": classification, "category": category, "stage": "unknown"}
+        tags = {
+            "slm.schema.version": "qwen-multi-objective-v1",
+            "slm.base_model": config.model_id,
+            "slm.candidate_id": candidate_id,
+            "slm.architecture_hash": architecture_hash,
+            "slm.architecture_hash_suffix": architecture_hash_suffix,
+            "slm.run_type": "candidate",
+            "slm.stage": "qwen_multi_objective",
+            "slm.materialization_policy": config.materialization_policy,
+            "slm.artifact.candidate": artifact_uri or "",
+            "slm.failure_modes": "|".join(failure_modes),
+            **_trial_status_tags(state=trial_state, failure_details=normalized_failure_details),
+        }
+        mlflow.set_tags(tags)
         if architecture_descriptor and hasattr(mlflow, "log_dict"):
             mlflow.log_dict(architecture_descriptor, "architecture-descriptor.json")
         if failure_details and hasattr(mlflow, "log_dict"):
@@ -3214,6 +3234,9 @@ def _log_report_summary_to_mlflow(config: QwenMultiObjectiveConfig, report: Qwen
                 "slm.run_type": "summary",
                 "slm.stage": "qwen_multi_objective_summary",
                 "slm.materialization_policy": report.materialization_policy,
+                "slm.run_status": _summary_run_status(report),
+                "slm.failed_count": str(report.failed_count),
+                "slm.completed_count": str(report.completed_count),
             }
         )
 
@@ -3549,6 +3572,78 @@ def _emit_optimizer_stage(stage: str, state: str, config: QwenMultiObjectiveConf
         **fields,
     }
     print(json.dumps(payload, sort_keys=True), file=sys.stderr, flush=True)
+
+
+def _trial_failure_details(
+    config: QwenMultiObjectiveConfig,
+    *,
+    trial_number: int,
+    candidate_id: str,
+    params: Mapping[str, object],
+    stage: str,
+    exc: Exception,
+) -> dict[str, object]:
+    classification, category = _classify_trial_failure(str(exc), stage=stage)
+    return {
+        "schema_version": "qwen-trial-failure-v1",
+        "classification": classification,
+        "category": category,
+        "stage": stage,
+        "run_id": config.run_id,
+        "trial_number": trial_number,
+        "candidate_id": candidate_id,
+        "recipe_id": str(params.get("recipe_id", "")),
+        "exception_type": type(exc).__name__,
+        "exception_message": str(exc),
+        "traceback": traceback.format_exc()[-4000:],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _classify_trial_failure(message: str, *, stage: str) -> tuple[str, str]:
+    normalized = message.lower()
+    if "quality_gate_rejected" in normalized:
+        return "quality_gate_rejection", "quality_gate"
+    if "accepted_candidate_missing" in normalized:
+        return "quality_result_inconsistent", "quality_gate"
+    if "cuda_unavailable" in normalized:
+        return "cuda_unavailable", "model_runtime"
+    if "qwen_load_failed" in normalized or "missing_local_model_files" in normalized:
+        return "model_load_failure", "model_load"
+    if "resident_quality_runtime_init_failed" in normalized:
+        return "quality_runtime_init_failure", "model_runtime"
+    if stage == "materialization" or "materialization_failed" in normalized:
+        return "materialization_failure", "materialization"
+    if stage == "tinybenchmarks" or "tinybenchmarks" in normalized:
+        return "tinybenchmarks_failure", "tinybenchmarks"
+    if stage == "benchmark" or "benchmark" in normalized:
+        return "benchmark_failure", "benchmark"
+    if stage == "quality_search":
+        return "quality_runtime_failure", "quality_runtime"
+    return "unknown_failure", "unknown"
+
+
+def _trial_status_tags(
+    *,
+    state: str,
+    failure_details: Mapping[str, object] | None = None,
+) -> dict[str, str]:
+    failed = state.upper() == "FAIL"
+    tags = {
+        "slm.trial.state": state.upper(),
+        "slm.trial.failed": str(failed).lower(),
+    }
+    if failure_details:
+        tags["slm.failure.classification"] = str(failure_details.get("classification", "unknown_failure"))
+        tags["slm.failure.category"] = str(failure_details.get("category", "unknown"))
+        tags["slm.failure.stage"] = str(failure_details.get("stage", ""))
+    return tags
+
+
+def _summary_run_status(report: QwenMultiObjectiveReport) -> str:
+    if report.failed_count > 0:
+        return "completed_with_failures"
+    return "completed"
 
 
 def _candidate_recipe(
