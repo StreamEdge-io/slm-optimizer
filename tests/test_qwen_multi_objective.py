@@ -2848,6 +2848,73 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(pruning_events[0]["category"], "pruning_runtime")
         self.assertEqual(pruning_events[0]["trial_number"], 10)
 
+    def test_quality_search_cuda_oom_is_classified_as_model_optimization_runtime_failure(self):
+        params = {
+            "depth_layer": 20,
+            "depth_layers": (20,),
+            "depth_removed_layer_count": 1,
+            "width_keep_ratio": 0.90,
+            "width_targets": ("mlp",),
+            "width_group_ids": ("layer20-mlp-channel0",),
+            "width_target_family": "mlp",
+            "width_layer_index": 20,
+            "width_group_count": 1,
+            "recipe_id": "cuda-oom-recipe",
+        }
+        stderr = io.StringIO()
+
+        with mock.patch("sys.stderr", stderr):
+            report = run_qwen_multi_objective_trial(
+                11,
+                params,
+                QwenMultiObjectiveConfig(
+                    run_id="model-optimization-runtime",
+                    device="cpu",
+                    materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                ),
+                resident_quality_evaluator=FakeResidentQualityEvaluator(RuntimeError("CUDA out of memory")),
+            )
+
+        self.assertEqual(report.state, "FAIL")
+        self.assertEqual(report.failure_details["classification"], "model_optimization_runtime_failure")
+        self.assertEqual(report.failure_details["category"], "model_optimization_runtime")
+        self.assertEqual(report.metrics["failure.pruning_runtime_exception"], 0.0)
+        self.assertEqual(report.metrics["failure.category.model_optimization_runtime"], 1.0)
+        stderr_lines = [json.loads(line) for line in stderr.getvalue().splitlines()]
+        self.assertTrue(any(line["event"] == "qwen_trial_failure" for line in stderr_lines))
+        self.assertFalse(any(line["event"] == "qwen_pruning_runtime_exception" for line in stderr_lines))
+
+    def test_unknown_quality_search_failure_is_classified_as_model_optimization_runtime_failure(self):
+        params = {
+            "depth_layer": 20,
+            "depth_layers": (20,),
+            "depth_removed_layer_count": 1,
+            "width_keep_ratio": 0.90,
+            "width_targets": ("self_attn",),
+            "width_group_ids": ("layer20-self-attn-channel0",),
+            "recipe_id": "generic-runtime-recipe",
+        }
+        stderr = io.StringIO()
+
+        with mock.patch("sys.stderr", stderr):
+            report = run_qwen_multi_objective_trial(
+                12,
+                params,
+                QwenMultiObjectiveConfig(
+                    run_id="unknown-model-optimization-runtime",
+                    device="cpu",
+                    materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                ),
+                resident_quality_evaluator=FakeResidentQualityEvaluator(RuntimeError("temporary evaluator fault")),
+            )
+
+        self.assertEqual(report.state, "FAIL")
+        self.assertEqual(report.failure_details["classification"], "model_optimization_runtime_failure")
+        self.assertEqual(report.failure_details["category"], "model_optimization_runtime")
+        self.assertEqual(report.metrics["failure.pruning_runtime_exception"], 0.0)
+        stderr_lines = [json.loads(line) for line in stderr.getvalue().splitlines()]
+        self.assertFalse(any(line["event"] == "qwen_pruning_runtime_exception" for line in stderr_lines))
+
     def test_architecture_hash_label_is_stable_and_distinguishes_width_selection(self):
         def run_trial(trial_number, width_group_ids):
             with mock.patch(

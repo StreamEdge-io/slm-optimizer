@@ -3649,17 +3649,44 @@ def _classify_trial_failure(message: str, *, stage: str) -> tuple[str, str]:
     if "accepted_candidate_missing" in normalized:
         return "quality_result_inconsistent", "quality_gate"
     if stage == "quality_search":
-        setup_markers = (
+        model_optimization_markers = (
             "cuda_unavailable",
+            "cuda out of memory",
             "qwen_load_failed",
             "missing_local_model_files",
             "resident_quality_runtime_init_failed",
             "model_load",
             "model load",
+            "connection",
+            "timeout",
+            "timed out",
+            "file not found",
+            "permission denied",
+            "ioerror",
+            "oserror",
         )
-        if any(marker in normalized for marker in setup_markers):
-            return "quality_runtime_failure", "quality_runtime"
-        return "pruning_runtime_exception", "pruning_runtime"
+        pruning_runtime_markers = (
+            "mat1 and mat2 shapes",
+            "shape mismatch",
+            "shapes cannot",
+            "size mismatch",
+            "sizes must match",
+            "dimension mismatch",
+            "dimensions must match",
+            "index out of bounds",
+            "invalid pruning",
+            "pruning mask",
+            "mask shape",
+            "width_group",
+            "width group",
+            "width-group",
+            "tensor surgery",
+        )
+        if any(marker in normalized for marker in model_optimization_markers):
+            return "model_optimization_runtime_failure", "model_optimization_runtime"
+        if any(marker in normalized for marker in pruning_runtime_markers):
+            return "pruning_runtime_exception", "pruning_runtime"
+        return "model_optimization_runtime_failure", "model_optimization_runtime"
     if stage == "materialization" or "materialization_failed" in normalized:
         return "materialization_failure", "materialization"
     if stage == "tinybenchmarks" or "tinybenchmarks" in normalized:
