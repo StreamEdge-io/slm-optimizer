@@ -4,6 +4,7 @@ import time
 import types
 import unittest
 import json
+import io
 from pathlib import Path
 from unittest import mock
 
@@ -2773,6 +2774,80 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(candidate.width_group_ids, ("layer0-self_attn-out4",))
         self.assertEqual(candidate.width_mask_seed, report.architecture_descriptor["width_mask_seed"])
 
+    def test_quality_gate_rejection_has_distinct_failure_classification(self):
+        params = {
+            "depth_layer": 20,
+            "depth_layers": (20,),
+            "depth_removed_layer_count": 1,
+            "width_keep_ratio": 0.95,
+            "width_targets": ("self_attn",),
+            "width_group_ids": ("layer0-self_attn-out4",),
+            "recipe_id": "quality-reject-recipe",
+        }
+
+        report = run_qwen_multi_objective_trial(
+            9,
+            params,
+            QwenMultiObjectiveConfig(
+                run_id="quality-reject",
+                device="cpu",
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            ),
+            resident_quality_evaluator=FakeResidentQualityEvaluator(fake_rejected_quality_report()),
+        )
+
+        self.assertEqual(report.state, "FAIL")
+        self.assertEqual(report.failure_details["classification"], "quality_gate_rejection")
+        self.assertEqual(report.failure_details["category"], "quality_gate")
+        self.assertEqual(report.metrics["failure.quality_gate_rejection"], 1.0)
+        self.assertEqual(report.metrics["failure.pruning_runtime_exception"], 0.0)
+
+    def test_masked_quality_runtime_error_is_classified_and_logged_as_pruning_exception(self):
+        params = {
+            "depth_layer": 20,
+            "depth_layers": (20,),
+            "depth_removed_layer_count": 1,
+            "width_keep_ratio": 0.90,
+            "width_targets": ("mlp",),
+            "width_group_ids": ("layer20-mlp-channel0",),
+            "width_target_family": "mlp",
+            "width_layer_index": 20,
+            "width_group_count": 1,
+            "recipe_id": "broken-pruning-recipe",
+        }
+        stderr = io.StringIO()
+
+        with mock.patch("sys.stderr", stderr):
+            report = run_qwen_multi_objective_trial(
+                10,
+                params,
+                QwenMultiObjectiveConfig(
+                    run_id="pruning-runtime",
+                    device="cpu",
+                    materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                ),
+                resident_quality_evaluator=FakeResidentQualityEvaluator(
+                    RuntimeError("mat1 and mat2 shapes cannot be multiplied")
+                ),
+            )
+
+        self.assertEqual(report.state, "FAIL")
+        self.assertEqual(report.failure_details["classification"], "pruning_runtime_exception")
+        self.assertEqual(report.failure_details["category"], "pruning_runtime")
+        self.assertEqual(report.failure_details["trial_number"], 10)
+        self.assertEqual(report.failure_details["candidate_id"], report.candidate_id)
+        self.assertEqual(report.failure_details["recipe_id"], "broken-pruning-recipe")
+        self.assertEqual(report.failure_details["width_target_family"], "mlp")
+        self.assertEqual(report.failure_details["width_group_ids"], ["layer20-mlp-channel0"])
+        self.assertIn("Traceback", report.failure_details["traceback"])
+        self.assertEqual(report.metrics["failure.pruning_runtime_exception"], 1.0)
+        self.assertEqual(report.metrics["failure.category.pruning_runtime"], 1.0)
+        stderr_lines = [json.loads(line) for line in stderr.getvalue().splitlines()]
+        pruning_events = [line for line in stderr_lines if line["event"] == "qwen_pruning_runtime_exception"]
+        self.assertEqual(len(pruning_events), 1)
+        self.assertEqual(pruning_events[0]["category"], "pruning_runtime")
+        self.assertEqual(pruning_events[0]["trial_number"], 10)
+
     def test_architecture_hash_label_is_stable_and_distinguishes_width_selection(self):
         def run_trial(trial_number, width_group_ids):
             with mock.patch(
@@ -2876,7 +2951,11 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "materialization.retained_artifact": 1.0,
                 "benchmark.worker_failed": 1.0,
             },
-            failure_details={"classification": "worker_exception", "evidence_path": "/tmp/failure.json"},
+            failure_details={
+                "classification": "pruning_runtime_exception",
+                "category": "pruning_runtime",
+                "evidence_path": "/tmp/failure.json",
+            },
         )
         report = QwenMultiObjectiveReport(
             run_id="summary",
@@ -2937,7 +3016,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(params["trial.0.pareto_finalist_retained"], "true")
         self.assertEqual(params["trial.0.materialized"], "true")
         self.assertEqual(params["trial.0.artifact_uri"], "s3://candidate")
-        self.assertEqual(params["trial.0.failure_classification"], "worker_exception")
+        self.assertEqual(params["trial.0.failure_classification"], "pruning_runtime_exception")
         self.assertEqual(params["trial.0.failure_evidence_path"], "/tmp/failure.json")
         self.assertEqual(params["benchmark_gpu_devices"], "1,2")
         self.assertEqual(params["benchmark_max_parallelism"], "2")
@@ -2947,8 +3026,15 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(metrics["summary.pareto_retained_count"], 1.0)
         self.assertEqual(metrics["summary.pareto_skipped_count"], 0.0)
         self.assertEqual(metrics["summary.benchmark_worker_failed_count"], 1.0)
+        self.assertEqual(metrics["summary.pruning_runtime_exception_count"], 1.0)
+        self.assertEqual(metrics["summary.quality_gate_rejection_count"], 0.0)
         self.assertIn("slm_qwen_optimizer_trial_deployment_latency_p95_seconds", prometheus)
         self.assertIn("slm_qwen_optimizer_benchmark_worker_failed 1.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_pruning_runtime_exceptions 1.0", prometheus)
+        self.assertIn(
+            'slm_qwen_optimizer_trial_failure_classifications{classification="pruning_runtime_exception",category="pruning_runtime"} 1.0',
+            prometheus,
+        )
         self.assertIn("slm_qwen_optimizer_disk_free_gb", prometheus)
 
 
