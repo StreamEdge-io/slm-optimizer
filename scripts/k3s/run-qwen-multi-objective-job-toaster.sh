@@ -43,6 +43,7 @@ kd_student_device="${SLM_QWEN_KD_STUDENT_DEVICE:-}"
 kd_optimizer="${SLM_QWEN_KD_OPTIMIZER:-sgd}"
 kd_torch_dtype="${SLM_QWEN_KD_TORCH_DTYPE:-auto}"
 kd_allow_high_memory="${SLM_QWEN_KD_ALLOW_HIGH_MEMORY:-0}"
+kd_mlflow_log_interval="${SLM_QWEN_KD_MLFLOW_LOG_INTERVAL:-1}"
 finalist_top_k="${SLM_QWEN_FINALIST_TOP_K:-2}"
 pareto_finalist_top_k="${SLM_QWEN_PARETO_FINALIST_TOP_K:-}"
 latency_calibration_count="${SLM_QWEN_LATENCY_CALIBRATION_COUNT:-2}"
@@ -139,6 +140,7 @@ Environment:
   SLM_QWEN_KD_OPTIMIZER                sgd or adamw. Default: sgd
   SLM_QWEN_KD_TORCH_DTYPE              auto, default, float16, bfloat16, or float32. Default: auto
   SLM_QWEN_KD_ALLOW_HIGH_MEMORY        Set to 1 to allow high-memory single-GPU KD modes.
+  SLM_QWEN_KD_MLFLOW_LOG_INTERVAL      Log KD loss to MLflow every N epochs and always final epoch. Default: 1
   SLM_QWEN_BENCHMARK_GPU_DEVICES       Optional comma-separated in-pod CUDA ordinals for parallel finalist benchmarking.
   SLM_QWEN_BENCHMARK_MAX_PARALLELISM   Max concurrent benchmark workers. Default: 1
   SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION Set to 1 for periodic checkpoint finalist materialization.
@@ -273,6 +275,7 @@ sed \
   -e "s|__KD_OPTIMIZER__|$kd_optimizer|g" \
   -e "s|__KD_TORCH_DTYPE__|$kd_torch_dtype|g" \
   -e "s|__KD_ALLOW_HIGH_MEMORY__|$kd_allow_high_memory|g" \
+  -e "s|__KD_MLFLOW_LOG_INTERVAL__|$kd_mlflow_log_interval|g" \
   -e "s|__FINALIST_TOP_K__|$finalist_top_k|g" \
   -e "s|__PARETO_FINALIST_TOP_K__|$pareto_finalist_top_k|g" \
   -e "s|__LATENCY_CALIBRATION_COUNT__|$latency_calibration_count|g" \

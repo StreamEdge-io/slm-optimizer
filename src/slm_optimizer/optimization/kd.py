@@ -10,6 +10,9 @@ from typing import Mapping, Sequence
 
 from .pruning import ArtifactConvention, PruningMetadata
 
+KD_TRAIN_LOSS_METRIC = "kd.train_loss"
+KD_LOSS_CURVE_ARTIFACT = "kd-loss-curve.json"
+
 
 class KDLossConfig(str, Enum):
     LOGIT_ONLY = "logit_only"
@@ -108,6 +111,113 @@ class KDTrainingResult:
     quality_curve: tuple[float, ...]
     epoch_duration_curve: tuple[float, ...]
     student: LinearStudent = field(repr=False)
+
+
+def kd_loss_curve_points(loss_curve: Sequence[float], log_interval: int) -> tuple[dict[str, float | int], ...]:
+    if log_interval <= 0:
+        raise ValueError("kd mlflow log interval must be positive")
+    final_epoch = len(loss_curve)
+    return tuple(
+        {"epoch": epoch, "loss": float(loss)}
+        for epoch, loss in enumerate(loss_curve, start=1)
+        if epoch % log_interval == 0 or epoch == final_epoch
+    )
+
+
+def kd_loss_curve_payload(
+    *,
+    run_id: str,
+    mode: str,
+    loss_curve: Sequence[float],
+    log_interval: int,
+    quality_curve: Sequence[float] = (),
+    metric_history_error: str = "",
+    artifact_error: str = "",
+) -> dict[str, object]:
+    points = kd_loss_curve_points(loss_curve, log_interval)
+    logged_epochs = {int(point["epoch"]) for point in points}
+    quality_points = tuple(
+        {"epoch": epoch, "quality": float(quality)}
+        for epoch, quality in enumerate(quality_curve, start=1)
+        if epoch in logged_epochs
+    )
+    return {
+        "schema_version": "kd-loss-curve-v1",
+        "run_id": run_id,
+        "mode": mode,
+        "metric_name": KD_TRAIN_LOSS_METRIC,
+        "log_interval": log_interval,
+        "total_epochs": len(loss_curve),
+        "logged_point_count": len(points),
+        "points": list(points),
+        "quality_points": list(quality_points),
+        "metric_history_error": metric_history_error,
+        "artifact_error": artifact_error,
+    }
+
+
+def log_kd_loss_curve_to_mlflow(
+    *,
+    mlflow,
+    run_id: str,
+    mode: str,
+    loss_curve: Sequence[float],
+    log_interval: int,
+    quality_curve: Sequence[float] = (),
+) -> dict[str, object]:
+    """Log KD loss curve to MLflow without making tracking failures fatal."""
+
+    if not loss_curve:
+        return {
+            "metric_name": KD_TRAIN_LOSS_METRIC,
+            "artifact_path": KD_LOSS_CURVE_ARTIFACT,
+            "point_count": 0,
+            "metric_history_logged": False,
+            "artifact_logged": False,
+            "metric_history_error": "",
+            "artifact_error": "",
+        }
+
+    points = kd_loss_curve_points(loss_curve, log_interval)
+    status: dict[str, object] = {
+        "metric_name": KD_TRAIN_LOSS_METRIC,
+        "artifact_path": KD_LOSS_CURVE_ARTIFACT,
+        "point_count": len(points),
+        "metric_history_logged": False,
+        "artifact_logged": False,
+        "metric_history_error": "",
+        "artifact_error": "",
+    }
+
+    try:
+        from mlflow.entities import Metric
+
+        timestamp_ms = int(time.time() * 1000)
+        metrics = [
+            Metric(KD_TRAIN_LOSS_METRIC, float(point["loss"]), timestamp_ms, int(point["epoch"]))
+            for point in points
+        ]
+        client = mlflow.tracking.MlflowClient()
+        client.log_batch(run_id, metrics=metrics, synchronous=False)
+        status["metric_history_logged"] = True
+    except Exception as exc:  # pragma: no cover - exercised by tests with fake MLflow clients
+        status["metric_history_error"] = str(exc)
+
+    payload = kd_loss_curve_payload(
+        run_id=run_id,
+        mode=mode,
+        loss_curve=loss_curve,
+        log_interval=log_interval,
+        quality_curve=quality_curve,
+        metric_history_error=str(status["metric_history_error"]),
+    )
+    try:
+        mlflow.log_dict(payload, KD_LOSS_CURVE_ARTIFACT)
+        status["artifact_logged"] = True
+    except Exception as exc:  # pragma: no cover - exercised by tests with fake MLflow clients
+        status["artifact_error"] = str(exc)
+
+    return status
 
 
 def select_loss_config(

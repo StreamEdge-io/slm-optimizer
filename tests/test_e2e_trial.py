@@ -218,6 +218,13 @@ class E2ETrialTests(unittest.TestCase):
         self.assertEqual(report.mlflow["metrics"]["export_validation_passed"], 0.0)
 
     def test_optional_mlflow_tracking_logs_run_and_updates_report(self):
+        class FakeMetric:
+            def __init__(self, key, value, timestamp, step):
+                self.key = key
+                self.value = value
+                self.timestamp = timestamp
+                self.step = step
+
         mlflow = mock.MagicMock()
         active_run = types.SimpleNamespace(
             info=types.SimpleNamespace(
@@ -230,13 +237,17 @@ class E2ETrialTests(unittest.TestCase):
             "/tmp/downloaded/validation-report.json"
         )
 
-        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(sys.modules, {"mlflow": mlflow}):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
+            sys.modules,
+            {"mlflow": mlflow, "mlflow.entities": types.SimpleNamespace(Metric=FakeMetric)},
+        ):
             report = run_e2e_trial(
                 E2ETrialConfig(
                     run_id="tracked",
                     output_dir=Path(directory),
                     mlflow_tracking_uri="http://mlflow.example:5000",
                     mlflow_experiment_name="issue-70-validation",
+                    kd_mlflow_log_interval=5,
                 )
             )
             payload = json.loads((Path(directory) / "validation-report.json").read_text(encoding="utf-8"))
@@ -262,6 +273,14 @@ class E2ETrialTests(unittest.TestCase):
         self.assertIn("vllm.tokens_per_second", logged_metrics)
         self.assertIn("vllm.queue_depth", logged_metrics)
         self.assertEqual(logged_metrics["lm_eval.finalist_logged"], 1.0)
+        mlflow.tracking.MlflowClient.return_value.log_batch.assert_called_once()
+        log_batch_kwargs = mlflow.tracking.MlflowClient.return_value.log_batch.call_args.kwargs
+        self.assertFalse(log_batch_kwargs["synchronous"])
+        self.assertEqual([metric.step for metric in log_batch_kwargs["metrics"]], [5, 10, 12])
+        mlflow.log_dict.assert_any_call(
+            mock.ANY,
+            "kd-loss-curve.json",
+        )
         self.assertEqual(logged_tags["slm.schema.version"], "v5")
         self.assertEqual(logged_tags["slm.base_model"], "local-linear-teacher")
         self.assertIn("slm.artifact.exported_model", logged_tags)
@@ -271,6 +290,8 @@ class E2ETrialTests(unittest.TestCase):
         self.assertEqual(report.mlflow["tracking"]["verified_objective_metric"], "objective.benchmark_score")
         self.assertEqual(report.mlflow["tracking"]["verified_lineage_tag"], "slm.artifact.exported_model")
         self.assertEqual(report.mlflow["tracking"]["verified_report_artifact"], "validation-report.json")
+        self.assertTrue(report.mlflow["tracking"]["kd_loss_curve"]["metric_history_logged"])
+        self.assertTrue(report.mlflow["tracking"]["kd_loss_curve"]["artifact_logged"])
         self.assertEqual(payload["mlflow"]["tracking"]["run_id"], "mlflow-run-1")
 
     def test_optional_mlflow_tracking_skips_vllm_metrics_for_early_stop(self):

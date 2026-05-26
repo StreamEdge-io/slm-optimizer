@@ -2395,6 +2395,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "SLM_QWEN_KD_DEVICE_STRATEGY": KD_DEVICE_STRATEGY_SPLIT,
                 "SLM_QWEN_KD_OPTIMIZER": KD_OPTIMIZER_SGD,
                 "SLM_QWEN_KD_TORCH_DTYPE": "float16",
+                "SLM_QWEN_KD_MLFLOW_LOG_INTERVAL": "4",
             },
         ), mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
             run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
@@ -2407,6 +2408,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.kd_device_strategy, KD_DEVICE_STRATEGY_SPLIT)
         self.assertEqual(config.kd_optimizer, KD_OPTIMIZER_SGD)
         self.assertEqual(config.kd_torch_dtype, "float16")
+        self.assertEqual(config.kd_mlflow_log_interval, 4)
 
         with mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
             run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
@@ -2430,6 +2432,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     "--kd-torch-dtype",
                     "default",
                     "--kd-allow-high-memory",
+                    "--kd-mlflow-log-interval",
+                    "2",
                 ]
             )
 
@@ -2442,6 +2446,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.kd_optimizer, KD_OPTIMIZER_ADAMW)
         self.assertEqual(config.kd_torch_dtype, "default")
         self.assertTrue(config.kd_allow_high_memory)
+        self.assertEqual(config.kd_mlflow_log_interval, 2)
 
     def test_default_kd_mode_is_qwen_teacher_student(self):
         config = QwenMultiObjectiveConfig()
@@ -2503,6 +2508,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(metrics["kd.teacher_logits_transfer_count"], 0.0)
         self.assertEqual(metrics["kd.teacher_logits_transfer_latency_p95_seconds"], 0.0)
         self.assertEqual(kd_payload["mode"], KD_MODE_QWEN_TEACHER_STUDENT)
+        self.assertEqual(kd_payload["loss_curve"], [kd_payload["loss_initial"], kd_payload["loss_final"]])
         self.assertEqual(kd_payload["epochs"], 2)
         self.assertEqual(kd_payload["optimizer"], KD_OPTIMIZER_SGD)
         self.assertTrue(kd_payload["teacher_student_same_device"])
@@ -3002,6 +3008,59 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(tags["slm.trial.state"], "COMPLETE")
         self.assertEqual(tags["slm.trial.failed"], "false")
         fake_mlflow.log_dict.assert_called_once_with(descriptor, "architecture-descriptor.json")
+
+    def test_trial_mlflow_logs_kd_loss_curve_history_and_artifact(self):
+        class FakeMetric:
+            def __init__(self, key, value, timestamp, step):
+                self.key = key
+                self.value = value
+                self.timestamp = timestamp
+                self.step = step
+
+        fake_run = mock.MagicMock()
+        fake_run.info.run_id = "mlflow-run"
+        fake_run.__enter__.return_value = fake_run
+        fake_client = mock.MagicMock()
+        fake_mlflow = types.SimpleNamespace(
+            set_tracking_uri=mock.MagicMock(),
+            set_experiment=mock.MagicMock(),
+            start_run=mock.MagicMock(return_value=fake_run),
+            log_params=mock.MagicMock(),
+            log_metrics=mock.MagicMock(),
+            set_tags=mock.MagicMock(),
+            log_dict=mock.MagicMock(),
+            tracking=types.SimpleNamespace(MlflowClient=mock.MagicMock(return_value=fake_client)),
+        )
+
+        with mock.patch.dict(
+            sys.modules,
+            {"mlflow": fake_mlflow, "mlflow.entities": types.SimpleNamespace(Metric=FakeMetric)},
+        ):
+            run_id = _log_trial_to_mlflow(
+                QwenMultiObjectiveConfig(
+                    run_id="trial-logging",
+                    mlflow_tracking_uri="http://mlflow",
+                    kd_mlflow_log_interval=2,
+                ),
+                "trial-0002-abcdef0",
+                {"width_keep_ratio": 0.95},
+                {"objective.benchmark_score": 1.0},
+                "s3://candidate",
+                (),
+                kd_loss_curve=(0.9, 0.7, 0.5),
+            )
+
+        self.assertEqual(run_id, "mlflow-run")
+        fake_client.log_batch.assert_called_once()
+        _, kwargs = fake_client.log_batch.call_args
+        self.assertFalse(kwargs["synchronous"])
+        self.assertEqual([metric.key for metric in kwargs["metrics"]], ["kd.train_loss", "kd.train_loss"])
+        self.assertEqual([metric.step for metric in kwargs["metrics"]], [2, 3])
+        fake_mlflow.log_dict.assert_called_once()
+        self.assertEqual(fake_mlflow.log_dict.call_args.args[1], "kd-loss-curve.json")
+        tags = fake_mlflow.set_tags.call_args.args[0]
+        self.assertEqual(tags["slm.kd.loss_curve.metric_history_logged"], "true")
+        self.assertEqual(tags["slm.kd.loss_curve.artifact_logged"], "true")
 
     def test_quality_gate_failure_mlflow_tags_are_filterable(self):
         fake_run = mock.MagicMock()

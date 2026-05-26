@@ -1,6 +1,8 @@
 import sys
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -15,6 +17,7 @@ from slm_optimizer.optimization import (
     run_distillation,
     select_loss_config,
 )
+from slm_optimizer.optimization.kd import KD_LOSS_CURVE_ARTIFACT, KD_TRAIN_LOSS_METRIC, kd_loss_curve_points, log_kd_loss_curve_to_mlflow
 
 
 def pruning_metadata(regime="width-only", width_ratio=0.2):
@@ -56,6 +59,79 @@ def teacher():
 
 
 class KnowledgeDistillationTests(unittest.TestCase):
+    def test_kd_loss_curve_interval_selects_nth_and_final_epoch(self):
+        points = kd_loss_curve_points((0.5, 0.4, 0.3, 0.2, 0.1), log_interval=2)
+
+        self.assertEqual([point["epoch"] for point in points], [2, 4, 5])
+        self.assertEqual([point["loss"] for point in points], [0.4, 0.2, 0.1])
+
+    def test_kd_loss_curve_mlflow_logs_async_metric_history_and_json_artifact(self):
+        class FakeMetric:
+            def __init__(self, key, value, timestamp, step):
+                self.key = key
+                self.value = value
+                self.timestamp = timestamp
+                self.step = step
+
+        fake_client = mock.MagicMock()
+        fake_mlflow = types.SimpleNamespace(
+            tracking=types.SimpleNamespace(MlflowClient=mock.MagicMock(return_value=fake_client)),
+            log_dict=mock.MagicMock(),
+        )
+
+        with mock.patch.dict(sys.modules, {"mlflow.entities": types.SimpleNamespace(Metric=FakeMetric)}):
+            status = log_kd_loss_curve_to_mlflow(
+                mlflow=fake_mlflow,
+                run_id="run-1",
+                mode="synthetic-linear",
+                loss_curve=(0.5, 0.4, 0.3),
+                quality_curve=(0.8, 0.9, 1.0),
+                log_interval=2,
+            )
+
+        fake_client.log_batch.assert_called_once()
+        args, kwargs = fake_client.log_batch.call_args
+        self.assertEqual(args[0], "run-1")
+        self.assertFalse(kwargs["synchronous"])
+        self.assertEqual([metric.key for metric in kwargs["metrics"]], [KD_TRAIN_LOSS_METRIC, KD_TRAIN_LOSS_METRIC])
+        self.assertEqual([metric.step for metric in kwargs["metrics"]], [2, 3])
+        fake_mlflow.log_dict.assert_called_once()
+        payload, artifact_path = fake_mlflow.log_dict.call_args.args
+        self.assertEqual(artifact_path, KD_LOSS_CURVE_ARTIFACT)
+        self.assertEqual(payload["points"], [{"epoch": 2, "loss": 0.4}, {"epoch": 3, "loss": 0.3}])
+        self.assertTrue(status["metric_history_logged"])
+        self.assertTrue(status["artifact_logged"])
+
+    def test_kd_loss_curve_mlflow_failure_does_not_block_artifact(self):
+        class FakeMetric:
+            def __init__(self, key, value, timestamp, step):
+                self.key = key
+                self.value = value
+                self.timestamp = timestamp
+                self.step = step
+
+        fake_client = mock.MagicMock()
+        fake_client.log_batch.side_effect = RuntimeError("metric store unavailable")
+        fake_mlflow = types.SimpleNamespace(
+            tracking=types.SimpleNamespace(MlflowClient=mock.MagicMock(return_value=fake_client)),
+            log_dict=mock.MagicMock(),
+        )
+
+        with mock.patch.dict(sys.modules, {"mlflow.entities": types.SimpleNamespace(Metric=FakeMetric)}):
+            status = log_kd_loss_curve_to_mlflow(
+                mlflow=fake_mlflow,
+                run_id="run-1",
+                mode="synthetic-linear",
+                loss_curve=(0.5,),
+                log_interval=1,
+            )
+
+        self.assertFalse(status["metric_history_logged"])
+        self.assertIn("metric store unavailable", status["metric_history_error"])
+        fake_mlflow.log_dict.assert_called_once()
+        payload = fake_mlflow.log_dict.call_args.args[0]
+        self.assertIn("metric store unavailable", payload["metric_history_error"])
+
     def test_regime_gated_loss_selection(self):
         self.assertEqual(select_loss_config(pruning_metadata("width-only", 0.2)), KDLossConfig.LOGIT_ONLY)
         self.assertEqual(select_loss_config(pruning_metadata("depth-only", 0.0)), KDLossConfig.COMPOUND_KD)

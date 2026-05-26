@@ -15,7 +15,7 @@ Issue #209 adds lifecycle validation evidence for short soaks so repeated model 
 Issue #212 changes width-pruned search to sample structured width-group variables from the preflight artifact instead of relying only on one flat `recipe_id` categorical.
 Issue #219 adds optional checkpoint finalist materialization for long lean soaks so deployable candidate artifacts can be produced before the final search deadline.
 Issue #222 adds an original-model baseline pass so every run records unmodified Qwen quality and latency metrics before candidate search.
-Issue #246 adds `SLM_QWEN_KD_MODE` and `SLM_QWEN_KD_EPOCHS` so finalist artifacts can run real Qwen teacher-student KD before tinyBenchmarks and deployment latency benchmarking.
+Issue #246 adds `SLM_QWEN_KD_MODE` and `SLM_QWEN_KD_EPOCHS` so finalist artifacts can run real Qwen teacher-student KD before tinyBenchmarks and deployment latency benchmarking. `SLM_QWEN_KD_MLFLOW_LOG_INTERVAL` controls KD loss-curve MLflow metric history density; it defaults to `1`, uses `kd.train_loss` with epoch steps, and always includes the final epoch.
 
 The objective tuple is:
 

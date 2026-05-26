@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -11,7 +12,7 @@ from pathlib import Path
 from typing import Mapping
 
 from .export import ExportConfig, ExportFormat, export_optimized_model, unsupported_export_error
-from .kd import DistillationExample, FrozenTeacher, KDConfig, LinearStudent, run_distillation
+from .kd import DistillationExample, FrozenTeacher, KDConfig, LinearStudent, log_kd_loss_curve_to_mlflow, run_distillation
 from .lora import BaseLinearModel
 from .nas import NASConfig, NASTrial, compute_pareto_front
 from .pruning import ArtifactConvention, LayerSpec, PruningConfig, apply_pruning
@@ -36,6 +37,7 @@ class E2ETrialConfig:
     mlflow_experiment_name: str = "slm-optimizer"
     mlflow_run_name: str | None = None
     mlflow_log_artifacts: bool = True
+    kd_mlflow_log_interval: int = 1
     model_id: str | None = None
     local_files_only: bool = False
     device: str = "cpu"
@@ -61,6 +63,8 @@ class E2ETrialReport:
     iterations: int = 1
     iteration_results: tuple[Mapping[str, object], ...] = field(default_factory=tuple)
     lora: Mapping[str, object] = field(default_factory=dict)
+    kd_loss_curve: tuple[float, ...] = field(default_factory=tuple)
+    kd_quality_curve: tuple[float, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -80,6 +84,8 @@ class E2ETrialReport:
             "failure_modes": list(self.failure_modes),
             "iteration_results": [dict(result) for result in self.iteration_results],
             "lora": dict(self.lora),
+            "kd_loss_curve": list(self.kd_loss_curve),
+            "kd_quality_curve": list(self.kd_quality_curve),
         }
 
 
@@ -87,6 +93,8 @@ def run_e2e_trial(config: E2ETrialConfig | None = None) -> E2ETrialReport:
     """Run the deterministic single-node optimization loop in v5 stage order."""
 
     trial_config = config or E2ETrialConfig()
+    if trial_config.kd_mlflow_log_interval <= 0:
+        raise ValueError("kd_mlflow_log_interval must be positive")
     if trial_config.model_id:
         return run_hf_model_e2e_trial(trial_config)
 
@@ -228,6 +236,8 @@ def run_e2e_trial(config: E2ETrialConfig | None = None) -> E2ETrialReport:
         mlflow=mlflow_payload,
         export_path=export_path,
         failure_modes=tuple(failure_modes),
+        kd_loss_curve=kd_result.loss_curve,
+        kd_quality_curve=kd_result.quality_curve,
     )
     return _finalize_report(output_dir, report, trial_config)
 
@@ -246,6 +256,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mlflow-experiment-name", default="slm-optimizer")
     parser.add_argument("--mlflow-run-name")
     parser.add_argument("--no-mlflow-artifacts", action="store_true")
+    parser.add_argument(
+        "--kd-mlflow-log-interval",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_KD_MLFLOW_LOG_INTERVAL", "1")),
+        help="Log KD loss to MLflow every N epochs and always on the final epoch. Default: 1",
+    )
     parser.add_argument("--model-id", help="Optional Hugging Face model ID for real-model smoke and soak runs")
     parser.add_argument("--local-files-only", action="store_true", help="Load Hugging Face assets from local cache only")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="cpu")
@@ -266,6 +282,7 @@ def main(argv: list[str] | None = None) -> int:
             mlflow_experiment_name=args.mlflow_experiment_name,
             mlflow_run_name=args.mlflow_run_name,
             mlflow_log_artifacts=not args.no_mlflow_artifacts,
+            kd_mlflow_log_interval=args.kd_mlflow_log_interval,
             model_id=args.model_id,
             local_files_only=args.local_files_only,
             device=args.device,
@@ -696,6 +713,13 @@ def _finalize_report(output_dir: Path, report: E2ETrialReport, config: E2ETrialC
         mlflow={**report.mlflow, "tracking": tracking_payload},
         export_path=report.export_path,
         failure_modes=report.failure_modes,
+        model_id=report.model_id,
+        device=report.device,
+        iterations=report.iterations,
+        iteration_results=report.iteration_results,
+        lora=report.lora,
+        kd_loss_curve=report.kd_loss_curve,
+        kd_quality_curve=report.kd_quality_curve,
     )
     _write_report(output_dir, updated_report)
     return updated_report
@@ -728,6 +752,16 @@ def _log_report_to_mlflow(output_dir: Path, report: E2ETrialReport, config: E2ET
         mlflow.log_metric("wall_clock_seconds", report.wall_clock_seconds)
         mlflow.log_metric("early_stopped", 1.0 if report.early_stopped else 0.0)
         mlflow.log_metric("failure_mode_count", float(len(report.failure_modes)))
+        kd_loss_curve_tracking: Mapping[str, object] = {}
+        if "kd" in report.stages and report.kd_loss_curve:
+            kd_loss_curve_tracking = log_kd_loss_curve_to_mlflow(
+                mlflow=mlflow,
+                run_id=run.info.run_id,
+                mode="synthetic-linear",
+                loss_curve=report.kd_loss_curve,
+                quality_curve=report.kd_quality_curve,
+                log_interval=config.kd_mlflow_log_interval,
+            )
         mlflow.set_tags(
             {
                 "slm.run_id": report.run_id,
@@ -769,6 +803,7 @@ def _log_report_to_mlflow(output_dir: Path, report: E2ETrialReport, config: E2ET
             "verified_latency_metric": "objective.latency_p95",
             "verified_lineage_tag": "slm.artifact.exported_model",
             "verified_report_artifact": verified_report_artifact,
+            "kd_loss_curve": dict(kd_loss_curve_tracking),
         }
 
 
