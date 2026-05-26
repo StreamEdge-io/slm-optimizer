@@ -584,6 +584,8 @@ Alternatively, set `SLM_QWEN_INSTALL_BENCHMARK_DEPS=1` for the toaster script to
 - `baseline/qwen-baseline-report.json`: original-model quality, tinyBenchmarks, latency, throughput, and memory metrics
 - lean mode: per-trial quality reports and recipe/metric records for every trial, plus finalist-only materialization, tinyBenchmarks, and latency benchmark reports under each finalist trial directory
 - per-trial mode: per-trial quality, materialization, tinyBenchmarks, and latency benchmark reports
+- `benchmark-worker-evidence/*.jsonl`: per-worker start, GPU assignment, candidate completion, and Python exception events for parallel finalist benchmarking
+- `benchmark-worker-failures/*.json`: per-candidate structured failure evidence when a parallel benchmark worker fails or exits abruptly
 - `qwen-optimizer-metrics.prom`: Prometheus textfile metrics for trials, finalists, materialized candidates, calibrated candidates, failures, disk free space, and per-trial latency state
 
 Each trial record includes:
@@ -592,6 +594,7 @@ Each trial record includes:
 - `finalist_candidate`: true when selected from the Pareto frontier or top-K quality list
 - `materialized`: true only when the trial produced a retained model artifact
 - `artifact_uri`: empty for recipe-only trials
+- `failure_details`: structured failure classification, benchmark worker device, batch context, and evidence paths when a benchmark worker failure is captured
 
 ## MLflow metrics
 
@@ -645,6 +648,7 @@ The `qwen-optimizer-metrics.prom` artifact can be copied or mounted into a Prome
 - `slm_qwen_optimizer_materialized`
 - `slm_qwen_optimizer_calibrated`
 - `slm_qwen_optimizer_failed`
+- `slm_qwen_optimizer_benchmark_worker_failed`
 - `slm_qwen_optimizer_disk_free_gb`
 - `slm_qwen_optimizer_trial_search_latency_p95_seconds`
 - `slm_qwen_optimizer_trial_deployment_latency_p95_seconds`

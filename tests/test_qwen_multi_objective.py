@@ -2584,7 +2584,19 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             artifact_uri="s3://candidate",
         )
 
-        failed = _benchmark_worker_failure_result(result, "1", RuntimeError("process died"))
+        with tempfile.TemporaryDirectory() as directory:
+            config = QwenMultiObjectiveConfig(run_id="worker-failure", output_dir=Path(directory))
+            worker_log_path = Path(directory) / "benchmark-worker-evidence" / "worker-gpu-1.jsonl"
+            failed = _benchmark_worker_failure_result(
+                config,
+                result,
+                "1",
+                RuntimeError("process died"),
+                worker_log_path,
+                ((0, result, True),),
+            )
+            evidence_path = Path(failed.failure_details["evidence_path"])
+            evidence_payload = json.loads(evidence_path.read_text(encoding="utf-8"))
 
         self.assertEqual(failed.state, "FAIL")
         self.assertEqual(failed.benchmark_score, 0.0)
@@ -2593,6 +2605,58 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIsNone(failed.artifact_uri)
         self.assertEqual(failed.benchmark_gpu_device, "1")
         self.assertIn("benchmark_worker_failed: process died", failed.failure_modes)
+        self.assertEqual(failed.metrics["benchmark.worker_failed"], 1.0)
+        self.assertEqual(failed.failure_details["classification"], "worker_exception")
+        self.assertEqual(failed.failure_details["worker_log_path"], str(worker_log_path))
+        self.assertEqual(evidence_payload["candidate_id"], "candidate")
+        self.assertEqual(evidence_payload["batch"][0]["trial_number"], 7)
+
+    def test_benchmark_worker_abrupt_failure_is_classified_and_logged_to_mlflow(self):
+        result = QwenMultiObjectiveTrialResult(
+            trial_number=8,
+            candidate_id="candidate-abrupt",
+            params={"depth_layer": 20},
+            benchmark_score=0.9,
+            latency_p95_seconds=0.2,
+            state="COMPLETE",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            finalist_candidate=True,
+            mlflow_run_id="existing-run",
+        )
+        fake_run = mock.MagicMock()
+        fake_run.info.run_id = "existing-run"
+        fake_run.__enter__.return_value = fake_run
+        fake_mlflow = types.SimpleNamespace(
+            set_tracking_uri=mock.MagicMock(),
+            set_experiment=mock.MagicMock(),
+            start_run=mock.MagicMock(return_value=fake_run),
+            log_params=mock.MagicMock(),
+            log_metrics=mock.MagicMock(),
+            set_tags=mock.MagicMock(),
+            log_dict=mock.MagicMock(),
+        )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(sys.modules, {"mlflow": fake_mlflow}):
+            config = QwenMultiObjectiveConfig(
+                run_id="worker-failure",
+                output_dir=Path(directory),
+                mlflow_tracking_uri="http://mlflow",
+            )
+            failed = _benchmark_worker_failure_result(
+                config,
+                result,
+                "2",
+                RuntimeError("A process in the process pool was terminated abruptly while the future was running or pending."),
+                Path(directory) / "benchmark-worker-evidence" / "worker-gpu-2.jsonl",
+                ((0, result, True),),
+            )
+
+        self.assertEqual(failed.failure_details["classification"], "worker_process_abrupt_exit")
+        self.assertEqual(failed.metrics["benchmark.worker_failure_abrupt_exit"], 1.0)
+        fake_mlflow.start_run.assert_called_once_with(run_id="existing-run", run_name="worker-failure-candidate-abrupt")
+        fake_mlflow.log_dict.assert_called_once()
+        self.assertEqual(fake_mlflow.log_dict.call_args.args[1], "failure-details.json")
 
     def test_cli_accepts_parallel_benchmark_settings_from_environment(self):
         with mock.patch.dict(
@@ -2810,7 +2874,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "search.latency_p95_seconds": 0.1,
                 "deployment.latency_p95_seconds": 0.25,
                 "materialization.retained_artifact": 1.0,
+                "benchmark.worker_failed": 1.0,
             },
+            failure_details={"classification": "worker_exception", "evidence_path": "/tmp/failure.json"},
         )
         report = QwenMultiObjectiveReport(
             run_id="summary",
@@ -2871,6 +2937,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(params["trial.0.pareto_finalist_retained"], "true")
         self.assertEqual(params["trial.0.materialized"], "true")
         self.assertEqual(params["trial.0.artifact_uri"], "s3://candidate")
+        self.assertEqual(params["trial.0.failure_classification"], "worker_exception")
+        self.assertEqual(params["trial.0.failure_evidence_path"], "/tmp/failure.json")
         self.assertEqual(params["benchmark_gpu_devices"], "1,2")
         self.assertEqual(params["benchmark_max_parallelism"], "2")
         self.assertEqual(params["pareto_finalist_top_k"], "1")
@@ -2878,7 +2946,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(metrics["summary.benchmark_parallelism"], 1.0)
         self.assertEqual(metrics["summary.pareto_retained_count"], 1.0)
         self.assertEqual(metrics["summary.pareto_skipped_count"], 0.0)
+        self.assertEqual(metrics["summary.benchmark_worker_failed_count"], 1.0)
         self.assertIn("slm_qwen_optimizer_trial_deployment_latency_p95_seconds", prometheus)
+        self.assertIn("slm_qwen_optimizer_benchmark_worker_failed 1.0", prometheus)
         self.assertIn("slm_qwen_optimizer_disk_free_gb", prometheus)
 
 
