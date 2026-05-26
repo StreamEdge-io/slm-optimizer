@@ -6,6 +6,7 @@ evidence_dir="${K3S_KFP_EVIDENCE_DIR:-}"
 submit_job="${K3S_KFP_SUBMIT_JOB:-kfp-hello-world-submit}"
 verify_job="${K3S_KFP_VERIFY_JOB:-kfp-hello-world-verify}"
 validator_label="streamedge.io/validator=kfp-toaster"
+proxy_agent_wait_seconds="${K3S_KFP_PROXY_AGENT_WAIT_SECONDS:-120}"
 
 if [[ -z "${KUBECONFIG:-}" && -f "$HOME/.kube/config" ]]; then
   export KUBECONFIG="$HOME/.kube/config"
@@ -36,6 +37,27 @@ wait_for_url() {
   return 1
 }
 
+wait_for_no_proxy_agent_pods() {
+  local deadline
+  local pods
+  deadline=$((SECONDS + proxy_agent_wait_seconds))
+
+  while true; do
+    pods="$(kubectl get pods -n "$namespace" -l app=proxy-agent -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.phase}{" "}{.metadata.deletionTimestamp}{"\n"}{end}')"
+    if [[ -z "$pods" ]]; then
+      return 0
+    fi
+    if (( SECONDS >= deadline )); then
+      echo "Expected no proxy-agent pods on toaster after scaling Deployment/proxy-agent to 0; observed after ${proxy_agent_wait_seconds}s:" >&2
+      printf '%s\n' "$pods" >&2
+      return 1
+    fi
+    echo "Waiting for proxy-agent pods to terminate:" >&2
+    printf '%s\n' "$pods" >&2
+    sleep 5
+  done
+}
+
 if [[ -n "$evidence_dir" ]]; then
   mkdir -p "$evidence_dir"
   exec > >(tee "$evidence_dir/kfp-validate.log") 2>&1
@@ -46,6 +68,13 @@ run kubectl get crd applications.app.k8s.io workflows.argoproj.io workflowtempla
 run kubectl get deploy -n "$namespace"
 run kubectl get pvc -n "$namespace"
 run kubectl get svc -n "$namespace" ml-pipeline ml-pipeline-ui minio-service seaweedfs
+run kubectl get deploy -n "$namespace" proxy-agent
+proxy_agent_replicas="$(kubectl get deploy -n "$namespace" proxy-agent -o jsonpath='{.spec.replicas}')"
+if [[ "$proxy_agent_replicas" != "0" ]]; then
+  echo "Expected kubeflow/proxy-agent replicas to be 0 on toaster; observed: $proxy_agent_replicas" >&2
+  exit 1
+fi
+wait_for_no_proxy_agent_pods
 run kubectl rollout status deployment -n "$namespace" ml-pipeline --timeout=600s
 run kubectl rollout status deployment -n "$namespace" ml-pipeline-ui --timeout=600s
 run kubectl rollout status deployment -n "$namespace" metadata-grpc-deployment --timeout=600s
