@@ -46,6 +46,18 @@ run kubectl get crd applications.app.k8s.io workflows.argoproj.io workflowtempla
 run kubectl get deploy -n "$namespace"
 run kubectl get pvc -n "$namespace"
 run kubectl get svc -n "$namespace" ml-pipeline ml-pipeline-ui minio-service seaweedfs
+run kubectl get deploy -n "$namespace" proxy-agent
+proxy_agent_replicas="$(kubectl get deploy -n "$namespace" proxy-agent -o jsonpath='{.spec.replicas}')"
+if [[ "$proxy_agent_replicas" != "0" ]]; then
+  echo "Expected kubeflow/proxy-agent replicas to be 0 on toaster; observed: $proxy_agent_replicas" >&2
+  exit 1
+fi
+proxy_agent_pods="$(kubectl get pods -n "$namespace" -l app=proxy-agent -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.phase}{"\n"}{end}')"
+if [[ -n "$proxy_agent_pods" ]]; then
+  echo "Expected no proxy-agent pods on toaster after scaling Deployment/proxy-agent to 0; observed:" >&2
+  printf '%s\n' "$proxy_agent_pods" >&2
+  exit 1
+fi
 run kubectl rollout status deployment -n "$namespace" ml-pipeline --timeout=600s
 run kubectl rollout status deployment -n "$namespace" ml-pipeline-ui --timeout=600s
 run kubectl rollout status deployment -n "$namespace" metadata-grpc-deployment --timeout=600s

@@ -14,6 +14,8 @@ kubectl apply -k infra/k3s/orchestrator/kfp/env-dev
 
 The `env-dev` overlay preserves the upstream dev deployment and adds a `seaweedfs` service port on `9000` that targets the SeaweedFS S3 API on `8333`. KFP run metadata records the artifact endpoint as `seaweedfs.kubeflow:9000`, so this patch keeps SDK-submitted pipeline components aligned with the selected dev artifact store.
 
+The same toaster overlay scales `Deployment/proxy-agent` in namespace `kubeflow` to `0` replicas. The inverse proxy agent is intended for cloud-managed proxy flows and attempts to resolve `metadata.google.internal`; on local toaster k3s that metadata service does not exist, so leaving the agent enabled creates a persistent failing pod without helping local KFP access.
+
 Wait for the core services:
 
 ```bash
@@ -23,6 +25,16 @@ kubectl rollout status deployment -n kubeflow mysql --timeout=600s
 kubectl rollout status deployment -n kubeflow seaweedfs --timeout=600s
 kubectl rollout status deployment -n kubeflow workflow-controller --timeout=600s
 ```
+
+Verify the toaster-specific inverse proxy override:
+
+```bash
+kubectl -n kubeflow get deploy proxy-agent
+kubectl -n kubeflow get deploy proxy-agent -o jsonpath='{.spec.replicas}{"\n"}'
+kubectl -n kubeflow get pods -l app=proxy-agent
+```
+
+Expected result: `Deployment/proxy-agent` reports `0/0` ready replicas, the JSONPath command prints `0`, and no `proxy-agent` pods are present or crash-looping.
 
 ## Local Access
 
