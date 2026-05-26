@@ -36,6 +36,8 @@ class KfpToasterOverlayTests(unittest.TestCase):
         self.assertIn("proxy_agent_replicas", script)
         self.assertIn('app=proxy-agent', script)
         self.assertIn("Expected no proxy-agent pods", script)
+        self.assertIn("K3S_KFP_PROXY_AGENT_WAIT_SECONDS", script)
+        self.assertIn("wait_for_no_proxy_agent_pods", script)
 
 
 if __name__ == "__main__":

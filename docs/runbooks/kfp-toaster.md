@@ -34,7 +34,7 @@ kubectl -n kubeflow get deploy proxy-agent -o jsonpath='{.spec.replicas}{"\n"}'
 kubectl -n kubeflow get pods -l app=proxy-agent
 ```
 
-Expected result: `Deployment/proxy-agent` reports `0/0` ready replicas, the JSONPath command prints `0`, and no `proxy-agent` pods are present or crash-looping.
+Expected result: `Deployment/proxy-agent` reports `0/0` ready replicas, the JSONPath command prints `0`, and no `proxy-agent` pods are present or crash-looping. The validation script waits up to `K3S_KFP_PROXY_AGENT_WAIT_SECONDS` seconds, default `120`, for any existing proxy-agent pods to finish terminating before failing the check.
 
 ## Local Access
 
