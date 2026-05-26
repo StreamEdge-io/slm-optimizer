@@ -14,6 +14,7 @@ import re
 import shutil
 import sys
 import time
+import traceback
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -189,6 +190,7 @@ class QwenMultiObjectiveTrialResult:
     recipe: Mapping[str, object] = field(default_factory=dict)
     metrics: Mapping[str, float] = field(default_factory=dict)
     failure_modes: tuple[str, ...] = ()
+    failure_details: Mapping[str, object] = field(default_factory=dict)
     architecture_hash: str = ""
     architecture_hash_suffix: str = ""
     architecture_descriptor: Mapping[str, object] = field(default_factory=dict)
@@ -216,6 +218,7 @@ class QwenMultiObjectiveTrialResult:
             "recipe": dict(self.recipe),
             "metrics": dict(self.metrics),
             "failure_modes": list(self.failure_modes),
+            "failure_details": dict(self.failure_details),
             "architecture_hash": self.architecture_hash,
             "architecture_hash_suffix": self.architecture_hash_suffix,
             "architecture_descriptor": dict(self.architecture_descriptor),
@@ -1028,8 +1031,9 @@ def _materialize_lean_calibration_candidates_parallel(
             try:
                 results.update(future.result())
             except Exception as exc:
+                worker_log_path = _benchmark_worker_log_path(config, device)
                 for index, result, _ in batch:
-                    results[index] = _benchmark_worker_failure_result(result, device, exc)
+                    results[index] = _benchmark_worker_failure_result(config, result, device, exc, worker_log_path, batch)
     return results
 
 
@@ -1041,22 +1045,49 @@ def _materialize_lean_calibration_candidate_worker_batch(
 ) -> dict[int, QwenMultiObjectiveTrialResult]:
     previous = os.environ.get("CUDA_VISIBLE_DEVICES")
     os.environ["CUDA_VISIBLE_DEVICES"] = gpu_device
+    worker_log_path = _benchmark_worker_log_path(config, gpu_device)
+    batch_payload = [
+        {
+            "candidate_id": result.candidate_id,
+            "trial_number": result.trial_number,
+            "retain_artifact": retain_artifact,
+        }
+        for _, result, retain_artifact in batch
+    ]
+    _append_benchmark_worker_event(
+        worker_log_path,
+        {
+            "event": "qwen_benchmark_worker_start",
+            "run_id": config.run_id,
+            "gpu_device": gpu_device,
+            "batch": batch_payload,
+        },
+    )
+    print(
+        json.dumps(
+            {
+                "event": "qwen_benchmark_worker_start",
+                "run_id": config.run_id,
+                "gpu_device": gpu_device,
+                "batch_size": len(batch),
+                "worker_log_path": str(worker_log_path),
+            },
+            sort_keys=True,
+        ),
+        flush=True,
+    )
     try:
         results: dict[int, QwenMultiObjectiveTrialResult] = {}
         for index, result, retain_artifact in batch:
-            print(
-                json.dumps(
-                    {
-                        "event": "qwen_benchmark_gpu_assignment",
-                        "run_id": config.run_id,
-                        "candidate_id": result.candidate_id,
-                        "trial_number": result.trial_number,
-                        "gpu_device": gpu_device,
-                    },
-                    sort_keys=True,
-                ),
-                flush=True,
-            )
+            assignment_event = {
+                "event": "qwen_benchmark_gpu_assignment",
+                "run_id": config.run_id,
+                "candidate_id": result.candidate_id,
+                "trial_number": result.trial_number,
+                "gpu_device": gpu_device,
+            }
+            _append_benchmark_worker_event(worker_log_path, assignment_event)
+            print(json.dumps(assignment_event, sort_keys=True), flush=True)
             results[index] = _materialize_lean_calibration_candidate(
                 config,
                 result,
@@ -1065,7 +1096,41 @@ def _materialize_lean_calibration_candidate_worker_batch(
                 baseline_metrics=baseline_metrics,
                 benchmark_gpu_device=gpu_device,
             )
+            _append_benchmark_worker_event(
+                worker_log_path,
+                {
+                    "event": "qwen_benchmark_worker_candidate_complete",
+                    "run_id": config.run_id,
+                    "candidate_id": result.candidate_id,
+                    "trial_number": result.trial_number,
+                    "gpu_device": gpu_device,
+                    "state": results[index].state,
+                    "failure_modes": list(results[index].failure_modes),
+                },
+            )
+        _append_benchmark_worker_event(
+            worker_log_path,
+            {
+                "event": "qwen_benchmark_worker_complete",
+                "run_id": config.run_id,
+                "gpu_device": gpu_device,
+                "completed_count": len(results),
+            },
+        )
         return results
+    except Exception as exc:
+        _append_benchmark_worker_event(
+            worker_log_path,
+            {
+                "event": "qwen_benchmark_worker_exception",
+                "run_id": config.run_id,
+                "gpu_device": gpu_device,
+                "exception_type": type(exc).__name__,
+                "message": str(exc),
+                "traceback": traceback.format_exc(),
+            },
+        )
+        raise
     finally:
         if previous is None:
             os.environ.pop("CUDA_VISIBLE_DEVICES", None)
@@ -1074,19 +1139,82 @@ def _materialize_lean_calibration_candidate_worker_batch(
 
 
 def _benchmark_worker_failure_result(
+    config: QwenMultiObjectiveConfig,
     result: QwenMultiObjectiveTrialResult,
     gpu_device: str,
     exc: Exception,
+    worker_log_path: Path,
+    batch: Sequence[tuple[int, QwenMultiObjectiveTrialResult, bool]],
 ) -> QwenMultiObjectiveTrialResult:
+    now = time.time()
+    classification = _classify_benchmark_worker_failure(exc)
+    details: dict[str, object] = {
+        "schema_version": "qwen-benchmark-worker-failure-v1",
+        "classification": classification,
+        "candidate_id": result.candidate_id,
+        "trial_number": result.trial_number,
+        "gpu_device": gpu_device,
+        "exception_type": type(exc).__name__,
+        "message": str(exc),
+        "worker_log_path": str(worker_log_path),
+        "stdout_path": None,
+        "stderr_path": None,
+        "exit_code": None,
+        "signal": None,
+        "batch": [
+            {
+                "candidate_id": batch_result.candidate_id,
+                "trial_number": batch_result.trial_number,
+                "retain_artifact": retain_artifact,
+            }
+            for _, batch_result, retain_artifact in batch
+        ],
+        "created_at": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
+    }
+    evidence_path = _write_benchmark_worker_failure_evidence(config, result, details)
+    details["evidence_path"] = str(evidence_path)
+    print(
+        json.dumps(
+            {
+                "event": "qwen_benchmark_worker_failed",
+                "run_id": config.run_id,
+                "candidate_id": result.candidate_id,
+                "trial_number": result.trial_number,
+                "gpu_device": gpu_device,
+                "classification": classification,
+                "message": str(exc),
+                "evidence_path": str(evidence_path),
+                "worker_log_path": str(worker_log_path),
+            },
+            sort_keys=True,
+        ),
+        flush=True,
+    )
     metrics = dict(result.metrics)
     metrics.update(
         {
             "materialization.finalist_retained": 0.0,
             "materialization.retained_artifact": 0.0,
             "latency.calibration_sample": 1.0,
-            "benchmark.started_at": time.time(),
-            "benchmark.finished_at": time.time(),
+            "benchmark.started_at": now,
+            "benchmark.finished_at": now,
+            "benchmark.worker_failed": 1.0,
+            "benchmark.worker_failure_abrupt_exit": 1.0 if classification == "worker_process_abrupt_exit" else 0.0,
         }
+    )
+    failure_modes = tuple([*result.failure_modes, f"benchmark_worker_failed: {exc}"])
+    mlflow_run_id = _log_trial_to_mlflow(
+        config,
+        result.candidate_id,
+        result.params,
+        metrics,
+        None,
+        failure_modes,
+        mlflow_run_id=result.mlflow_run_id,
+        architecture=_architecture_from_result(result),
+        trial_number=result.trial_number,
+        benchmark_gpu_device=gpu_device,
+        failure_details=details,
     )
     return replace(
         result,
@@ -1098,9 +1226,47 @@ def _benchmark_worker_failure_result(
         benchmark_finished_at=metrics["benchmark.finished_at"],
         materialized=False,
         artifact_uri=None,
+        mlflow_run_id=mlflow_run_id or result.mlflow_run_id,
         metrics=metrics,
-        failure_modes=tuple([*result.failure_modes, f"benchmark_worker_failed: {exc}"]),
+        failure_modes=failure_modes,
+        failure_details=details,
     )
+
+
+def _benchmark_worker_log_path(config: QwenMultiObjectiveConfig, gpu_device: str) -> Path:
+    token = _safe_evidence_token(gpu_device)
+    return config.output_dir / "benchmark-worker-evidence" / f"worker-gpu-{token}.jsonl"
+
+
+def _append_benchmark_worker_event(path: Path, payload: Mapping[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    event = {"created_at": datetime.now(timezone.utc).isoformat(), **dict(payload)}
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(event, sort_keys=True) + "\n")
+
+
+def _classify_benchmark_worker_failure(exc: Exception) -> str:
+    message = str(exc).lower()
+    if "terminated abruptly" in message or "process pool" in message:
+        return "worker_process_abrupt_exit"
+    return "worker_exception"
+
+
+def _write_benchmark_worker_failure_evidence(
+    config: QwenMultiObjectiveConfig,
+    result: QwenMultiObjectiveTrialResult,
+    details: Mapping[str, object],
+) -> Path:
+    evidence_dir = config.output_dir / "benchmark-worker-failures"
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    path = evidence_dir / f"trial-{result.trial_number:04d}-{_safe_evidence_token(result.candidate_id)}.json"
+    path.write_text(json.dumps(dict(details), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return path
+
+
+def _safe_evidence_token(value: object) -> str:
+    token = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(value)).strip("-")
+    return token or "unknown"
 
 
 def _maybe_materialize_checkpoint(
@@ -2932,6 +3098,7 @@ def _log_trial_to_mlflow(
     architecture: Mapping[str, object] | None = None,
     trial_number: int | None = None,
     benchmark_gpu_device: str | None = None,
+    failure_details: Mapping[str, object] | None = None,
 ) -> str | None:
     if not config.mlflow_tracking_uri:
         return None
@@ -2989,6 +3156,8 @@ def _log_trial_to_mlflow(
         )
         if architecture_descriptor and hasattr(mlflow, "log_dict"):
             mlflow.log_dict(architecture_descriptor, "architecture-descriptor.json")
+        if failure_details and hasattr(mlflow, "log_dict"):
+            mlflow.log_dict(dict(failure_details), "failure-details.json")
         for artifact_path in artifact_paths:
             if artifact_path.exists():
                 mlflow.log_artifacts(str(artifact_path), artifact_path=f"qwen-candidates/{candidate_id}")
@@ -3089,6 +3258,9 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         params[f"{prefix}.materialized"] = str(trial.materialized).lower()
         params[f"{prefix}.recipe_only"] = str(not trial.materialized).lower()
         params[f"{prefix}.artifact_uri"] = trial.artifact_uri or ""
+        failure_details = dict(trial.failure_details)
+        params[f"{prefix}.failure_classification"] = str(failure_details.get("classification", ""))
+        params[f"{prefix}.failure_evidence_path"] = str(failure_details.get("evidence_path", ""))
     return params
 
 
@@ -3122,6 +3294,9 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
         "summary.calibrated_count": float(sum(1 for trial in report.trials if "deployment.latency_p95_seconds" in trial.metrics)),
         "summary.checkpoint_count": float(len(report.checkpoint_materializations)),
         "summary.checkpoint_retained_count": float(sum(1 for checkpoint in report.checkpoint_materializations if checkpoint.retained)),
+        "summary.benchmark_worker_failed_count": float(
+            sum(1 for trial in report.trials if trial.metrics.get("benchmark.worker_failed") == 1.0)
+        ),
     }
     usage = shutil.disk_usage(output_dir)
     metrics["disk.free_gb"] = usage.free / (1024**3)
@@ -3562,6 +3737,9 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_failed Qwen optimizer failed trials.",
         "# TYPE slm_qwen_optimizer_failed gauge",
         f"slm_qwen_optimizer_failed {summary_metrics['summary.failed_count']}",
+        "# HELP slm_qwen_optimizer_benchmark_worker_failed Qwen optimizer benchmark worker failures.",
+        "# TYPE slm_qwen_optimizer_benchmark_worker_failed gauge",
+        f"slm_qwen_optimizer_benchmark_worker_failed {summary_metrics['summary.benchmark_worker_failed_count']}",
         "# HELP slm_qwen_optimizer_unique_candidates Unique Qwen optimizer recipes sampled in the run.",
         "# TYPE slm_qwen_optimizer_unique_candidates gauge",
         f"slm_qwen_optimizer_unique_candidates {summary_metrics['summary.unique_candidate_count']}",
