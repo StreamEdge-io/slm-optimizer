@@ -1,3 +1,5 @@
+import os
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -99,6 +101,10 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL", script)
         self.assertIn("SLM_QWEN_BENCHMARK_GPU_DEVICES", script)
         self.assertIn("SLM_QWEN_BENCHMARK_MAX_PARALLELISM", script)
+        self.assertIn("container_gpu_ordinals", script)
+        self.assertIn("validate_k3s_benchmark_gpu_devices", script)
+        self.assertIn("use container-visible CUDA ordinals", script)
+        self.assertIn("toaster host physical GPUs 1,2 are remapped inside the pod", script)
         self.assertIn("SLM_QWEN_PARETO_FINALIST_TOP_K", script)
         self.assertIn("SLM_QWEN_CHECKPOINT_TINYBENCHMARKS", script)
         self.assertIn("__CHECKPOINT_TINYBENCHMARKS__", script)
@@ -143,6 +149,40 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertNotIn(".items[0].metadata.name", script)
         self.assertIn("post_warmup = values[warmup_samples:]", script)
         self.assertNotIn("if len(values) > warmup_samples else values", script)
+
+    def test_runbook_documents_k3s_container_gpu_ordinals(self):
+        runbook = (REPO_ROOT / "docs/runbooks/qwen-multi-objective-tinybenchmarks.md").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertIn("in-container CUDA ordinals", runbook)
+        self.assertIn("host physical GPU IDs", runbook)
+        self.assertIn("SLM_QWEN_BENCHMARK_GPU_DEVICES=0,1", runbook)
+        self.assertIn("CUDA_VISIBLE_DEVICES=1,2", runbook)
+
+    def test_launch_script_rejects_host_physical_gpu_ids_for_two_gpu_pod(self):
+        env = os.environ.copy()
+        env.update(
+            {
+                "K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT": "2",
+                "SLM_QWEN_BENCHMARK_GPU_DEVICES": "1,2",
+                "SLM_QWEN_BENCHMARK_MAX_PARALLELISM": "2",
+            }
+        )
+
+        result = subprocess.run(
+            ["bash", str(LAUNCH_SCRIPT)],
+            cwd=REPO_ROOT,
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid SLM_QWEN_BENCHMARK_GPU_DEVICES=1,2", result.stderr)
+        self.assertIn("use container-visible CUDA ordinals, for example: 0,1", result.stderr)
 
 
 if __name__ == "__main__":
