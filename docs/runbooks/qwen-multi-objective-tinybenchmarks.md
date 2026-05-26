@@ -142,7 +142,7 @@ Set `SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=1` only for smoke validation of width-p
 `SLM_QWEN_PARETO_FINALIST_TOP_K` optionally caps how many Pareto candidates are retained for final materialization and benchmarking. Leave it unset to keep all Pareto candidates, set it to `0` to retain no Pareto candidates, or set a positive value to retain the top Pareto candidates ranked by quality descending, latency ascending, and trial number ascending.
 `SLM_QWEN_LATENCY_CALIBRATION_COUNT` controls the default calibration sample count. The default is `3`.
 Set `SLM_QWEN_DISABLE_LATENCY_CALIBRATION=1` or pass `--disable-latency-calibration` to disable non-finalist calibration.
-Set `SLM_QWEN_BENCHMARK_GPU_DEVICES=1,2` and `SLM_QWEN_BENCHMARK_MAX_PARALLELISM=2` to benchmark finalist candidates concurrently across toaster's two Titan RTX GPUs. Leave `SLM_QWEN_BENCHMARK_GPU_DEVICES` unset for the current sequential path. Do not include GPU `0` on toaster unless intentionally using the local display GPU.
+For host-local toaster runs, set `CUDA_VISIBLE_DEVICES=1,2` before launching Python so the local display GPU is not exposed. For k3s Job runs, set benchmark worker devices with in-container CUDA ordinals, not host physical GPU IDs. A pod that requests two GPUs normally sees them as `0,1`, even when the host physical devices are `1,2`. Set `SLM_QWEN_BENCHMARK_GPU_DEVICES=0,1` and `SLM_QWEN_BENCHMARK_MAX_PARALLELISM=2` to benchmark finalist candidates concurrently inside a two-GPU k3s pod. If `SLM_QWEN_BENCHMARK_GPU_DEVICES` is unset and the k3s launcher requests more than one GPU with benchmark parallelism greater than one, the launcher derives `0,1,...` from `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT`.
 Set `SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION=1` for long lean soaks that should periodically materialize current top candidates before the run finishes. Use `SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS`, `SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS`, `SLM_QWEN_CHECKPOINT_TOP_K`, and `SLM_QWEN_CHECKPOINT_RETENTION_LIMIT` to control trigger frequency, selected candidates, and retained local checkpoint generations.
 Set `SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS` for short soaks to bound `generate_until` tasks such as `tinyGSM8k`. Leave it unset when preserving the tinyBenchmarks task defaults is more important than predictable soak duration.
 `SLM_QWEN_MIN_FREE_DISK_GB` controls the minimum free disk guard. The default is `50` GiB.
@@ -268,7 +268,7 @@ SLM_QWEN_TINYBENCH_TASKS=tinyBenchmarks \
 SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS=256 \
 SLM_QWEN_BENCHMARK_ITERATIONS=10 \
 SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS=64 \
-SLM_QWEN_BENCHMARK_GPU_DEVICES=1,2 \
+SLM_QWEN_BENCHMARK_GPU_DEVICES=0,1 \
 SLM_QWEN_BENCHMARK_MAX_PARALLELISM=2 \
 SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=1 \
 SLM_QWEN_MIN_FREE_DISK_GB=50 \

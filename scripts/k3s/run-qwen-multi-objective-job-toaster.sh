@@ -72,6 +72,36 @@ active_deadline_seconds="${K3S_QWEN_MULTI_OBJECTIVE_ACTIVE_DEADLINE_SECONDS:-}"
 lifecycle_validate="${K3S_QWEN_LIFECYCLE_VALIDATE:-1}"
 lifecycle_validation_script="${K3S_QWEN_LIFECYCLE_VALIDATION_SCRIPT:-$repo_root/scripts/k3s/validate-qwen-multi-objective-soak-lifecycle-toaster.sh}"
 
+container_gpu_ordinals() {
+  local count="$1"
+  local ordinals=()
+  local i
+  for ((i = 0; i < count; i++)); do
+    ordinals+=("$i")
+  done
+  local IFS=,
+  printf '%s' "${ordinals[*]}"
+}
+
+validate_k3s_benchmark_gpu_devices() {
+  local devices="$1"
+  local count="$2"
+  local device
+
+  [[ -z "$devices" ]] && return 0
+  IFS=, read -r -a parsed_devices <<< "$devices"
+  for device in "${parsed_devices[@]}"; do
+    device="${device//[[:space:]]/}"
+    [[ -z "$device" ]] && continue
+    if [[ "$device" =~ ^[0-9]+$ ]] && ((device >= count)); then
+      echo "invalid SLM_QWEN_BENCHMARK_GPU_DEVICES=$devices for a k3s pod requesting $count GPU(s)" >&2
+      echo "use container-visible CUDA ordinals, for example: $(container_gpu_ordinals "$count")" >&2
+      echo "toaster host physical GPUs 1,2 are remapped inside the pod; do not pass host physical GPU IDs here" >&2
+      exit 1
+    fi
+  done
+}
+
 usage() {
   cat <<USAGE
 Usage: scripts/k3s/run-qwen-multi-objective-job-toaster.sh
@@ -109,7 +139,7 @@ Environment:
   SLM_QWEN_KD_OPTIMIZER                sgd or adamw. Default: sgd
   SLM_QWEN_KD_TORCH_DTYPE              auto, default, float16, bfloat16, or float32. Default: auto
   SLM_QWEN_KD_ALLOW_HIGH_MEMORY        Set to 1 to allow high-memory single-GPU KD modes.
-  SLM_QWEN_BENCHMARK_GPU_DEVICES       Optional comma-separated GPU IDs for parallel finalist benchmarking.
+  SLM_QWEN_BENCHMARK_GPU_DEVICES       Optional comma-separated in-pod CUDA ordinals for parallel finalist benchmarking.
   SLM_QWEN_BENCHMARK_MAX_PARALLELISM   Max concurrent benchmark workers. Default: 1
   SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION Set to 1 for periodic checkpoint finalist materialization.
   SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS  Completed-trial interval for checkpoints. Default: 0
@@ -132,6 +162,14 @@ USAGE
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   usage
   exit 0
+fi
+
+if [[ -z "$benchmark_gpu_devices" && "$gpu_count" =~ ^[0-9]+$ && "$benchmark_max_parallelism" =~ ^[0-9]+$ ]] &&
+  ((gpu_count > 1 && benchmark_max_parallelism > 1)); then
+  benchmark_gpu_devices="$(container_gpu_ordinals "$gpu_count")"
+fi
+if [[ "$gpu_count" =~ ^[0-9]+$ ]]; then
+  validate_k3s_benchmark_gpu_devices "$benchmark_gpu_devices" "$gpu_count"
 fi
 
 if [[ -z "${KUBECONFIG:-}" && -f "$HOME/.kube/config" ]]; then
