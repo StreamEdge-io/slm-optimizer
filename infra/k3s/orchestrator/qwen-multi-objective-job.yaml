@@ -130,6 +130,7 @@ spec:
                 --kd-device-strategy "$SLM_QWEN_KD_DEVICE_STRATEGY" \
                 --kd-optimizer "$SLM_QWEN_KD_OPTIMIZER" \
                 --kd-torch-dtype "$SLM_QWEN_KD_TORCH_DTYPE" \
+                --kd-mlflow-log-interval "$SLM_QWEN_KD_MLFLOW_LOG_INTERVAL" \
                 --finalist-top-k "$SLM_QWEN_FINALIST_TOP_K" \
                 --latency-calibration-count "$SLM_QWEN_LATENCY_CALIBRATION_COUNT" \
                 --min-free-disk-gb "$SLM_QWEN_MIN_FREE_DISK_GB" \
@@ -213,6 +214,8 @@ spec:
               value: "__KD_TORCH_DTYPE__"
             - name: SLM_QWEN_KD_ALLOW_HIGH_MEMORY
               value: "__KD_ALLOW_HIGH_MEMORY__"
+            - name: SLM_QWEN_KD_MLFLOW_LOG_INTERVAL
+              value: "__KD_MLFLOW_LOG_INTERVAL__"
             - name: SLM_QWEN_FINALIST_TOP_K
               value: "__FINALIST_TOP_K__"
             - name: SLM_QWEN_PARETO_FINALIST_TOP_K

@@ -21,7 +21,15 @@ from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
 from .nas import DeterministicTrial, NASTrial, TrialState, compute_pareto_front
-from .kd import DistillationExample, FrozenTeacher, KDConfig, LinearStudent, run_distillation
+from .kd import (
+    KD_MLFLOW_LOG_INTERVAL_MAX,
+    DistillationExample,
+    FrozenTeacher,
+    KDConfig,
+    LinearStudent,
+    log_kd_loss_curve_to_mlflow,
+    run_distillation,
+)
 from .pruning import PruningMetadata
 from .qwen_candidate_benchmark import QwenCandidateBenchmarkConfig, _percentile, benchmark_qwen_candidates
 from .qwen_candidate_materialization import QwenCandidateMaterializationConfig, materialize_qwen_candidates
@@ -141,6 +149,7 @@ class QwenMultiObjectiveConfig:
     kd_optimizer: str = KD_OPTIMIZER_SGD
     kd_torch_dtype: str = "auto"
     kd_allow_high_memory: bool = False
+    kd_mlflow_log_interval: int = 1
     baseline_enabled: bool = True
     width_group_discovery_enabled: bool = True
     width_group_discovery_max_workers: int | None = None
@@ -829,9 +838,11 @@ def run_qwen_multi_objective_trial(
             raise RuntimeError(f"materialization_failed: {reasons}")
         candidate_manifest = materialization_report.candidates[0]
         artifact_uri = candidate_manifest.artifact_uri
+        kd_loss_curve: tuple[float, ...] = ()
         if tinybenchmarks_runner is run_tinybenchmarks:
             failure_stage = "kd"
             metrics.update(_run_candidate_kd(config, candidate_manifest.candidate_dir, result))
+            kd_loss_curve = _read_candidate_kd_loss_curve(candidate_manifest.candidate_dir)
 
         failure_stage = "tinybenchmarks"
         tinybench_report = tinybenchmarks_runner(
@@ -896,6 +907,7 @@ def run_qwen_multi_objective_trial(
             artifact_paths=(Path(candidate_manifest.candidate_dir),),
             architecture=architecture,
             trial_number=trial_number,
+            kd_loss_curve=kd_loss_curve,
         )
         return QwenMultiObjectiveTrialResult(
             trial_number=trial_number,
@@ -1603,8 +1615,10 @@ def _materialize_lean_calibration_candidate(
             raise RuntimeError(f"finalist_materialization_failed: {reasons}")
         candidate_manifest = materialization_report.candidates[0]
         artifact_uri = candidate_manifest.artifact_uri
+        kd_loss_curve: tuple[float, ...] = ()
         if retain_artifact and stage_name == "finalist" and tinybenchmarks_runner is run_tinybenchmarks:
             metrics.update(_run_candidate_kd(config, candidate_manifest.candidate_dir, result))
+            kd_loss_curve = _read_candidate_kd_loss_curve(candidate_manifest.candidate_dir)
 
         if skip_tinybenchmarks:
             tinybench_score = result.benchmark_score
@@ -1694,6 +1708,7 @@ def _materialize_lean_calibration_candidate(
             architecture=_architecture_from_result(result),
             trial_number=result.trial_number,
             benchmark_gpu_device=benchmark_gpu_device,
+            kd_loss_curve=kd_loss_curve,
         )
         return replace(
             result,
@@ -1806,6 +1821,7 @@ def _run_qwen_teacher_student_kd(
     temperature = 2.0
     loss_initial: float | None = None
     loss_final = 0.0
+    loss_curve: list[float] = []
     transfer_latencies: list[float] = []
     transfer_bytes = 0
     teacher_memory_peak = 0
@@ -1835,6 +1851,7 @@ def _run_qwen_teacher_student_kd(
         loss.backward()
         optimizer.step()
         loss_final = float(loss.detach().cpu().item())
+        loss_curve.append(loss_final)
         if loss_initial is None:
             loss_initial = loss_final
         teacher_memory_peak = max(teacher_memory_peak, _cuda_peak_memory_allocated(torch, teacher_device))
@@ -1867,6 +1884,7 @@ def _run_qwen_teacher_student_kd(
         "student_candidate_dir": str(candidate_dir),
         "loss_initial": loss_initial,
         "loss_final": loss_final,
+        "loss_curve": loss_curve,
         "wall_clock_seconds": round(time.monotonic() - start, 6),
     }
     (candidate_dir / "kd_metadata.json").write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
@@ -1878,6 +1896,8 @@ def _run_qwen_teacher_student_kd(
         "kd.loss_initial": float(loss_initial if loss_initial is not None else loss_final),
         "kd.loss_final": float(loss_final),
         "kd.loss_delta": float((loss_initial if loss_initial is not None else loss_final) - loss_final),
+        "kd.loss_curve.point_count": float(len(loss_curve)),
+        "kd.loss_curve.mlflow_log_interval": float(config.kd_mlflow_log_interval),
         "kd.wall_clock_seconds": float(payload["wall_clock_seconds"]),
         "kd.device_strategy.auto": 1.0 if config.kd_device_strategy == KD_DEVICE_STRATEGY_AUTO else 0.0,
         "kd.device_strategy.split": 1.0 if not same_device else 0.0,
@@ -1934,8 +1954,21 @@ def _run_primitive_kd(
         "kd.loss_initial": float(kd_result.metadata.metrics["kd_loss_initial"]),
         "kd.loss_final": float(kd_result.metadata.metrics["kd_loss_final"]),
         "kd.loss_delta": float(kd_result.metadata.metrics["kd_loss_initial"] - kd_result.metadata.metrics["kd_loss_final"]),
+        "kd.loss_curve.point_count": float(len(kd_result.loss_curve)),
+        "kd.loss_curve.mlflow_log_interval": float(config.kd_mlflow_log_interval),
         "kd.synthetic_benchmark_score": float(kd_result.metadata.final_quality),
     }
+
+
+def _read_candidate_kd_loss_curve(candidate_dir: Path) -> tuple[float, ...]:
+    metadata_path = candidate_dir / "kd_metadata.json"
+    if not metadata_path.exists():
+        return ()
+    try:
+        payload = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ()
+    return tuple(float(value) for value in payload.get("loss_curve", ()) if isinstance(value, (int, float)))
 
 
 def _resolve_kd_device(torch: object, requested: str) -> str:
@@ -3007,6 +3040,12 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("SLM_QWEN_KD_ALLOW_HIGH_MEMORY", "0") == "1",
         help="Allow high-memory single-GPU KD modes such as AdamW.",
     )
+    parser.add_argument(
+        "--kd-mlflow-log-interval",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_KD_MLFLOW_LOG_INTERVAL", "1")),
+        help="Log KD loss to MLflow every N epochs and always on the final epoch. Default: 1",
+    )
     args = parser.parse_args(argv)
     report = run_qwen_multi_objective_optimization(
         QwenMultiObjectiveConfig(
@@ -3060,6 +3099,7 @@ def main(argv: list[str] | None = None) -> int:
             kd_optimizer=args.kd_optimizer,
             kd_torch_dtype=args.kd_torch_dtype,
             kd_allow_high_memory=args.kd_allow_high_memory,
+            kd_mlflow_log_interval=args.kd_mlflow_log_interval,
             width_group_discovery_enabled=not args.disable_width_group_discovery,
             width_group_discovery_max_workers=args.width_group_discovery_max_workers,
             width_group_include_weight_magnitude=args.width_group_include_weight_magnitude,
@@ -3125,6 +3165,7 @@ def _log_trial_to_mlflow(
     trial_number: int | None = None,
     benchmark_gpu_device: str | None = None,
     failure_details: Mapping[str, object] | None = None,
+    kd_loss_curve: Sequence[float] = (),
 ) -> str | None:
     if not config.mlflow_tracking_uri:
         return None
@@ -3157,6 +3198,7 @@ def _log_trial_to_mlflow(
                 "kd.optimizer": config.kd_optimizer,
                 "kd.torch_dtype": config.kd_torch_dtype,
                 "kd.allow_high_memory": str(config.kd_allow_high_memory).lower(),
+                "kd.mlflow_log_interval": str(config.kd_mlflow_log_interval),
                 "finalist_top_k": str(config.finalist_top_k),
                 "benchmark.gpu_device": benchmark_gpu_device or "",
                 "checkpoint_materialization_enabled": str(config.checkpoint_materialization_enabled).lower(),
@@ -3166,6 +3208,28 @@ def _log_trial_to_mlflow(
             }
         )
         mlflow.log_metrics(dict(metrics))
+        kd_loss_curve_tracking: Mapping[str, object] = {}
+        if kd_loss_curve:
+            kd_loss_curve_tracking = log_kd_loss_curve_to_mlflow(
+                mlflow=mlflow,
+                run_id=run.info.run_id,
+                mode=config.kd_mode,
+                loss_curve=kd_loss_curve,
+                log_interval=config.kd_mlflow_log_interval,
+            )
+            try:
+                mlflow.log_metrics(
+                    {
+                        "kd.loss_curve.metric_history_logged": 1.0
+                        if kd_loss_curve_tracking.get("metric_history_logged")
+                        else 0.0,
+                        "kd.loss_curve.artifact_logged": 1.0
+                        if kd_loss_curve_tracking.get("artifact_logged")
+                        else 0.0,
+                    }
+                )
+            except Exception:
+                pass
         trial_state = "FAIL" if failure_modes or failure_details else "COMPLETE"
         normalized_failure_details = dict(failure_details or {})
         if failure_modes and not normalized_failure_details:
@@ -3184,6 +3248,11 @@ def _log_trial_to_mlflow(
             "slm.failure_modes": "|".join(failure_modes),
             **_trial_status_tags(state=trial_state, failure_details=normalized_failure_details),
         }
+        if kd_loss_curve_tracking:
+            tags["slm.kd.loss_curve.metric_history_logged"] = str(
+                kd_loss_curve_tracking.get("metric_history_logged", "")
+            ).lower()
+            tags["slm.kd.loss_curve.artifact_logged"] = str(kd_loss_curve_tracking.get("artifact_logged", "")).lower()
         if failure_details:
             tags["slm.failure.classification"] = str(failure_details.get("classification", ""))
             tags["slm.failure.category"] = str(failure_details.get("category", ""))
@@ -3576,6 +3645,10 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError(f"kd_mode must be one of {', '.join(KD_MODES)}")
     if config.kd_epochs <= 0:
         raise ValueError("kd_epochs must be positive")
+    if config.kd_mlflow_log_interval <= 0:
+        raise ValueError("kd_mlflow_log_interval must be positive")
+    if config.kd_mlflow_log_interval > KD_MLFLOW_LOG_INTERVAL_MAX:
+        raise ValueError(f"kd_mlflow_log_interval cannot exceed {KD_MLFLOW_LOG_INTERVAL_MAX}")
     if config.kd_device_strategy not in KD_DEVICE_STRATEGIES:
         raise ValueError(f"kd_device_strategy must be one of {', '.join(KD_DEVICE_STRATEGIES)}")
     if config.kd_optimizer not in KD_OPTIMIZERS:

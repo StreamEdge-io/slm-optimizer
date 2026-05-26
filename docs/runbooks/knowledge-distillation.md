@@ -51,6 +51,16 @@ The true teacher-student HF/Qwen smoke and soak path emits iteration-level KD me
 - `kd.loss.delta`
 - `kd.cuda.memory_allocated_mb.final`
 
+## MLflow Loss Curves
+
+Synthetic/linear KD and Qwen teacher-student KD log training loss curves to MLflow when tracking is enabled:
+
+- metric history: `kd.train_loss`
+- metric step: 1-based epoch number
+- artifact: `kd-loss-curve.json`
+
+`SLM_QWEN_KD_MLFLOW_LOG_INTERVAL` controls metric-history density. The default is `1`, which logs every epoch. A value of `N` logs every N epochs and always logs the final epoch. Values over `1000` fail validation before training starts. Metric-history logging uses `MlflowClient.log_batch(..., synchronous=False)` so epochs do not make one blocking MLflow write each. If metric-history logging fails, KD continues and still attempts to write `kd-loss-curve.json` with the recorded tracking error.
+
 The legacy synthetic/linear KD metric names remain available for compatibility:
 
 - `kd_loss_initial`
