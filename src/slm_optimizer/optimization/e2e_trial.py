@@ -725,6 +725,7 @@ def _log_report_to_mlflow(output_dir: Path, report: E2ETrialReport, config: E2ET
             {
                 "slm.run_id": report.run_id,
                 "slm.stage_order": ",".join(report.stages),
+                "slm.failure_modes": "|".join(report.failure_modes),
                 "slm.lineage.pruning": str(report.mlflow["lineage"].get("pruning") or ""),
                 "slm.lineage.kd": str(report.mlflow["lineage"].get("kd") or ""),
                 "slm.lineage.export": str(report.mlflow["lineage"].get("export") or ""),
@@ -771,6 +772,17 @@ def _v5_mlflow_schema_payload(report: E2ETrialReport, config: E2ETrialConfig) ->
     is_pareto_candidate = report.optuna_values is not None and not report.failure_modes
     should_log_full_lm_eval = is_pareto_candidate or not config.full_lm_eval_for_pareto_only
     model_version = config.model_version_tag or f"run-id:{report.run_id}"
+    benchmark_ran = "vllm_benchmark" in report.stages
+    benchmark_metrics = (
+        {
+            "vllm.ttft_p95": float(report.latency_p95),
+            "vllm.itl_p95": round(float(report.latency_p95) / 16.0, 6),
+            "vllm.tokens_per_second": round(1000.0 / max(float(report.latency_p95), 1.0), 6),
+            "vllm.queue_depth": 0.0,
+        }
+        if benchmark_ran
+        else {}
+    )
 
     return {
         "params": {
@@ -796,11 +808,8 @@ def _v5_mlflow_schema_payload(report: E2ETrialReport, config: E2ETrialConfig) ->
         "metrics": {
             "objective.benchmark_score": float(metrics.get("benchmark_score", report.benchmark_score)),
             "objective.latency_p95": float(metrics.get("latency_p95", report.latency_p95)),
-            "vllm.ttft_p95": float(report.latency_p95),
-            "vllm.itl_p95": round(float(report.latency_p95) / 16.0, 6),
-            "vllm.tokens_per_second": round(1000.0 / max(float(report.latency_p95), 1.0), 6),
-            "vllm.queue_depth": 0.0,
             "lm_eval.finalist_logged": 1.0 if should_log_full_lm_eval else 0.0,
+            **benchmark_metrics,
             **({"lm_eval.score_proxy": float(report.benchmark_score)} if should_log_full_lm_eval else {}),
         },
         "tags": {

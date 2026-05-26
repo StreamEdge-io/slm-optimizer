@@ -248,16 +248,60 @@ class E2ETrialTests(unittest.TestCase):
         self.assertIn("objective.benchmark_score", logged_metrics)
         self.assertIn("objective.latency_p95", logged_metrics)
         self.assertIn("vllm.ttft_p95", logged_metrics)
+        self.assertIn("vllm.itl_p95", logged_metrics)
+        self.assertIn("vllm.tokens_per_second", logged_metrics)
+        self.assertIn("vllm.queue_depth", logged_metrics)
         self.assertEqual(logged_metrics["lm_eval.finalist_logged"], 1.0)
         self.assertEqual(logged_tags["slm.schema.version"], "v5")
         self.assertEqual(logged_tags["slm.base_model"], "local-linear-teacher")
         self.assertIn("slm.artifact.exported_model", logged_tags)
+        self.assertEqual(logged_tags["slm.failure_modes"], "")
         self.assertEqual(report.mlflow["tracking"]["run_id"], "mlflow-run-1")
         self.assertEqual(report.mlflow["tracking"]["schema_version"], "v5")
         self.assertEqual(report.mlflow["tracking"]["verified_objective_metric"], "objective.benchmark_score")
         self.assertEqual(report.mlflow["tracking"]["verified_lineage_tag"], "slm.artifact.exported_model")
         self.assertEqual(report.mlflow["tracking"]["verified_report_artifact"], "validation-report.json")
         self.assertEqual(payload["mlflow"]["tracking"]["run_id"], "mlflow-run-1")
+
+    def test_optional_mlflow_tracking_skips_vllm_metrics_for_early_stop(self):
+        mlflow = mock.MagicMock()
+        active_run = types.SimpleNamespace(
+            info=types.SimpleNamespace(
+                run_id="mlflow-early-stop",
+                artifact_uri="s3://mlflow-artifacts/1/mlflow-early-stop/artifacts",
+            )
+        )
+        mlflow.start_run.return_value.__enter__.return_value = active_run
+        mlflow.tracking.MlflowClient.return_value.download_artifacts.return_value = (
+            "/tmp/downloaded/validation-report.json"
+        )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(sys.modules, {"mlflow": mlflow}):
+            report = run_e2e_trial(
+                E2ETrialConfig(
+                    run_id="tracked-early-stop",
+                    output_dir=Path(directory),
+                    tinybench_threshold=0.99,
+                    mlflow_tracking_uri="http://mlflow.example:5000",
+                    mlflow_experiment_name="issue-127-validation",
+                )
+            )
+            payload = json.loads((Path(directory) / "validation-report.json").read_text(encoding="utf-8"))
+
+        logged_metrics = mlflow.log_metrics.call_args.args[0]
+        logged_tags = mlflow.set_tags.call_args.args[0]
+        self.assertTrue(report.early_stopped)
+        self.assertEqual(report.stages, ("prune", "tinybenchmarks_gate"))
+        self.assertIn("pre_kd_tinybench_score", logged_metrics)
+        self.assertIn("objective.benchmark_score", logged_metrics)
+        self.assertIn("objective.latency_p95", logged_metrics)
+        self.assertNotIn("vllm.ttft_p95", logged_metrics)
+        self.assertNotIn("vllm.itl_p95", logged_metrics)
+        self.assertNotIn("vllm.tokens_per_second", logged_metrics)
+        self.assertNotIn("vllm.queue_depth", logged_metrics)
+        self.assertEqual(logged_tags["slm.failure_modes"], "tinybenchmarks_gate_below_threshold")
+        self.assertEqual(payload["mlflow"]["tracking"]["run_id"], "mlflow-early-stop")
+
     def test_qwen_real_model_path_requires_skip_lora_without_training_data(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch(
             "slm_optimizer.optimization.e2e_trial._require_hf_runtime"
