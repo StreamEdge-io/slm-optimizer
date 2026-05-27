@@ -2703,6 +2703,32 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         self.assertTrue(_use_parallel_benchmarking(config, run_tinybenchmarks, 2))
 
+    def test_parallel_benchmarking_respects_explicit_same_device_kd_override(self):
+        config = QwenMultiObjectiveConfig(
+            device="cuda",
+            benchmark_gpu_devices=("0", "1"),
+            benchmark_max_parallelism=2,
+            kd_mode=KD_MODE_QWEN_TEACHER_STUDENT,
+            kd_device_strategy=KD_DEVICE_STRATEGY_AUTO,
+            kd_teacher_device="cuda:0",
+            kd_student_device="cuda:0",
+        )
+
+        self.assertTrue(_use_parallel_benchmarking(config, run_tinybenchmarks, 2))
+
+    def test_parallel_benchmarking_disables_explicit_split_kd_override(self):
+        config = QwenMultiObjectiveConfig(
+            device="cuda",
+            benchmark_gpu_devices=("0", "1"),
+            benchmark_max_parallelism=2,
+            kd_mode=KD_MODE_QWEN_TEACHER_STUDENT,
+            kd_device_strategy=KD_DEVICE_STRATEGY_AUTO,
+            kd_teacher_device="cuda:0",
+            kd_student_device="cuda:1",
+        )
+
+        self.assertFalse(_use_parallel_benchmarking(config, run_tinybenchmarks, 2))
+
     def test_benchmark_worker_failure_marks_trial_failed(self):
         result = QwenMultiObjectiveTrialResult(
             trial_number=7,

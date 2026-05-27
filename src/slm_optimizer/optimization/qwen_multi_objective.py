@@ -1046,12 +1046,12 @@ def _kd_requires_multi_device_visibility(config: QwenMultiObjectiveConfig) -> bo
 
     if config.kd_mode != KD_MODE_QWEN_TEACHER_STUDENT:
         return False
-    if config.kd_device_strategy in {KD_DEVICE_STRATEGY_AUTO, KD_DEVICE_STRATEGY_SPLIT}:
-        return _resolve_kd_device_name(config.device).startswith("cuda")
     if config.kd_teacher_device or config.kd_student_device:
         teacher_device = config.kd_teacher_device or config.kd_student_device or config.device
         student_device = config.kd_student_device or config.kd_teacher_device or config.device
         return _resolve_kd_device_name(teacher_device) != _resolve_kd_device_name(student_device)
+    if config.kd_device_strategy in {KD_DEVICE_STRATEGY_AUTO, KD_DEVICE_STRATEGY_SPLIT}:
+        return _resolve_kd_device_name(config.device).startswith("cuda")
     return False
 
 
