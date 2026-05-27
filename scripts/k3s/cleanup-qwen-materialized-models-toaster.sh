@@ -123,8 +123,6 @@ is_safe_delete_path() {
   return 1
 }
 
-write_disk_evidence before
-
 : >"$delete_list"
 : >"$safe_delete_list"
 : >"$skip_list"
@@ -161,23 +159,10 @@ total_bytes="$(awk 'NR > 1 { total += $1 } END { printf "%.0f", total }' "$inven
 total_gb="$(bytes_to_gigabytes "$total_bytes")"
 candidate_count="$(($(wc -l <"$safe_delete_list") + 0))"
 
-{
-  echo "Evidence directory: $evidence_dir"
-  echo "Candidate directories: $candidate_count"
-  echo "Total discovered paths under scan roots: $(( $(wc -l <"$delete_list") + 0 ))"
-  echo "Reclaimable (GB): $total_gb"
-  echo "Mode: $([[ "$delete" == true ]] && echo delete || echo dry-run)"
-} | tee "$evidence_dir/summary.txt"
-
-echo "Candidate directories (safe for deletion):"
-if [[ -s "$safe_delete_list" ]]; then
-  sort -t$'\t' -k1,1nr "$inventory_file" | while IFS=$'\t' read -r bytes path; do
-    [[ "$bytes" == "bytes" ]] && continue
-    [[ -n "$path" ]] || continue
-    printf '  %s (%s GB)\n' "$path" "$(bytes_to_gigabytes "$bytes")"
-  done
-else
-  echo "  (none)"
+write_disk_evidence before
+root_df_before="$(awk 'NR==2 {print $2, $3, $4, $5, $6}' "$evidence_dir/df-before.txt" 2>/dev/null || true)"
+if [[ -z "$root_df_before" ]]; then
+  root_df_before="/ unavailable"
 fi
 
 if [[ "$delete" == true ]]; then
@@ -200,9 +185,37 @@ if [[ "$delete" == true ]]; then
     fi
   done <"$safe_delete_list"
 else
-  echo "Dry-run only. Re-run with --delete to remove the listed directories." | tee -a "$evidence_dir/summary.txt"
+  :
 fi
 
 write_disk_evidence after
+root_df_after="$(awk 'NR==2 {print $2, $3, $4, $5, $6}' "$evidence_dir/df-after.txt" 2>/dev/null || true)"
+if [[ -z "$root_df_after" ]]; then
+  root_df_after="/ unavailable"
+fi
+
+{
+  echo "Evidence directory: $evidence_dir"
+  echo "Candidate directories: $candidate_count"
+  echo "Total discovered paths under scan roots: $(( $(wc -l <"$delete_list") + 0 ))"
+  echo "Reclaimable (GB): $total_gb"
+  echo "Mode: $([[ "$delete" == true ]] && echo delete || echo dry-run)"
+  if [[ "$delete" == false ]]; then
+    echo "Dry-run only. Re-run with --delete to remove the listed directories."
+  fi
+  echo "Root filesystem before: $root_df_before"
+  echo "Root filesystem after:  $root_df_after"
+} | tee "$evidence_dir/summary.txt"
+
+echo "Candidate directories (safe for deletion):"
+if [[ -s "$safe_delete_list" ]]; then
+  sort -t$'\t' -k1,1nr "$inventory_file" | while IFS=$'\t' read -r bytes path; do
+    [[ "$bytes" == "bytes" ]] && continue
+    [[ -n "$path" ]] || continue
+    printf '  %s (%s GB)\n' "$path" "$(bytes_to_gigabytes "$bytes")"
+  done
+else
+  echo "  (none)"
+fi
 
 echo "Cleanup evidence written to $evidence_dir"
