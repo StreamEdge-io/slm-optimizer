@@ -78,7 +78,9 @@ write_disk_evidence() {
 
 inventory_file="$evidence_dir/qwen-materialized-model-inventory.tsv"
 delete_list="$evidence_dir/delete-list.txt"
+safe_delete_list="$evidence_dir/delete-list.safe.txt"
 delete_log="$evidence_dir/delete.log"
+skip_list="$evidence_dir/delete-list.skip.txt"
 
 is_safe_delete_path() {
   local path="$1"
@@ -119,6 +121,8 @@ is_safe_delete_path() {
 write_disk_evidence before
 
 : >"$delete_list"
+: >"$safe_delete_list"
+: >"$skip_list"
 raw_delete_list="$evidence_dir/delete-list.raw"
 : >"$raw_delete_list"
 for root in $roots; do
@@ -130,48 +134,67 @@ for root in $roots; do
 done
 sort -u "$raw_delete_list" >"$delete_list"
 
+while IFS= read -r path; do
+  [[ -n "$path" ]] || continue
+  if is_safe_delete_path "$path"; then
+    echo "$path" >>"$safe_delete_list"
+  else
+    echo "$path" >>"$skip_list"
+  fi
+done <"$delete_list"
+
 {
   printf 'bytes\tpath\n'
   while IFS= read -r path; do
     [[ -n "$path" ]] || continue
     bytes="$(du -sb "$path" 2>/dev/null | awk '{print $1}')"
     printf '%s\t%s\n' "${bytes:-0}" "$path"
-  done <"$delete_list"
+  done <"$safe_delete_list"
 } >"$inventory_file"
 
 total_bytes="$(awk 'NR > 1 { total += $1 } END { printf "%.0f", total }' "$inventory_file")"
 total_gib="$((total_bytes / 1024 / 1024 / 1024))"
-candidate_count="$(($(wc -l <"$delete_list") + 0))"
+candidate_count="$(($(wc -l <"$safe_delete_list") + 0))"
 
 {
   echo "Evidence directory: $evidence_dir"
   echo "Candidate directories: $candidate_count"
+  echo "Total discovered paths under scan roots: $(( $(wc -l <"$delete_list") + 0 ))"
   echo "Reclaimable bytes: $total_bytes"
   echo "Reclaimable GiB: $total_gib"
   echo "Mode: $([[ "$delete" == true ]] && echo delete || echo dry-run)"
 } | tee "$evidence_dir/summary.txt"
 
+echo "Candidate directories (safe for deletion):"
+if [[ -s "$safe_delete_list" ]]; then
+  sort -t$'\t' -k1,1nr "$inventory_file" | while IFS=$'\t' read -r bytes path; do
+    [[ "$bytes" == "bytes" ]] && continue
+    [[ -n "$path" ]] || continue
+    printf '  %s (%s bytes)\n' "$path" "$bytes"
+  done
+else
+  echo "  (none)"
+fi
+
 if [[ "$delete" == true ]]; then
   : >"$delete_log"
   while IFS= read -r path; do
     [[ -n "$path" ]] || continue
-    if is_safe_delete_path "$path"; then
-      echo "Deleting $path" | tee -a "$delete_log"
-      if ! rm -rf -- "$path" >>"$delete_log" 2>&1; then
-        if [[ "$use_sudo" == "1" ]]; then
-          if sudo -n rm -rf -- "$path" >>"$delete_log" 2>&1; then
-            echo "  Deleted with sudo: $path" | tee -a "$delete_log"
-          else
-            echo "  ERROR: failed to delete $path (permission or lock). Re-run with elevated permissions if this should be removed." | tee -a "$delete_log"
-          fi
+    echo "Deleting $path" | tee -a "$delete_log"
+    if ! rm -rf -- "$path" >>"$delete_log" 2>&1; then
+      if [[ "$use_sudo" == "1" ]]; then
+        if sudo -n rm -rf -- "$path" >>"$delete_log" 2>&1; then
+          echo "  Deleted with sudo: $path" | tee -a "$delete_log"
         else
           echo "  ERROR: failed to delete $path (permission or lock). Re-run with elevated permissions if this should be removed." | tee -a "$delete_log"
         fi
+      else
+        echo "  ERROR: failed to delete $path (permission or lock). Re-run with elevated permissions if this should be removed." | tee -a "$delete_log"
       fi
     else
-      echo "Skipping unsafe path outside configured slm-optimizer cleanup paths/roots: $path" | tee -a "$delete_log"
+      echo "  Deleted: $path" | tee -a "$delete_log"
     fi
-  done <"$delete_list"
+  done <"$safe_delete_list"
 else
   echo "Dry-run only. Re-run with --delete to remove the listed directories." | tee -a "$evidence_dir/summary.txt"
 fi
