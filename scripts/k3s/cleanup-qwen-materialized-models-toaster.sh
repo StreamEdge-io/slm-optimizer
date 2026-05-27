@@ -2,7 +2,9 @@
 set -euo pipefail
 
 delete=false
-roots="${SLM_QWEN_CLEANUP_ROOTS:-/tmp}"
+roots="${SLM_QWEN_CLEANUP_ROOTS:-/tmp /var/lib/slm-optimizer ${HOME}/.cache/huggingface}"
+cleanup_matchers="${SLM_QWEN_CLEANUP_PATH_MATCHERS:-slm-optimizer-* qwen-*}"
+use_sudo="${SLM_QWEN_CLEANUP_USE_SUDO:-0}"
 evidence_dir="${SLM_QWEN_CLEANUP_EVIDENCE_DIR:-/tmp/slm-optimizer-issue-163-cleanup-$(date -u +%Y%m%dT%H%M%SZ)}"
 ssh_target="${SLM_QWEN_CLEANUP_SSH_TARGET:-streamedge@localhost}"
 
@@ -14,13 +16,16 @@ Inventory and optionally delete materialized Qwen model artifacts from previous
 toaster optimization tests. The default mode is dry-run.
 
 Environment:
-  SLM_QWEN_CLEANUP_ROOTS        Space-separated roots to scan. Default: /tmp
+  SLM_QWEN_CLEANUP_ROOTS        Space-separated roots to scan. Default: /tmp /var/lib/slm-optimizer ${HOME}/.cache/huggingface
+  SLM_QWEN_CLEANUP_PATH_MATCHERS Space-separated path matchers under roots. Default: 'slm-optimizer-* qwen-*'
+  SLM_QWEN_CLEANUP_USE_SUDO      Set to 1 to use sudo rm for directories that fail normal deletion.
   SLM_QWEN_CLEANUP_EVIDENCE_DIR Evidence output directory under /tmp by default
   SLM_QWEN_CLEANUP_SSH_TARGET   SSH target for kubectl fallback. Default: streamedge@localhost
 
-The script only considers paths under slm-optimizer temporary output roots and
-deletes candidate/checkpoint directories containing safetensors files. It writes
-inventory and before/after evidence before removing anything.
+The script only considers paths under temporary output roots and candidate
+directories containing safetensors or pytorch model files matching the configured
+path matchers. It writes inventory and before/after evidence before removing
+anything.
 USAGE
 }
 
@@ -78,18 +83,25 @@ delete_log="$evidence_dir/delete.log"
 is_safe_delete_path() {
   local path="$1"
   local path_real
+  local matcher
   local root
   local root_real
+  local matched=false
 
   path_real="$(realpath -m "$path" 2>/dev/null || true)"
   [[ -n "$path_real" ]] || return 1
-  case "$path_real" in
-    */slm-optimizer-*|*/slm-optimizer-*/*)
-      ;;
-    *)
-      return 1
-      ;;
-  esac
+
+  for matcher in $cleanup_matchers; do
+    case "$path_real" in
+      */$matcher|*/$matcher/*)
+        matched=true
+        break
+        ;;
+      *)
+        continue
+    esac
+  done
+  [[ "$matched" == true ]] || return 1
 
   for root in $roots; do
     [[ -d "$root" ]] || continue
@@ -112,7 +124,6 @@ raw_delete_list="$evidence_dir/delete-list.raw"
 for root in $roots; do
   [[ -d "$root" ]] || continue
   find "$root" \
-    -path '*/slm-optimizer-*' \
     -type f \
     \( -name '*.safetensors' -o -name 'pytorch_model*.bin' \) \
     -printf '%h\n' >>"$raw_delete_list" 2>/dev/null || true
@@ -146,9 +157,19 @@ if [[ "$delete" == true ]]; then
     [[ -n "$path" ]] || continue
     if is_safe_delete_path "$path"; then
       echo "Deleting $path" | tee -a "$delete_log"
-      rm -rf -- "$path"
+      if ! rm -rf -- "$path" >>"$delete_log" 2>&1; then
+        if [[ "$use_sudo" == "1" ]]; then
+          if sudo -n rm -rf -- "$path" >>"$delete_log" 2>&1; then
+            echo "  Deleted with sudo: $path" | tee -a "$delete_log"
+          else
+            echo "  ERROR: failed to delete $path (permission or lock). Re-run with elevated permissions if this should be removed." | tee -a "$delete_log"
+          fi
+        else
+          echo "  ERROR: failed to delete $path (permission or lock). Re-run with elevated permissions if this should be removed." | tee -a "$delete_log"
+        fi
+      fi
     else
-      echo "Skipping unsafe path outside configured slm-optimizer cleanup roots: $path" | tee -a "$delete_log"
+      echo "Skipping unsafe path outside configured slm-optimizer cleanup paths/roots: $path" | tee -a "$delete_log"
     fi
   done <"$delete_list"
 else
