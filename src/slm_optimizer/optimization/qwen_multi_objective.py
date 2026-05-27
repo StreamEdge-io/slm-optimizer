@@ -1978,9 +1978,16 @@ def _resolve_kd_device(torch: object, requested: str) -> str:
 
 
 def _move_batch_to_device(batch: object, device: str) -> object:
-    if hasattr(batch, "to"):
-        return batch.to(device)
-    return {key: value.to(device) for key, value in dict(batch).items()}
+    try:
+        items = dict(batch).items()
+    except (TypeError, ValueError):
+        if hasattr(batch, "to"):
+            return batch.to(device)
+        raise
+    moved = {}
+    for key, value in items:
+        moved[key] = value.to(device) if hasattr(value, "to") else value
+    return moved
 
 
 def _resolve_kd_devices(torch: object, config: QwenMultiObjectiveConfig) -> tuple[str, str]:
