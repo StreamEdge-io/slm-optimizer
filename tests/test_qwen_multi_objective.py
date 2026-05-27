@@ -17,6 +17,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     CHECKPOINT_SELECTION_BEST_SO_FAR,
     CHECKPOINT_SELECTION_INTERVAL_ALIGNED,
     KD_DEVICE_STRATEGY_AUTO,
+    KD_DEVICE_STRATEGY_SINGLE,
     KD_DEVICE_STRATEGY_SPLIT,
     KD_MODE_DISABLED,
     KD_MODE_PRIMITIVE,
@@ -43,7 +44,9 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _log_trial_to_mlflow,
     _log_report_summary_to_mlflow,
     _parse_benchmark_gpu_devices,
+    _move_batch_to_device,
     _move_teacher_logits_to_student_device,
+    _resolve_kd_devices,
     _run_primitive_kd,
     _run_qwen_teacher_student_kd,
     _validate_kd_memory_mode,
@@ -177,6 +180,31 @@ class FakeLogits:
 
     def element_size(self):
         return self._element_size
+
+
+class FakeMutableBatchEncoding(dict):
+    def to(self, device):
+        for key, value in self.items():
+            if hasattr(value, "to"):
+                self[key] = value.to(device)
+        return self
+
+
+class FakeCudaRuntime:
+    def __init__(self, available=True, device_count=2):
+        self._available = available
+        self._device_count = device_count
+
+    def is_available(self):
+        return self._available
+
+    def device_count(self):
+        return self._device_count
+
+
+class FakeTorchRuntime:
+    def __init__(self, available=True, device_count=2):
+        self.cuda = FakeCudaRuntime(available=available, device_count=device_count)
 
 
 class ResidentLeanTokenizer:
@@ -2458,6 +2486,62 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         self.assertEqual(config.kd_mode, KD_MODE_QWEN_TEACHER_STUDENT)
         self.assertEqual(config.kd_epochs, 100)
+
+    def test_kd_device_resolution_splits_auto_when_two_cuda_devices_are_visible(self):
+        teacher_device, student_device = _resolve_kd_devices(
+            FakeTorchRuntime(available=True, device_count=2),
+            QwenMultiObjectiveConfig(device="cuda", kd_device_strategy=KD_DEVICE_STRATEGY_AUTO),
+        )
+
+        self.assertEqual(teacher_device, "cuda:0")
+        self.assertEqual(student_device, "cuda:1")
+
+    def test_kd_device_resolution_keeps_single_strategy_on_one_device(self):
+        teacher_device, student_device = _resolve_kd_devices(
+            FakeTorchRuntime(available=True, device_count=2),
+            QwenMultiObjectiveConfig(device="cuda", kd_device_strategy=KD_DEVICE_STRATEGY_SINGLE),
+        )
+
+        self.assertEqual(teacher_device, "cuda")
+        self.assertEqual(student_device, "cuda")
+
+    def test_kd_device_resolution_rejects_split_without_two_cuda_devices(self):
+        with self.assertRaisesRegex(RuntimeError, "requires_two_cuda_devices"):
+            _resolve_kd_devices(
+                FakeTorchRuntime(available=True, device_count=1),
+                QwenMultiObjectiveConfig(device="cuda", kd_device_strategy=KD_DEVICE_STRATEGY_SPLIT),
+            )
+
+    def test_kd_device_resolution_preserves_explicit_teacher_and_student_devices(self):
+        teacher_device, student_device = _resolve_kd_devices(
+            FakeTorchRuntime(available=True, device_count=2),
+            QwenMultiObjectiveConfig(
+                device="cuda",
+                kd_device_strategy=KD_DEVICE_STRATEGY_AUTO,
+                kd_teacher_device="cuda:1",
+                kd_student_device="cuda:0",
+            ),
+        )
+
+        self.assertEqual(teacher_device, "cuda:1")
+        self.assertEqual(student_device, "cuda:0")
+
+    def test_move_batch_to_device_returns_copy_for_mutable_batch_encoding(self):
+        encoded = FakeMutableBatchEncoding(
+            {
+                "input_ids": torch.tensor([[1, 2, 3]], dtype=torch.long),
+                "attention_mask": torch.tensor([[1, 1, 1]], dtype=torch.long),
+            }
+        )
+
+        teacher_encoded = _move_batch_to_device(encoded, "cpu")
+        student_encoded = _move_batch_to_device(encoded, "cpu")
+
+        self.assertIsNot(teacher_encoded, encoded)
+        self.assertIsNot(student_encoded, encoded)
+        self.assertIsNot(teacher_encoded, student_encoded)
+        self.assertEqual(teacher_encoded["input_ids"].device.type, "cpu")
+        self.assertEqual(student_encoded["input_ids"].device.type, "cpu")
 
     def test_kd_mlflow_log_interval_fails_fast_above_maximum(self):
         with tempfile.TemporaryDirectory() as directory:
