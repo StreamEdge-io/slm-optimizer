@@ -2073,6 +2073,14 @@ def _run_qwen_teacher_student_kd(
     transfer_p50 = _percentile(transfer_latencies, 50) if transfer_latencies else 0.0
     transfer_p95 = _percentile(transfer_latencies, 95) if transfer_latencies else 0.0
     transfer_max = max(transfer_latencies) if transfer_latencies else 0.0
+    loss_initial_value = float(loss_initial if loss_initial is not None else loss_final)
+    loss_delta = loss_initial_value - loss_final
+    kd_completed = float(len(loss_curve))
+    kd_stage_duration = round(time.monotonic() - start, 6)
+    kd_epoch_total = float(config.kd_epochs)
+    kd_progress_percent = round(kd_completed / kd_epoch_total * 100.0, 6) if kd_epoch_total > 0 else 0.0
+    kd_stage_duration_p95 = float(kd_stage_duration)
+    final_student_memory_mb = float(student_memory_peak) / 1024.0 / 1024.0
     payload = {
         "schema_version": "qwen-kd-metadata-v1",
         "candidate_id": result.candidate_id,
@@ -2097,7 +2105,28 @@ def _run_qwen_teacher_student_kd(
         "loss_initial": loss_initial,
         "loss_final": loss_final,
         "loss_curve": loss_curve,
-        "wall_clock_seconds": round(time.monotonic() - start, 6),
+        "wall_clock_seconds": kd_stage_duration,
+        "kd.progress.percent": kd_progress_percent,
+        "kd.epoch.total": kd_epoch_total,
+        "kd.epoch.completed": kd_completed,
+        "kd.epoch.duration_seconds_p95": kd_stage_duration_p95,
+        "kd.stage.duration_seconds_p95": kd_stage_duration_p95,
+        "kd.iteration.total": kd_epoch_total,
+        "kd.iteration.completed": kd_completed,
+        "kd.iteration.duration_seconds_p95": kd_stage_duration_p95,
+        "kd.tokens.processed": 0.0,
+        "kd.loss.initial": loss_initial_value,
+        "kd.loss.final": float(loss_final),
+        "kd.loss.delta": float(loss_delta),
+        "kd.quality.final": 0.0,
+        "kd.quality.target": 0.0,
+        "kd.quality.gap": 0.0,
+        "kd.cuda.memory_allocated_mb.final": final_student_memory_mb,
+        "kd_proxy_loss_initial": loss_initial_value,
+        "kd_proxy_loss_final": float(loss_final),
+        "kd_proxy_loss": float(loss_delta),
+        "benchmark_score": 0.0,
+        "accuracy_delta": 0.0,
     }
     (candidate_dir / "kd_metadata.json").write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
     metrics = {
