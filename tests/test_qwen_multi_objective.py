@@ -55,12 +55,13 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _record_qwen_recipe,
     _search_space_size,
     _select_finalist_trial_numbers,
+    _use_parallel_benchmarking,
     main,
     run_qwen_multi_objective_trial,
     run_qwen_multi_objective_optimization,
     sample_qwen_multi_objective_params,
 )
-from slm_optimizer.optimization.qwen_tinybenchmarks import TinyBenchmarksReport, TinyBenchmarksTaskScore
+from slm_optimizer.optimization.qwen_tinybenchmarks import TinyBenchmarksReport, TinyBenchmarksTaskScore, run_tinybenchmarks
 from slm_optimizer.optimization.qwen_width_pruning import discover_qwen_width_pruning_groups
 
 
@@ -2677,6 +2678,30 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(_effective_benchmark_parallelism(config, 3), 2)
         self.assertEqual(_effective_benchmark_parallelism(config, 1), 1)
         self.assertEqual(_effective_benchmark_parallelism(QwenMultiObjectiveConfig(), 3), 1)
+
+    def test_parallel_benchmarking_disabled_for_split_kd(self):
+        config = QwenMultiObjectiveConfig(
+            benchmark_gpu_devices=("0", "1"),
+            benchmark_max_parallelism=2,
+            kd_mode=KD_MODE_QWEN_TEACHER_STUDENT,
+            kd_device_strategy=KD_DEVICE_STRATEGY_SPLIT,
+            kd_teacher_device="cuda:0",
+            kd_student_device="cuda:1",
+        )
+
+        self.assertFalse(_use_parallel_benchmarking(config, run_tinybenchmarks, 2))
+
+    def test_parallel_benchmarking_allowed_for_single_device_kd(self):
+        config = QwenMultiObjectiveConfig(
+            benchmark_gpu_devices=("0", "1"),
+            benchmark_max_parallelism=2,
+            kd_mode=KD_MODE_QWEN_TEACHER_STUDENT,
+            kd_device_strategy=KD_DEVICE_STRATEGY_SINGLE,
+            kd_teacher_device="cuda:0",
+            kd_student_device="cuda:0",
+        )
+
+        self.assertTrue(_use_parallel_benchmarking(config, run_tinybenchmarks, 2))
 
     def test_benchmark_worker_failure_marks_trial_failed(self):
         result = QwenMultiObjectiveTrialResult(

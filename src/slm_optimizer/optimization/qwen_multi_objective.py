@@ -1037,7 +1037,26 @@ def _use_parallel_benchmarking(
         and config.benchmark_gpu_devices
         and _effective_benchmark_parallelism(config, candidate_count) > 1
         and tinybenchmarks_runner is run_tinybenchmarks
+        and not _kd_requires_multi_device_visibility(config)
     )
+
+
+def _kd_requires_multi_device_visibility(config: QwenMultiObjectiveConfig) -> bool:
+    """Return true when finalist KD must see more than the worker-pinned GPU."""
+
+    if config.kd_mode != KD_MODE_QWEN_TEACHER_STUDENT:
+        return False
+    if config.kd_device_strategy in {KD_DEVICE_STRATEGY_AUTO, KD_DEVICE_STRATEGY_SPLIT}:
+        return _resolve_kd_device_name(config.device).startswith("cuda")
+    if config.kd_teacher_device or config.kd_student_device:
+        teacher_device = config.kd_teacher_device or config.kd_student_device or config.device
+        student_device = config.kd_student_device or config.kd_teacher_device or config.device
+        return _resolve_kd_device_name(teacher_device) != _resolve_kd_device_name(student_device)
+    return False
+
+
+def _resolve_kd_device_name(device: str) -> str:
+    return "cuda:0" if device == "cuda" else device
 
 
 def _effective_benchmark_parallelism(config: QwenMultiObjectiveConfig, candidate_count: int) -> int:
