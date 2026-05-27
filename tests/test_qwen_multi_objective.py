@@ -2820,7 +2820,12 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         result = QwenMultiObjectiveTrialResult(
             trial_number=11,
             candidate_id="candidate-roundtrip",
-            params={"depth_layer": 20},
+            params={
+                "depth_layer": 20,
+                "depth_layers": (20,),
+                "width_group_ids": (),
+                "width_targets": ("self_attn", "mlp"),
+            },
             benchmark_score=0.9,
             latency_p95_seconds=0.2,
             state="COMPLETE",
@@ -2850,6 +2855,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(restored_config.search_space.width_keep_ratios, (0.9, 0.99))
         self.assertEqual(restored_config.search_space.width_group_choices[0].group_id, "layer0.self_attn.head0")
         self.assertEqual(restored_results[3].candidate_id, "candidate-roundtrip")
+        self.assertEqual(restored_results[3].params["depth_layers"], (20,))
+        self.assertEqual(restored_results[3].params["width_group_ids"], ())
+        self.assertEqual(restored_results[3].params["width_targets"], ("self_attn", "mlp"))
         self.assertEqual(restored_results[3].failure_modes, ("existing",))
 
     def test_launch_benchmark_worker_subprocess_sets_isolation_env(self):

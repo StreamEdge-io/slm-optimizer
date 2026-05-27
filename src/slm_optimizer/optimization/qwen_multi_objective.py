@@ -1351,6 +1351,9 @@ def _config_from_worker_payload(payload: Mapping[str, object]) -> QwenMultiObjec
 def _trial_result_from_worker_payload(payload: Mapping[str, object]) -> QwenMultiObjectiveTrialResult:
     data = dict(payload)
     data["params"] = dict(data.get("params", {}))
+    for key in ("depth_layers", "width_group_ids", "width_targets"):
+        if isinstance(data["params"].get(key), list):
+            data["params"][key] = tuple(data["params"][key])
     data["recipe"] = dict(data.get("recipe", {}))
     data["metrics"] = {str(key): float(value) for key, value in dict(data.get("metrics", {})).items()}
     data["failure_modes"] = tuple(data.get("failure_modes", ()))
