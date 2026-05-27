@@ -2396,6 +2396,7 @@ def _run_baseline_evaluation(
                 batch_size=config.tinybenchmarks_batch_size,
                 local_files_only=config.local_files_only,
                 limit=config.tinybenchmarks_limit,
+                generation_max_tokens=config.tinybenchmarks_generation_max_tokens,
             )
         )
         if tinybench_report.failure_modes:

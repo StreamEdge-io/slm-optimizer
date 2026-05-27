@@ -3574,6 +3574,8 @@ class QwenBaselineMetricsTests(unittest.TestCase):
         self.assertNotIn("baseline.search.latency_p95_seconds", baseline_payload["metrics"])
 
     def test_original_model_baseline_metrics_and_candidate_deltas_are_reported(self):
+        tinybenchmarks_configs = []
+
         def quality_report(base_loss, candidate_loss, search_latency):
             return types.SimpleNamespace(
                 failure_modes=(),
@@ -3613,6 +3615,7 @@ class QwenBaselineMetricsTests(unittest.TestCase):
             )
 
         def fake_tinybenchmarks(config):
+            tinybenchmarks_configs.append(config)
             score = 0.9 if config.run_id.endswith("-baseline") else 0.82
             return TinyBenchmarksReport(
                 run_id=config.run_id,
@@ -3645,6 +3648,7 @@ class QwenBaselineMetricsTests(unittest.TestCase):
                     use_optuna=False,
                     materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
                     min_free_disk_gb=0.0,
+                    tinybenchmarks_generation_max_tokens=64,
                 ),
                 tinybenchmarks_runner=fake_tinybenchmarks,
             )
@@ -3655,6 +3659,9 @@ class QwenBaselineMetricsTests(unittest.TestCase):
 
         self.assertEqual(report.baseline_metrics["baseline.latency_p95_seconds"], 0.5)
         self.assertEqual(report.baseline_metrics["baseline.tinybenchmarks.composite_score"], 0.9)
+        self.assertEqual(tinybenchmarks_configs[0].run_id, "baseline-baseline")
+        self.assertEqual(tinybenchmarks_configs[0].generation_max_tokens, 64)
+        self.assertEqual(tinybenchmarks_configs[1].generation_max_tokens, 64)
         self.assertEqual(report.trials[0].metrics["deployment.latency_p95_delta_seconds"], -0.1)
         self.assertEqual(report.trials[0].metrics["deployment.latency_p95_delta_percent"], -0.2)
         self.assertEqual(report.trials[0].metrics["tinybenchmarks.composite_score_delta"], -0.08)
