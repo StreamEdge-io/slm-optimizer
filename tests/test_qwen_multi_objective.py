@@ -2610,6 +2610,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(metrics["kd.teacher_logits_transfer_latency_p95_seconds"], 0.0)
         self.assertEqual(kd_payload["mode"], KD_MODE_QWEN_TEACHER_STUDENT)
         self.assertEqual(kd_payload["loss_curve"], [kd_payload["loss_initial"], kd_payload["loss_final"]])
+        self.assertEqual(kd_payload["kd.loss.delta"], kd_payload["kd.loss.final"] - kd_payload["kd.loss.initial"])
+        self.assertEqual(kd_payload["kd_proxy_loss"], kd_payload["kd.loss.delta"])
         self.assertEqual(kd_payload["epochs"], 2)
         self.assertEqual(kd_payload["optimizer"], KD_OPTIMIZER_SGD)
         self.assertTrue(kd_payload["teacher_student_same_device"])

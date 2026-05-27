@@ -37,7 +37,7 @@ data:
           "id": 1,
           "targets": [
             {
-              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"kd\\.progress\\.percent\" | json",
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"kd.progress.percent\" | json",
               "refId": "A"
             },
             {
@@ -62,7 +62,7 @@ data:
           "id": 2,
           "targets": [
             {
-              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"kd\\.stage\\.duration_seconds_p95\" | json",
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"kd.stage.duration_seconds_p95\" | json",
               "refId": "A"
             },
             {
@@ -87,7 +87,7 @@ data:
           "id": 3,
           "targets": [
             {
-              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"kd\\.loss\\.initial\" | json",
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"kd.loss.initial\" | json",
               "refId": "A"
             },
             {
@@ -112,7 +112,7 @@ data:
           "id": 4,
           "targets": [
             {
-              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"kd\\.quality\\.final\" | json",
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"kd.quality.final\" | json",
               "refId": "A"
             },
             {
@@ -137,7 +137,7 @@ data:
           "id": 5,
           "targets": [
             {
-              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"kd\\.epoch\\.total\" | json",
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"kd.epoch.total\" | json",
               "refId": "A"
             },
             {
@@ -162,7 +162,7 @@ data:
           "id": 6,
           "targets": [
             {
-              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"kd\\.iteration\\.total\" | json",
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"kd.iteration.total\" | json",
               "refId": "A"
             },
             {

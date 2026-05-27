@@ -2074,7 +2074,7 @@ def _run_qwen_teacher_student_kd(
     transfer_p95 = _percentile(transfer_latencies, 95) if transfer_latencies else 0.0
     transfer_max = max(transfer_latencies) if transfer_latencies else 0.0
     loss_initial_value = float(loss_initial if loss_initial is not None else loss_final)
-    loss_delta = loss_initial_value - loss_final
+    loss_delta = loss_final - loss_initial_value
     kd_completed = float(len(loss_curve))
     kd_stage_duration = round(time.monotonic() - start, 6)
     kd_epoch_total = float(config.kd_epochs)
