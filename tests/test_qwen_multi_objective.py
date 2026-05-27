@@ -31,7 +31,12 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     QwenMultiObjectiveSearchSpace,
     QwenMultiObjectiveTrialResult,
     QwenStructuredWidthGroupChoice,
+    BENCHMARK_WORKER_THREAD_ENV,
     _benchmark_worker_failure_result,
+    _benchmark_worker_request_payload,
+    _benchmark_worker_results_from_payload,
+    _config_from_worker_payload,
+    _launch_benchmark_worker_subprocess,
     _CheckpointTrigger,
     _checkpoint_selection_for_trigger,
     _classify_trial_failure,
@@ -2715,6 +2720,46 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(evidence_payload["candidate_id"], "candidate")
         self.assertEqual(evidence_payload["batch"][0]["trial_number"], 7)
 
+    def test_benchmark_worker_failure_records_subprocess_evidence(self):
+        result = QwenMultiObjectiveTrialResult(
+            trial_number=9,
+            candidate_id="candidate-subprocess",
+            params={},
+            benchmark_score=0.9,
+            latency_p95_seconds=0.2,
+            state="COMPLETE",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = QwenMultiObjectiveConfig(run_id="worker-failure", output_dir=Path(directory))
+            failed = _benchmark_worker_failure_result(
+                config,
+                result,
+                "0",
+                RuntimeError("benchmark_worker_exit_code:139"),
+                Path(directory) / "benchmark-worker-evidence" / "worker-gpu-0.jsonl",
+                ((0, result, True),),
+                failure_metadata={
+                    "command": [sys.executable, "-m", "worker"],
+                    "request_path": "/tmp/request.json",
+                    "result_path": "/tmp/result.json",
+                    "stdout_path": "/tmp/stdout.log",
+                    "stderr_path": "/tmp/stderr.log",
+                    "exit_code": 139,
+                    "signal": None,
+                    "thread_env": BENCHMARK_WORKER_THREAD_ENV,
+                },
+            )
+
+        self.assertEqual(failed.failure_details["classification"], "worker_process_nonzero_exit")
+        self.assertEqual(failed.failure_details["exit_code"], 139)
+        self.assertEqual(failed.failure_details["stdout_path"], "/tmp/stdout.log")
+        self.assertEqual(failed.failure_details["stderr_path"], "/tmp/stderr.log")
+        self.assertEqual(failed.failure_details["request_path"], "/tmp/request.json")
+        self.assertEqual(failed.failure_details["thread_env"]["OMP_NUM_THREADS"], "1")
+
     def test_benchmark_worker_abrupt_failure_is_classified_and_logged_to_mlflow(self):
         result = QwenMultiObjectiveTrialResult(
             trial_number=8,
@@ -2767,6 +2812,83 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(tags["slm.trial.failed"], "true")
         self.assertEqual(tags["slm.failure.classification"], "worker_process_abrupt_exit")
         self.assertEqual(tags["slm.failure.category"], "benchmark_worker")
+        self.assertEqual(tags["slm.benchmark.gpu_device"], "2")
+        params = fake_mlflow.log_params.call_args.args[0]
+        self.assertNotIn("benchmark.gpu_device", params)
+
+    def test_benchmark_worker_payload_round_trip(self):
+        result = QwenMultiObjectiveTrialResult(
+            trial_number=11,
+            candidate_id="candidate-roundtrip",
+            params={
+                "depth_layer": 20,
+                "depth_layers": (20,),
+                "width_group_ids": (),
+                "width_targets": ("self_attn", "mlp"),
+            },
+            benchmark_score=0.9,
+            latency_p95_seconds=0.2,
+            state="COMPLETE",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            failure_modes=("existing",),
+            metrics={"quality.loss_regression": 0.01},
+        )
+        config = QwenMultiObjectiveConfig(
+            run_id="roundtrip",
+            output_dir=Path("/tmp/roundtrip"),
+            benchmark_gpu_devices=("0", "1"),
+            search_space=QwenMultiObjectiveSearchSpace(
+                width_keep_ratios=(0.9, 0.99),
+                width_group_choices=(QwenStructuredWidthGroupChoice("layer0.self_attn.head0", 0, "self_attn", 0),),
+            ),
+        )
+
+        payload = _benchmark_worker_request_payload(config, ((3, result, True),), {"base": 1.0}, "0")
+        restored_config = _config_from_worker_payload(payload["config"])
+        restored_results = _benchmark_worker_results_from_payload(
+            {"schema_version": "qwen-benchmark-worker-result-v1", "results": {"3": result.to_dict()}}
+        )
+
+        self.assertEqual(restored_config.output_dir, Path("/tmp/roundtrip"))
+        self.assertEqual(restored_config.benchmark_gpu_devices, ("0", "1"))
+        self.assertEqual(restored_config.search_space.width_keep_ratios, (0.9, 0.99))
+        self.assertEqual(restored_config.search_space.width_group_choices[0].group_id, "layer0.self_attn.head0")
+        self.assertEqual(restored_results[3].candidate_id, "candidate-roundtrip")
+        self.assertEqual(restored_results[3].params["depth_layers"], (20,))
+        self.assertEqual(restored_results[3].params["width_group_ids"], ())
+        self.assertEqual(restored_results[3].params["width_targets"], ("self_attn", "mlp"))
+        self.assertEqual(restored_results[3].failure_modes, ("existing",))
+
+    def test_launch_benchmark_worker_subprocess_sets_isolation_env(self):
+        result = QwenMultiObjectiveTrialResult(
+            trial_number=12,
+            candidate_id="candidate-launch",
+            params={},
+            benchmark_score=0.9,
+            latency_p95_seconds=0.2,
+            state="COMPLETE",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+        )
+        fake_process = mock.MagicMock()
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.subprocess.Popen",
+            return_value=fake_process,
+        ) as popen_mock:
+            worker = _launch_benchmark_worker_subprocess(
+                QwenMultiObjectiveConfig(run_id="launch", output_dir=Path(directory)),
+                ((0, result, True),),
+                {},
+                "1",
+            )
+            self.assertTrue(Path(worker["request_path"]).exists())
+
+        env = popen_mock.call_args.kwargs["env"]
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "1")
+        self.assertEqual(env["OMP_NUM_THREADS"], "1")
+        self.assertEqual(env["MKL_NUM_THREADS"], "1")
+        self.assertIn("qwen_multi_objective_benchmark_worker", " ".join(popen_mock.call_args.args[0]))
 
     def test_cli_accepts_parallel_benchmark_settings_from_environment(self):
         with mock.patch.dict(

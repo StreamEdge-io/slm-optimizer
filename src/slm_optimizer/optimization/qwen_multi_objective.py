@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import concurrent.futures
 import csv
 import hashlib
 import itertools
@@ -12,10 +11,11 @@ import math
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 import traceback
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
@@ -72,6 +72,14 @@ KD_OPTIMIZER_ADAMW = "adamw"
 KD_OPTIMIZERS = (KD_OPTIMIZER_SGD, KD_OPTIMIZER_ADAMW)
 ARCHITECTURE_DESCRIPTOR_VERSION = "qwen-architecture-changes-v1"
 WIDTH_MASK_SEED_DESCRIPTOR_VERSION = "qwen-width-mask-seed-v1"
+BENCHMARK_WORKER_REQUEST_SCHEMA_VERSION = "qwen-benchmark-worker-request-v1"
+BENCHMARK_WORKER_RESULT_SCHEMA_VERSION = "qwen-benchmark-worker-result-v1"
+BENCHMARK_WORKER_THREAD_ENV = {
+    "OMP_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "NUMEXPR_NUM_THREADS": "1",
+}
 
 
 @dataclass(frozen=True)
@@ -1051,27 +1059,100 @@ def _materialize_lean_calibration_candidates_parallel(
     batches: list[list[tuple[int, QwenMultiObjectiveTrialResult, bool]]] = [[] for _ in devices]
     for offset, item in enumerate(work):
         batches[offset % len(devices)].append(item)
-    with concurrent.futures.ProcessPoolExecutor(max_workers=worker_count) as executor:
-        futures = {
-            executor.submit(
-                _materialize_lean_calibration_candidate_worker_batch,
-                config,
-                batch,
-                dict(baseline_metrics),
-                device,
-            ): (batch, device)
-            for batch, device in zip(batches, devices)
-            if batch
-        }
-        for future in concurrent.futures.as_completed(futures):
-            batch, device = futures[future]
+    workers = [
+        _launch_benchmark_worker_subprocess(config, batch, dict(baseline_metrics), device)
+        for batch, device in zip(batches, devices)
+        if batch
+    ]
+    for worker in workers:
+        return_code = worker["process"].wait()
+        batch = worker["batch"]
+        device = str(worker["device"])
+        worker_log_path = Path(worker["worker_log_path"])
+        result_path = Path(worker["result_path"])
+        if return_code == 0 and result_path.exists():
             try:
-                results.update(future.result())
+                payload = json.loads(result_path.read_text(encoding="utf-8"))
+                worker_results = _benchmark_worker_results_from_payload(payload)
+                missing_indexes = [index for index, _, _ in batch if index not in worker_results]
+                if not missing_indexes:
+                    results.update(worker_results)
+                    continue
+                failure_exc = RuntimeError(f"benchmark_worker_result_missing_indexes:{missing_indexes}")
             except Exception as exc:
-                worker_log_path = _benchmark_worker_log_path(config, device)
-                for index, result, _ in batch:
-                    results[index] = _benchmark_worker_failure_result(config, result, device, exc, worker_log_path, batch)
+                failure_exc = RuntimeError(f"benchmark_worker_result_read_failed: {exc}")
+        else:
+            if return_code == 0:
+                failure_exc = RuntimeError("benchmark_worker_result_missing")
+            elif return_code < 0:
+                failure_exc = RuntimeError(f"benchmark_worker_signal:{-return_code}")
+            else:
+                failure_exc = RuntimeError(f"benchmark_worker_exit_code:{return_code}")
+        for index, result, _ in batch:
+            results[index] = _benchmark_worker_failure_result(
+                config,
+                result,
+                device,
+                failure_exc,
+                worker_log_path,
+                batch,
+                failure_metadata=_benchmark_worker_failure_metadata(worker, return_code),
+            )
     return results
+
+
+def _launch_benchmark_worker_subprocess(
+    config: QwenMultiObjectiveConfig,
+    batch: Sequence[tuple[int, QwenMultiObjectiveTrialResult, bool]],
+    baseline_metrics: Mapping[str, float],
+    gpu_device: str,
+) -> dict[str, object]:
+    worker_dir = config.output_dir / "benchmark-worker-subprocesses"
+    request_dir = worker_dir / "requests"
+    result_dir = worker_dir / "results"
+    stdout_dir = worker_dir / "stdout"
+    stderr_dir = worker_dir / "stderr"
+    for directory in (request_dir, result_dir, stdout_dir, stderr_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+    token = _safe_evidence_token(gpu_device)
+    request_path = request_dir / f"worker-gpu-{token}.json"
+    result_path = result_dir / f"worker-gpu-{token}.json"
+    stdout_path = stdout_dir / f"worker-gpu-{token}.log"
+    stderr_path = stderr_dir / f"worker-gpu-{token}.log"
+    worker_log_path = _benchmark_worker_log_path(config, gpu_device)
+    request_payload = _benchmark_worker_request_payload(config, batch, baseline_metrics, gpu_device)
+    request_path.write_text(json.dumps(request_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    env = os.environ.copy()
+    env.update(BENCHMARK_WORKER_THREAD_ENV)
+    env["CUDA_VISIBLE_DEVICES"] = gpu_device
+    command = [
+        sys.executable,
+        "-m",
+        "slm_optimizer.optimization.qwen_multi_objective_benchmark_worker",
+        "--request-path",
+        str(request_path),
+        "--result-path",
+        str(result_path),
+    ]
+    stdout_handle = stdout_path.open("wb")
+    stderr_handle = stderr_path.open("wb")
+    try:
+        process = subprocess.Popen(command, env=env, stdout=stdout_handle, stderr=stderr_handle)
+    finally:
+        stdout_handle.close()
+        stderr_handle.close()
+    return {
+        "process": process,
+        "command": command,
+        "device": gpu_device,
+        "batch": tuple(batch),
+        "worker_log_path": worker_log_path,
+        "request_path": request_path,
+        "result_path": result_path,
+        "stdout_path": stdout_path,
+        "stderr_path": stderr_path,
+        "thread_env": dict(BENCHMARK_WORKER_THREAD_ENV),
+    }
 
 
 def _materialize_lean_calibration_candidate_worker_batch(
@@ -1175,6 +1256,127 @@ def _materialize_lean_calibration_candidate_worker_batch(
             os.environ["CUDA_VISIBLE_DEVICES"] = previous
 
 
+def _benchmark_worker_request_payload(
+    config: QwenMultiObjectiveConfig,
+    batch: Sequence[tuple[int, QwenMultiObjectiveTrialResult, bool]],
+    baseline_metrics: Mapping[str, float],
+    gpu_device: str,
+) -> dict[str, object]:
+    return {
+        "schema_version": BENCHMARK_WORKER_REQUEST_SCHEMA_VERSION,
+        "config": _config_to_worker_payload(config),
+        "baseline_metrics": dict(baseline_metrics),
+        "gpu_device": gpu_device,
+        "batch": [
+            {
+                "index": index,
+                "result": result.to_dict(),
+                "retain_artifact": retain_artifact,
+            }
+            for index, result, retain_artifact in batch
+        ],
+    }
+
+
+def _run_benchmark_worker_request(request_path: Path, result_path: Path) -> None:
+    payload = json.loads(request_path.read_text(encoding="utf-8"))
+    if payload.get("schema_version") != BENCHMARK_WORKER_REQUEST_SCHEMA_VERSION:
+        raise ValueError(f"unsupported benchmark worker request schema: {payload.get('schema_version')}")
+    config = _config_from_worker_payload(payload["config"])
+    batch = tuple(
+        (
+            int(item["index"]),
+            _trial_result_from_worker_payload(item["result"]),
+            bool(item["retain_artifact"]),
+        )
+        for item in payload["batch"]
+    )
+    results = _materialize_lean_calibration_candidate_worker_batch(
+        config,
+        batch,
+        dict(payload["baseline_metrics"]),
+        str(payload["gpu_device"]),
+    )
+    result_payload = {
+        "schema_version": BENCHMARK_WORKER_RESULT_SCHEMA_VERSION,
+        "results": {str(index): result.to_dict() for index, result in results.items()},
+    }
+    result_path.parent.mkdir(parents=True, exist_ok=True)
+    result_path.write_text(json.dumps(result_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _benchmark_worker_results_from_payload(payload: Mapping[str, object]) -> dict[int, QwenMultiObjectiveTrialResult]:
+    if payload.get("schema_version") != BENCHMARK_WORKER_RESULT_SCHEMA_VERSION:
+        raise ValueError(f"unsupported benchmark worker result schema: {payload.get('schema_version')}")
+    results = payload.get("results")
+    if not isinstance(results, Mapping):
+        raise ValueError("benchmark worker result payload missing results")
+    return {int(index): _trial_result_from_worker_payload(result) for index, result in results.items()}
+
+
+def _config_to_worker_payload(config: QwenMultiObjectiveConfig) -> dict[str, object]:
+    return {item.name: _json_safe_worker_value(getattr(config, item.name)) for item in fields(QwenMultiObjectiveConfig)}
+
+
+def _json_safe_worker_value(value: object) -> object:
+    if isinstance(value, Path):
+        return str(value)
+    if is_dataclass(value) and not isinstance(value, type):
+        return {item.name: _json_safe_worker_value(getattr(value, item.name)) for item in fields(value)}
+    if isinstance(value, Mapping):
+        return {str(key): _json_safe_worker_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe_worker_value(item) for item in value]
+    return value
+
+
+def _config_from_worker_payload(payload: Mapping[str, object]) -> QwenMultiObjectiveConfig:
+    data = dict(payload)
+    search_space_payload = dict(data.pop("search_space"))
+    search_space_payload["depth_layer_counts"] = tuple(search_space_payload.get("depth_layer_counts", (1, 2)))
+    search_space_payload["width_keep_ratios"] = tuple(search_space_payload.get("width_keep_ratios", (1.0,)))
+    search_space_payload["width_targets"] = tuple(search_space_payload.get("width_targets", ("self_attn", "mlp")))
+    search_space_payload["width_group_ids"] = tuple(search_space_payload.get("width_group_ids", ()))
+    search_space_payload["width_group_targets"] = tuple(search_space_payload.get("width_group_targets", ()))
+    search_space_payload["width_group_choices"] = tuple(
+        QwenStructuredWidthGroupChoice(**dict(choice)) for choice in search_space_payload.get("width_group_choices", ())
+    )
+    data["search_space"] = QwenMultiObjectiveSearchSpace(**search_space_payload)
+    data["output_dir"] = Path(str(data["output_dir"]))
+    data["tinybenchmarks_tasks"] = tuple(data.get("tinybenchmarks_tasks", DEFAULT_TINYBENCHMARK_TASKS))
+    data["benchmark_gpu_devices"] = tuple(data.get("benchmark_gpu_devices", ()))
+    return QwenMultiObjectiveConfig(**data)
+
+
+def _trial_result_from_worker_payload(payload: Mapping[str, object]) -> QwenMultiObjectiveTrialResult:
+    data = dict(payload)
+    data["params"] = dict(data.get("params", {}))
+    for key in ("depth_layers", "width_group_ids", "width_targets"):
+        if isinstance(data["params"].get(key), list):
+            data["params"][key] = tuple(data["params"][key])
+    data["recipe"] = dict(data.get("recipe", {}))
+    data["metrics"] = {str(key): float(value) for key, value in dict(data.get("metrics", {})).items()}
+    data["failure_modes"] = tuple(data.get("failure_modes", ()))
+    data["failure_details"] = dict(data.get("failure_details", {}))
+    data["architecture_descriptor"] = dict(data.get("architecture_descriptor", {}))
+    return QwenMultiObjectiveTrialResult(**data)
+
+
+def _benchmark_worker_failure_metadata(worker: Mapping[str, object], return_code: int) -> dict[str, object]:
+    signal = -return_code if return_code < 0 else None
+    exit_code = return_code if return_code >= 0 else None
+    return {
+        "command": list(worker["command"]),
+        "request_path": str(worker["request_path"]),
+        "result_path": str(worker["result_path"]),
+        "stdout_path": str(worker["stdout_path"]),
+        "stderr_path": str(worker["stderr_path"]),
+        "exit_code": exit_code,
+        "signal": signal,
+        "thread_env": dict(worker["thread_env"]),
+    }
+
+
 def _benchmark_worker_failure_result(
     config: QwenMultiObjectiveConfig,
     result: QwenMultiObjectiveTrialResult,
@@ -1182,9 +1384,11 @@ def _benchmark_worker_failure_result(
     exc: Exception,
     worker_log_path: Path,
     batch: Sequence[tuple[int, QwenMultiObjectiveTrialResult, bool]],
+    failure_metadata: Mapping[str, object] | None = None,
 ) -> QwenMultiObjectiveTrialResult:
     now = time.time()
     classification = _classify_benchmark_worker_failure(exc)
+    failure_metadata = dict(failure_metadata or {})
     details: dict[str, object] = {
         "schema_version": "qwen-benchmark-worker-failure-v1",
         "classification": classification,
@@ -1195,10 +1399,14 @@ def _benchmark_worker_failure_result(
         "exception_type": type(exc).__name__,
         "message": str(exc),
         "worker_log_path": str(worker_log_path),
-        "stdout_path": None,
-        "stderr_path": None,
-        "exit_code": None,
-        "signal": None,
+        "stdout_path": failure_metadata.get("stdout_path"),
+        "stderr_path": failure_metadata.get("stderr_path"),
+        "exit_code": failure_metadata.get("exit_code"),
+        "signal": failure_metadata.get("signal"),
+        "request_path": failure_metadata.get("request_path"),
+        "result_path": failure_metadata.get("result_path"),
+        "command": failure_metadata.get("command"),
+        "thread_env": failure_metadata.get("thread_env"),
         "batch": [
             {
                 "candidate_id": batch_result.candidate_id,
@@ -1285,8 +1493,12 @@ def _append_benchmark_worker_event(path: Path, payload: Mapping[str, object]) ->
 
 def _classify_benchmark_worker_failure(exc: Exception) -> str:
     message = str(exc).lower()
-    if "terminated abruptly" in message or "process pool" in message:
+    if "terminated abruptly" in message or "process pool" in message or "signal:" in message:
         return "worker_process_abrupt_exit"
+    if "exit_code:" in message:
+        return "worker_process_nonzero_exit"
+    if "result_read_failed" in message or "result_missing" in message:
+        return "worker_result_read_failed"
     return "worker_exception"
 
 
@@ -3207,7 +3419,6 @@ def _log_trial_to_mlflow(
                 "kd.allow_high_memory": str(config.kd_allow_high_memory).lower(),
                 "kd.mlflow_log_interval": str(config.kd_mlflow_log_interval),
                 "finalist_top_k": str(config.finalist_top_k),
-                "benchmark.gpu_device": benchmark_gpu_device or "",
                 "checkpoint_materialization_enabled": str(config.checkpoint_materialization_enabled).lower(),
                 "checkpoint.selection_mode": config.checkpoint_selection_mode,
                 "checkpoint_tinybenchmarks_enabled": str(config.checkpoint_tinybenchmarks_enabled).lower(),
@@ -3251,6 +3462,7 @@ def _log_trial_to_mlflow(
             "slm.run_type": "candidate",
             "slm.stage": "qwen_multi_objective",
             "slm.materialization_policy": config.materialization_policy,
+            "slm.benchmark.gpu_device": benchmark_gpu_device or "",
             "slm.artifact.candidate": artifact_uri or "",
             "slm.failure_modes": "|".join(failure_modes),
             **_trial_status_tags(state=trial_state, failure_details=normalized_failure_details),
