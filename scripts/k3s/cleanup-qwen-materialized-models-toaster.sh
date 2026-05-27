@@ -82,6 +82,11 @@ safe_delete_list="$evidence_dir/delete-list.safe.txt"
 delete_log="$evidence_dir/delete.log"
 skip_list="$evidence_dir/delete-list.skip.txt"
 
+bytes_to_gigabytes() {
+  local bytes="$1"
+  awk -v b="$bytes" 'BEGIN { printf "%.2f", b / 1000 / 1000 / 1000 }'
+}
+
 is_safe_delete_path() {
   local path="$1"
   local path_real
@@ -153,15 +158,14 @@ done <"$delete_list"
 } >"$inventory_file"
 
 total_bytes="$(awk 'NR > 1 { total += $1 } END { printf "%.0f", total }' "$inventory_file")"
-total_gib="$((total_bytes / 1024 / 1024 / 1024))"
+total_gb="$(bytes_to_gigabytes "$total_bytes")"
 candidate_count="$(($(wc -l <"$safe_delete_list") + 0))"
 
 {
   echo "Evidence directory: $evidence_dir"
   echo "Candidate directories: $candidate_count"
   echo "Total discovered paths under scan roots: $(( $(wc -l <"$delete_list") + 0 ))"
-  echo "Reclaimable bytes: $total_bytes"
-  echo "Reclaimable GiB: $total_gib"
+  echo "Reclaimable (GB): $total_gb"
   echo "Mode: $([[ "$delete" == true ]] && echo delete || echo dry-run)"
 } | tee "$evidence_dir/summary.txt"
 
@@ -170,7 +174,7 @@ if [[ -s "$safe_delete_list" ]]; then
   sort -t$'\t' -k1,1nr "$inventory_file" | while IFS=$'\t' read -r bytes path; do
     [[ "$bytes" == "bytes" ]] && continue
     [[ -n "$path" ]] || continue
-    printf '  %s (%s bytes)\n' "$path" "$bytes"
+    printf '  %s (%s GB)\n' "$path" "$(bytes_to_gigabytes "$bytes")"
   done
 else
   echo "  (none)"
