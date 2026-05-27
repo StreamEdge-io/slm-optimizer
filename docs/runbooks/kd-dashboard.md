@@ -35,6 +35,8 @@ The dashboard covers:
 - pod phase, job duration, and queue admission state
 - KD failures and runtime events
 
+The KD panels now read both current Qwen KD telemetry events (`event=qwen_kd_telemetry`) and legacy `kd.*` logs so the same dashboard supports synthetic and true teacher-student runs.
+
 Duration panels use the p95 metrics emitted by the KD runtime.
 
 ## Apply
@@ -58,7 +60,7 @@ The validation script:
 - confirms the dashboard loads by UID
 - queries DCGM GPU utilization and framebuffer memory
 - queries pod phase and Kueue admission metrics
-- queries Loki for KD progress, p95 duration, loss, quality, token, CUDA memory, and failure signals
+- queries Loki for KD progress, p95 duration, loss, quality, token, CUDA memory, and failure signals from both the eventized Qwen telemetry path and the legacy `kd.*` schema.
 
 To capture evidence under `/tmp`:
 

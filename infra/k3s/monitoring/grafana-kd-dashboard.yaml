@@ -37,8 +37,12 @@ data:
           "id": 1,
           "targets": [
             {
-              "expr": "{namespace=\"slm-training\"} |~ \"kd\\\\.progress\\\\.percent|kd\\\\.epoch\\\\.completed|kd\\\\.iteration\\\\.completed\" | json",
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"kd.progress.percent\" | json",
               "refId": "A"
+            },
+            {
+              "expr": "{namespace=\"slm-training\"} |~ \"kd\\\\.progress\\\\.percent|kd\\\\.epoch\\\\.completed|kd\\\\.iteration\\\\.completed\" | json",
+              "refId": "B"
             }
           ],
           "title": "KD Progress",
@@ -58,8 +62,12 @@ data:
           "id": 2,
           "targets": [
             {
-              "expr": "{namespace=\"slm-training\"} |~ \"kd\\\\.stage\\\\.duration_seconds_p95|kd\\\\.epoch\\\\.duration_seconds_p95|kd\\\\.iteration\\\\.duration_seconds_p95\" | json",
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"kd.stage.duration_seconds_p95\" | json",
               "refId": "A"
+            },
+            {
+              "expr": "{namespace=\"slm-training\"} |~ \"kd\\\\.stage\\\\.duration_seconds_p95|kd\\\\.epoch\\\\.duration_seconds_p95|kd\\\\.iteration\\\\.duration_seconds_p95\" | json",
+              "refId": "B"
             }
           ],
           "title": "KD Duration p95",
@@ -79,8 +87,12 @@ data:
           "id": 3,
           "targets": [
             {
-              "expr": "{namespace=\"slm-training\"} |~ \"kd\\\\.loss\\\\.initial|kd\\\\.loss\\\\.final|kd\\\\.loss\\\\.delta|kd_proxy_loss\" | json",
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"kd.loss.initial\" | json",
               "refId": "A"
+            },
+            {
+              "expr": "{namespace=\"slm-training\"} |~ \"kd\\\\.loss\\\\.initial|kd\\\\.loss\\\\.final|kd\\\\.loss\\\\.delta|kd_proxy_loss\" | json",
+              "refId": "B"
             }
           ],
           "title": "KD Loss Health",
@@ -100,8 +112,12 @@ data:
           "id": 4,
           "targets": [
             {
-              "expr": "{namespace=\"slm-training\"} |~ \"kd\\\\.quality\\\\.final|kd\\\\.quality\\\\.target|kd\\\\.quality\\\\.gap|accuracy_delta|benchmark_score\" | json",
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"kd.quality.final\" | json",
               "refId": "A"
+            },
+            {
+              "expr": "{namespace=\"slm-training\"} |~ \"kd\\\\.quality\\\\.final|kd\\\\.quality\\\\.target|kd\\\\.quality\\\\.gap|accuracy_delta|benchmark_score\" | json",
+              "refId": "B"
             }
           ],
           "title": "KD Quality Gap",
@@ -121,8 +137,12 @@ data:
           "id": 5,
           "targets": [
             {
-              "expr": "{namespace=\"slm-training\"} |~ \"kd\\\\.epoch\\\\.total|kd\\\\.epoch\\\\.completed|kd\\\\.examples\\\\.count\" | json",
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"kd.epoch.total\" | json",
               "refId": "A"
+            },
+            {
+              "expr": "{namespace=\"slm-training\"} |~ \"kd\\\\.epoch\\\\.total|kd\\\\.epoch\\\\.completed|kd\\\\.examples\\\\.count\" | json",
+              "refId": "B"
             }
           ],
           "title": "Synthetic KD Epoch Summary",
@@ -142,8 +162,12 @@ data:
           "id": 6,
           "targets": [
             {
-              "expr": "{namespace=\"slm-training\"} |~ \"kd\\\\.iteration\\\\.total|kd\\\\.iteration\\\\.completed|kd\\\\.tokens\\\\.processed|kd\\\\.cuda\\\\.memory_allocated_mb\\\\.final\" | json",
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"kd.iteration.total\" | json",
               "refId": "A"
+            },
+            {
+              "expr": "{namespace=\"slm-training\"} |~ \"kd\\\\.iteration\\\\.total|kd\\\\.iteration\\\\.completed|kd\\\\.tokens\\\\.processed|kd\\\\.cuda\\\\.memory_allocated_mb\\\\.final\" | json",
+              "refId": "B"
             }
           ],
           "title": "True Teacher-Student Iteration Summary",

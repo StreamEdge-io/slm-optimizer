@@ -84,14 +84,23 @@ prom_query "sum by (phase) (kube_pod_status_phase{namespace=\"slm-training\"})" 
 echo "Prometheus Kueue query:"
 prom_query "kueue_admitted_workloads" | write_evidence "prometheus-kueue-admitted.json"
 
-echo "Loki KD progress query:"
-loki_query '{namespace="slm-training"} |~ "kd\\.progress\\.percent|kd\\.epoch\\.completed|kd\\.iteration\\.completed"' | write_evidence "loki-kd-progress.json"
+echo "Loki KD progress query (qwen telemetry):"
+loki_query '{namespace="slm-training"} |= "\"event\": \"qwen_kd_telemetry\"" |= "kd.progress.percent"' | write_evidence "loki-kd-progress-qwen-telemetry.json"
 
-echo "Loki KD duration query:"
-loki_query '{namespace="slm-training"} |~ "kd\\.stage\\.duration_seconds_p95|kd\\.epoch\\.duration_seconds_p95|kd\\.iteration\\.duration_seconds_p95"' | write_evidence "loki-kd-duration-p95.json"
+echo "Loki KD progress query (legacy):"
+loki_query '{namespace="slm-training"} |~ "kd\\.progress\\.percent|kd\\.epoch\\.completed|kd\\.iteration\\.completed"' | write_evidence "loki-kd-progress-legacy.json"
 
-echo "Loki KD loss and quality query:"
-loki_query '{namespace="slm-training"} |~ "kd\\.loss\\.delta|kd\\.quality\\.gap|kd_proxy_loss|accuracy_delta"' | write_evidence "loki-kd-loss-quality.json"
+echo "Loki KD duration query (qwen telemetry):"
+loki_query '{namespace="slm-training"} |= "\"event\": \"qwen_kd_telemetry\"" |= "kd.stage.duration_seconds_p95"' | write_evidence "loki-kd-duration-p95-qwen-telemetry.json"
+
+echo "Loki KD duration query (legacy):"
+loki_query '{namespace="slm-training"} |~ "kd\\.stage\\.duration_seconds_p95|kd\\.epoch\\.duration_seconds_p95|kd\\.iteration\\.duration_seconds_p95"' | write_evidence "loki-kd-duration-p95-legacy.json"
+
+echo "Loki KD loss and quality query (qwen telemetry):"
+loki_query '{namespace="slm-training"} |= "\"event\": \"qwen_kd_telemetry\"" |= "kd.loss.initial"' | write_evidence "loki-kd-loss-quality-qwen-telemetry.json"
+
+echo "Loki KD loss and quality query (legacy):"
+loki_query '{namespace="slm-training"} |~ "kd\\.loss\\.delta|kd\\.quality\\.gap|kd_proxy_loss|accuracy_delta|kd\\.loss\\.initial|kd\\.loss\\.final|kd\\.quality\\.final|kd\\.quality\\.target"' | write_evidence "loki-kd-loss-quality-legacy.json"
 
 echo "Loki KD runtime health query:"
 loki_query '{namespace="slm-training"} |~ "kd\\.tokens\\.processed|kd\\.cuda\\.memory_allocated_mb\\.final|hf_runtime_unavailable|cuda_unavailable|no_trainable_kd_proxy_parameters|Traceback|ERROR"' | write_evidence "loki-kd-runtime-health.json"
