@@ -2804,10 +2804,17 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(metrics["kd.teacher_student_same_device"], 1.0)
         self.assertEqual(metrics["kd.teacher_logits_transfer_count"], 0.0)
         self.assertEqual(metrics["kd.teacher_logits_transfer_latency_p95_seconds"], 0.0)
+        self.assertGreater(metrics["kd.wall_clock_seconds"], 0.0)
+        self.assertLessEqual(metrics["kd.started_at"], metrics["kd.finished_at"])
         self.assertEqual(kd_payload["mode"], KD_MODE_QWEN_TEACHER_STUDENT)
         self.assertEqual(kd_payload["loss_curve"], [kd_payload["loss_initial"], kd_payload["loss_final"]])
         self.assertEqual(kd_payload["kd.loss.delta"], kd_payload["kd.loss.final"] - kd_payload["kd.loss.initial"])
         self.assertEqual(kd_payload["kd_proxy_loss"], kd_payload["kd.loss.delta"])
+        self.assertEqual(kd_payload["kd.wall_clock_seconds"], metrics["kd.wall_clock_seconds"])
+        self.assertEqual(kd_payload["kd.started_at"], metrics["kd.started_at"])
+        self.assertEqual(kd_payload["kd.finished_at"], metrics["kd.finished_at"])
+        self.assertIn("started_at", kd_payload)
+        self.assertIn("finished_at", kd_payload)
         self.assertEqual(kd_payload["epochs"], 2)
         self.assertEqual(kd_payload["optimizer"], KD_OPTIMIZER_SGD)
         self.assertTrue(kd_payload["teacher_student_same_device"])
@@ -3722,6 +3729,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "deployment.latency_p95_seconds": 0.25,
                 "materialization.retained_artifact": 1.0,
                 "benchmark.worker_failed": 1.0,
+                "kd.started_at": 100.0,
+                "kd.finished_at": 112.5,
+                "kd.wall_clock_seconds": 12.5,
             },
             failure_details={
                 "classification": "pruning_runtime_exception",
@@ -3783,6 +3793,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             )
             prometheus = _prometheus_metrics(Path(directory), report)
 
+        payload = report.to_dict()
         params = fake_mlflow.log_params.call_args.args[0]
         metrics = fake_mlflow.log_metrics.call_args.args[0]
         tags = fake_mlflow.set_tags.call_args.args[0]
@@ -3801,12 +3812,17 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(metrics["summary.pareto_retained_count"], 1.0)
         self.assertEqual(metrics["summary.pareto_skipped_count"], 0.0)
         self.assertEqual(metrics["summary.benchmark_worker_failed_count"], 1.0)
+        self.assertEqual(metrics["summary.kd.timed_finalist_count"], 1.0)
+        self.assertEqual(metrics["summary.kd.wall_clock_total_seconds"], 12.5)
+        self.assertEqual(payload["kd_timing_summary"]["wall_clock_total_seconds"], 12.5)
+        self.assertEqual(payload["trials"][0]["kd_timing"]["kd.wall_clock_seconds"], 12.5)
         self.assertEqual(tags["slm.run_status"], "completed")
         self.assertEqual(tags["slm.failed_count"], "0")
         self.assertEqual(metrics["summary.pruning_runtime_exception_count"], 1.0)
         self.assertEqual(metrics["summary.quality_gate_rejection_count"], 0.0)
         self.assertIn("slm_qwen_optimizer_trial_deployment_latency_p95_seconds", prometheus)
         self.assertIn("slm_qwen_optimizer_benchmark_worker_failed 1.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_kd_wall_clock_total_seconds 12.5", prometheus)
         self.assertIn("slm_qwen_optimizer_pruning_runtime_exceptions 1.0", prometheus)
         self.assertIn(
             'slm_qwen_optimizer_trial_failure_classifications{classification="pruning_runtime_exception",category="pruning_runtime"} 1.0',

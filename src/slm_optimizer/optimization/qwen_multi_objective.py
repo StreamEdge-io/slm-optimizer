@@ -239,6 +239,7 @@ class QwenMultiObjectiveTrialResult:
             "architecture_hash": self.architecture_hash,
             "architecture_hash_suffix": self.architecture_hash_suffix,
             "architecture_descriptor": dict(self.architecture_descriptor),
+            "kd_timing": _trial_kd_timing(self.metrics),
         }
 
 
@@ -358,6 +359,7 @@ class QwenMultiObjectiveReport:
             "width_pruning_group_map_hash": self.width_pruning_group_map_hash,
             "checkpoint_materializations": [checkpoint.to_dict() for checkpoint in self.checkpoint_materializations],
             "baseline_metrics": dict(self.baseline_metrics),
+            "kd_timing_summary": _kd_timing_summary(self.trials),
             "trials": [trial.to_dict() for trial in self.trials],
         }
 
@@ -1378,6 +1380,7 @@ def _config_from_worker_payload(payload: Mapping[str, object]) -> QwenMultiObjec
 
 def _trial_result_from_worker_payload(payload: Mapping[str, object]) -> QwenMultiObjectiveTrialResult:
     data = dict(payload)
+    data.pop("kd_timing", None)
     data["params"] = dict(data.get("params", {}))
     for key in ("depth_layers", "width_group_ids", "width_targets"):
         if isinstance(data["params"].get(key), list):
@@ -2041,6 +2044,7 @@ def _run_qwen_teacher_student_kd(
     candidate_dir: Path,
     result: QwenMultiObjectiveTrialResult,
 ) -> dict[str, float]:
+    started_at = time.time()
     start = time.monotonic()
     torch, tokenizer_cls, model_cls = _require_hf_runtime()
     teacher_device, student_device = _resolve_kd_devices(torch, config)
@@ -2113,6 +2117,7 @@ def _run_qwen_teacher_student_kd(
     loss_initial_value = float(loss_initial if loss_initial is not None else loss_final)
     loss_delta = loss_final - loss_initial_value
     kd_completed = float(len(loss_curve))
+    finished_at = time.time()
     kd_stage_duration = round(time.monotonic() - start, 6)
     kd_epoch_total = float(config.kd_epochs)
     kd_progress_percent = round(kd_completed / kd_epoch_total * 100.0, 6) if kd_epoch_total > 0 else 0.0
@@ -2142,7 +2147,12 @@ def _run_qwen_teacher_student_kd(
         "loss_initial": loss_initial,
         "loss_final": loss_final,
         "loss_curve": loss_curve,
+        "started_at": datetime.fromtimestamp(started_at, timezone.utc).isoformat(),
+        "finished_at": datetime.fromtimestamp(finished_at, timezone.utc).isoformat(),
         "wall_clock_seconds": kd_stage_duration,
+        "kd.wall_clock_seconds": kd_stage_duration,
+        "kd.started_at": round(started_at, 6),
+        "kd.finished_at": round(finished_at, 6),
         "kd.progress.percent": kd_progress_percent,
         "kd.epoch.total": kd_epoch_total,
         "kd.epoch.completed": kd_completed,
@@ -2177,6 +2187,8 @@ def _run_qwen_teacher_student_kd(
         "kd.loss_curve.point_count": float(len(loss_curve)),
         "kd.loss_curve.mlflow_log_interval": float(config.kd_mlflow_log_interval),
         "kd.wall_clock_seconds": float(payload["wall_clock_seconds"]),
+        "kd.started_at": float(payload["kd.started_at"]),
+        "kd.finished_at": float(payload["kd.finished_at"]),
         "kd.device_strategy.auto": 1.0 if config.kd_device_strategy == KD_DEVICE_STRATEGY_AUTO else 0.0,
         "kd.device_strategy.split": 1.0 if not same_device else 0.0,
         "kd.teacher_student_same_device": 1.0 if same_device else 0.0,
@@ -2199,6 +2211,8 @@ def _run_primitive_kd(
     config: QwenMultiObjectiveConfig,
     result: QwenMultiObjectiveTrialResult,
 ) -> dict[str, float]:
+    started_at = time.time()
+    start = time.monotonic()
     pruning = PruningMetadata(
         regime="joint" if result.params.get("width_keep_ratio", 1.0) != 1.0 and _depth_layers_from_params(result.params) else "width-only",
         calibration_dataset="synthetic",
@@ -2224,6 +2238,7 @@ def _run_primitive_kd(
         KDConfig(kd_temperature=2.0, kd_alpha=1.0, learning_rate=0.4, epochs=config.kd_epochs, run_id=config.run_id),
         pruning,
     )
+    finished_at = time.time()
     return {
         "kd.enabled": 1.0,
         "kd.mode.qwen_teacher_student": 0.0,
@@ -2234,6 +2249,9 @@ def _run_primitive_kd(
         "kd.loss_delta": float(kd_result.metadata.metrics["kd_loss_initial"] - kd_result.metadata.metrics["kd_loss_final"]),
         "kd.loss_curve.point_count": float(len(kd_result.loss_curve)),
         "kd.loss_curve.mlflow_log_interval": float(config.kd_mlflow_log_interval),
+        "kd.wall_clock_seconds": round(time.monotonic() - start, 6),
+        "kd.started_at": round(started_at, 6),
+        "kd.finished_at": round(finished_at, 6),
         "kd.synthetic_benchmark_score": float(kd_result.metadata.final_quality),
     }
 
@@ -3734,6 +3752,7 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
 
 
 def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> dict[str, float]:
+    kd_timing = _kd_timing_summary(report.trials)
     metrics = {
         "summary.trial_count": float(report.trial_count),
         "summary.completed_count": float(report.completed_count),
@@ -3791,12 +3810,43 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
         "summary.benchmark_failure_count": float(
             sum(1 for trial in report.trials if trial.failure_details.get("category") == "benchmark")
         ),
+        "summary.kd.materialized_finalist_count": float(kd_timing["materialized_finalist_count"]),
+        "summary.kd.timed_finalist_count": float(kd_timing["timed_finalist_count"]),
+        "summary.kd.wall_clock_total_seconds": float(kd_timing["wall_clock_total_seconds"]),
+        "summary.kd.wall_clock_mean_seconds": float(kd_timing["wall_clock_mean_seconds"]),
+        "summary.kd.wall_clock_max_seconds": float(kd_timing["wall_clock_max_seconds"]),
     }
     usage = shutil.disk_usage(output_dir)
     metrics["disk.free_gb"] = usage.free / (1024**3)
     metrics["disk.min_free_gb"] = report.min_free_disk_gb
     metrics.update({f"summary.{key}": value for key, value in report.baseline_metrics.items()})
     return metrics
+
+
+def _trial_kd_timing(metrics: Mapping[str, float]) -> dict[str, float]:
+    timing: dict[str, float] = {}
+    for key in ("kd.started_at", "kd.finished_at", "kd.wall_clock_seconds"):
+        if key in metrics:
+            timing[key] = float(metrics[key])
+    return timing
+
+
+def _kd_timing_summary(trials: Sequence[QwenMultiObjectiveTrialResult]) -> dict[str, float]:
+    materialized_finalists = [trial for trial in trials if trial.materialized and trial.finalist_candidate]
+    timed = [trial for trial in materialized_finalists if "kd.wall_clock_seconds" in trial.metrics]
+    wall_times = [float(trial.metrics["kd.wall_clock_seconds"]) for trial in timed]
+    starts = [float(trial.metrics["kd.started_at"]) for trial in timed if "kd.started_at" in trial.metrics]
+    finishes = [float(trial.metrics["kd.finished_at"]) for trial in timed if "kd.finished_at" in trial.metrics]
+    total = sum(wall_times)
+    return {
+        "materialized_finalist_count": float(len(materialized_finalists)),
+        "timed_finalist_count": float(len(timed)),
+        "wall_clock_total_seconds": round(total, 6),
+        "wall_clock_mean_seconds": round(total / len(wall_times), 6) if wall_times else 0.0,
+        "wall_clock_max_seconds": round(max(wall_times), 6) if wall_times else 0.0,
+        "earliest_started_at": round(min(starts), 6) if starts else 0.0,
+        "latest_finished_at": round(max(finishes), 6) if finishes else 0.0,
+    }
 
 
 def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_front: Sequence[object]) -> None:
@@ -3831,6 +3881,9 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "latency_p95_seconds",
                 "depth_layers",
                 "search_wall_clock_seconds",
+                "kd_started_at",
+                "kd_finished_at",
+                "kd_wall_clock_seconds",
                 "search_latency_p95_seconds",
                 "deployment_latency_p95_seconds",
                 "checkpoint_materialized",
@@ -3865,6 +3918,9 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "latency_p95_seconds": trial.latency_p95_seconds,
                     "depth_layers": ",".join(str(index) for index in _depth_layers_from_params(trial.params)),
                     "search_wall_clock_seconds": trial.metrics.get("search.wall_clock_seconds", ""),
+                    "kd_started_at": trial.metrics.get("kd.started_at", ""),
+                    "kd_finished_at": trial.metrics.get("kd.finished_at", ""),
+                    "kd_wall_clock_seconds": trial.metrics.get("kd.wall_clock_seconds", ""),
                     "search_latency_p95_seconds": trial.metrics.get("search.latency_p95_seconds", ""),
                     "deployment_latency_p95_seconds": trial.metrics.get("deployment.latency_p95_seconds", ""),
                     "checkpoint_materialized": trial.metrics.get("checkpoint.materialized", ""),
@@ -3896,6 +3952,9 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
             "latency_p95_seconds": trial.latency_p95_seconds,
             "depth_layers": list(_depth_layers_from_params(trial.params)),
             "search_wall_clock_seconds": trial.metrics.get("search.wall_clock_seconds"),
+            "kd_started_at": trial.metrics.get("kd.started_at"),
+            "kd_finished_at": trial.metrics.get("kd.finished_at"),
+            "kd_wall_clock_seconds": trial.metrics.get("kd.wall_clock_seconds"),
             "search_latency_p95_seconds": trial.metrics.get("search.latency_p95_seconds"),
             "deployment_latency_p95_seconds": trial.metrics.get("deployment.latency_p95_seconds"),
             "checkpoint_materialized": trial.metrics.get("checkpoint.materialized"),
@@ -4426,6 +4485,12 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_calibrated Qwen optimizer calibrated candidates.",
         "# TYPE slm_qwen_optimizer_calibrated gauge",
         f"slm_qwen_optimizer_calibrated {summary_metrics['summary.calibrated_count']}",
+        "# HELP slm_qwen_optimizer_kd_wall_clock_total_seconds Total KD wall-clock seconds across materialized finalists.",
+        "# TYPE slm_qwen_optimizer_kd_wall_clock_total_seconds gauge",
+        f"slm_qwen_optimizer_kd_wall_clock_total_seconds {summary_metrics['summary.kd.wall_clock_total_seconds']}",
+        "# HELP slm_qwen_optimizer_kd_timed_finalists Materialized finalists with KD timing.",
+        "# TYPE slm_qwen_optimizer_kd_timed_finalists gauge",
+        f"slm_qwen_optimizer_kd_timed_finalists {summary_metrics['summary.kd.timed_finalist_count']}",
         "# HELP slm_qwen_optimizer_failed Qwen optimizer failed trials.",
         "# TYPE slm_qwen_optimizer_failed gauge",
         f"slm_qwen_optimizer_failed {summary_metrics['summary.failed_count']}",
