@@ -7,12 +7,13 @@ report_path="${SLM_QWEN_NON_FINALIST_CLEANUP_REPORT:-}"
 evidence_dir="${SLM_QWEN_NON_FINALIST_CLEANUP_EVIDENCE_DIR:-/tmp/slm-optimizer-nonfinalist-cleanup-$(date -u +%Y%m%dT%H%M%SZ)}"
 use_sudo="${SLM_QWEN_NON_FINALIST_CLEANUP_USE_SUDO:-0}"
 include_non_model_artifacts="${SLM_QWEN_NON_FINALIST_INCLUDE_NONMODEL_ARTIFACTS:-0}"
+cleanup_target="${SLM_QWEN_NON_FINALIST_CLEANUP_TARGET:-non-finalists}"
 
 usage() {
   cat <<'USAGE'
 Usage: scripts/k3s/cleanup-qwen-non-finalist-models-toaster.sh [options]
 
-Remove non-finalist model artifacts from a Qwen multi-objective run using
+Remove model artifacts from a Qwen multi-objective run using
 the run report as the retention source of truth.
 
 Options:
@@ -20,6 +21,10 @@ Options:
                          Default: /var/lib/slm-optimizer/qwen-multi-objective
   --report <path>        Path to qwen-multi-objective-report.json.
                          Default: <run-root>/qwen-multi-objective-report.json
+  --target <finalists|non-finalists|both>
+                         Select which trials to target.
+                         Default: non-finalists
+
   --delete               Delete paths. Omit for dry-run (default).
   --evidence-dir <path>  Evidence output directory.
                          Default: /tmp/slm-optimizer-nonfinalist-cleanup-<timestamp>
@@ -35,6 +40,8 @@ Environment:
   SLM_QWEN_NON_FINALIST_CLEANUP_USE_SUDO     Set to 1 to use sudo for deletion
   SLM_QWEN_NON_FINALIST_INCLUDE_NONMODEL_ARTIFACTS
                                              Set to 1 to include non-model artifacts.
+  SLM_QWEN_NON_FINALIST_CLEANUP_TARGET      Set to finalists, non-finalists, or both.
+                                           Default: non-finalists
 USAGE
 }
 
@@ -55,6 +62,19 @@ while [[ $# -gt 0 ]]; do
     --include-benchmark-artifacts)
       include_non_model_artifacts="1"
       shift
+      ;;
+    --target)
+      cleanup_target="$2"
+      case "$cleanup_target" in
+        finalists|non-finalists|both)
+          ;;
+        *)
+          echo "Invalid --target value: $cleanup_target" >&2
+          echo "Valid values: finalists, non-finalists, both" >&2
+          exit 2
+          ;;
+      esac
+      shift 2
       ;;
     --delete)
       delete=true
@@ -109,6 +129,24 @@ is_model_artifact_dir() {
   find "$path" -type f \( -name '*.safetensors' -o -name 'pytorch_model*.bin' \) | grep -q .
 }
 
+normalize_trial_number() {
+  local trial_number="$1"
+  if [[ -z "$trial_number" ]]; then
+    echo ""
+    return
+  fi
+
+  # Strip non-digits while keeping zero-padded and non-padded ids compatible.
+  trial_number="${trial_number//[^0-9]/}"
+
+  if [[ "$trial_number" =~ ^[0-9]+$ ]]; then
+    printf "%04d" "$((10#$trial_number))"
+    return
+  fi
+
+  echo "$trial_number"
+}
+
 add_if_present() {
   local path="$1"
   if [[ -d "$path" ]]; then
@@ -135,6 +173,11 @@ fi
 declare -A finalist
 while IFS= read -r trial; do
   [[ -z "$trial" ]] && continue
+  normalized_trial="$(normalize_trial_number "$trial")"
+  if [[ -n "$normalized_trial" ]]; then
+    finalist["$normalized_trial"]=1
+  fi
+  # Keep the report value as-is in case upstream formats are inconsistent.
   finalist["$trial"]=1
 done <"$finalist_lookup"
 
@@ -146,9 +189,27 @@ for trial_dir in "$run_root"/trial-*; do
     echo "$trial_dir" >> "$skip_list"
     continue
   fi
-  if [[ -n "${finalist["$trial_number"]+x}" ]]; then
-    continue
+  normalized_trial_number="$(normalize_trial_number "$trial_number")"
+  is_finalist=false
+  if [[ -n "${finalist["$trial_number"]+x}" ]] || [[ -n "${finalist["$normalized_trial_number"]+x}" ]]; then
+    is_finalist=true
   fi
+
+  case "$cleanup_target" in
+    finalists)
+      [[ "$is_finalist" == true ]] || continue
+      ;;
+    non-finalists)
+      [[ "$is_finalist" == false ]] || continue
+      ;;
+    both)
+      ;;
+    *)
+      echo "Unsupported cleanup target: $cleanup_target" >&2
+      exit 2
+      ;;
+  esac
+
   add_if_present "$trial_dir/calibration-materialization"
   add_if_present "$trial_dir/finalist-materialization"
   add_if_present "$trial_dir/materialization"
@@ -186,6 +247,7 @@ write_disk_evidence before
   echo "Evidence directory: $evidence_dir"
   echo "Run root: $run_root"
   echo "Run report: $report_path"
+  echo "Cleanup target: $cleanup_target"
   echo "Candidate directories: $safe_delete_count"
   echo "Reclaimable (GB): $total_gb"
   echo "Mode: $([[ "$delete" == true ]] && echo delete || echo dry-run)"
