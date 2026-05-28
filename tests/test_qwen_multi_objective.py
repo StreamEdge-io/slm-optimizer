@@ -364,6 +364,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             pareto_count=0,
             unique_candidate_count=len(trials),
             duplicate_candidate_count=0,
+            duplicate_pruned_count=0,
+            pruned_count=0,
             exhausted_search_space=False,
             requested_duration_seconds=None,
             effective_duration_gate=None,
@@ -820,6 +822,67 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(report.trials[1].metrics["search_space.duplicate_sampled"], 1.0)
         self.assertEqual(report.trials[1].metrics["search_space.duplicate_resampled"], 0.0)
         self.assertEqual(report.trials[1].metrics["search_space.exhausted"], 1.0)
+
+    def test_optuna_duplicate_recipe_is_pruned_before_evaluation(self):
+        try:
+            import optuna
+        except ImportError:
+            self.skipTest("optuna is not installed")
+
+        evaluated_trials: list[int] = []
+
+        def fake_trial(trial_number, params, config, *, tinybenchmarks_runner):
+            evaluated_trials.append(trial_number)
+            return QwenMultiObjectiveTrialResult(
+                trial_number=trial_number,
+                candidate_id=f"trial-{trial_number}",
+                params=dict(params),
+                benchmark_score=0.9,
+                latency_p95_seconds=0.2,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                metrics={},
+            )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_trial",
+            side_effect=fake_trial,
+        ):
+            storage_url = f"sqlite:///{Path(directory) / 'study.db'}"
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="optuna-duplicate-prune",
+                    study_name="optuna-duplicate-prune",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=2,
+                    search_space=QwenMultiObjectiveSearchSpace(
+                        depth_layer_min=20,
+                        depth_layer_max=20,
+                        depth_layer_counts=(1,),
+                        width_keep_ratios=(1.0,),
+                    ),
+                    use_optuna=True,
+                    optuna_storage_url=storage_url,
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    width_group_discovery_enabled=False,
+                    min_free_disk_gb=0.0,
+                )
+            )
+            study = optuna.load_study(study_name="optuna-duplicate-prune", storage=storage_url)
+
+        self.assertEqual(evaluated_trials, [0])
+        self.assertEqual(report.completed_count, 1)
+        self.assertEqual(report.failed_count, 0)
+        self.assertEqual(report.pruned_count, 1)
+        self.assertEqual(report.duplicate_candidate_count, 1)
+        self.assertEqual(report.duplicate_pruned_count, 1)
+        self.assertEqual(report.trials[1].state, "PRUNED")
+        self.assertEqual(report.trials[1].metrics["search_space.duplicate_pruned"], 1.0)
+        self.assertEqual(report.trials[1].metrics["materialization.skipped_per_trial"], 1.0)
+        self.assertEqual(report.trials[1].latency_p95_seconds, FAILED_TRIAL_LATENCY_P95_SECONDS)
+        self.assertEqual([trial.state for trial in study.trials], [optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.PRUNED])
 
     def test_min_duration_mode_runs_additional_trials_and_reports_stop_reason(self):
         def fake_trial(trial_number, params, config, *, tinybenchmarks_runner):
@@ -2289,10 +2352,18 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 self.seed = seed
 
         class FakeStudy:
+            def __init__(self):
+                self.next_trial_number = 0
+
             def optimize(self, objective, n_trials):
-                for number in range(n_trials):
+                for _ in range(n_trials):
                     trial = FakeTrial()
-                    trial.number = number
+                    trial.number = self.next_trial_number
+                    self.next_trial_number += 1
+                    trial.suggest_int = lambda name, low, high, *, trial=trial: min(high, low + trial.number)
+                    trial.suggest_categorical = (
+                        lambda name, choices, *, trial=trial: choices[min(len(choices) - 1, trial.number)]
+                    )
                     objective(trial)
 
         fake_optuna = types.SimpleNamespace(
@@ -2427,6 +2498,79 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         )
 
         self.assertEqual(finalists, {1, 2, 3})
+
+    def test_finalist_selection_keeps_one_candidate_per_architecture_hash(self):
+        trial_results = [
+            QwenMultiObjectiveTrialResult(
+                trial_number=0,
+                candidate_id="pareto-duplicate-a",
+                params={},
+                benchmark_score=0.96,
+                latency_p95_seconds=2.0,
+                state="COMPLETE",
+                pareto_candidate=True,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                metrics={"quality.proxy_score": 0.96},
+                architecture_hash="duplicate-hash",
+            ),
+            QwenMultiObjectiveTrialResult(
+                trial_number=1,
+                candidate_id="pareto-duplicate-b",
+                params={},
+                benchmark_score=0.95,
+                latency_p95_seconds=1.0,
+                state="COMPLETE",
+                pareto_candidate=True,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                metrics={"quality.proxy_score": 0.95},
+                architecture_hash="duplicate-hash",
+            ),
+            QwenMultiObjectiveTrialResult(
+                trial_number=2,
+                candidate_id="pareto-unique",
+                params={},
+                benchmark_score=0.9,
+                latency_p95_seconds=0.8,
+                state="COMPLETE",
+                pareto_candidate=True,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                metrics={"quality.proxy_score": 0.9},
+                architecture_hash="unique-pareto-hash",
+            ),
+            QwenMultiObjectiveTrialResult(
+                trial_number=3,
+                candidate_id="quality-duplicate",
+                params={},
+                benchmark_score=0.99,
+                latency_p95_seconds=10.0,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                metrics={"quality.proxy_score": 0.99},
+                architecture_hash="duplicate-hash",
+            ),
+            QwenMultiObjectiveTrialResult(
+                trial_number=4,
+                candidate_id="quality-unique",
+                params={},
+                benchmark_score=0.88,
+                latency_p95_seconds=3.0,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                metrics={"quality.proxy_score": 0.88},
+                architecture_hash="unique-quality-hash",
+            ),
+        ]
+
+        finalists = _select_finalist_trial_numbers(
+            trial_results,
+            {0, 1, 2},
+            finalist_top_k=1,
+            pareto_finalist_top_k=None,
+        )
+
+        self.assertEqual(finalists, {0, 2, 4})
 
     def test_pareto_finalist_top_k_zero_keeps_only_extra_quality_finalists(self):
         trial_results = [
@@ -2661,10 +2805,17 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(metrics["kd.teacher_student_same_device"], 1.0)
         self.assertEqual(metrics["kd.teacher_logits_transfer_count"], 0.0)
         self.assertEqual(metrics["kd.teacher_logits_transfer_latency_p95_seconds"], 0.0)
+        self.assertGreater(metrics["kd.wall_clock_seconds"], 0.0)
+        self.assertLessEqual(metrics["kd.started_at"], metrics["kd.finished_at"])
         self.assertEqual(kd_payload["mode"], KD_MODE_QWEN_TEACHER_STUDENT)
         self.assertEqual(kd_payload["loss_curve"], [kd_payload["loss_initial"], kd_payload["loss_final"]])
         self.assertEqual(kd_payload["kd.loss.delta"], kd_payload["kd.loss.final"] - kd_payload["kd.loss.initial"])
         self.assertEqual(kd_payload["kd_proxy_loss"], kd_payload["kd.loss.delta"])
+        self.assertEqual(kd_payload["kd.wall_clock_seconds"], metrics["kd.wall_clock_seconds"])
+        self.assertEqual(kd_payload["kd.started_at"], metrics["kd.started_at"])
+        self.assertEqual(kd_payload["kd.finished_at"], metrics["kd.finished_at"])
+        self.assertIn("started_at", kd_payload)
+        self.assertIn("finished_at", kd_payload)
         self.assertEqual(kd_payload["epochs"], 2)
         self.assertEqual(kd_payload["optimizer"], KD_OPTIMIZER_SGD)
         self.assertTrue(kd_payload["teacher_student_same_device"])
@@ -3579,6 +3730,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "deployment.latency_p95_seconds": 0.25,
                 "materialization.retained_artifact": 1.0,
                 "benchmark.worker_failed": 1.0,
+                "kd.started_at": 100.0,
+                "kd.finished_at": 112.5,
+                "kd.wall_clock_seconds": 12.5,
             },
             failure_details={
                 "classification": "pruning_runtime_exception",
@@ -3596,6 +3750,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             pareto_count=1,
             unique_candidate_count=1,
             duplicate_candidate_count=0,
+            duplicate_pruned_count=0,
+            pruned_count=0,
             exhausted_search_space=False,
             requested_duration_seconds=None,
             effective_duration_gate=None,
@@ -3638,6 +3794,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             )
             prometheus = _prometheus_metrics(Path(directory), report)
 
+        payload = report.to_dict()
         params = fake_mlflow.log_params.call_args.args[0]
         metrics = fake_mlflow.log_metrics.call_args.args[0]
         tags = fake_mlflow.set_tags.call_args.args[0]
@@ -3656,12 +3813,17 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(metrics["summary.pareto_retained_count"], 1.0)
         self.assertEqual(metrics["summary.pareto_skipped_count"], 0.0)
         self.assertEqual(metrics["summary.benchmark_worker_failed_count"], 1.0)
+        self.assertEqual(metrics["summary.kd.timed_finalist_count"], 1.0)
+        self.assertEqual(metrics["summary.kd.wall_clock_total_seconds"], 12.5)
+        self.assertEqual(payload["kd_timing_summary"]["wall_clock_total_seconds"], 12.5)
+        self.assertEqual(payload["trials"][0]["kd_timing"]["kd.wall_clock_seconds"], 12.5)
         self.assertEqual(tags["slm.run_status"], "completed")
         self.assertEqual(tags["slm.failed_count"], "0")
         self.assertEqual(metrics["summary.pruning_runtime_exception_count"], 1.0)
         self.assertEqual(metrics["summary.quality_gate_rejection_count"], 0.0)
         self.assertIn("slm_qwen_optimizer_trial_deployment_latency_p95_seconds", prometheus)
         self.assertIn("slm_qwen_optimizer_benchmark_worker_failed 1.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_kd_wall_clock_total_seconds 12.5", prometheus)
         self.assertIn("slm_qwen_optimizer_pruning_runtime_exceptions 1.0", prometheus)
         self.assertIn(
             'slm_qwen_optimizer_trial_failure_classifications{classification="pruning_runtime_exception",category="pruning_runtime"} 1.0',
@@ -3750,6 +3912,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             pareto_count=1,
             unique_candidate_count=2,
             duplicate_candidate_count=1,
+            duplicate_pruned_count=0,
+            pruned_count=0,
             exhausted_search_space=False,
             requested_duration_seconds=None,
             effective_duration_gate=None,
