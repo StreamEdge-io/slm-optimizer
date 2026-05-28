@@ -368,6 +368,7 @@ class QwenMultiObjectiveReport:
             "baseline_metrics": dict(self.baseline_metrics),
             "baseline_performance_summary": _baseline_performance_summary(self.baseline_metrics),
             "finalist_performance_summary": _finalist_performance_summary(self),
+            "finalist_failure_summary": _finalist_failure_summary(self),
             "quality_assessment_summary": _quality_assessment_summary(self),
             "operational_summary": _operational_summary(self),
             "stage_timing_summary": _stage_timing_summary(self),
@@ -3863,7 +3864,7 @@ def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict
 
     rows: list[dict[str, object]] = []
     for trial in report.trials:
-        if not trial.finalist_candidate:
+        if not _successful_finalized_candidate(trial):
             continue
         metrics = dict(trial.metrics)
         accuracy = _optional_float(metrics.get("tinybenchmarks.composite_score", trial.benchmark_score))
@@ -3898,16 +3899,48 @@ def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict
     return rows
 
 
+def _finalist_failure_summary(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    for trial in report.trials:
+        if not trial.finalist_candidate or _successful_finalized_candidate(trial):
+            continue
+        rows.append(
+            {
+                "trial_number": trial.trial_number,
+                "candidate_id": trial.candidate_id,
+                "state": trial.state,
+                "membership": _finalist_membership(trial),
+                "pruning_intervention": _pruning_intervention_summary(trial.params),
+                "failure_modes": list(trial.failure_modes),
+                "failure_classification": str(trial.failure_details.get("classification", "")),
+                "failure_category": str(trial.failure_details.get("category", "")),
+                "materialized": trial.materialized,
+                "artifact_uri": trial.artifact_uri or "",
+                "architecture_hash": trial.architecture_hash,
+            }
+        )
+    return rows
+
+
+def _successful_finalized_candidate(trial: QwenMultiObjectiveTrialResult) -> bool:
+    return trial.finalist_candidate and trial.state == "COMPLETE" and trial.materialized
+
+
 def _quality_assessment_summary(report: QwenMultiObjectiveReport) -> dict[str, object]:
     rows = _finalist_performance_summary(report)
     notes: list[str] = []
+    failed_finalists = _finalist_failure_summary(report)
     if not rows:
+        if failed_finalists:
+            notes.append(f"{len(failed_finalists)} finalist candidate(s) failed finalization and were excluded.")
         return {
             "best_quality_retention_candidate_id": None,
             "best_latency_candidate_id": None,
             "best_balanced_candidate_id": None,
-            "notes": ["No finalist candidates were selected."],
+            "notes": notes or ["No finalized finalist candidates were selected."],
         }
+    if failed_finalists:
+        notes.append(f"{len(failed_finalists)} finalist candidate(s) failed finalization and were excluded.")
 
     duplicates = sorted(
         {
@@ -4337,6 +4370,7 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
 def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
     baseline = _baseline_performance_summary(report.baseline_metrics)
     finalists = _finalist_performance_summary(report)
+    failed_finalists = _finalist_failure_summary(report)
     assessment = _quality_assessment_summary(report)
     operational = _operational_summary(report)
     timing = _stage_timing_summary(report)
@@ -4377,7 +4411,29 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             )
         )
     if not finalists:
-        lines.append("| | | | No finalists selected | | | | | | | | | |")
+        lines.append("| | | | No finalized finalists selected | | | | | | | | | |")
+    if failed_finalists:
+        lines.extend(
+            [
+                "",
+                "## Failed Finalists",
+                "",
+                "| Trial | Candidate | Set | Intervention | State | Classification | Category |",
+                "| ---: | --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for row in failed_finalists:
+            lines.append(
+                "| {trial_number} | {candidate_id} | {membership} | {pruning_intervention} | {state} | {classification} | {category} |".format(
+                    trial_number=row["trial_number"],
+                    candidate_id=row["candidate_id"],
+                    membership=row["membership"],
+                    pruning_intervention=row["pruning_intervention"],
+                    state=row["state"],
+                    classification=row["failure_classification"],
+                    category=row["failure_category"],
+                )
+            )
     lines.extend(
         [
             "",

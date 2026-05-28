@@ -3902,15 +3902,38 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             },
             architecture_hash="duplicate-profile",
         )
+        failed_finalist = QwenMultiObjectiveTrialResult(
+            trial_number=2,
+            candidate_id="failed-finalist",
+            params={
+                "depth_layers": (22,),
+                "width_keep_ratio": 0.9,
+                "width_targets": ("mlp",),
+                "width_target_family": "mlp",
+                "width_group_count": 1,
+            },
+            benchmark_score=0.99,
+            latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+            state="FAIL",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            finalist_candidate=True,
+            pareto_finalist_retained=True,
+            materialized=False,
+            failure_modes=("finalist_materialization_failed",),
+            failure_details={"classification": "materialization_failure", "category": "materialization"},
+            metrics={"search.wall_clock_seconds": 3.0},
+            architecture_hash="failed-profile",
+        )
         report = QwenMultiObjectiveReport(
             run_id="summary-report",
             study_name="summary-study",
             directions=("maximize", "minimize"),
-            trial_count=2,
+            trial_count=3,
             completed_count=2,
-            failed_count=0,
-            pareto_count=1,
-            unique_candidate_count=2,
+            failed_count=1,
+            pareto_count=2,
+            unique_candidate_count=3,
             duplicate_candidate_count=1,
             duplicate_pruned_count=0,
             pruned_count=0,
@@ -3937,7 +3960,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             image_reference="slm-optimizer:test",
             width_search_parameters={"width_keep_ratios": [0.9, 0.95], "width_targets": ["self_attn", "mlp"]},
             run_parameters={"benchmark_iterations": 10, "benchmark_max_new_tokens": 64},
-            trials=(pareto_trial, topk_trial),
+            trials=(pareto_trial, topk_trial, failed_finalist),
         )
 
         with tempfile.TemporaryDirectory() as directory:
@@ -3946,7 +3969,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             markdown = (Path(directory) / "qwen-finalist-summary.md").read_text(encoding="utf-8")
 
         row = payload["finalist_performance_summary"][0]
+        finalist_ids = {row["candidate_id"] for row in payload["finalist_performance_summary"]}
         self.assertEqual(payload["baseline_performance_summary"]["tinybenchmarks_composite_score"], 1.0)
+        self.assertNotIn("failed-finalist", finalist_ids)
+        self.assertEqual(payload["finalist_failure_summary"][0]["candidate_id"], "failed-finalist")
         self.assertEqual(row["accuracy_proportion_of_baseline"], 0.9)
         self.assertEqual(row["latency_proportion_of_baseline"], 0.5)
         self.assertEqual(row["throughput_proportion_of_baseline"], 0.8)
@@ -3954,9 +3980,13 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("attn", row["pruning_intervention"])
         self.assertEqual(payload["operational_summary"]["run_parameters"]["benchmark_iterations"], 10)
         self.assertEqual(payload["stage_timing_summary"]["kd_seconds"]["total_seconds"], 22.0)
-        self.assertTrue(payload["quality_assessment_summary"]["notes"])
+        self.assertTrue(
+            any("failed finalization" in note for note in payload["quality_assessment_summary"]["notes"])
+        )
         self.assertIn("attn", markdown)
         self.assertIn("topk-mlp", markdown)
+        self.assertIn("Failed Finalists", markdown)
+        self.assertIn("failed-finalist", markdown)
 
 
 class QwenBaselineMetricsTests(unittest.TestCase):
