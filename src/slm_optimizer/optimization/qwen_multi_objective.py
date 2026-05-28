@@ -281,6 +281,8 @@ class QwenMultiObjectiveReport:
     pareto_count: int
     unique_candidate_count: int
     duplicate_candidate_count: int
+    duplicate_pruned_count: int
+    pruned_count: int
     exhausted_search_space: bool
     requested_duration_seconds: float | None
     effective_duration_gate: str | None
@@ -324,6 +326,8 @@ class QwenMultiObjectiveReport:
             "pareto_count": self.pareto_count,
             "unique_candidate_count": self.unique_candidate_count,
             "duplicate_candidate_count": self.duplicate_candidate_count,
+            "duplicate_pruned_count": self.duplicate_pruned_count,
+            "pruned_count": self.pruned_count,
             "exhausted_search_space": self.exhausted_search_space,
             "requested_duration_seconds": self.requested_duration_seconds,
             "effective_duration_gate": self.effective_duration_gate,
@@ -484,10 +488,14 @@ def run_qwen_multi_objective_optimization(
         directions=("maximize", "minimize"),
         trial_count=len(ranked),
         completed_count=sum(1 for result in ranked if result.state == "COMPLETE"),
-        failed_count=sum(1 for result in ranked if result.state != "COMPLETE"),
+        failed_count=sum(1 for result in ranked if result.state not in {"COMPLETE", "PRUNED"}),
         pareto_count=len(pareto_front),
         unique_candidate_count=len(seen_recipe_keys),
         duplicate_candidate_count=duplicate_candidate_count,
+        duplicate_pruned_count=sum(
+            1 for result in ranked if result.metrics.get("search_space.duplicate_pruned") == 1.0
+        ),
+        pruned_count=sum(1 for result in ranked if result.state == "PRUNED"),
         exhausted_search_space=exhausted_search_space,
         requested_duration_seconds=_requested_duration_seconds(start, deadline_gate),
         effective_duration_gate=deadline_gate.source if deadline_gate else None,
@@ -537,6 +545,7 @@ def _compute_pareto_front(trial_results: Sequence[QwenMultiObjectiveTrialResult]
                 error=";".join(result.failure_modes) if result.failure_modes else None,
             )
             for result in trial_results
+            if result.state == "COMPLETE"
         )
     )
 
@@ -2997,6 +3006,15 @@ def _run_optuna_trials(
         duplicate_candidate_count += int(deduped.duplicate)
         exhausted_search_space = exhausted_search_space or deduped.exhausted_search_space
         seen_recipe_keys.add(_recipe_key_from_params(params))
+        if deduped.duplicate:
+            result = _duplicate_pruned_trial_result(
+                int(getattr(trial, "number")),
+                params,
+                config,
+                deduped,
+            )
+            trial_results.append(result)
+            raise optuna.TrialPruned(f"duplicate_qwen_recipe:{_recipe_key_from_params(params)}")
         result = _run_trial_with_resident_quality_evaluator(
             int(getattr(trial, "number")),
             params,
@@ -3020,6 +3038,56 @@ def _run_optuna_trials(
             baseline_metrics,
         )
     return duplicate_candidate_count, exhausted_search_space
+
+
+def _duplicate_pruned_trial_result(
+    trial_number: int,
+    params: Mapping[str, object],
+    config: QwenMultiObjectiveConfig,
+    deduped: _RecipeRecord,
+) -> QwenMultiObjectiveTrialResult:
+    architecture = _trial_architecture_identity(params, config)
+    candidate_id = f"trial-{trial_number:04d}-{architecture['hash_suffix']}"
+    recipe = _candidate_recipe(candidate_id, params, config, architecture=architecture)
+    metrics = {
+        "objective.benchmark_score": 0.0,
+        "objective.latency_p95_seconds": FAILED_TRIAL_LATENCY_P95_SECONDS,
+        "search_space.duplicate_sampled": 1.0,
+        "search_space.duplicate_resampled": 0.0,
+        "search_space.duplicate_pruned": 1.0,
+        "search_space.exhausted": 1.0 if deduped.exhausted_search_space else 0.0,
+        "materialization.skipped_per_trial": 1.0,
+        "materialization.retained_artifact": 0.0,
+    }
+    mlflow_run_id = _log_trial_to_mlflow(
+        config,
+        candidate_id,
+        params,
+        metrics,
+        artifact_uri=None,
+        failure_modes=(),
+        architecture=architecture,
+        trial_number=trial_number,
+        trial_state="PRUNED",
+    )
+    return QwenMultiObjectiveTrialResult(
+        trial_number=trial_number,
+        candidate_id=candidate_id,
+        params=dict(params),
+        benchmark_score=0.0,
+        latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+        state="PRUNED",
+        pareto_candidate=False,
+        materialization_policy=config.materialization_policy,
+        materialized=False,
+        artifact_uri=None,
+        mlflow_run_id=mlflow_run_id,
+        recipe=recipe,
+        metrics=metrics,
+        architecture_hash=str(architecture["hash"]),
+        architecture_hash_suffix=str(architecture["hash_suffix"]),
+        architecture_descriptor=dict(architecture["descriptor"]),
+    )
 
 
 def _run_trial_with_resident_quality_evaluator(
@@ -3459,6 +3527,7 @@ def _log_trial_to_mlflow(
     benchmark_gpu_device: str | None = None,
     failure_details: Mapping[str, object] | None = None,
     kd_loss_curve: Sequence[float] = (),
+    trial_state: str | None = None,
 ) -> str | None:
     if not config.mlflow_tracking_uri:
         return None
@@ -3522,7 +3591,7 @@ def _log_trial_to_mlflow(
                 )
             except Exception:
                 pass
-        trial_state = "FAIL" if failure_modes or failure_details else "COMPLETE"
+        trial_state = trial_state or ("FAIL" if failure_modes or failure_details else "COMPLETE")
         normalized_failure_details = dict(failure_details or {})
         if failure_modes and not normalized_failure_details:
             classification, category = _classify_trial_failure(failure_modes[0], stage="unknown")
@@ -3613,6 +3682,7 @@ def _log_report_summary_to_mlflow(config: QwenMultiObjectiveConfig, report: Qwen
                 "slm.materialization_policy": report.materialization_policy,
                 "slm.run_status": _summary_run_status(report),
                 "slm.failed_count": str(report.failed_count),
+                "slm.pruned_count": str(report.pruned_count),
                 "slm.completed_count": str(report.completed_count),
             }
         )
@@ -3668,8 +3738,10 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
         "summary.trial_count": float(report.trial_count),
         "summary.completed_count": float(report.completed_count),
         "summary.failed_count": float(report.failed_count),
+        "summary.pruned_count": float(report.pruned_count),
         "summary.unique_candidate_count": float(report.unique_candidate_count),
         "summary.duplicate_candidate_count": float(report.duplicate_candidate_count),
+        "summary.duplicate_pruned_count": float(report.duplicate_pruned_count),
         "summary.exhausted_search_space": float(report.exhausted_search_space),
         "summary.actual_duration_seconds": float(report.wall_clock_seconds),
         "summary.finalist_count": float(sum(1 for trial in report.trials if trial.finalist_candidate)),
@@ -4189,15 +4261,35 @@ def _select_finalist_trial_numbers(
     finalist_numbers = _select_pareto_finalist_trial_numbers(trial_results, pareto_numbers, pareto_finalist_top_k)
     if finalist_top_k == 0:
         return finalist_numbers
+    selected_architectures = {
+        _architecture_selection_key(trial)
+        for trial in trial_results
+        if trial.trial_number in finalist_numbers
+    }
     quality_ranked = sorted(
-        (trial for trial in trial_results if trial.state == "COMPLETE" and trial.trial_number not in pareto_numbers),
+        (
+            trial
+            for trial in trial_results
+            if trial.state == "COMPLETE"
+            and trial.trial_number not in pareto_numbers
+            and _architecture_selection_key(trial) not in selected_architectures
+        ),
         key=lambda trial: (
             -_quality_score(trial),
             trial.latency_p95_seconds,
             trial.trial_number,
         ),
     )
-    finalist_numbers.update(trial.trial_number for trial in quality_ranked[:finalist_top_k])
+    extra_selected = 0
+    for trial in quality_ranked:
+        architecture_key = _architecture_selection_key(trial)
+        if architecture_key in selected_architectures:
+            continue
+        finalist_numbers.add(trial.trial_number)
+        selected_architectures.add(architecture_key)
+        extra_selected += 1
+        if extra_selected >= finalist_top_k:
+            break
     return finalist_numbers
 
 
@@ -4206,20 +4298,38 @@ def _select_pareto_finalist_trial_numbers(
     pareto_numbers: set[int],
     pareto_finalist_top_k: int | None,
 ) -> set[int]:
-    if pareto_finalist_top_k is None or pareto_finalist_top_k < 0:
-        return set(pareto_numbers)
     if pareto_finalist_top_k == 0:
         return set()
     by_number = {trial.trial_number: trial for trial in trial_results}
     ranked = sorted(
-        (by_number[number] for number in pareto_numbers if number in by_number),
+        (
+            by_number[number]
+            for number in pareto_numbers
+            if number in by_number and by_number[number].state == "COMPLETE"
+        ),
         key=lambda trial: (
             -_quality_score(trial),
             trial.latency_p95_seconds,
             trial.trial_number,
         ),
     )
-    return {trial.trial_number for trial in ranked[:pareto_finalist_top_k]}
+    selected: set[int] = set()
+    selected_architectures: set[str] = set()
+    for trial in ranked:
+        architecture_key = _architecture_selection_key(trial)
+        if architecture_key in selected_architectures:
+            continue
+        selected.add(trial.trial_number)
+        selected_architectures.add(architecture_key)
+        if pareto_finalist_top_k is not None and pareto_finalist_top_k >= 0 and len(selected) >= pareto_finalist_top_k:
+            break
+    return selected
+
+
+def _architecture_selection_key(trial: QwenMultiObjectiveTrialResult) -> str:
+    if trial.architecture_hash:
+        return f"hash:{trial.architecture_hash}"
+    return f"candidate:{trial.candidate_id}"
 
 
 def _quality_score(trial: QwenMultiObjectiveTrialResult) -> float:
@@ -4319,6 +4429,9 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_failed Qwen optimizer failed trials.",
         "# TYPE slm_qwen_optimizer_failed gauge",
         f"slm_qwen_optimizer_failed {summary_metrics['summary.failed_count']}",
+        "# HELP slm_qwen_optimizer_pruned Qwen optimizer pruned trials.",
+        "# TYPE slm_qwen_optimizer_pruned gauge",
+        f"slm_qwen_optimizer_pruned {summary_metrics['summary.pruned_count']}",
         "# HELP slm_qwen_optimizer_benchmark_worker_failed Qwen optimizer benchmark worker failures.",
         "# TYPE slm_qwen_optimizer_benchmark_worker_failed gauge",
         f"slm_qwen_optimizer_benchmark_worker_failed {summary_metrics['summary.benchmark_worker_failed_count']}",
@@ -4336,6 +4449,9 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_duplicate_candidates Duplicate Qwen optimizer recipes sampled in the run.",
         "# TYPE slm_qwen_optimizer_duplicate_candidates gauge",
         f"slm_qwen_optimizer_duplicate_candidates {summary_metrics['summary.duplicate_candidate_count']}",
+        "# HELP slm_qwen_optimizer_duplicate_pruned Duplicate Qwen optimizer recipes pruned before evaluation.",
+        "# TYPE slm_qwen_optimizer_duplicate_pruned gauge",
+        f"slm_qwen_optimizer_duplicate_pruned {summary_metrics['summary.duplicate_pruned_count']}",
         "# HELP slm_qwen_optimizer_checkpoints Qwen optimizer checkpoint materialization attempts.",
         "# TYPE slm_qwen_optimizer_checkpoints gauge",
         f"slm_qwen_optimizer_checkpoints {summary_metrics['summary.checkpoint_count']}",
