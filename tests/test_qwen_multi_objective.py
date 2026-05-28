@@ -2865,8 +2865,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 worker_log_path,
                 ((0, result, True),),
             )
-            evidence_path = Path(failed.failure_details["evidence_path"])
-            evidence_payload = json.loads(evidence_path.read_text(encoding="utf-8"))
+            evidence_dir = Path(directory) / "benchmark-worker-failures"
 
         self.assertEqual(failed.state, "FAIL")
         self.assertEqual(failed.benchmark_score, 0.0)
@@ -2877,9 +2876,12 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("benchmark_worker_failed: process died", failed.failure_modes)
         self.assertEqual(failed.metrics["benchmark.worker_failed"], 1.0)
         self.assertEqual(failed.failure_details["classification"], "worker_exception")
-        self.assertEqual(failed.failure_details["worker_log_path"], str(worker_log_path))
-        self.assertEqual(evidence_payload["candidate_id"], "candidate")
-        self.assertEqual(evidence_payload["batch"][0]["trial_number"], 7)
+        self.assertEqual(failed.failure_details["category"], "benchmark_worker")
+        self.assertEqual(failed.failure_details["stage"], "finalist_benchmark")
+        self.assertEqual(failed.failure_details["run_id"], "worker-failure")
+        self.assertEqual(failed.failure_details["loki_hint"]["candidate_id"], "candidate")
+        self.assertIn('namespace="slm-training"', failed.failure_details["loki_hint"]["query"])
+        self.assertFalse(evidence_dir.exists())
 
     def test_benchmark_worker_failure_records_subprocess_evidence(self):
         result = QwenMultiObjectiveTrialResult(
@@ -2916,10 +2918,11 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         self.assertEqual(failed.failure_details["classification"], "worker_process_nonzero_exit")
         self.assertEqual(failed.failure_details["exit_code"], 139)
-        self.assertEqual(failed.failure_details["stdout_path"], "/tmp/stdout.log")
-        self.assertEqual(failed.failure_details["stderr_path"], "/tmp/stderr.log")
-        self.assertEqual(failed.failure_details["request_path"], "/tmp/request.json")
-        self.assertEqual(failed.failure_details["thread_env"]["OMP_NUM_THREADS"], "1")
+        self.assertNotIn("stdout_path", failed.failure_details)
+        self.assertNotIn("stderr_path", failed.failure_details)
+        self.assertNotIn("request_path", failed.failure_details)
+        self.assertNotIn("thread_env", failed.failure_details)
+        self.assertEqual(failed.failure_details["loki_hint"]["trial_number"], "9")
 
     def test_benchmark_worker_abrupt_failure_is_classified_and_logged_to_mlflow(self):
         result = QwenMultiObjectiveTrialResult(
@@ -2967,7 +2970,12 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(failed.metrics["benchmark.worker_failure_abrupt_exit"], 1.0)
         fake_mlflow.start_run.assert_called_once_with(run_id="existing-run", run_name="worker-failure-candidate-abrupt")
         fake_mlflow.log_dict.assert_called_once()
+        failure_payload = fake_mlflow.log_dict.call_args.args[0]
         self.assertEqual(fake_mlflow.log_dict.call_args.args[1], "failure-details.json")
+        self.assertEqual(failure_payload["schema_version"], "qwen-benchmark-worker-failure-v1")
+        self.assertEqual(failure_payload["stage"], "finalist_benchmark")
+        self.assertEqual(failure_payload["loki_hint"]["run_id"], "worker-failure")
+        self.assertIn("worker-failure", failure_payload["loki_hint"]["query"])
         tags = fake_mlflow.set_tags.call_args.args[0]
         self.assertEqual(tags["slm.trial.state"], "FAIL")
         self.assertEqual(tags["slm.trial.failed"], "true")
@@ -3638,7 +3646,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(params["trial.0.materialized"], "true")
         self.assertEqual(params["trial.0.artifact_uri"], "s3://candidate")
         self.assertEqual(params["trial.0.failure_classification"], "pruning_runtime_exception")
-        self.assertEqual(params["trial.0.failure_evidence_path"], "/tmp/failure.json")
+        self.assertNotIn("trial.0.failure_evidence_path", params)
         self.assertEqual(params["benchmark_gpu_devices"], "1,2")
         self.assertEqual(params["benchmark_max_parallelism"], "2")
         self.assertEqual(params["pareto_finalist_top_k"], "1")
