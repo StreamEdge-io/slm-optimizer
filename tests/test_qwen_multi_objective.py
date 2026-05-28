@@ -46,6 +46,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _parse_benchmark_gpu_devices,
     _move_batch_to_device,
     _move_teacher_logits_to_student_device,
+    _optimizer_exit_code,
     _resolve_kd_devices,
     _run_primitive_kd,
     _run_qwen_teacher_student_kd,
@@ -331,6 +332,56 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         )
         baseline_patch.start()
         self.addCleanup(baseline_patch.stop)
+
+    def _report_for_exit_code(
+        self,
+        *,
+        completed_count: int,
+        failed_trials: tuple[QwenMultiObjectiveTrialResult, ...],
+    ) -> QwenMultiObjectiveReport:
+        complete_trials = tuple(
+            QwenMultiObjectiveTrialResult(
+                trial_number=index,
+                candidate_id=f"complete-{index}",
+                params={},
+                benchmark_score=1.0,
+                latency_p95_seconds=1.0,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            )
+            for index in range(completed_count)
+        )
+        trials = (*complete_trials, *failed_trials)
+        return QwenMultiObjectiveReport(
+            run_id="exit-code",
+            study_name="exit-code",
+            directions=("maximize", "minimize"),
+            trial_count=len(trials),
+            completed_count=completed_count,
+            failed_count=len(failed_trials),
+            pareto_count=0,
+            unique_candidate_count=len(trials),
+            duplicate_candidate_count=0,
+            exhausted_search_space=False,
+            requested_duration_seconds=None,
+            effective_duration_gate=None,
+            stop_reason="trial_count_reached",
+            wall_clock_seconds=1.0,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            finalist_top_k=1,
+            benchmark_gpu_devices=(),
+            benchmark_max_parallelism=1,
+            pareto_finalist_top_k=0,
+            kd_mode=KD_MODE_DISABLED,
+            kd_epochs=0,
+            pareto_retained_count=0,
+            pareto_skipped_count=0,
+            extra_quality_finalist_count=0,
+            latency_calibration_enabled=True,
+            latency_calibration_count=1,
+            trials=trials,
+        )
 
     def test_samples_qwen_trial_parameters(self):
         params = sample_qwen_multi_objective_params(
@@ -2667,6 +2718,63 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertFalse(config.latency_calibration_enabled)
         self.assertEqual(config.latency_calibration_count, 5)
         self.assertEqual(config.min_free_disk_gb, 12.5)
+
+    def test_optimizer_exit_code_allows_expected_quality_gate_rejections(self):
+        report = self._report_for_exit_code(
+            completed_count=1,
+            failed_trials=(
+                QwenMultiObjectiveTrialResult(
+                    trial_number=1,
+                    candidate_id="reject",
+                    params={},
+                    benchmark_score=0.0,
+                    latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+                    state="FAIL",
+                    pareto_candidate=False,
+                    materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                    failure_details={"classification": "quality_gate_rejection", "category": "quality_gate"},
+                ),
+            ),
+        )
+
+        self.assertEqual(_optimizer_exit_code(report), 0)
+
+    def test_optimizer_exit_code_fails_without_completed_candidates_or_for_runtime_failures(self):
+        quality_gate_only = self._report_for_exit_code(
+            completed_count=0,
+            failed_trials=(
+                QwenMultiObjectiveTrialResult(
+                    trial_number=1,
+                    candidate_id="reject",
+                    params={},
+                    benchmark_score=0.0,
+                    latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+                    state="FAIL",
+                    pareto_candidate=False,
+                    materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                    failure_details={"classification": "quality_gate_rejection", "category": "quality_gate"},
+                ),
+            ),
+        )
+        runtime_failure = self._report_for_exit_code(
+            completed_count=1,
+            failed_trials=(
+                QwenMultiObjectiveTrialResult(
+                    trial_number=2,
+                    candidate_id="runtime",
+                    params={},
+                    benchmark_score=0.0,
+                    latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+                    state="FAIL",
+                    pareto_candidate=False,
+                    materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                    failure_details={"classification": "pruning_runtime_exception", "category": "pruning_runtime"},
+                ),
+            ),
+        )
+
+        self.assertEqual(_optimizer_exit_code(quality_gate_only), 1)
+        self.assertEqual(_optimizer_exit_code(runtime_failure), 1)
 
     def test_benchmark_gpu_devices_parse_and_parallelism(self):
         self.assertEqual(_parse_benchmark_gpu_devices("1, 2,GPU-abc:def"), ("1", "2", "GPU-abc:def"))

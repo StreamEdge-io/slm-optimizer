@@ -3375,7 +3375,23 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
     print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
-    return 0 if report.failed_count == 0 else 1
+    return _optimizer_exit_code(report)
+
+
+def _optimizer_exit_code(report: QwenMultiObjectiveReport) -> int:
+    if report.failed_count == 0:
+        return 0
+    if report.completed_count <= 0:
+        return 1
+
+    failed_trials = [trial for trial in report.trials if trial.state.upper() == "FAIL"]
+    if failed_trials and all(
+        trial.failure_details and trial.failure_details.get("classification") == "quality_gate_rejection"
+        for trial in failed_trials
+    ):
+        return 0
+
+    return 1
 
 
 def _parse_csv_values(value: str, *, field_name: str) -> tuple[str, ...]:
