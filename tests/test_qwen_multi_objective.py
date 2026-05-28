@@ -57,6 +57,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _search_space_size,
     _select_finalist_trial_numbers,
     _use_parallel_benchmarking,
+    _write_reports,
     main,
     run_qwen_multi_objective_trial,
     run_qwen_multi_objective_optimization,
@@ -3667,6 +3668,131 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             prometheus,
         )
         self.assertIn("slm_qwen_optimizer_disk_free_gb", prometheus)
+
+    def test_final_report_summary_sections_include_performance_operational_and_markdown(self):
+        baseline_metrics = {
+            "baseline.tinybenchmarks.composite_score": 1.0,
+            "baseline.latency_p95_seconds": 0.5,
+            "baseline.tokens_per_second": 100.0,
+            "baseline.heldout_loss": 1.2,
+            "baseline.perplexity": 3.4,
+            "baseline.tinybenchmarks.wall_clock_seconds": 4.0,
+        }
+        pareto_trial = QwenMultiObjectiveTrialResult(
+            trial_number=0,
+            candidate_id="pareto-attn",
+            params={
+                "depth_layers": (20,),
+                "width_keep_ratio": 0.95,
+                "width_targets": ("self_attn",),
+                "width_target_family": "self_attn",
+                "width_group_count": 1,
+            },
+            benchmark_score=0.9,
+            latency_p95_seconds=0.25,
+            state="COMPLETE",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            finalist_candidate=True,
+            pareto_finalist_retained=True,
+            materialized=True,
+            metrics={
+                "tinybenchmarks.composite_score": 0.9,
+                "deployment.latency_p95_seconds": 0.25,
+                "benchmark.tokens_per_second": 80.0,
+                "kd.loss_initial": 0.7,
+                "kd.loss_final": 0.4,
+                "kd.wall_clock_seconds": 12.0,
+                "search.wall_clock_seconds": 1.0,
+                "benchmark.started_at": 100.0,
+                "benchmark.finished_at": 103.0,
+            },
+            architecture_hash="duplicate-profile",
+        )
+        topk_trial = QwenMultiObjectiveTrialResult(
+            trial_number=1,
+            candidate_id="topk-mlp",
+            params={
+                "depth_layers": (21,),
+                "width_keep_ratio": 0.9,
+                "width_targets": ("mlp",),
+                "width_target_family": "mlp",
+                "width_group_count": 1,
+            },
+            benchmark_score=0.85,
+            latency_p95_seconds=0.2,
+            state="COMPLETE",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            finalist_candidate=True,
+            extra_quality_finalist=True,
+            materialized=True,
+            metrics={
+                "tinybenchmarks.composite_score": 0.85,
+                "deployment.latency_p95_seconds": 0.2,
+                "benchmark.tokens_per_second": 90.0,
+                "kd.loss_initial": 0.8,
+                "kd.loss_final": 0.5,
+                "kd.wall_clock_seconds": 10.0,
+                "search.wall_clock_seconds": 2.0,
+                "benchmark.started_at": 110.0,
+                "benchmark.finished_at": 112.0,
+            },
+            architecture_hash="duplicate-profile",
+        )
+        report = QwenMultiObjectiveReport(
+            run_id="summary-report",
+            study_name="summary-study",
+            directions=("maximize", "minimize"),
+            trial_count=2,
+            completed_count=2,
+            failed_count=0,
+            pareto_count=1,
+            unique_candidate_count=2,
+            duplicate_candidate_count=1,
+            exhausted_search_space=False,
+            requested_duration_seconds=None,
+            effective_duration_gate=None,
+            stop_reason="trial_count_reached",
+            wall_clock_seconds=30.0,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            finalist_top_k=1,
+            benchmark_gpu_devices=("1", "2"),
+            benchmark_max_parallelism=2,
+            pareto_finalist_top_k=1,
+            kd_mode=KD_MODE_QWEN_TEACHER_STUDENT,
+            kd_epochs=300,
+            pareto_retained_count=1,
+            pareto_skipped_count=0,
+            extra_quality_finalist_count=1,
+            latency_calibration_enabled=True,
+            latency_calibration_count=2,
+            baseline_metrics=baseline_metrics,
+            model_id="Qwen/Qwen2-1.5B",
+            mlflow_experiment_name="qwen-summary",
+            image_reference="slm-optimizer:test",
+            width_search_parameters={"width_keep_ratios": [0.9, 0.95], "width_targets": ["self_attn", "mlp"]},
+            run_parameters={"benchmark_iterations": 10, "benchmark_max_new_tokens": 64},
+            trials=(pareto_trial, topk_trial),
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            _write_reports(Path(directory), report, ())
+            payload = json.loads((Path(directory) / "qwen-multi-objective-report.json").read_text(encoding="utf-8"))
+            markdown = (Path(directory) / "qwen-finalist-summary.md").read_text(encoding="utf-8")
+
+        row = payload["finalist_performance_summary"][0]
+        self.assertEqual(payload["baseline_performance_summary"]["tinybenchmarks_composite_score"], 1.0)
+        self.assertEqual(row["accuracy_proportion_of_baseline"], 0.9)
+        self.assertEqual(row["latency_proportion_of_baseline"], 0.5)
+        self.assertEqual(row["throughput_proportion_of_baseline"], 0.8)
+        self.assertEqual(row["kd_knowledge_recovery_proportion"], 0.9)
+        self.assertIn("attn", row["pruning_intervention"])
+        self.assertEqual(payload["operational_summary"]["run_parameters"]["benchmark_iterations"], 10)
+        self.assertEqual(payload["stage_timing_summary"]["kd_seconds"]["total_seconds"], 22.0)
+        self.assertTrue(payload["quality_assessment_summary"]["notes"])
+        self.assertIn("attn", markdown)
+        self.assertIn("topk-mlp", markdown)
 
 
 class QwenBaselineMetricsTests(unittest.TestCase):

@@ -310,6 +310,13 @@ class QwenMultiObjectiveReport:
     width_pruning_group_map_hash: str | None = None
     checkpoint_materializations: tuple[QwenCheckpointMaterializationRecord, ...] = ()
     baseline_metrics: Mapping[str, float] = field(default_factory=dict)
+    model_id: str = ""
+    mlflow_experiment_name: str = ""
+    image_reference: str = ""
+    resource_requests: Mapping[str, str] = field(default_factory=dict)
+    width_search_parameters: Mapping[str, object] = field(default_factory=dict)
+    run_parameters: Mapping[str, object] = field(default_factory=dict)
+    runtime_environment: Mapping[str, str] = field(default_factory=dict)
     trials: tuple[QwenMultiObjectiveTrialResult, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
@@ -354,6 +361,11 @@ class QwenMultiObjectiveReport:
             "width_pruning_group_map_hash": self.width_pruning_group_map_hash,
             "checkpoint_materializations": [checkpoint.to_dict() for checkpoint in self.checkpoint_materializations],
             "baseline_metrics": dict(self.baseline_metrics),
+            "baseline_performance_summary": _baseline_performance_summary(self.baseline_metrics),
+            "finalist_performance_summary": _finalist_performance_summary(self),
+            "quality_assessment_summary": _quality_assessment_summary(self),
+            "operational_summary": _operational_summary(self),
+            "stage_timing_summary": _stage_timing_summary(self),
             "trials": [trial.to_dict() for trial in self.trials],
         }
 
@@ -517,6 +529,13 @@ def run_qwen_multi_objective_optimization(
         width_pruning_group_map_hash=run_config.width_pruning_group_map_hash,
         checkpoint_materializations=tuple(checkpoint_state.records),
         baseline_metrics=baseline_metrics,
+        model_id=run_config.model_id,
+        mlflow_experiment_name=run_config.mlflow_experiment_name,
+        image_reference=_runtime_image_reference(),
+        resource_requests=_runtime_resource_requests(),
+        width_search_parameters=_width_search_parameters(run_config),
+        run_parameters=_run_parameters(run_config),
+        runtime_environment=_runtime_environment_summary(run_config),
         trials=ranked,
     )
     _write_reports(run_config.output_dir, report, pareto_front)
@@ -3727,6 +3746,326 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
     return metrics
 
 
+def _baseline_performance_summary(baseline_metrics: Mapping[str, float]) -> dict[str, float | None]:
+    return {
+        "tinybenchmarks_composite_score": _optional_float(baseline_metrics.get("baseline.tinybenchmarks.composite_score")),
+        "deployment_latency_p95_seconds": _optional_float(baseline_metrics.get("baseline.latency_p95_seconds")),
+        "throughput_tokens_per_second": _optional_float(baseline_metrics.get("baseline.tokens_per_second")),
+        "heldout_loss": _optional_float(baseline_metrics.get("baseline.heldout_loss")),
+        "perplexity": _optional_float(baseline_metrics.get("baseline.perplexity")),
+    }
+
+
+def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
+    baseline = report.baseline_metrics
+    baseline_score = _positive_float(baseline.get("baseline.tinybenchmarks.composite_score"))
+    baseline_latency = _positive_float(baseline.get("baseline.latency_p95_seconds"))
+    baseline_throughput = _positive_float(baseline.get("baseline.tokens_per_second"))
+    architecture_counts: dict[str, int] = {}
+    for trial in report.trials:
+        key = _equivalent_profile_key(trial)
+        architecture_counts[key] = architecture_counts.get(key, 0) + 1
+
+    rows: list[dict[str, object]] = []
+    for trial in report.trials:
+        if not trial.finalist_candidate:
+            continue
+        metrics = dict(trial.metrics)
+        accuracy = _optional_float(metrics.get("tinybenchmarks.composite_score", trial.benchmark_score))
+        latency = _optional_float(metrics.get("deployment.latency_p95_seconds", trial.latency_p95_seconds))
+        throughput = _optional_float(metrics.get("benchmark.tokens_per_second"))
+        accuracy_proportion = _ratio(accuracy, baseline_score)
+        latency_proportion = _ratio(latency, baseline_latency)
+        throughput_proportion = _ratio(throughput, baseline_throughput)
+        key = _equivalent_profile_key(trial)
+        rows.append(
+            {
+                "trial_number": trial.trial_number,
+                "candidate_id": trial.candidate_id,
+                "membership": _finalist_membership(trial),
+                "pareto_candidate": trial.pareto_candidate,
+                "top_k_candidate": trial.extra_quality_finalist,
+                "pruning_intervention": _pruning_intervention_summary(trial.params),
+                "accuracy": accuracy,
+                "accuracy_proportion_of_baseline": accuracy_proportion,
+                "latency_p95_seconds": latency,
+                "latency_proportion_of_baseline": latency_proportion,
+                "throughput_tokens_per_second": throughput,
+                "throughput_proportion_of_baseline": throughput_proportion,
+                "kd_knowledge_recovery_proportion": accuracy_proportion,
+                "kd_loss_initial": _optional_float(metrics.get("kd.loss_initial")),
+                "kd_loss_final": _optional_float(metrics.get("kd.loss_final")),
+                "architecture_hash": trial.architecture_hash,
+                "equivalent_profile_key": key,
+                "equivalent_profile_count": architecture_counts.get(key, 1),
+            }
+        )
+    return rows
+
+
+def _quality_assessment_summary(report: QwenMultiObjectiveReport) -> dict[str, object]:
+    rows = _finalist_performance_summary(report)
+    notes: list[str] = []
+    if not rows:
+        return {
+            "best_quality_retention_candidate_id": None,
+            "best_latency_candidate_id": None,
+            "best_balanced_candidate_id": None,
+            "notes": ["No finalist candidates were selected."],
+        }
+
+    duplicates = sorted(
+        {
+            str(row["equivalent_profile_key"])
+            for row in rows
+            if int(row.get("equivalent_profile_count", 1)) > 1
+        }
+    )
+    for key in duplicates:
+        notes.append(f"Equivalent candidate profile repeated for {key}.")
+    for row in rows:
+        intervention = str(row["pruning_intervention"]).lower()
+        latency_ratio = row.get("latency_proportion_of_baseline")
+        accuracy_ratio = row.get("accuracy_proportion_of_baseline")
+        if "width" in intervention and isinstance(latency_ratio, float) and isinstance(accuracy_ratio, float):
+            if latency_ratio >= 1.0 and accuracy_ratio < 1.0:
+                notes.append(
+                    f"{row['candidate_id']} width pruning did not improve p95 latency enough to justify quality loss."
+                )
+
+    best_quality = max(rows, key=lambda row: float(row.get("accuracy_proportion_of_baseline") or -1.0))
+    best_latency = min(rows, key=lambda row: float(row.get("latency_p95_seconds") or float("inf")))
+    best_balanced = max(rows, key=_balanced_quality_latency_score)
+    return {
+        "best_quality_retention_candidate_id": best_quality["candidate_id"],
+        "best_latency_candidate_id": best_latency["candidate_id"],
+        "best_balanced_candidate_id": best_balanced["candidate_id"],
+        "notes": notes,
+    }
+
+
+def _operational_summary(report: QwenMultiObjectiveReport) -> dict[str, object]:
+    return {
+        "image_reference": report.image_reference,
+        "model_id": report.model_id,
+        "run_id": report.run_id,
+        "mlflow_experiment_name": report.mlflow_experiment_name,
+        "study_name": report.study_name,
+        "trial_count": report.trial_count,
+        "completed_count": report.completed_count,
+        "failed_count": report.failed_count,
+        "unique_candidate_count": report.unique_candidate_count,
+        "duplicate_candidate_count": report.duplicate_candidate_count,
+        "finalist_top_k": report.finalist_top_k,
+        "pareto_finalist_top_k": report.pareto_finalist_top_k,
+        "kd_mode": report.kd_mode,
+        "kd_epochs": report.kd_epochs,
+        "benchmark_gpu_devices": list(report.benchmark_gpu_devices),
+        "benchmark_max_parallelism": report.benchmark_max_parallelism,
+        "width_search_parameters": dict(report.width_search_parameters),
+        "run_parameters": dict(report.run_parameters),
+        "resource_requests": dict(report.resource_requests),
+        "runtime_environment": dict(report.runtime_environment),
+    }
+
+
+def _stage_timing_summary(report: QwenMultiObjectiveReport) -> dict[str, object]:
+    search_durations = [
+        float(trial.metrics["search.wall_clock_seconds"])
+        for trial in report.trials
+        if "search.wall_clock_seconds" in trial.metrics
+    ]
+    benchmark_durations = [
+        float(trial.metrics["benchmark.finished_at"]) - float(trial.metrics["benchmark.started_at"])
+        for trial in report.trials
+        if trial.finalist_candidate and "benchmark.started_at" in trial.metrics and "benchmark.finished_at" in trial.metrics
+    ]
+    tinybench_durations = [
+        float(trial.metrics["tinybenchmarks.wall_clock_seconds"])
+        for trial in report.trials
+        if trial.finalist_candidate and "tinybenchmarks.wall_clock_seconds" in trial.metrics
+    ]
+    kd_durations = [
+        float(trial.metrics["kd.wall_clock_seconds"])
+        for trial in report.trials
+        if trial.finalist_candidate and "kd.wall_clock_seconds" in trial.metrics
+    ]
+    return {
+        "baseline_latency_benchmark_seconds": _optional_float(report.baseline_metrics.get("baseline.load_time_seconds")),
+        "baseline_tinybenchmarks_seconds": _optional_float(
+            report.baseline_metrics.get("baseline.tinybenchmarks.wall_clock_seconds")
+        ),
+        "quality_search": _duration_stats(search_durations),
+        "finalist_materialization_seconds": _duration_stats(
+            [
+                float(trial.metrics.get("materialization.wall_clock_seconds", 0.0))
+                for trial in report.trials
+                if trial.finalist_candidate and "materialization.wall_clock_seconds" in trial.metrics
+            ]
+        ),
+        "kd_seconds": _duration_stats(kd_durations),
+        "finalist_latency_benchmark_seconds": _duration_stats(benchmark_durations),
+        "finalist_tinybenchmarks_seconds": _duration_stats(tinybench_durations),
+        "total_wall_clock_seconds": report.wall_clock_seconds,
+    }
+
+
+def _optional_float(value: object) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _positive_float(value: object) -> float | None:
+    parsed = _optional_float(value)
+    if parsed is None or parsed <= 0.0:
+        return None
+    return parsed
+
+
+def _ratio(numerator: float | None, denominator: float | None) -> float | None:
+    if numerator is None or denominator is None or denominator == 0.0:
+        return None
+    return round(numerator / denominator, 6)
+
+
+def _duration_stats(values: Sequence[float]) -> dict[str, float]:
+    clean = sorted(float(value) for value in values if value >= 0.0)
+    if not clean:
+        return {"count": 0.0, "total_seconds": 0.0, "mean_seconds": 0.0, "median_seconds": 0.0, "p95_seconds": 0.0}
+    return {
+        "count": float(len(clean)),
+        "total_seconds": round(sum(clean), 6),
+        "mean_seconds": round(sum(clean) / len(clean), 6),
+        "median_seconds": round(_percentile(clean, 50), 6),
+        "p95_seconds": round(_percentile(clean, 95), 6),
+    }
+
+
+def _balanced_quality_latency_score(row: Mapping[str, object]) -> float:
+    quality = row.get("accuracy_proportion_of_baseline")
+    latency = row.get("latency_proportion_of_baseline")
+    if not isinstance(quality, float) or not isinstance(latency, float) or latency <= 0.0:
+        return -1.0
+    return quality / latency
+
+
+def _finalist_membership(trial: QwenMultiObjectiveTrialResult) -> str:
+    if trial.pareto_candidate and trial.extra_quality_finalist:
+        return "pareto+top-k"
+    if trial.pareto_candidate:
+        return "pareto"
+    if trial.extra_quality_finalist:
+        return "top-k"
+    return "finalist"
+
+
+def _pruning_intervention_summary(params: Mapping[str, object]) -> str:
+    depth_layers = _depth_layers_from_params(params)
+    parts = [f"depth layers {','.join(str(layer) for layer in depth_layers)}" if depth_layers else "no depth pruning"]
+    keep_ratio = float(params.get("width_keep_ratio", 1.0))
+    if keep_ratio < 1.0:
+        width_family = params.get("width_target_family")
+        width_targets = (str(width_family),) if width_family else tuple(str(target) for target in params.get("width_targets", ()))
+        normalized = ",".join(_normalize_width_target_name(target) for target in width_targets)
+        group_count = params.get("width_group_count", len(tuple(params.get("width_group_ids", ()))))
+        parts.append(f"width {normalized or 'unknown'} keep {keep_ratio:g} groups {group_count}")
+    else:
+        parts.append("no width pruning")
+    return "; ".join(parts)
+
+
+def _normalize_width_target_name(target: str) -> str:
+    if target == "self_attn":
+        return "attn"
+    return target
+
+
+def _equivalent_profile_key(trial: QwenMultiObjectiveTrialResult) -> str:
+    if trial.architecture_hash:
+        return f"architecture:{trial.architecture_hash}"
+    return f"recipe:{trial.recipe.get('candidate_id', trial.candidate_id)}"
+
+
+def _runtime_image_reference() -> str:
+    for name in ("SLM_QWEN_IMAGE_REFERENCE", "SLM_OPTIMIZER_IMAGE", "IMAGE_REFERENCE", "CONTAINER_IMAGE"):
+        value = os.environ.get(name)
+        if value:
+            return value
+    return ""
+
+
+def _runtime_resource_requests() -> dict[str, str]:
+    keys = (
+        "CPU_REQUEST",
+        "CPU_LIMIT",
+        "MEMORY_REQUEST",
+        "MEMORY_LIMIT",
+        "GPU_COUNT",
+        "SLM_QWEN_CPU_REQUEST",
+        "SLM_QWEN_CPU_LIMIT",
+        "SLM_QWEN_MEMORY_REQUEST",
+        "SLM_QWEN_MEMORY_LIMIT",
+        "SLM_QWEN_GPU_COUNT",
+    )
+    return {key: os.environ[key] for key in keys if os.environ.get(key)}
+
+
+def _runtime_environment_summary(config: QwenMultiObjectiveConfig) -> dict[str, str]:
+    return {
+        "namespace": os.environ.get("POD_NAMESPACE", ""),
+        "pod": os.environ.get("HOSTNAME", ""),
+        "job": os.environ.get("JOB_NAME", config.run_id),
+    }
+
+
+def _width_search_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
+    space = config.search_space
+    return {
+        "width_keep_ratios": list(space.width_keep_ratios),
+        "width_targets": list(space.width_targets),
+        "width_group_targets": list(space.width_group_targets),
+        "width_group_layer_min": space.width_group_layer_min,
+        "width_group_layer_max": space.width_group_layer_max,
+        "width_group_max_groups_per_trial": space.width_group_max_groups_per_trial,
+        "width_group_choice_count": len(space.width_group_choices),
+    }
+
+
+def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
+    return {
+        "trial_count": config.trial_count,
+        "completed_trial_deadline": config.run_until or "",
+        "min_duration_seconds": config.min_duration_seconds,
+        "max_deadline_trials": config.max_deadline_trials,
+        "materialization_policy": config.materialization_policy,
+        "finalist_top_k": config.finalist_top_k,
+        "pareto_finalist_top_k": config.pareto_finalist_top_k,
+        "kd_mode": config.kd_mode,
+        "kd_epochs": config.kd_epochs,
+        "kd_optimizer": config.kd_optimizer,
+        "kd_device_strategy": config.kd_device_strategy,
+        "kd_teacher_device": config.kd_teacher_device or "",
+        "kd_student_device": config.kd_student_device or "",
+        "kd_mlflow_log_interval": config.kd_mlflow_log_interval,
+        "benchmark_iterations": config.benchmark_iterations,
+        "benchmark_max_new_tokens": config.benchmark_max_new_tokens,
+        "benchmark_gpu_devices": list(config.benchmark_gpu_devices),
+        "benchmark_max_parallelism": config.benchmark_max_parallelism,
+        "tinybenchmarks_tasks": list(config.tinybenchmarks_tasks),
+        "tinybenchmarks_generation_max_tokens": config.tinybenchmarks_generation_max_tokens,
+        "checkpoint_materialization_enabled": config.checkpoint_materialization_enabled,
+        "checkpoint_interval_trials": config.checkpoint_interval_trials,
+        "checkpoint_interval_seconds": config.checkpoint_interval_seconds,
+        "checkpoint_top_k": config.checkpoint_top_k,
+        "checkpoint_retention_limit": config.checkpoint_retention_limit,
+        "checkpoint_selection_mode": config.checkpoint_selection_mode,
+    }
+
+
 def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_front: Sequence[object]) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     payload = report.to_dict()
@@ -3861,7 +4200,110 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
         json.dumps(tinybenchmarks_rows, indent=2, sort_keys=True),
         encoding="utf-8",
     )
+    (output_dir / "qwen-finalist-summary.md").write_text(_markdown_report_summary(report), encoding="utf-8")
     (output_dir / "qwen-optimizer-metrics.prom").write_text(_prometheus_metrics(output_dir, report), encoding="utf-8")
+
+
+def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
+    baseline = _baseline_performance_summary(report.baseline_metrics)
+    finalists = _finalist_performance_summary(report)
+    assessment = _quality_assessment_summary(report)
+    operational = _operational_summary(report)
+    timing = _stage_timing_summary(report)
+    lines = [
+        "# Qwen Optimization Summary",
+        "",
+        "## Baseline",
+        "",
+        "| Metric | Value |",
+        "| --- | ---: |",
+        f"| tinyBenchmarks composite accuracy | {_format_report_value(baseline['tinybenchmarks_composite_score'])} |",
+        f"| p95 deployment latency seconds | {_format_report_value(baseline['deployment_latency_p95_seconds'])} |",
+        f"| throughput tokens/sec | {_format_report_value(baseline['throughput_tokens_per_second'])} |",
+        f"| heldout loss | {_format_report_value(baseline['heldout_loss'])} |",
+        f"| perplexity | {_format_report_value(baseline['perplexity'])} |",
+        "",
+        "## Finalists",
+        "",
+        "| Trial | Candidate | Set | Intervention | Accuracy | Accuracy/base | Latency p95 | Latency/base | Throughput | Throughput/base | KD recovery | KD loss initial | KD loss final |",
+        "| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for row in finalists:
+        lines.append(
+            "| {trial_number} | {candidate_id} | {membership} | {pruning_intervention} | {accuracy} | {accuracy_base} | {latency} | {latency_base} | {throughput} | {throughput_base} | {kd_recovery} | {kd_initial} | {kd_final} |".format(
+                trial_number=row["trial_number"],
+                candidate_id=row["candidate_id"],
+                membership=row["membership"],
+                pruning_intervention=row["pruning_intervention"],
+                accuracy=_format_report_value(row["accuracy"]),
+                accuracy_base=_format_report_value(row["accuracy_proportion_of_baseline"]),
+                latency=_format_report_value(row["latency_p95_seconds"]),
+                latency_base=_format_report_value(row["latency_proportion_of_baseline"]),
+                throughput=_format_report_value(row["throughput_tokens_per_second"]),
+                throughput_base=_format_report_value(row["throughput_proportion_of_baseline"]),
+                kd_recovery=_format_report_value(row["kd_knowledge_recovery_proportion"]),
+                kd_initial=_format_report_value(row["kd_loss_initial"]),
+                kd_final=_format_report_value(row["kd_loss_final"]),
+            )
+        )
+    if not finalists:
+        lines.append("| | | | No finalists selected | | | | | | | | | |")
+    lines.extend(
+        [
+            "",
+            "## Quality Assessment",
+            "",
+            f"- Best quality retention: {_format_report_value(assessment['best_quality_retention_candidate_id'])}",
+            f"- Best latency: {_format_report_value(assessment['best_latency_candidate_id'])}",
+            f"- Best balanced: {_format_report_value(assessment['best_balanced_candidate_id'])}",
+        ]
+    )
+    for note in assessment.get("notes", ()):
+        lines.append(f"- {note}")
+    lines.extend(
+        [
+            "",
+            "## Operational Summary",
+            "",
+            "| Field | Value |",
+            "| --- | --- |",
+            f"| image reference | {_format_report_value(operational['image_reference'])} |",
+            f"| run ID | {report.run_id} |",
+            f"| MLflow experiment | {_format_report_value(report.mlflow_experiment_name)} |",
+            f"| study | {report.study_name} |",
+            f"| trials completed/failed | {report.completed_count}/{report.failed_count} |",
+            f"| unique/duplicate candidates | {report.unique_candidate_count}/{report.duplicate_candidate_count} |",
+            f"| finalist top-k / Pareto cap | {report.finalist_top_k}/{_format_report_value(report.pareto_finalist_top_k)} |",
+            f"| KD mode / epochs | {report.kd_mode}/{report.kd_epochs} |",
+            f"| benchmark GPUs / parallelism | {','.join(report.benchmark_gpu_devices)}/{report.benchmark_max_parallelism} |",
+            "",
+            "## Stage Timing",
+            "",
+            "| Stage | Count | Total seconds | Mean seconds | P95 seconds |",
+            "| --- | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for label, stats in (
+        ("quality search", timing["quality_search"]),
+        ("finalist materialization", timing["finalist_materialization_seconds"]),
+        ("KD", timing["kd_seconds"]),
+        ("finalist latency benchmark", timing["finalist_latency_benchmark_seconds"]),
+        ("finalist tinyBenchmarks", timing["finalist_tinybenchmarks_seconds"]),
+    ):
+        lines.append(
+            f"| {label} | {_format_report_value(stats['count'])} | {_format_report_value(stats['total_seconds'])} | {_format_report_value(stats['mean_seconds'])} | {_format_report_value(stats['p95_seconds'])} |"
+        )
+    lines.append(f"| total wall clock | 1 | {_format_report_value(timing['total_wall_clock_seconds'])} | | |")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _format_report_value(value: object) -> str:
+    if value is None or value == "":
+        return ""
+    if isinstance(value, float):
+        return f"{value:.6g}"
+    return str(value)
 
 
 def _validate_config(config: QwenMultiObjectiveConfig) -> None:
