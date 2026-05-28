@@ -373,6 +373,7 @@ class QwenMultiObjectiveReport:
             "operational_summary": _operational_summary(self),
             "stage_timing_summary": _stage_timing_summary(self),
             "kd_timing_summary": _kd_timing_summary(self.trials),
+            "convergence_artifacts": _convergence_artifact_references(),
             "trials": [trial.to_dict() for trial in self.trials],
         }
 
@@ -3724,6 +3725,13 @@ def _log_report_summary_to_mlflow(config: QwenMultiObjectiveConfig, report: Qwen
                 "slm.completed_count": str(report.completed_count),
             }
         )
+        for artifact_path in _convergence_artifact_paths(config.output_dir):
+            if artifact_path.exists():
+                if hasattr(mlflow, "log_artifact"):
+                    mlflow.log_artifact(str(artifact_path), artifact_path="qwen-convergence")
+                elif hasattr(mlflow, "log_artifacts"):
+                    mlflow.log_artifacts(str(artifact_path.parent), artifact_path="qwen-convergence")
+                    break
 
 
 def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
@@ -4363,9 +4371,393 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
         json.dumps(tinybenchmarks_rows, indent=2, sort_keys=True),
         encoding="utf-8",
     )
+
+    _write_convergence_artifacts(output_dir, report)
     (output_dir / "qwen-finalist-summary.md").write_text(_markdown_report_summary(report), encoding="utf-8")
     (output_dir / "qwen-optimizer-metrics.prom").write_text(_prometheus_metrics(output_dir, report), encoding="utf-8")
 
+
+CONVERGENCE_ROLLING_WINDOW = 50
+CONVERGENCE_ARTIFACT_FILENAMES = (
+    "qwen-search-convergence-report.json",
+    "qwen-search-convergence-timeline.csv",
+    "qwen-search-duplicate-rate-windows.csv",
+    "qwen-finalist-tradeoff-summary.csv",
+    "qwen-search-outcome-timeline.png",
+    "qwen-search-outcome-density.png",
+    "qwen-search-quality-discovery.png",
+    "qwen-quality-latency-scatter.png",
+    "qwen-throughput-quality-scatter.png",
+    "qwen-kd-recovery-latency-scatter.png",
+)
+
+
+def _convergence_artifact_references() -> dict[str, str]:
+    return {Path(name).stem: name for name in CONVERGENCE_ARTIFACT_FILENAMES}
+
+
+def _convergence_artifact_paths(output_dir: Path) -> tuple[Path, ...]:
+    return tuple(output_dir / name for name in CONVERGENCE_ARTIFACT_FILENAMES)
+
+
+def _write_convergence_artifacts(output_dir: Path, report: QwenMultiObjectiveReport) -> None:
+    timeline_rows = _convergence_timeline_rows(report)
+    window_rows = _rolling_outcome_window_rows(timeline_rows, window_size=CONVERGENCE_ROLLING_WINDOW)
+    finalist_rows = _finalist_tradeoff_rows(report)
+    payload = {
+        "schema_version": "qwen-search-convergence-report-v1",
+        "rolling_window_trials": CONVERGENCE_ROLLING_WINDOW,
+        "artifact_references": _convergence_artifact_references(),
+        "summary": {
+            "trial_count": report.trial_count,
+            "completed_count": report.completed_count,
+            "failed_count": report.failed_count,
+            "pruned_count": report.pruned_count,
+            "duplicate_candidate_count": report.duplicate_candidate_count,
+            "duplicate_pruned_count": report.duplicate_pruned_count,
+            "first_best_quality_trial": _first_best_quality_trial(timeline_rows),
+            "last_best_quality_trial": _last_best_quality_trial(timeline_rows),
+        },
+        "timeline": timeline_rows,
+        "rolling_windows": window_rows,
+        "finalists": finalist_rows,
+    }
+    (output_dir / "qwen-search-convergence-report.json").write_text(
+        json.dumps(payload, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    _write_csv(output_dir / "qwen-search-convergence-timeline.csv", timeline_rows)
+    _write_csv(output_dir / "qwen-search-duplicate-rate-windows.csv", window_rows)
+    _write_csv(output_dir / "qwen-finalist-tradeoff-summary.csv", finalist_rows)
+    _write_convergence_plots(output_dir, timeline_rows, window_rows, finalist_rows)
+
+
+def _convergence_timeline_rows(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    best_quality: float | None = None
+    for trial in sorted(report.trials, key=lambda item: item.trial_number):
+        quality = _trial_quality_value(trial)
+        is_best_discovery = False
+        if trial.state == "COMPLETE" and quality is not None and (best_quality is None or quality > best_quality):
+            best_quality = quality
+            is_best_discovery = True
+        rows.append(
+            {
+                "trial_number": trial.trial_number,
+                "candidate_id": trial.candidate_id,
+                "state": trial.state,
+                "duplicate_sampled": int(float(trial.metrics.get("search_space.duplicate_sampled", 0.0)) == 1.0),
+                "duplicate_pruned": int(float(trial.metrics.get("search_space.duplicate_pruned", 0.0)) == 1.0),
+                "failure_classification": str(trial.failure_details.get("classification", "")),
+                "quality_score": quality,
+                "best_so_far_quality": best_quality,
+                "best_quality_discovery": int(is_best_discovery),
+                "latency_p95_seconds": _trial_latency_value(trial),
+                "throughput_tokens_per_second": _trial_throughput_value(trial),
+                "kd_recovery_proportion": _trial_kd_recovery_value(trial, report.baseline_metrics),
+                "finalist_candidate": int(trial.finalist_candidate),
+                "pareto_candidate": int(trial.pareto_candidate),
+                "materialized": int(trial.materialized),
+                "finalist_class": _trial_finalist_class(trial),
+                "intervention_family": _trial_intervention_family(trial.params),
+                "recipe_id": str(trial.params.get("recipe_id", "")),
+                "architecture_hash": trial.architecture_hash,
+            }
+        )
+    return rows
+
+
+def _rolling_outcome_window_rows(
+    timeline_rows: Sequence[Mapping[str, object]],
+    *,
+    window_size: int,
+) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    ordered = sorted(timeline_rows, key=lambda item: int(item["trial_number"]))
+    for end_index in range(len(ordered)):
+        window = ordered[max(0, end_index - window_size + 1) : end_index + 1]
+        total = len(window)
+        if total == 0:
+            continue
+        duplicate_pruned = sum(1 for row in window if int(row.get("duplicate_pruned", 0)) == 1)
+        failed = sum(1 for row in window if str(row.get("state", "")).upper() == "FAIL")
+        complete = sum(1 for row in window if str(row.get("state", "")).upper() == "COMPLETE")
+        rows.append(
+            {
+                "window_start_trial": int(window[0]["trial_number"]),
+                "window_end_trial": int(window[-1]["trial_number"]),
+                "window_size": total,
+                "duplicate_pruned_count": duplicate_pruned,
+                "failed_count": failed,
+                "complete_count": complete,
+                "duplicate_pruned_rate": round(duplicate_pruned / total, 6),
+                "failure_rate": round(failed / total, 6),
+                "evaluated_complete_rate": round(complete / total, 6),
+            }
+        )
+    return rows
+
+
+def _finalist_tradeoff_rows(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    baseline_score = _positive_metric(report.baseline_metrics.get("baseline.tinybenchmarks.composite_score"))
+    for trial in report.trials:
+        if not trial.finalist_candidate:
+            continue
+        quality = _trial_quality_value(trial)
+        rows.append(
+            {
+                "trial_number": trial.trial_number,
+                "candidate_id": trial.candidate_id,
+                "finalist_class": _trial_finalist_class(trial),
+                "intervention_family": _trial_intervention_family(trial.params),
+                "quality_score": quality,
+                "latency_p95_seconds": _trial_latency_value(trial),
+                "throughput_tokens_per_second": _trial_throughput_value(trial),
+                "kd_recovery_proportion": _ratio_or_none(quality, baseline_score),
+                "architecture_hash": trial.architecture_hash,
+                "materialized": int(trial.materialized),
+            }
+        )
+    return rows
+
+
+def _write_csv(path: Path, rows: Sequence[Mapping[str, object]]) -> None:
+    fieldnames = sorted({key for row in rows for key in row.keys()})
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        if not fieldnames:
+            handle.write("")
+            return
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(dict(row))
+
+
+def _write_convergence_plots(
+    output_dir: Path,
+    timeline_rows: Sequence[Mapping[str, object]],
+    window_rows: Sequence[Mapping[str, object]],
+    finalist_rows: Sequence[Mapping[str, object]],
+) -> None:
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except Exception:
+        for name in CONVERGENCE_ARTIFACT_FILENAMES:
+            if name.endswith(".png"):
+                _write_placeholder_png(output_dir / name)
+        return
+
+    _plot_outcome_timeline(plt, output_dir / "qwen-search-outcome-timeline.png", timeline_rows)
+    _plot_outcome_density(plt, output_dir / "qwen-search-outcome-density.png", window_rows)
+    _plot_quality_discovery(plt, output_dir / "qwen-search-quality-discovery.png", timeline_rows)
+    _plot_scatter(
+        plt,
+        output_dir / "qwen-quality-latency-scatter.png",
+        timeline_rows,
+        x_key="latency_p95_seconds",
+        y_key="quality_score",
+        x_label="p95 latency seconds",
+        y_label="quality score",
+    )
+    _plot_scatter(
+        plt,
+        output_dir / "qwen-throughput-quality-scatter.png",
+        timeline_rows,
+        x_key="throughput_tokens_per_second",
+        y_key="quality_score",
+        x_label="tokens/sec",
+        y_label="quality score",
+    )
+    _plot_scatter(
+        plt,
+        output_dir / "qwen-kd-recovery-latency-scatter.png",
+        finalist_rows,
+        x_key="latency_p95_seconds",
+        y_key="kd_recovery_proportion",
+        x_label="p95 latency seconds",
+        y_label="KD recovery / baseline",
+    )
+
+
+def _plot_outcome_timeline(plt: object, path: Path, rows: Sequence[Mapping[str, object]]) -> None:
+    figure, axis = plt.subplots(figsize=(10, 4))
+    state_y = {"COMPLETE": 2, "FAIL": 1, "PRUNED": 0}
+    colors = {"COMPLETE": "tab:green", "FAIL": "tab:red", "PRUNED": "tab:orange"}
+    for state, y_value in state_y.items():
+        xs = [int(row["trial_number"]) for row in rows if str(row.get("state")) == state]
+        ys = [y_value for _ in xs]
+        axis.scatter(xs, ys, label=state, color=colors[state], s=18)
+    best_x = [int(row["trial_number"]) for row in rows if int(row.get("best_quality_discovery", 0)) == 1]
+    axis.scatter(best_x, [2.25 for _ in best_x], marker="*", color="black", label="best-so-far", s=70)
+    finalist_x = [int(row["trial_number"]) for row in rows if int(row.get("finalist_candidate", 0)) == 1]
+    axis.scatter(finalist_x, [2.5 for _ in finalist_x], marker="D", color="tab:blue", label="finalist", s=30)
+    axis.set_xlabel("trial number")
+    axis.set_yticks([0, 1, 2])
+    axis.set_yticklabels(["PRUNED", "FAIL", "COMPLETE"])
+    axis.set_title("Qwen search outcome timeline")
+    axis.legend(loc="best")
+    figure.tight_layout()
+    figure.savefig(path)
+    plt.close(figure)
+
+
+def _plot_outcome_density(plt: object, path: Path, rows: Sequence[Mapping[str, object]]) -> None:
+    figure, axis = plt.subplots(figsize=(10, 4))
+    xs = [int(row["window_end_trial"]) for row in rows]
+    for key, label in (
+        ("duplicate_pruned_rate", "duplicate/pruned"),
+        ("failure_rate", "failure"),
+        ("evaluated_complete_rate", "complete"),
+    ):
+        axis.plot(xs, [float(row[key]) for row in rows], label=label)
+    axis.set_xlabel("window end trial")
+    axis.set_ylabel("rolling density")
+    axis.set_title("Qwen rolling outcome density")
+    axis.legend(loc="best")
+    figure.tight_layout()
+    figure.savefig(path)
+    plt.close(figure)
+
+
+def _plot_quality_discovery(plt: object, path: Path, rows: Sequence[Mapping[str, object]]) -> None:
+    figure, axis = plt.subplots(figsize=(10, 4))
+    xs = [int(row["trial_number"]) for row in rows if row.get("best_so_far_quality") is not None]
+    ys = [float(row["best_so_far_quality"]) for row in rows if row.get("best_so_far_quality") is not None]
+    axis.plot(xs, ys, label="best-so-far quality")
+    finalist_x = [int(row["trial_number"]) for row in rows if int(row.get("finalist_candidate", 0)) == 1]
+    finalist_y = [float(row["quality_score"]) for row in rows if int(row.get("finalist_candidate", 0)) == 1 and row.get("quality_score") is not None]
+    axis.scatter(finalist_x[: len(finalist_y)], finalist_y, color="tab:blue", label="finalists")
+    axis.set_xlabel("trial number")
+    axis.set_ylabel("quality score")
+    axis.set_title("Qwen quality discovery")
+    axis.legend(loc="best")
+    figure.tight_layout()
+    figure.savefig(path)
+    plt.close(figure)
+
+
+def _plot_scatter(
+    plt: object,
+    path: Path,
+    rows: Sequence[Mapping[str, object]],
+    *,
+    x_key: str,
+    y_key: str,
+    x_label: str,
+    y_label: str,
+) -> None:
+    figure, axis = plt.subplots(figsize=(8, 5))
+    families = sorted({str(row.get("intervention_family", "unknown")) for row in rows})
+    for family in families:
+        family_rows = [
+            row for row in rows if str(row.get("intervention_family", "unknown")) == family and row.get(x_key) is not None and row.get(y_key) is not None
+        ]
+        axis.scatter(
+            [float(row[x_key]) for row in family_rows],
+            [float(row[y_key]) for row in family_rows],
+            label=family,
+            s=[60 if int(row.get("finalist_candidate", row.get("materialized", 0))) == 1 else 20 for row in family_rows],
+        )
+        for row in family_rows:
+            if int(row.get("finalist_candidate", row.get("materialized", 0))) == 1:
+                axis.annotate(str(row["trial_number"]), (float(row[x_key]), float(row[y_key])), fontsize=8)
+    axis.set_xlabel(x_label)
+    axis.set_ylabel(y_label)
+    axis.set_title(f"{y_label} vs {x_label}")
+    handles, _ = axis.get_legend_handles_labels()
+    if handles:
+        axis.legend(loc="best")
+    figure.tight_layout()
+    figure.savefig(path)
+    plt.close(figure)
+
+
+def _write_placeholder_png(path: Path) -> None:
+    path.write_bytes(
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDAT\x08\xd7c\xf8\xff\xff?"
+        b"\x00\x05\xfe\x02\xfeA\xe2%}\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+
+
+def _trial_quality_value(trial: QwenMultiObjectiveTrialResult) -> float | None:
+    if trial.state != "COMPLETE":
+        return None
+    return _positive_metric(_quality_score(trial))
+
+
+def _trial_latency_value(trial: QwenMultiObjectiveTrialResult) -> float | None:
+    return _positive_metric(trial.metrics.get("deployment.latency_p95_seconds", trial.latency_p95_seconds))
+
+
+def _trial_throughput_value(trial: QwenMultiObjectiveTrialResult) -> float | None:
+    return _positive_metric(trial.metrics.get("benchmark.tokens_per_second"))
+
+
+def _trial_kd_recovery_value(
+    trial: QwenMultiObjectiveTrialResult,
+    baseline_metrics: Mapping[str, float],
+) -> float | None:
+    return _ratio_or_none(_trial_quality_value(trial), _positive_metric(baseline_metrics.get("baseline.tinybenchmarks.composite_score")))
+
+
+def _positive_metric(value: object) -> float | None:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed) or parsed < 0.0:
+        return None
+    return parsed
+
+
+def _ratio_or_none(numerator: float | None, denominator: float | None) -> float | None:
+    if numerator is None or denominator is None or denominator <= 0.0:
+        return None
+    return round(numerator / denominator, 6)
+
+
+def _first_best_quality_trial(rows: Sequence[Mapping[str, object]]) -> int | None:
+    discoveries = [int(row["trial_number"]) for row in rows if int(row.get("best_quality_discovery", 0)) == 1]
+    return min(discoveries) if discoveries else None
+
+
+def _last_best_quality_trial(rows: Sequence[Mapping[str, object]]) -> int | None:
+    discoveries = [int(row["trial_number"]) for row in rows if int(row.get("best_quality_discovery", 0)) == 1]
+    return max(discoveries) if discoveries else None
+
+
+def _trial_finalist_class(trial: QwenMultiObjectiveTrialResult) -> str:
+    if trial.pareto_candidate and trial.extra_quality_finalist:
+        return "both"
+    if trial.pareto_candidate:
+        return "pareto"
+    if trial.extra_quality_finalist:
+        return "top-k"
+    return "non-finalist"
+
+
+def _trial_intervention_family(params: Mapping[str, object]) -> str:
+    try:
+        has_depth = bool(_depth_layers_from_params(params))
+    except KeyError:
+        has_depth = False
+    keep_ratio = float(params.get("width_keep_ratio", 1.0))
+    if keep_ratio >= 1.0:
+        return "depth-only" if has_depth else "none"
+    family = str(params.get("width_target_family") or ",".join(str(target) for target in params.get("width_targets", ())))
+    normalized = family.replace("self_attn", "attn")
+    if "attn" in normalized and "mlp" in normalized:
+        return "mixed"
+    if "attn" in normalized:
+        return "attn-width"
+    if "mlp" in normalized:
+        return "mlp-width"
+    return "mixed"
 
 def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
     baseline = _baseline_performance_summary(report.baseline_metrics)
@@ -4490,6 +4882,7 @@ def _format_report_value(value: object) -> str:
     if isinstance(value, float):
         return f"{value:.6g}"
     return str(value)
+
 
 
 def _validate_config(config: QwenMultiObjectiveConfig) -> None:

@@ -4157,6 +4157,115 @@ class QwenBaselineMetricsTests(unittest.TestCase):
         self.assertEqual(baseline_payload["metrics"]["baseline.latency_p95_seconds"], 0.5)
         self.assertEqual(tradeoff[0]["deployment_latency_p95_delta_seconds"], -0.1)
 
+    def test_convergence_artifacts_include_timeline_windows_and_tradeoffs(self):
+        complete = QwenMultiObjectiveTrialResult(
+            trial_number=0,
+            candidate_id="complete-attn",
+            params={
+                "depth_layers": (20,),
+                "width_keep_ratio": 0.95,
+                "width_targets": ("self_attn",),
+                "width_target_family": "self_attn",
+            },
+            benchmark_score=0.9,
+            latency_p95_seconds=0.3,
+            state="COMPLETE",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            finalist_candidate=True,
+            pareto_finalist_retained=True,
+            materialized=True,
+            metrics={
+                "tinybenchmarks.composite_score": 0.9,
+                "deployment.latency_p95_seconds": 0.3,
+                "benchmark.tokens_per_second": 50.0,
+            },
+            architecture_hash="hash-a",
+        )
+        failed = QwenMultiObjectiveTrialResult(
+            trial_number=1,
+            candidate_id="failed-mlp",
+            params={
+                "depth_layers": (21,),
+                "width_keep_ratio": 0.9,
+                "width_targets": ("mlp",),
+                "width_target_family": "mlp",
+            },
+            benchmark_score=0.0,
+            latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+            state="FAIL",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            failure_details={"classification": "quality_gate_rejection"},
+        )
+        pruned = QwenMultiObjectiveTrialResult(
+            trial_number=2,
+            candidate_id="duplicate-pruned",
+            params={
+                "depth_layers": (20,),
+                "width_keep_ratio": 0.95,
+                "width_targets": ("self_attn",),
+                "recipe_id": "duplicate",
+            },
+            benchmark_score=0.0,
+            latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+            state="PRUNED",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            metrics={"search_space.duplicate_pruned": 1.0, "search_space.duplicate_sampled": 1.0},
+            architecture_hash="hash-a",
+        )
+        report = QwenMultiObjectiveReport(
+            run_id="convergence",
+            study_name="convergence",
+            directions=("maximize", "minimize"),
+            trial_count=3,
+            completed_count=1,
+            failed_count=1,
+            pruned_count=1,
+            pareto_count=1,
+            unique_candidate_count=2,
+            duplicate_candidate_count=1,
+            duplicate_pruned_count=1,
+            exhausted_search_space=False,
+            requested_duration_seconds=None,
+            effective_duration_gate=None,
+            stop_reason="trial_count_reached",
+            wall_clock_seconds=10.0,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            finalist_top_k=1,
+            benchmark_gpu_devices=("1",),
+            benchmark_max_parallelism=1,
+            pareto_finalist_top_k=1,
+            kd_mode=KD_MODE_QWEN_TEACHER_STUDENT,
+            kd_epochs=10,
+            pareto_retained_count=1,
+            pareto_skipped_count=0,
+            extra_quality_finalist_count=0,
+            latency_calibration_enabled=True,
+            latency_calibration_count=1,
+            baseline_metrics={"baseline.tinybenchmarks.composite_score": 1.0},
+            trials=(complete, failed, pruned),
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            _write_reports(output_dir, report, ())
+            convergence = json.loads((output_dir / "qwen-search-convergence-report.json").read_text(encoding="utf-8"))
+            timeline = (output_dir / "qwen-search-convergence-timeline.csv").read_text(encoding="utf-8")
+            windows = (output_dir / "qwen-search-duplicate-rate-windows.csv").read_text(encoding="utf-8")
+            tradeoffs = (output_dir / "qwen-finalist-tradeoff-summary.csv").read_text(encoding="utf-8")
+            final_report = json.loads((output_dir / "qwen-multi-objective-report.json").read_text(encoding="utf-8"))
+            outcome_plot_exists = (output_dir / "qwen-search-outcome-timeline.png").exists()
+
+        self.assertEqual(convergence["summary"]["duplicate_pruned_count"], 1)
+        self.assertEqual(convergence["summary"]["first_best_quality_trial"], 0)
+        self.assertIn("PRUNED", timeline)
+        self.assertIn("duplicate_pruned_rate", windows)
+        self.assertIn("attn-width", tradeoffs)
+        self.assertIn("qwen-quality-latency-scatter.png", final_report["convergence_artifacts"].values())
+        self.assertTrue(outcome_plot_exists)
+
 
 if __name__ == "__main__":
     unittest.main()
