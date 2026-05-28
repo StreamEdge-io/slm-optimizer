@@ -1408,24 +1408,22 @@ def _benchmark_worker_failure_result(
     now = time.time()
     classification = _classify_benchmark_worker_failure(exc)
     failure_metadata = dict(failure_metadata or {})
+    created_at = datetime.fromtimestamp(now, tz=timezone.utc).isoformat()
     details: dict[str, object] = {
         "schema_version": "qwen-benchmark-worker-failure-v1",
+        "run_id": config.run_id,
         "classification": classification,
         "category": "benchmark_worker",
+        "stage": "finalist_benchmark",
         "candidate_id": result.candidate_id,
         "trial_number": result.trial_number,
         "gpu_device": gpu_device,
         "exception_type": type(exc).__name__,
         "message": str(exc),
-        "worker_log_path": str(worker_log_path),
-        "stdout_path": failure_metadata.get("stdout_path"),
-        "stderr_path": failure_metadata.get("stderr_path"),
         "exit_code": failure_metadata.get("exit_code"),
         "signal": failure_metadata.get("signal"),
-        "request_path": failure_metadata.get("request_path"),
-        "result_path": failure_metadata.get("result_path"),
-        "command": failure_metadata.get("command"),
-        "thread_env": failure_metadata.get("thread_env"),
+        "created_at": created_at,
+        "loki_hint": _benchmark_worker_failure_loki_hint(config, result, created_at),
         "batch": [
             {
                 "candidate_id": batch_result.candidate_id,
@@ -1434,10 +1432,7 @@ def _benchmark_worker_failure_result(
             }
             for _, batch_result, retain_artifact in batch
         ],
-        "created_at": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
     }
-    evidence_path = _write_benchmark_worker_failure_evidence(config, result, details)
-    details["evidence_path"] = str(evidence_path)
     print(
         json.dumps(
             {
@@ -1448,8 +1443,7 @@ def _benchmark_worker_failure_result(
                 "gpu_device": gpu_device,
                 "classification": classification,
                 "message": str(exc),
-                "evidence_path": str(evidence_path),
-                "worker_log_path": str(worker_log_path),
+                "created_at": created_at,
             },
             sort_keys=True,
         ),
@@ -1521,16 +1515,31 @@ def _classify_benchmark_worker_failure(exc: Exception) -> str:
     return "worker_exception"
 
 
-def _write_benchmark_worker_failure_evidence(
+def _benchmark_worker_failure_loki_hint(
     config: QwenMultiObjectiveConfig,
     result: QwenMultiObjectiveTrialResult,
-    details: Mapping[str, object],
-) -> Path:
-    evidence_dir = config.output_dir / "benchmark-worker-failures"
-    evidence_dir.mkdir(parents=True, exist_ok=True)
-    path = evidence_dir / f"trial-{result.trial_number:04d}-{_safe_evidence_token(result.candidate_id)}.json"
-    path.write_text(json.dumps(dict(details), indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return path
+    created_at: str,
+) -> dict[str, str]:
+    namespace = os.environ.get("POD_NAMESPACE", "slm-training")
+    pod = os.environ.get("HOSTNAME", "")
+    job = os.environ.get("JOB_NAME", config.run_id)
+    base_selector = f'{{namespace="{namespace}"'
+    if pod:
+        base_selector += f', pod="{pod}"'
+    elif job:
+        base_selector += f', job_name="{job}"'
+    base_selector += "}"
+    query = f'{base_selector} |= "{config.run_id}" |= "{result.candidate_id}"'
+    return {
+        "namespace": namespace,
+        "job": job,
+        "pod": pod,
+        "run_id": config.run_id,
+        "candidate_id": result.candidate_id,
+        "trial_number": str(result.trial_number),
+        "created_at": created_at,
+        "query": query,
+    }
 
 
 def _safe_evidence_token(value: object) -> str:
@@ -3651,7 +3660,6 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         params[f"{prefix}.artifact_uri"] = trial.artifact_uri or ""
         failure_details = dict(trial.failure_details)
         params[f"{prefix}.failure_classification"] = str(failure_details.get("classification", ""))
-        params[f"{prefix}.failure_evidence_path"] = str(failure_details.get("evidence_path", ""))
     return params
 
 
