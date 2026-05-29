@@ -170,6 +170,8 @@ The resolved candidate params and recipe still include the exact `width_group_id
 
 Width-group slot order is only an Optuna parameterization detail. The optimizer samples later `width_group_id_N` slots from the remaining groups in the selected target/layer bucket, so one trial cannot select the same group twice. After sampling, the resolved mask set is canonicalized by the discovered group ordinal before building `width_group_ids` and `recipe_id`; for example, selecting `groupA` then `groupB` and selecting `groupB` then `groupA` both represent the same mask set and produce the same recipe key. `width_group_count` is capped to the selected bucket size, even when `width_group_max_groups_per_trial` is larger than the available groups.
 
+Finalist report intervention summaries show the selected width group IDs, not only the group count. For example, `width mlp keep 0.99 group_ids [layer20-mlp-channel0]` means that exact discovered group was pruned; if a legacy or partial trial record has no `width_group_ids`, the summary falls back to `group_count <n>`.
+
 The CLI and toaster runners expose the same structured constraints:
 
 - `--width-group-layer-min` / `SLM_QWEN_WIDTH_GROUP_LAYER_MIN`

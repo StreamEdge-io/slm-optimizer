@@ -4128,8 +4128,12 @@ def _pruning_intervention_summary(params: Mapping[str, object]) -> str:
         width_family = params.get("width_target_family")
         width_targets = (str(width_family),) if width_family else tuple(str(target) for target in params.get("width_targets", ()))
         normalized = ",".join(_normalize_width_target_name(target) for target in width_targets)
-        group_count = params.get("width_group_count", len(tuple(params.get("width_group_ids", ()))))
-        parts.append(f"width {normalized or 'unknown'} keep {keep_ratio:g} groups {group_count}")
+        group_ids = tuple(str(group_id) for group_id in params.get("width_group_ids", ()) if str(group_id))
+        if group_ids:
+            parts.append(f"width {normalized or 'unknown'} keep {keep_ratio:g} group_ids [{', '.join(group_ids)}]")
+        else:
+            group_count = params.get("width_group_count", len(group_ids))
+            parts.append(f"width {normalized or 'unknown'} keep {keep_ratio:g} group_count {group_count}")
     else:
         parts.append("no width pruning")
     return "; ".join(parts)
