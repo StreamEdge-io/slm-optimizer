@@ -3579,10 +3579,11 @@ def _log_trial_to_mlflow(
     architecture_hash = str((architecture or {}).get("hash", ""))
     architecture_hash_suffix = str((architecture or {}).get("hash_suffix", ""))
     architecture_descriptor = dict((architecture or {}).get("descriptor", {}))
-    with mlflow.start_run(run_id=mlflow_run_id, run_name=f"{config.run_id}-{candidate_id}") as run:
+    with mlflow.start_run(run_id=mlflow_run_id, run_name=candidate_id) as run:
         mlflow.log_params(
             {
                 "schema.version": "qwen-multi-objective-v1",
+                "optimizer.run_id": config.run_id,
                 "candidate_id": candidate_id,
                 "architecture_hash": architecture_hash,
                 "architecture_hash_suffix": architecture_hash_suffix,
@@ -3637,6 +3638,8 @@ def _log_trial_to_mlflow(
             normalized_failure_details = {"classification": classification, "category": category, "stage": "unknown"}
         tags = {
             "slm.schema.version": "qwen-multi-objective-v1",
+            "slm.run_id": config.run_id,
+            "slm.job_name": config.run_id,
             "slm.base_model": config.model_id,
             "slm.candidate_id": candidate_id,
             "slm.architecture_hash": architecture_hash,
@@ -3678,10 +3681,11 @@ def _log_baseline_to_mlflow(config: QwenMultiObjectiveConfig, metrics: Mapping[s
         raise RuntimeError("install tracking optional dependencies to log Qwen baseline metrics") from exc
     mlflow.set_tracking_uri(config.mlflow_tracking_uri)
     mlflow.set_experiment(config.mlflow_experiment_name)
-    with mlflow.start_run(run_name=f"{config.run_id}-baseline-original"):
+    with mlflow.start_run(run_name="baseline-original"):
         mlflow.log_params(
             {
                 "schema.version": "qwen-baseline-original-v1",
+                "optimizer.run_id": config.run_id,
                 "candidate_id": "baseline-original",
                 "base_model_id": config.model_id,
                 "tinybenchmarks.tasks": ",".join(config.tinybenchmarks_tasks),
@@ -3693,6 +3697,8 @@ def _log_baseline_to_mlflow(config: QwenMultiObjectiveConfig, metrics: Mapping[s
         mlflow.set_tags(
             {
                 "slm.schema.version": "qwen-baseline-original-v1",
+                "slm.run_id": config.run_id,
+                "slm.job_name": config.run_id,
                 "slm.base_model": config.model_id,
                 "slm.candidate_id": "baseline-original",
                 "slm.run_type": "baseline",
@@ -3710,12 +3716,14 @@ def _log_report_summary_to_mlflow(config: QwenMultiObjectiveConfig, report: Qwen
         raise RuntimeError("install tracking optional dependencies to log Qwen multi-objective summaries") from exc
     mlflow.set_tracking_uri(config.mlflow_tracking_uri)
     mlflow.set_experiment(config.mlflow_experiment_name)
-    with mlflow.start_run(run_name=f"{config.run_id}-lean-summary"):
+    with mlflow.start_run(run_name="lean-summary"):
         mlflow.log_params(_mlflow_summary_params(report))
         mlflow.log_metrics(_mlflow_summary_metrics(config.output_dir, report))
         mlflow.set_tags(
             {
                 "slm.schema.version": "qwen-multi-objective-summary-v1",
+                "slm.run_id": config.run_id,
+                "slm.job_name": config.run_id,
                 "slm.run_type": "summary",
                 "slm.stage": "qwen_multi_objective_summary",
                 "slm.materialization_policy": report.materialization_policy,
@@ -3737,6 +3745,7 @@ def _log_report_summary_to_mlflow(config: QwenMultiObjectiveConfig, report: Qwen
 def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
     params = {
         "schema.version": "qwen-multi-objective-summary-v1",
+        "optimizer.run_id": report.run_id,
         "materialization_policy": report.materialization_policy,
         "latency_calibration_enabled": str(report.latency_calibration_enabled).lower(),
         "latency_calibration_count": str(report.latency_calibration_count),

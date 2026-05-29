@@ -23,8 +23,8 @@ elif [[ -n "$run_until" || -n "$min_duration_seconds" ]]; then
 else
   output_root="/tmp/slm-optimizer-width-random-k3s-short-soak"
 fi
-experiment="${SLM_QWEN_MULTI_EXPERIMENT:-width-random-k3s-short-soak}"
-study="${SLM_QWEN_MULTI_STUDY:-width-random-k3s-short-soak}"
+experiment="${SLM_QWEN_MULTI_EXPERIMENT:-$run_id}"
+study="${SLM_QWEN_MULTI_STUDY:-$run_id}"
 trial_count="${SLM_QWEN_MULTI_TRIALS:-2}"
 tinybench_tasks="${SLM_QWEN_TINYBENCH_TASKS:-tinyBenchmarks}"
 tinybench_generation_max_tokens="${SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS:-}"

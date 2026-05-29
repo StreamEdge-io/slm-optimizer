@@ -126,6 +126,8 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("K3S_QWEN_MULTI_OBJECTIVE_MEMORY_REQUEST:-32Gi", script)
         self.assertIn("K3S_QWEN_MULTI_OBJECTIVE_MEMORY_LIMIT:-96Gi", script)
         self.assertIn("K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT:-/var/lib/slm-optimizer/qwen-multi-objective", script)
+        self.assertIn('experiment="${SLM_QWEN_MULTI_EXPERIMENT:-$run_id}"', script)
+        self.assertIn('study="${SLM_QWEN_MULTI_STUDY:-$run_id}"', script)
         self.assertIn("SLM_QWEN_RUN_UNTIL", script)
         self.assertIn("SLM_QWEN_MIN_DURATION_SECONDS", script)
         self.assertIn("K3S_QWEN_MULTI_OBJECTIVE_ACTIVE_DEADLINE_SECONDS", script)

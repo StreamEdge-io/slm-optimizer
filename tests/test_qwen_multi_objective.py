@@ -41,6 +41,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _checkpoint_selection_for_trigger,
     _classify_trial_failure,
     _effective_benchmark_parallelism,
+    _log_baseline_to_mlflow,
     _log_trial_to_mlflow,
     _log_report_summary_to_mlflow,
     _parse_benchmark_gpu_devices,
@@ -2166,15 +2167,16 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         candidate_creates = [
             call.kwargs
             for call in fake_mlflow.start_run.call_args_list
-            if call.kwargs.get("run_id") is None and not call.kwargs.get("run_name", "").endswith("-lean-summary")
+            if call.kwargs.get("run_id") is None and call.kwargs.get("run_name", "").startswith("trial-")
         ]
         summary_creates = [
             call.kwargs
             for call in fake_mlflow.start_run.call_args_list
-            if call.kwargs.get("run_name", "").endswith("-lean-summary")
+            if call.kwargs.get("run_name") == "lean-summary"
         ]
         self.assertEqual(len(candidate_creates), 3)
         self.assertEqual(len(summary_creates), 1)
+        self.assertEqual({call["run_name"] for call in candidate_creates}, {trial.candidate_id for trial in report.trials})
         self.assertEqual(len({trial.mlflow_run_id for trial in report.trials}), 3)
         self.assertTrue(all(call.args[0].mlflow_logging_mode == "caller-owned" for call in resident_evaluator.evaluate.call_args_list))
         self.assertTrue(all(call.args[0].mlflow_logging_mode == "caller-owned" for call in materialize_mock.call_args_list))
@@ -2183,8 +2185,11 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         candidate_tags = [tags for tags in tag_payloads if tags.get("slm.run_type") == "candidate"]
         summary_tags = [tags for tags in tag_payloads if tags.get("slm.run_type") == "summary"]
         self.assertEqual({tags["slm.candidate_id"] for tags in candidate_tags}, {trial.candidate_id for trial in report.trials})
+        self.assertEqual({tags["slm.run_id"] for tags in candidate_tags}, {"multi"})
+        self.assertEqual({tags["slm.job_name"] for tags in candidate_tags}, {"multi"})
         self.assertEqual(len(summary_tags), 1)
         self.assertNotIn("slm.candidate_id", summary_tags[0])
+        self.assertEqual(summary_tags[0]["slm.run_id"], "multi")
 
     def test_failed_trial_records_dominated_objectives(self):
         resident_evaluator = FakeResidentQualityEvaluator(RuntimeError("cuda_unavailable"))
@@ -3120,7 +3125,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(failed.failure_details["classification"], "worker_process_abrupt_exit")
         self.assertEqual(failed.failure_details["category"], "benchmark_worker")
         self.assertEqual(failed.metrics["benchmark.worker_failure_abrupt_exit"], 1.0)
-        fake_mlflow.start_run.assert_called_once_with(run_id="existing-run", run_name="worker-failure-candidate-abrupt")
+        fake_mlflow.start_run.assert_called_once_with(run_id="existing-run", run_name="candidate-abrupt")
         fake_mlflow.log_dict.assert_called_once()
         failure_payload = fake_mlflow.log_dict.call_args.args[0]
         self.assertEqual(fake_mlflow.log_dict.call_args.args[1], "failure-details.json")
@@ -3540,10 +3545,14 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         params = fake_mlflow.log_params.call_args.args[0]
         tags = fake_mlflow.set_tags.call_args.args[0]
         self.assertEqual(run_id, "mlflow-run")
+        fake_mlflow.start_run.assert_called_once_with(run_id=None, run_name="trial-0002-abcdef0")
         self.assertEqual(params["architecture_hash"], "123456789abcdef0")
         self.assertEqual(params["architecture_hash_suffix"], "abcdef0")
         self.assertEqual(params["architecture.trial_number"], "2")
+        self.assertEqual(params["optimizer.run_id"], "trial-logging")
         self.assertEqual(tags["slm.architecture_hash"], "123456789abcdef0")
+        self.assertEqual(tags["slm.run_id"], "trial-logging")
+        self.assertEqual(tags["slm.job_name"], "trial-logging")
         self.assertEqual(tags["slm.trial.state"], "COMPLETE")
         self.assertEqual(tags["slm.trial.failed"], "false")
         fake_mlflow.log_dict.assert_called_once_with(descriptor, "architecture-descriptor.json")
@@ -3600,6 +3609,31 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         tags = fake_mlflow.set_tags.call_args.args[0]
         self.assertEqual(tags["slm.kd.loss_curve.metric_history_logged"], "true")
         self.assertEqual(tags["slm.kd.loss_curve.artifact_logged"], "true")
+
+    def test_baseline_mlflow_uses_job_local_run_name_and_traceability_tags(self):
+        fake_run = mock.MagicMock()
+        fake_run.__enter__.return_value = fake_run
+        fake_mlflow = types.SimpleNamespace(
+            set_tracking_uri=mock.MagicMock(),
+            set_experiment=mock.MagicMock(),
+            start_run=mock.MagicMock(return_value=fake_run),
+            log_params=mock.MagicMock(),
+            log_metrics=mock.MagicMock(),
+            set_tags=mock.MagicMock(),
+        )
+
+        with mock.patch.dict(sys.modules, {"mlflow": fake_mlflow}):
+            _log_baseline_to_mlflow(
+                QwenMultiObjectiveConfig(run_id="job-123", mlflow_tracking_uri="http://mlflow"),
+                {"baseline.latency_p95_seconds": 0.2},
+            )
+
+        fake_mlflow.start_run.assert_called_once_with(run_name="baseline-original")
+        params = fake_mlflow.log_params.call_args.args[0]
+        tags = fake_mlflow.set_tags.call_args.args[0]
+        self.assertEqual(params["optimizer.run_id"], "job-123")
+        self.assertEqual(tags["slm.run_id"], "job-123")
+        self.assertEqual(tags["slm.job_name"], "job-123")
 
     def test_quality_gate_failure_mlflow_tags_are_filterable(self):
         fake_run = mock.MagicMock()
@@ -3798,6 +3832,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         params = fake_mlflow.log_params.call_args.args[0]
         metrics = fake_mlflow.log_metrics.call_args.args[0]
         tags = fake_mlflow.set_tags.call_args.args[0]
+        fake_mlflow.start_run.assert_called_once_with(run_name="lean-summary")
+        self.assertEqual(params["optimizer.run_id"], "summary")
         self.assertEqual(params["trial.0.finalist_candidate"], "true")
         self.assertEqual(params["trial.0.benchmark_gpu_device"], "1")
         self.assertEqual(params["trial.0.pareto_finalist_retained"], "true")
@@ -3818,6 +3854,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(payload["kd_timing_summary"]["wall_clock_total_seconds"], 12.5)
         self.assertEqual(payload["trials"][0]["kd_timing"]["kd.wall_clock_seconds"], 12.5)
         self.assertEqual(tags["slm.run_status"], "completed")
+        self.assertEqual(tags["slm.run_id"], "summary")
+        self.assertEqual(tags["slm.job_name"], "summary")
         self.assertEqual(tags["slm.failed_count"], "0")
         self.assertEqual(metrics["summary.pruning_runtime_exception_count"], 1.0)
         self.assertEqual(metrics["summary.quality_gate_rejection_count"], 0.0)
