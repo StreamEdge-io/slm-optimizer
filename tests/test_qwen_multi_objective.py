@@ -2861,6 +2861,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 [
                     "--run-id",
                     "calibration",
+                    "--job-name",
+                    "calibration-job",
                     "--deterministic-smoke",
                     "--disable-latency-calibration",
                     "--latency-calibration-count",
@@ -2875,6 +2877,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertFalse(config.latency_calibration_enabled)
         self.assertEqual(config.latency_calibration_count, 5)
         self.assertEqual(config.min_free_disk_gb, 12.5)
+        self.assertEqual(config.job_name, "calibration-job")
 
     def test_optimizer_exit_code_allows_expected_quality_gate_rejections(self):
         report = self._report_for_exit_code(
@@ -3532,7 +3535,11 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         with mock.patch.dict(sys.modules, {"mlflow": fake_mlflow}):
             run_id = _log_trial_to_mlflow(
-                QwenMultiObjectiveConfig(run_id="trial-logging", mlflow_tracking_uri="http://mlflow"),
+                QwenMultiObjectiveConfig(
+                    run_id="trial-logging",
+                    job_name="k8s-job-trial-logging",
+                    mlflow_tracking_uri="http://mlflow",
+                ),
                 "trial-0002-abcdef0",
                 {"width_keep_ratio": 0.95},
                 {"objective.benchmark_score": 1.0},
@@ -3550,9 +3557,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(params["architecture_hash_suffix"], "abcdef0")
         self.assertEqual(params["architecture.trial_number"], "2")
         self.assertEqual(params["optimizer.run_id"], "trial-logging")
+        self.assertEqual(params["optimizer.job_name"], "k8s-job-trial-logging")
         self.assertEqual(tags["slm.architecture_hash"], "123456789abcdef0")
         self.assertEqual(tags["slm.run_id"], "trial-logging")
-        self.assertEqual(tags["slm.job_name"], "trial-logging")
+        self.assertEqual(tags["slm.job_name"], "k8s-job-trial-logging")
         self.assertEqual(tags["slm.trial.state"], "COMPLETE")
         self.assertEqual(tags["slm.trial.failed"], "false")
         fake_mlflow.log_dict.assert_called_once_with(descriptor, "architecture-descriptor.json")
@@ -3624,15 +3632,20 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         with mock.patch.dict(sys.modules, {"mlflow": fake_mlflow}):
             _log_baseline_to_mlflow(
-                QwenMultiObjectiveConfig(run_id="job-123", mlflow_tracking_uri="http://mlflow"),
+                QwenMultiObjectiveConfig(
+                    run_id="run-123",
+                    job_name="job-123",
+                    mlflow_tracking_uri="http://mlflow",
+                ),
                 {"baseline.latency_p95_seconds": 0.2},
             )
 
         fake_mlflow.start_run.assert_called_once_with(run_name="baseline-original")
         params = fake_mlflow.log_params.call_args.args[0]
         tags = fake_mlflow.set_tags.call_args.args[0]
-        self.assertEqual(params["optimizer.run_id"], "job-123")
-        self.assertEqual(tags["slm.run_id"], "job-123")
+        self.assertEqual(params["optimizer.run_id"], "run-123")
+        self.assertEqual(params["optimizer.job_name"], "job-123")
+        self.assertEqual(tags["slm.run_id"], "run-123")
         self.assertEqual(tags["slm.job_name"], "job-123")
 
     def test_quality_gate_failure_mlflow_tags_are_filterable(self):
@@ -3821,6 +3834,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             _log_report_summary_to_mlflow(
                 QwenMultiObjectiveConfig(
                     run_id="summary",
+                    job_name="summary-job",
                     output_dir=Path(directory),
                     mlflow_tracking_uri="http://mlflow",
                 ),
@@ -3855,7 +3869,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(payload["trials"][0]["kd_timing"]["kd.wall_clock_seconds"], 12.5)
         self.assertEqual(tags["slm.run_status"], "completed")
         self.assertEqual(tags["slm.run_id"], "summary")
-        self.assertEqual(tags["slm.job_name"], "summary")
+        self.assertEqual(tags["slm.job_name"], "summary-job")
         self.assertEqual(tags["slm.failed_count"], "0")
         self.assertEqual(metrics["summary.pruning_runtime_exception_count"], 1.0)
         self.assertEqual(metrics["summary.quality_gate_rejection_count"], 0.0)

@@ -177,7 +177,7 @@ The CLI and toaster runners expose the same structured constraints:
 - `--width-group-targets` / `SLM_QWEN_WIDTH_GROUP_TARGETS`
 - `--width-group-max-groups-per-trial` / `SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL`
 
-By default, the k3s Job launcher uses `SLM_QWEN_MULTI_RUN_ID` as both the MLflow experiment name and Optuna study name. This keeps each Job in its own MLflow experiment. Candidate MLflow runs are named by candidate id, for example `trial-0688-660774e`; the baseline and summary runs are named `baseline-original` and `lean-summary`.
+By default, the k3s Job launcher uses the Kubernetes Job name as the MLflow experiment name and `SLM_QWEN_MULTI_RUN_ID` as the Optuna study name. This keeps each Job in its own MLflow experiment while preserving the optimizer run id for lineage. Candidate MLflow runs are named by candidate id, for example `trial-0688-660774e`; the baseline and summary runs are named `baseline-original` and `lean-summary`.
 
 ## Width-Random Short Soak
 
@@ -297,7 +297,7 @@ Expected outputs:
 Post-run checklist:
 
 - `kubectl get job -n slm-training "$RUN_ID"` shows a completed Job or the failure is explained by pod logs.
-- The MLflow experiment named by the Job run id, or by explicit `SLM_QWEN_MULTI_EXPERIMENT` override, contains the `baseline-original` run, `trial-{trial #}-{hash}` candidate runs, and `lean-summary` metrics.
+- The MLflow experiment named by the Kubernetes Job name, or by explicit `SLM_QWEN_MULTI_EXPERIMENT` override, contains the `baseline-original` run, `trial-{trial #}-{hash}` candidate runs, and `lean-summary` metrics.
 - `qwen-checkpoint-materialization-report.json` exists when at least one checkpoint interval is reached.
 - Finalist candidate directories contain deployable artifacts and manifests.
 - Benchmark reports record `max_new_tokens=64` and 10 measured iterations.
