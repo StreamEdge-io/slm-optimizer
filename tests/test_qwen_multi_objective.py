@@ -53,6 +53,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _run_qwen_teacher_student_kd,
     _validate_kd_memory_mode,
     _prometheus_metrics,
+    _pruning_intervention_summary,
     _rank_trials,
     _record_qwen_recipe,
     _search_space_size,
@@ -438,6 +439,34 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertTrue(params["width_structured"])
         self.assertEqual(params["width_group_ids"], ("layer20-attn-head0",))
         self.assertEqual(params["recipe_id"], "depth=22|width=0.95|targets=self_attn,mlp|groups=layer20-attn-head0")
+
+    def test_pruning_intervention_summary_reports_width_group_ids(self):
+        summary = _pruning_intervention_summary(
+            {
+                "depth_layers": (20, 21),
+                "width_keep_ratio": 0.95,
+                "width_target_family": "mlp",
+                "width_group_count": 2,
+                "width_group_ids": ("layer20-mlp-channel0", "layer21-mlp-channel1"),
+            }
+        )
+
+        self.assertEqual(
+            summary,
+            "depth layers 20,21; width mlp keep 0.95 group_ids [layer20-mlp-channel0, layer21-mlp-channel1]",
+        )
+
+    def test_pruning_intervention_summary_falls_back_to_width_group_count(self):
+        summary = _pruning_intervention_summary(
+            {
+                "depth_layers": (20,),
+                "width_keep_ratio": 0.95,
+                "width_target_family": "self_attn",
+                "width_group_count": 1,
+            }
+        )
+
+        self.assertEqual(summary, "depth layers 20; width attn keep 0.95 group_count 1")
 
     def test_structured_width_group_sampling_is_stable_for_fixed_trial(self):
         search_space = QwenMultiObjectiveSearchSpace(
@@ -3901,6 +3930,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "width_targets": ("self_attn",),
                 "width_target_family": "self_attn",
                 "width_group_count": 1,
+                "width_group_ids": ("layer20-self_attn-head0",),
             },
             benchmark_score=0.9,
             latency_p95_seconds=0.25,
@@ -3932,6 +3962,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "width_targets": ("mlp",),
                 "width_target_family": "mlp",
                 "width_group_count": 1,
+                "width_group_ids": ("layer21-mlp-channel0",),
             },
             benchmark_score=0.85,
             latency_p95_seconds=0.2,
@@ -3963,6 +3994,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "width_targets": ("mlp",),
                 "width_target_family": "mlp",
                 "width_group_count": 1,
+                "width_group_ids": ("layer22-mlp-channel0",),
             },
             benchmark_score=0.99,
             latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
@@ -4030,6 +4062,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(row["throughput_proportion_of_baseline"], 0.8)
         self.assertEqual(row["kd_knowledge_recovery_proportion"], 0.9)
         self.assertIn("attn", row["pruning_intervention"])
+        self.assertIn("group_ids [layer20-self_attn-head0]", row["pruning_intervention"])
+        self.assertNotIn("groups 1", row["pruning_intervention"])
         self.assertEqual(payload["operational_summary"]["run_parameters"]["benchmark_iterations"], 10)
         self.assertEqual(payload["stage_timing_summary"]["kd_seconds"]["total_seconds"], 22.0)
         self.assertTrue(
