@@ -55,6 +55,8 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _rank_trials,
     _record_qwen_recipe,
     _pruning_intervention_summary_with_channel_counts,
+    _parse_optional_int_env,
+    _parse_str_env,
     _search_space_size,
     _select_finalist_trial_numbers,
     _use_parallel_benchmarking,
@@ -2616,6 +2618,35 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         config = run_mock.call_args.args[0]
         self.assertEqual(config.materialization_policy, MATERIALIZATION_POLICY_PER_TRIAL)
+
+    def test_parse_optional_int_env_returns_default_when_empty(self):
+        with mock.patch.dict("os.environ", {"SLM_QWEN_DEPTH_LAYER_MIN": "", "SLM_QWEN_DEPTH_LAYER_MAX": "   "}):
+            self.assertEqual(_parse_optional_int_env("SLM_QWEN_DEPTH_LAYER_MIN", default=20), 20)
+            self.assertEqual(_parse_optional_int_env("SLM_QWEN_DEPTH_LAYER_MAX", default=26), 26)
+
+        self.assertIsNone(_parse_optional_int_env("SLM_QWEN_DOES_NOT_EXIST", default=None))
+
+    def test_parse_str_env_returns_default_when_empty(self):
+        with mock.patch.dict("os.environ", {"SLM_QWEN_DEPTH_LAYER_COUNTS": "   "}):
+            self.assertEqual(_parse_str_env("SLM_QWEN_DEPTH_LAYER_COUNTS", default="1,2"), "1,2")
+
+    def test_cli_depth_layer_defaults_are_used_when_environment_values_are_empty(self):
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "SLM_QWEN_DEPTH_LAYER_MIN": "",
+                "SLM_QWEN_DEPTH_LAYER_MAX": "",
+                "SLM_QWEN_DEPTH_LAYER_COUNTS": "",
+            },
+        ), mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(["--run-id", "depth-layer-empty", "--deterministic-smoke"])
+
+        self.assertEqual(exit_code, 0)
+        config = run_mock.call_args.args[0]
+        self.assertEqual(config.search_space.depth_layer_min, 20)
+        self.assertEqual(config.search_space.depth_layer_max, 26)
+        self.assertEqual(config.search_space.depth_layer_counts, (1, 2))
 
     def test_cli_accepts_kd_mode_and_epochs_from_environment_and_arguments(self):
         with mock.patch.dict(

@@ -3366,16 +3366,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--depth-layer-min",
         type=int,
-        default=int(os.environ.get("SLM_QWEN_DEPTH_LAYER_MIN", "20")),
+        default=_parse_optional_int_env("SLM_QWEN_DEPTH_LAYER_MIN", default=20),
     )
     parser.add_argument(
         "--depth-layer-max",
         type=int,
-        default=int(os.environ.get("SLM_QWEN_DEPTH_LAYER_MAX", "26")),
+        default=_parse_optional_int_env("SLM_QWEN_DEPTH_LAYER_MAX", default=26),
     )
     parser.add_argument(
         "--depth-layer-counts",
-        default=os.environ.get("SLM_QWEN_DEPTH_LAYER_COUNTS", "1,2"),
+        default=_parse_str_env("SLM_QWEN_DEPTH_LAYER_COUNTS", default="1,2"),
     )
     parser.add_argument(
         "--allow-width-dense-fallback",
@@ -3561,11 +3561,18 @@ def _validate_benchmark_gpu_devices(devices: Sequence[str]) -> None:
         seen.add(device)
 
 
-def _parse_optional_int_env(name: str) -> int | None:
+def _parse_optional_int_env(name: str, *, default: int | None = None) -> int | None:
     value = os.environ.get(name)
     if value is None or not value.strip():
-        return None
+        return default
     return int(value)
+
+
+def _parse_str_env(name: str, *, default: str) -> str:
+    value = os.environ.get(name)
+    if value is None or not value.strip():
+        return default
+    return value
 
 
 def _parse_width_keep_ratios(value: str) -> tuple[float, ...]:
