@@ -3370,6 +3370,20 @@ def main(argv: list[str] | None = None) -> int:
         default=int(os.environ.get("SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL", "1")),
     )
     parser.add_argument(
+        "--depth-layer-min",
+        type=int,
+        default=_parse_optional_int_env("SLM_QWEN_DEPTH_LAYER_MIN", default=20),
+    )
+    parser.add_argument(
+        "--depth-layer-max",
+        type=int,
+        default=_parse_optional_int_env("SLM_QWEN_DEPTH_LAYER_MAX", default=26),
+    )
+    parser.add_argument(
+        "--depth-layer-counts",
+        default=_parse_str_env("SLM_QWEN_DEPTH_LAYER_COUNTS", default="1,2"),
+    )
+    parser.add_argument(
         "--allow-width-dense-fallback",
         action="store_true",
         default=os.environ.get("SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK", "0") == "1",
@@ -3450,6 +3464,9 @@ def main(argv: list[str] | None = None) -> int:
             optuna_storage_url=args.optuna_storage_url,
             use_optuna=not args.deterministic_smoke,
             search_space=QwenMultiObjectiveSearchSpace(
+                depth_layer_min=args.depth_layer_min,
+                depth_layer_max=args.depth_layer_max,
+                depth_layer_counts=_parse_int_csv_values(args.depth_layer_counts, field_name="depth_layer_counts"),
                 width_keep_ratios=_parse_width_keep_ratios(args.width_keep_ratios),
                 width_targets=_parse_csv_values(args.width_targets, field_name="width_targets"),
                 width_group_layer_min=args.width_group_layer_min,
@@ -3528,6 +3545,13 @@ def _parse_optional_csv_values(value: str) -> tuple[str, ...]:
     return tuple(item.strip() for item in value.split(",") if item.strip())
 
 
+def _parse_int_csv_values(value: str, *, field_name: str) -> tuple[int, ...]:
+    values = tuple(int(item.strip()) for item in value.split(",") if item.strip())
+    if not values:
+        raise ValueError(f"{field_name} cannot be empty")
+    return values
+
+
 def _parse_benchmark_gpu_devices(value: str) -> tuple[str, ...]:
     devices = _parse_optional_csv_values(value)
     _validate_benchmark_gpu_devices(devices)
@@ -3544,11 +3568,18 @@ def _validate_benchmark_gpu_devices(devices: Sequence[str]) -> None:
         seen.add(device)
 
 
-def _parse_optional_int_env(name: str) -> int | None:
+def _parse_optional_int_env(name: str, *, default: int | None = None) -> int | None:
     value = os.environ.get(name)
     if value is None or not value.strip():
-        return None
+        return default
     return int(value)
+
+
+def _parse_str_env(name: str, *, default: str) -> str:
+    value = os.environ.get(name)
+    if value is None or not value.strip():
+        return default
+    return value
 
 
 def _parse_width_keep_ratios(value: str) -> tuple[float, ...]:
@@ -3890,6 +3921,7 @@ def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict
     for trial in report.trials:
         key = _equivalent_profile_key(trial)
         architecture_counts[key] = architecture_counts.get(key, 0) + 1
+    width_group_channel_counts = _width_group_channel_counts(report.width_pruning_group_map_path)
 
     rows: list[dict[str, object]] = []
     for trial in report.trials:
@@ -3910,7 +3942,10 @@ def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict
                 "membership": _finalist_membership(trial),
                 "pareto_candidate": trial.pareto_candidate,
                 "top_k_candidate": trial.extra_quality_finalist,
-                "pruning_intervention": _pruning_intervention_summary(trial.params),
+                "pruning_intervention": _pruning_intervention_summary_with_channel_counts(
+                    trial.params,
+                    width_group_channel_counts,
+                ),
                 "accuracy": accuracy,
                 "accuracy_proportion_of_baseline": accuracy_proportion,
                 "latency_p95_seconds": latency,
@@ -3930,6 +3965,7 @@ def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict
 
 def _finalist_failure_summary(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
+    width_group_channel_counts = _width_group_channel_counts(report.width_pruning_group_map_path)
     for trial in report.trials:
         if not trial.finalist_candidate or _successful_finalized_candidate(trial):
             continue
@@ -3939,7 +3975,10 @@ def _finalist_failure_summary(report: QwenMultiObjectiveReport) -> list[dict[str
                 "candidate_id": trial.candidate_id,
                 "state": trial.state,
                 "membership": _finalist_membership(trial),
-                "pruning_intervention": _pruning_intervention_summary(trial.params),
+                "pruning_intervention": _pruning_intervention_summary_with_channel_counts(
+                    trial.params,
+                    width_group_channel_counts,
+                ),
                 "failure_modes": list(trial.failure_modes),
                 "failure_classification": str(trial.failure_details.get("classification", "")),
                 "failure_category": str(trial.failure_details.get("category", "")),
@@ -4121,6 +4160,13 @@ def _finalist_membership(trial: QwenMultiObjectiveTrialResult) -> str:
 
 
 def _pruning_intervention_summary(params: Mapping[str, object]) -> str:
+    return _pruning_intervention_summary_with_channel_counts(params, {})
+
+
+def _pruning_intervention_summary_with_channel_counts(
+    params: Mapping[str, object],
+    width_group_channel_counts: Mapping[str, int] | None = None,
+) -> str:
     depth_layers = _depth_layers_from_params(params)
     parts = [f"depth layers {','.join(str(layer) for layer in depth_layers)}" if depth_layers else "no depth pruning"]
     keep_ratio = float(params.get("width_keep_ratio", 1.0))
@@ -4128,15 +4174,52 @@ def _pruning_intervention_summary(params: Mapping[str, object]) -> str:
         width_family = params.get("width_target_family")
         width_targets = (str(width_family),) if width_family else tuple(str(target) for target in params.get("width_targets", ()))
         normalized = ",".join(_normalize_width_target_name(target) for target in width_targets)
-        group_ids = tuple(str(group_id) for group_id in params.get("width_group_ids", ()) if str(group_id))
-        if group_ids:
-            parts.append(f"width {normalized or 'unknown'} keep {keep_ratio:g} group_ids [{', '.join(group_ids)}]")
+        group_count = params.get("width_group_count", len(tuple(params.get("width_group_ids", ()))))
+        width_group_ids = params.get("width_group_ids", ())
+        if isinstance(width_group_ids, str):
+            width_group_ids = (width_group_ids,) if width_group_ids else ()
+        width_group_ids = tuple(width_group_ids)
+        if width_group_ids:
+            width_group_ids = tuple(str(group_id) for group_id in width_group_ids if str(group_id))
+            width_group_channel_counts = width_group_channel_counts or {}
+            if width_group_channel_counts:
+                groups = []
+                for group_id in width_group_ids:
+                    match = re.search(r"channel(\d+)$", group_id)
+                    channel_number = match.group(1) if match else group_id
+                    channels = width_group_channel_counts.get(group_id)
+                    channel_spec = f"{channels} ch" if channels is not None else "unknown ch"
+                    groups.append(f"{channel_number} ({channel_spec})")
+                group_label = "group" if len(groups) == 1 else "groups"
+                parts.append(
+                    f"width {normalized or 'unknown'} keep {keep_ratio:g} {group_label} "
+                    f"{', '.join(groups)}"
+                )
+            else:
+                parts.append(f"width {normalized or 'unknown'} keep {keep_ratio:g} group_ids [{', '.join(width_group_ids)}]")
         else:
-            group_count = params.get("width_group_count", len(group_ids))
-            parts.append(f"width {normalized or 'unknown'} keep {keep_ratio:g} group_count {group_count}")
+            group_suffix = "1 group" if group_count == 1 else f"{group_count} groups"
+            parts.append(f"width {normalized or 'unknown'} keep {keep_ratio:g} {group_suffix}")
     else:
         parts.append("no width pruning")
     return "; ".join(parts)
+
+
+def _width_group_channel_counts(group_map_path: str | None) -> dict[str, int]:
+    if not group_map_path:
+        return {}
+    path = Path(group_map_path)
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        return {
+            str(group["group_id"]): len(group.get("channel_indices", ()))
+            for group in payload.get("groups", ())
+            if "group_id" in group
+        }
+    except (OSError, ValueError, TypeError):
+        return {}
 
 
 def _normalize_width_target_name(target: str) -> str:
