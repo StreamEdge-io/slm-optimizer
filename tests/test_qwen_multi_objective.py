@@ -54,6 +54,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _prometheus_metrics,
     _rank_trials,
     _record_qwen_recipe,
+    _pruning_intervention_summary_with_channel_counts,
     _search_space_size,
     _select_finalist_trial_numbers,
     _use_parallel_benchmarking,
@@ -3987,6 +3988,20 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("topk-mlp", markdown)
         self.assertIn("Failed Finalists", markdown)
         self.assertIn("failed-finalist", markdown)
+
+    def test_pruning_intervention_summary_uses_group_number_and_channel_count(self):
+        params = {
+            "depth_layers": (3,),
+            "width_keep_ratio": 0.99,
+            "width_target_family": "mlp",
+            "width_group_count": 2,
+            "width_group_ids": ["layer3.mlp.channel12", "layer3.mlp.channel34"],
+        }
+        intervention = _pruning_intervention_summary_with_channel_counts(
+            params,
+            {"layer3.mlp.channel12": 2, "layer3.mlp.channel34": 1},
+        )
+        self.assertEqual(intervention, "depth layers 3; width mlp keep 0.99 groups 12 (2 ch), 34 (1 ch)")
 
 
 class QwenBaselineMetricsTests(unittest.TestCase):
