@@ -37,11 +37,11 @@ data:
           "id": 1,
           "targets": [
             {
-              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"kd.progress.percent\" | json",
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |~ \"kd\\\\.progress\\\\.percent|progress_percent|kd\\\\.epoch\\\\.completed|kd\\\\.iteration\\\\.completed|epoch_completed|iteration_completed\" | json",
               "refId": "A"
             },
             {
-              "expr": "{namespace=\"slm-training\"} |~ \"kd\\\\.progress\\\\.percent|kd\\\\.epoch\\\\.completed|kd\\\\.iteration\\\\.completed\" | json",
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |~ \"kd\\\\.progress\\\\.percent|progress_percent|kd\\\\.epoch\\\\.completed|kd\\\\.iteration\\\\.completed|epoch_completed|iteration_completed\" | json",
               "refId": "B"
             }
           ],
@@ -62,11 +62,11 @@ data:
           "id": 2,
           "targets": [
             {
-              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"kd.stage.duration_seconds_p95\" | json",
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |~ \"kd\\\\.stage\\\\.duration_seconds_p95|kd\\\\.epoch\\\\.duration_seconds_p95|kd\\\\.iteration\\\\.duration_seconds_p95|stage_duration_seconds_p95|epoch_duration_seconds_p95|iteration_duration_seconds_p95|wall_clock_seconds\" | json",
               "refId": "A"
             },
             {
-              "expr": "{namespace=\"slm-training\"} |~ \"kd\\\\.stage\\\\.duration_seconds_p95|kd\\\\.epoch\\\\.duration_seconds_p95|kd\\\\.iteration\\\\.duration_seconds_p95\" | json",
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |~ \"kd\\\\.stage\\\\.duration_seconds_p95|kd\\\\.epoch\\\\.duration_seconds_p95|kd\\\\.iteration\\\\.duration_seconds_p95|stage_duration_seconds_p95|epoch_duration_seconds_p95|iteration_duration_seconds_p95|wall_clock_seconds\" | json",
               "refId": "B"
             }
           ],
@@ -87,11 +87,11 @@ data:
           "id": 3,
           "targets": [
             {
-              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"kd.loss.initial\" | json",
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |~ \"kd\\\\.loss\\\\.initial|kd\\\\.loss\\\\.final|kd\\\\.loss\\\\.delta|kd_proxy_loss|loss_initial|loss_final|loss_delta|accuracy_delta\" | json",
               "refId": "A"
             },
             {
-              "expr": "{namespace=\"slm-training\"} |~ \"kd\\\\.loss\\\\.initial|kd\\\\.loss\\\\.final|kd\\\\.loss\\\\.delta|kd_proxy_loss\" | json",
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |~ \"kd\\\\.loss\\\\.initial|kd\\\\.loss\\\\.final|kd\\\\.loss\\\\.delta|kd_proxy_loss|loss_initial|loss_final|loss_delta|accuracy_delta\" | json",
               "refId": "B"
             }
           ],
@@ -112,11 +112,11 @@ data:
           "id": 4,
           "targets": [
             {
-              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"kd.quality.final\" | json",
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |~ \"kd\\\\.quality\\\\.final|kd\\\\.quality\\\\.target|kd\\\\.quality\\\\.gap|quality_final|quality_target|quality_gap|accuracy_delta|benchmark_score|quality_score\" | json",
               "refId": "A"
             },
             {
-              "expr": "{namespace=\"slm-training\"} |~ \"kd\\\\.quality\\\\.final|kd\\\\.quality\\\\.target|kd\\\\.quality\\\\.gap|accuracy_delta|benchmark_score\" | json",
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |~ \"kd\\\\.quality\\\\.final|kd\\\\.quality\\\\.target|kd\\\\.quality\\\\.gap|quality_final|quality_target|quality_gap|accuracy_delta|benchmark_score|quality_score\" | json",
               "refId": "B"
             }
           ],
@@ -137,11 +137,11 @@ data:
           "id": 5,
           "targets": [
             {
-              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"kd.epoch.total\" | json",
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |~ \"kd\\\\.epoch\\\\.total|epoch_total|epochs|epoch_count|examples\\.count|examples_count\" | json",
               "refId": "A"
             },
             {
-              "expr": "{namespace=\"slm-training\"} |~ \"kd\\\\.epoch\\\\.total|kd\\\\.epoch\\\\.completed|kd\\\\.examples\\\\.count\" | json",
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |~ \"kd\\\\.epoch\\\\.total|kd\\\\.epoch\\\\.completed|epoch_total|epoch_count|kd\\\\.examples\\\\.count|examples_count\" | json",
               "refId": "B"
             }
           ],
@@ -162,11 +162,11 @@ data:
           "id": 6,
           "targets": [
             {
-              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |= \"kd.iteration.total\" | json",
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |~ \"kd\\\\.iteration\\\\.total|kd\\\\.iteration\\\\.completed|iteration_total|iteration_count|kd\\\\.tokens\\\\.processed|tokens_processed|kd\\\\.cuda\\\\.memory_allocated_mb\\\\.final|cuda_memory_allocated_mb_final\" | json",
               "refId": "A"
             },
             {
-              "expr": "{namespace=\"slm-training\"} |~ \"kd\\\\.iteration\\\\.total|kd\\\\.iteration\\\\.completed|kd\\\\.tokens\\\\.processed|kd\\\\.cuda\\\\.memory_allocated_mb\\\\.final\" | json",
+              "expr": "{namespace=\"slm-training\"} |= \"\\\"event\\\": \\\"qwen_kd_telemetry\\\"\" |~ \"kd\\\\.iteration\\\\.total|kd\\\\.iteration\\\\.completed|iteration_total|iteration_count|kd\\\\.tokens\\\\.processed|tokens_processed|kd\\\\.cuda\\\\.memory_allocated_mb\\\\.final|cuda_memory_allocated_mb_final\" | json",
               "refId": "B"
             }
           ],
@@ -315,7 +315,7 @@ data:
           "id": 12,
           "targets": [
             {
-              "expr": "{namespace=\"slm-training\"} |~ \"kd|distillation|hf_runtime_unavailable|cuda_unavailable|no_trainable_kd_proxy_parameters|Traceback|ERROR\"",
+              "expr": "{namespace=\"slm-training\"} |~ \"kd|distillation|qwen_optimizer_stage|qwen_trial_failure|qwen_trial_success|hf_runtime_unavailable|cuda_unavailable|no_trainable_kd_proxy_parameters|Traceback|ERROR\"",
               "refId": "A"
             }
           ],
