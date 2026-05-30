@@ -99,6 +99,16 @@ spec:
               if [[ -n "${SLM_QWEN_WIDTH_GROUP_TARGETS:-}" ]]; then
                 width_group_args+=(--width-group-targets "$SLM_QWEN_WIDTH_GROUP_TARGETS")
               fi
+              depth_args=()
+              if [[ -n "${SLM_QWEN_DEPTH_LAYER_MIN:-}" ]]; then
+                depth_args+=(--depth-layer-min "$SLM_QWEN_DEPTH_LAYER_MIN")
+              fi
+              if [[ -n "${SLM_QWEN_DEPTH_LAYER_MAX:-}" ]]; then
+                depth_args+=(--depth-layer-max "$SLM_QWEN_DEPTH_LAYER_MAX")
+              fi
+              if [[ -n "${SLM_QWEN_DEPTH_LAYER_COUNTS:-}" ]]; then
+                depth_args+=(--depth-layer-counts "$SLM_QWEN_DEPTH_LAYER_COUNTS")
+              fi
               deadline_args=()
               if [[ -n "${SLM_QWEN_RUN_UNTIL:-}" ]]; then
                 deadline_args+=(--run-until "$SLM_QWEN_RUN_UNTIL")
@@ -146,6 +156,7 @@ spec:
                 "${checkpoint_args[@]}" \
                 "${tinybench_args[@]}" \
                 "${width_group_args[@]}" \
+                "${depth_args[@]}" \
                 "${deadline_args[@]}"
 
               echo "Qwen multi-objective report: $SLM_QWEN_MULTI_ROOT/qwen-multi-objective-report.json"
@@ -196,6 +207,12 @@ spec:
               value: "__WIDTH_GROUP_TARGETS__"
             - name: SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL
               value: "__WIDTH_GROUP_MAX_GROUPS_PER_TRIAL__"
+            - name: SLM_QWEN_DEPTH_LAYER_MIN
+              value: "__DEPTH_LAYER_MIN__"
+            - name: SLM_QWEN_DEPTH_LAYER_MAX
+              value: "__DEPTH_LAYER_MAX__"
+            - name: SLM_QWEN_DEPTH_LAYER_COUNTS
+              value: "__DEPTH_LAYER_COUNTS__"
             - name: SLM_QWEN_MATERIALIZATION_POLICY
               value: "__MATERIALIZATION_POLICY__"
             - name: SLM_QWEN_KD_MODE
