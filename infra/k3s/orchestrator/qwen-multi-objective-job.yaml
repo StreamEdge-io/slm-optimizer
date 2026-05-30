@@ -123,6 +123,7 @@ spec:
 
               PYTHONPATH="${PYTHONPATH:-src}" python3 -m slm_optimizer.optimization.qwen_multi_objective \
                 --run-id "$SLM_QWEN_MULTI_RUN_ID" \
+                --job-name "$SLM_QWEN_JOB_NAME" \
                 --output-dir "$SLM_QWEN_MULTI_ROOT" \
                 --device cuda \
                 --trial-count "$SLM_QWEN_MULTI_TRIALS" \
@@ -183,6 +184,8 @@ spec:
                   key: minio-secret-access-key
             - name: SLM_QWEN_MULTI_RUN_ID
               value: "__RUN_ID__"
+            - name: SLM_QWEN_JOB_NAME
+              value: "__JOB_NAME__"
             - name: SLM_QWEN_MULTI_ROOT
               value: "__OUTPUT_ROOT__"
             - name: SLM_QWEN_MULTI_EXPERIMENT

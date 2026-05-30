@@ -112,6 +112,7 @@ class QwenMultiObjectiveSearchSpace:
 @dataclass(frozen=True)
 class QwenMultiObjectiveConfig:
     run_id: str = "qwen-multi-objective"
+    job_name: str | None = None
     output_dir: Path = Path("/tmp/slm-optimizer-qwen-multi-objective")
     model_id: str = DEFAULT_QWEN_MODEL_ID
     local_files_only: bool = True
@@ -3266,6 +3267,11 @@ def _stop_reason(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run Qwen tinyBenchmarks multi-objective optimization")
     parser.add_argument("--run-id", default="qwen-multi-objective")
+    parser.add_argument(
+        "--job-name",
+        default=os.environ.get("SLM_QWEN_JOB_NAME"),
+        help="Kubernetes Job name for MLflow traceability tags. Defaults to run id when unset.",
+    )
     parser.add_argument("--output-dir", type=Path, default=Path("/tmp/slm-optimizer-qwen-multi-objective"))
     parser.add_argument("--model-id", default=DEFAULT_QWEN_MODEL_ID)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="cuda")
@@ -3448,6 +3454,7 @@ def main(argv: list[str] | None = None) -> int:
     report = run_qwen_multi_objective_optimization(
         QwenMultiObjectiveConfig(
             run_id=args.run_id,
+            job_name=args.job_name,
             output_dir=args.output_dir,
             model_id=args.model_id,
             local_files_only=not args.allow_downloads,
@@ -3607,13 +3614,16 @@ def _log_trial_to_mlflow(
         raise RuntimeError("install tracking optional dependencies to log Qwen multi-objective trials") from exc
     mlflow.set_tracking_uri(config.mlflow_tracking_uri)
     mlflow.set_experiment(config.mlflow_experiment_name)
+    job_name = config.job_name or config.run_id
     architecture_hash = str((architecture or {}).get("hash", ""))
     architecture_hash_suffix = str((architecture or {}).get("hash_suffix", ""))
     architecture_descriptor = dict((architecture or {}).get("descriptor", {}))
-    with mlflow.start_run(run_id=mlflow_run_id, run_name=f"{config.run_id}-{candidate_id}") as run:
+    with mlflow.start_run(run_id=mlflow_run_id, run_name=candidate_id) as run:
         mlflow.log_params(
             {
                 "schema.version": "qwen-multi-objective-v1",
+                "optimizer.run_id": config.run_id,
+                "optimizer.job_name": job_name,
                 "candidate_id": candidate_id,
                 "architecture_hash": architecture_hash,
                 "architecture_hash_suffix": architecture_hash_suffix,
@@ -3668,6 +3678,8 @@ def _log_trial_to_mlflow(
             normalized_failure_details = {"classification": classification, "category": category, "stage": "unknown"}
         tags = {
             "slm.schema.version": "qwen-multi-objective-v1",
+            "slm.run_id": config.run_id,
+            "slm.job_name": job_name,
             "slm.base_model": config.model_id,
             "slm.candidate_id": candidate_id,
             "slm.architecture_hash": architecture_hash,
@@ -3709,10 +3721,13 @@ def _log_baseline_to_mlflow(config: QwenMultiObjectiveConfig, metrics: Mapping[s
         raise RuntimeError("install tracking optional dependencies to log Qwen baseline metrics") from exc
     mlflow.set_tracking_uri(config.mlflow_tracking_uri)
     mlflow.set_experiment(config.mlflow_experiment_name)
-    with mlflow.start_run(run_name=f"{config.run_id}-baseline-original"):
+    job_name = config.job_name or config.run_id
+    with mlflow.start_run(run_name="baseline-original"):
         mlflow.log_params(
             {
                 "schema.version": "qwen-baseline-original-v1",
+                "optimizer.run_id": config.run_id,
+                "optimizer.job_name": job_name,
                 "candidate_id": "baseline-original",
                 "base_model_id": config.model_id,
                 "tinybenchmarks.tasks": ",".join(config.tinybenchmarks_tasks),
@@ -3724,6 +3739,8 @@ def _log_baseline_to_mlflow(config: QwenMultiObjectiveConfig, metrics: Mapping[s
         mlflow.set_tags(
             {
                 "slm.schema.version": "qwen-baseline-original-v1",
+                "slm.run_id": config.run_id,
+                "slm.job_name": job_name,
                 "slm.base_model": config.model_id,
                 "slm.candidate_id": "baseline-original",
                 "slm.run_type": "baseline",
@@ -3741,12 +3758,15 @@ def _log_report_summary_to_mlflow(config: QwenMultiObjectiveConfig, report: Qwen
         raise RuntimeError("install tracking optional dependencies to log Qwen multi-objective summaries") from exc
     mlflow.set_tracking_uri(config.mlflow_tracking_uri)
     mlflow.set_experiment(config.mlflow_experiment_name)
-    with mlflow.start_run(run_name=f"{config.run_id}-lean-summary"):
+    job_name = config.job_name or config.run_id
+    with mlflow.start_run(run_name="lean-summary"):
         mlflow.log_params(_mlflow_summary_params(report))
         mlflow.log_metrics(_mlflow_summary_metrics(config.output_dir, report))
         mlflow.set_tags(
             {
                 "slm.schema.version": "qwen-multi-objective-summary-v1",
+                "slm.run_id": config.run_id,
+                "slm.job_name": job_name,
                 "slm.run_type": "summary",
                 "slm.stage": "qwen_multi_objective_summary",
                 "slm.materialization_policy": report.materialization_policy,
@@ -3768,6 +3788,7 @@ def _log_report_summary_to_mlflow(config: QwenMultiObjectiveConfig, report: Qwen
 def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
     params = {
         "schema.version": "qwen-multi-objective-summary-v1",
+        "optimizer.run_id": report.run_id,
         "materialization_policy": report.materialization_policy,
         "latency_calibration_enabled": str(report.latency_calibration_enabled).lower(),
         "latency_calibration_count": str(report.latency_calibration_count),
@@ -4158,21 +4179,24 @@ def _pruning_intervention_summary_with_channel_counts(
         if isinstance(width_group_ids, str):
             width_group_ids = (width_group_ids,) if width_group_ids else ()
         width_group_ids = tuple(width_group_ids)
-        width_group_channel_counts = width_group_channel_counts or {}
         if width_group_ids:
-            groups = []
-            for group_id in width_group_ids:
-                id_str = str(group_id)
-                match = re.search(r"channel(\d+)$", id_str)
-                channel_number = match.group(1) if match else id_str
-                channels = width_group_channel_counts.get(id_str)
-                channel_spec = f"{channels} ch" if channels is not None else "unknown ch"
-                groups.append(f"{channel_number} ({channel_spec})")
-            group_label = "group" if len(groups) == 1 else "groups"
-            parts.append(
-                f"width {normalized or 'unknown'} keep {keep_ratio:g} {group_label} "
-                f"{', '.join(groups)}"
-            )
+            width_group_ids = tuple(str(group_id) for group_id in width_group_ids if str(group_id))
+            width_group_channel_counts = width_group_channel_counts or {}
+            if width_group_channel_counts:
+                groups = []
+                for group_id in width_group_ids:
+                    match = re.search(r"channel(\d+)$", group_id)
+                    channel_number = match.group(1) if match else group_id
+                    channels = width_group_channel_counts.get(group_id)
+                    channel_spec = f"{channels} ch" if channels is not None else "unknown ch"
+                    groups.append(f"{channel_number} ({channel_spec})")
+                group_label = "group" if len(groups) == 1 else "groups"
+                parts.append(
+                    f"width {normalized or 'unknown'} keep {keep_ratio:g} {group_label} "
+                    f"{', '.join(groups)}"
+                )
+            else:
+                parts.append(f"width {normalized or 'unknown'} keep {keep_ratio:g} group_ids [{', '.join(width_group_ids)}]")
         else:
             group_suffix = "1 group" if group_count == 1 else f"{group_count} groups"
             parts.append(f"width {normalized or 'unknown'} keep {keep_ratio:g} {group_suffix}")

@@ -170,12 +170,16 @@ The resolved candidate params and recipe still include the exact `width_group_id
 
 Width-group slot order is only an Optuna parameterization detail. The optimizer samples later `width_group_id_N` slots from the remaining groups in the selected target/layer bucket, so one trial cannot select the same group twice. After sampling, the resolved mask set is canonicalized by the discovered group ordinal before building `width_group_ids` and `recipe_id`; for example, selecting `groupA` then `groupB` and selecting `groupB` then `groupA` both represent the same mask set and produce the same recipe key. `width_group_count` is capped to the selected bucket size, even when `width_group_max_groups_per_trial` is larger than the available groups.
 
+Finalist report intervention summaries show the selected width group IDs, not only the group count. For example, `width mlp keep 0.99 group_ids [layer20-mlp-channel0]` means that exact discovered group was pruned; if a legacy or partial trial record has no `width_group_ids`, the summary falls back to `group_count <n>`.
+
 The CLI and toaster runners expose the same structured constraints:
 
 - `--width-group-layer-min` / `SLM_QWEN_WIDTH_GROUP_LAYER_MIN`
 - `--width-group-layer-max` / `SLM_QWEN_WIDTH_GROUP_LAYER_MAX`
 - `--width-group-targets` / `SLM_QWEN_WIDTH_GROUP_TARGETS`
 - `--width-group-max-groups-per-trial` / `SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL`
+
+By default, the k3s Job launcher uses the Kubernetes Job name as the MLflow experiment name and `SLM_QWEN_MULTI_RUN_ID` as the Optuna study name. This keeps each Job in its own MLflow experiment while preserving the optimizer run id for lineage. Candidate MLflow runs are named by candidate id, for example `trial-0688-660774e`; the baseline and summary runs are named `baseline-original` and `lean-summary`.
 
 ## Width-Random Short Soak
 
@@ -295,7 +299,7 @@ Expected outputs:
 Post-run checklist:
 
 - `kubectl get job -n slm-training "$RUN_ID"` shows a completed Job or the failure is explained by pod logs.
-- The MLflow experiment named by `SLM_QWEN_MULTI_EXPERIMENT` contains the baseline run, candidate runs, and summary metrics.
+- The MLflow experiment named by the Kubernetes Job name, or by explicit `SLM_QWEN_MULTI_EXPERIMENT` override, contains the `baseline-original` run, `trial-{trial #}-{hash}` candidate runs, and `lean-summary` metrics.
 - `qwen-checkpoint-materialization-report.json` exists when at least one checkpoint interval is reached.
 - Finalist candidate directories contain deployable artifacts and manifests.
 - Benchmark reports record `max_new_tokens=64` and 10 measured iterations.
