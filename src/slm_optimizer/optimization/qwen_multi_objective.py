@@ -428,7 +428,12 @@ def run_qwen_multi_objective_optimization(
     _emit_optimizer_stage("baseline_evaluation", "complete", run_config)
     _emit_optimizer_stage("width_group_discovery", "start", run_config)
     resident_quality_evaluator: QwenResidentQualityEvaluator | _ResidentQualityEvaluatorInitFailure | None = None
-    if run_config.materialization_policy == MATERIALIZATION_POLICY_LEAN:
+    if run_config.materialization_policy == MATERIALIZATION_POLICY_LEAN and _use_parallel_search(
+        run_config,
+        tinybenchmarks_runner,
+    ):
+        run_config = _with_width_pruning_group_preflight(run_config)
+    elif run_config.materialization_policy == MATERIALIZATION_POLICY_LEAN:
         try:
             resident_quality_evaluator = _resident_quality_evaluator_for_lean(run_config)
         except Exception as exc:

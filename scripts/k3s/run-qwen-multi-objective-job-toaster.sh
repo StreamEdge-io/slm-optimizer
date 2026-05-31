@@ -61,8 +61,8 @@ allow_width_dense_fallback="${SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK:-1}"
 disable_latency_calibration="${SLM_QWEN_DISABLE_LATENCY_CALIBRATION:-0}"
 benchmark_iterations="${SLM_QWEN_BENCHMARK_ITERATIONS:-2}"
 benchmark_max_new_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
-search_gpu_devices="${SLM_QWEN_SEARCH_GPU_DEVICES:-0,1}"
-search_parallelism="${SLM_QWEN_SEARCH_PARALLELISM:-2}"
+search_gpu_devices="${SLM_QWEN_SEARCH_GPU_DEVICES:-}"
+search_parallelism="${SLM_QWEN_SEARCH_PARALLELISM:-}"
 benchmark_gpu_devices="${SLM_QWEN_BENCHMARK_GPU_DEVICES:-}"
 benchmark_max_parallelism="${SLM_QWEN_BENCHMARK_MAX_PARALLELISM:-1}"
 min_free_disk_gb="${SLM_QWEN_MIN_FREE_DISK_GB:-50}"
@@ -155,8 +155,8 @@ Environment:
   SLM_QWEN_KD_TORCH_DTYPE              auto, default, float16, bfloat16, or float32. Default: auto
   SLM_QWEN_KD_ALLOW_HIGH_MEMORY        Set to 1 to allow high-memory single-GPU KD modes.
   SLM_QWEN_KD_MLFLOW_LOG_INTERVAL      Log KD loss to MLflow every N epochs and always final epoch. Default: 1
-  SLM_QWEN_SEARCH_GPU_DEVICES          Comma-separated in-pod CUDA ordinals for parallel search workers. Default: 0,1
-  SLM_QWEN_SEARCH_PARALLELISM          Max concurrent search trials. Default: 2
+  SLM_QWEN_SEARCH_GPU_DEVICES          Comma-separated in-pod CUDA ordinals for parallel search workers. Default: derived from requested GPU count
+  SLM_QWEN_SEARCH_PARALLELISM          Max concurrent search trials. Default: requested GPU count
   SLM_QWEN_BENCHMARK_GPU_DEVICES       Optional comma-separated in-pod CUDA ordinals for parallel finalist benchmarking.
   SLM_QWEN_BENCHMARK_MAX_PARALLELISM   Max concurrent benchmark workers. Default: 1
   SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION Set to 1 for periodic checkpoint finalist materialization.
@@ -183,6 +183,16 @@ USAGE
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   usage
   exit 0
+fi
+
+if [[ -z "$search_gpu_devices" && "$gpu_count" =~ ^[0-9]+$ ]]; then
+  search_gpu_devices="$(container_gpu_ordinals "$gpu_count")"
+fi
+if [[ -z "$search_parallelism" && "$gpu_count" =~ ^[0-9]+$ ]]; then
+  search_parallelism="$gpu_count"
+fi
+if [[ -z "$search_parallelism" ]]; then
+  search_parallelism="1"
 fi
 
 if [[ -z "$benchmark_gpu_devices" && "$gpu_count" =~ ^[0-9]+$ && "$benchmark_max_parallelism" =~ ^[0-9]+$ ]] &&

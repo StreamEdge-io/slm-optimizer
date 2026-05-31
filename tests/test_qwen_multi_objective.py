@@ -723,6 +723,39 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     )
                 )
 
+    def test_parallel_search_does_not_keep_coordinator_resident_evaluator(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._run_baseline_evaluation",
+            return_value={},
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._with_width_pruning_group_preflight",
+            side_effect=lambda config: config,
+        ) as preflight_mock, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._resident_quality_evaluator_for_lean"
+        ) as resident_mock, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._run_optuna_trials",
+            return_value=(0, False),
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="parallel-no-parent-resident",
+                    output_dir=Path(directory),
+                    device="cuda",
+                    trial_count=2,
+                    use_optuna=True,
+                    materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                    search_gpu_devices=("0", "1"),
+                    search_parallelism=2,
+                    min_free_disk_gb=0.0,
+                ),
+                tinybenchmarks_runner=run_tinybenchmarks,
+            )
+
+        self.assertEqual(report.search_gpu_devices, ("0", "1"))
+        self.assertEqual(report.search_parallelism, 2)
+        preflight_mock.assert_called_once()
+        resident_mock.assert_not_called()
+
     def test_free_disk_guard_fails_early_with_diagnostic_report(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective._free_disk_gb",

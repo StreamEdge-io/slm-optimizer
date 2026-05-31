@@ -94,8 +94,8 @@ The k3s Job resource defaults are intentionally configurable for toaster:
 - `K3S_QWEN_MULTI_OBJECTIVE_MEMORY_REQUEST=32Gi`
 - `K3S_QWEN_MULTI_OBJECTIVE_MEMORY_LIMIT=96Gi`
 - `K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT=/var/lib/slm-optimizer/qwen-multi-objective`
-- `SLM_QWEN_SEARCH_GPU_DEVICES=0,1`
-- `SLM_QWEN_SEARCH_PARALLELISM=2`
+- `SLM_QWEN_SEARCH_GPU_DEVICES=0,1` when `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT=2`
+- `SLM_QWEN_SEARCH_PARALLELISM=2` when `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT=2`
 
 After a successful Job, the launcher runs `scripts/k3s/validate-qwen-multi-objective-soak-lifecycle-toaster.sh` by default. Set `K3S_QWEN_LIFECYCLE_VALIDATE=0` only for local manifest debugging when Prometheus is intentionally unavailable.
 
@@ -151,7 +151,7 @@ Search parallelism and finalist benchmark parallelism are separate controls:
 - `SLM_QWEN_SEARCH_GPU_DEVICES=0,1` and `SLM_QWEN_SEARCH_PARALLELISM=2` run two Optuna search trials concurrently in the optimizer pod. The coordinator process owns Optuna suggestions, duplicate-recipe pruning, deadline/trial stop conditions, and checkpoint materialization. Worker processes each keep a resident model evaluator on their assigned in-pod CUDA ordinal and return trial results to the coordinator for MLflow/report logging.
 - `SLM_QWEN_BENCHMARK_GPU_DEVICES=0,1` and `SLM_QWEN_BENCHMARK_MAX_PARALLELISM=2` benchmark retained finalist candidates concurrently after search. Use these for deployment-latency benchmarking; they do not change how many search trials run at the same time.
 
-If `SLM_QWEN_BENCHMARK_GPU_DEVICES` is unset and the k3s launcher requests more than one GPU with benchmark parallelism greater than one, the launcher derives `0,1,...` from `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT`. Search devices default to `0,1` and search parallelism defaults to `2` for toaster k3s jobs.
+If `SLM_QWEN_BENCHMARK_GPU_DEVICES` is unset and the k3s launcher requests more than one GPU with benchmark parallelism greater than one, the launcher derives `0,1,...` from `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT`. Search devices and search parallelism are also derived from `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT`, so the default two-GPU toaster Job uses `SLM_QWEN_SEARCH_GPU_DEVICES=0,1` and `SLM_QWEN_SEARCH_PARALLELISM=2`, while an explicitly requested one-GPU pod safely uses `SLM_QWEN_SEARCH_GPU_DEVICES=0` and `SLM_QWEN_SEARCH_PARALLELISM=1`.
 Set `SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION=1` for long lean soaks that should periodically materialize current top candidates before the run finishes. Use `SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS`, `SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS`, `SLM_QWEN_CHECKPOINT_TOP_K`, and `SLM_QWEN_CHECKPOINT_RETENTION_LIMIT` to control trigger frequency, selected candidates, and retained local checkpoint generations.
 Set `SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS` for short soaks to bound `generate_until` tasks such as `tinyGSM8k`. Leave it unset when preserving the tinyBenchmarks task defaults is more important than predictable soak duration.
 `SLM_QWEN_MIN_FREE_DISK_GB` controls the minimum free disk guard. The default is `50` GiB.
