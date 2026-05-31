@@ -72,6 +72,10 @@ spec:
               if [[ -n "${SLM_QWEN_BENCHMARK_GPU_DEVICES:-}" ]]; then
                 benchmark_gpu_args+=(--benchmark-gpu-devices "$SLM_QWEN_BENCHMARK_GPU_DEVICES")
               fi
+              search_gpu_args=()
+              if [[ -n "${SLM_QWEN_SEARCH_GPU_DEVICES:-}" ]]; then
+                search_gpu_args+=(--search-gpu-devices "$SLM_QWEN_SEARCH_GPU_DEVICES")
+              fi
               pareto_finalist_args=()
               if [[ -n "${SLM_QWEN_PARETO_FINALIST_TOP_K:-}" ]]; then
                 pareto_finalist_args+=(--pareto-finalist-top-k "$SLM_QWEN_PARETO_FINALIST_TOP_K")
@@ -132,6 +136,7 @@ spec:
                 --width-keep-ratios "$SLM_QWEN_WIDTH_KEEP_RATIOS" \
                 --width-targets "$SLM_QWEN_WIDTH_TARGETS" \
                 --width-group-max-groups-per-trial "$SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL" \
+                --search-parallelism "$SLM_QWEN_SEARCH_PARALLELISM" \
                 --benchmark-iterations "$SLM_QWEN_BENCHMARK_ITERATIONS" \
                 --benchmark-max-new-tokens "$SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS" \
                 --benchmark-max-parallelism "$SLM_QWEN_BENCHMARK_MAX_PARALLELISM" \
@@ -152,6 +157,7 @@ spec:
                 "${kd_device_args[@]}" \
                 "${kd_memory_args[@]}" \
                 "${latency_calibration_args[@]}" \
+                "${search_gpu_args[@]}" \
                 "${benchmark_gpu_args[@]}" \
                 "${pareto_finalist_args[@]}" \
                 "${checkpoint_args[@]}" \
@@ -264,6 +270,10 @@ spec:
               value: "__BENCHMARK_ITERATIONS__"
             - name: SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS
               value: "__BENCHMARK_MAX_NEW_TOKENS__"
+            - name: SLM_QWEN_SEARCH_GPU_DEVICES
+              value: "__SEARCH_GPU_DEVICES__"
+            - name: SLM_QWEN_SEARCH_PARALLELISM
+              value: "__SEARCH_PARALLELISM__"
             - name: SLM_QWEN_BENCHMARK_GPU_DEVICES
               value: "__BENCHMARK_GPU_DEVICES__"
             - name: SLM_QWEN_BENCHMARK_MAX_PARALLELISM

@@ -8,7 +8,9 @@ import hashlib
 import itertools
 import json
 import math
+import multiprocessing
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -129,6 +131,8 @@ class QwenMultiObjectiveConfig:
     tinybenchmarks_generation_max_tokens: int | None = None
     benchmark_iterations: int = 3
     benchmark_max_new_tokens: int = 16
+    search_gpu_devices: tuple[str, ...] = ()
+    search_parallelism: int = 1
     benchmark_gpu_devices: tuple[str, ...] = ()
     benchmark_max_parallelism: int = 1
     finalist_top_k: int = 3
@@ -196,6 +200,10 @@ class QwenMultiObjectiveTrialResult:
     pareto_candidate: bool
     materialization_policy: str
     finalist_candidate: bool = False
+    search_gpu_device: str | None = None
+    search_worker_index: int | None = None
+    search_started_at: float | None = None
+    search_finished_at: float | None = None
     benchmark_gpu_device: str | None = None
     benchmark_started_at: float | None = None
     benchmark_finished_at: float | None = None
@@ -224,6 +232,10 @@ class QwenMultiObjectiveTrialResult:
             "pareto_candidate": self.pareto_candidate,
             "materialization_policy": self.materialization_policy,
             "finalist_candidate": self.finalist_candidate,
+            "search_gpu_device": self.search_gpu_device,
+            "search_worker_index": self.search_worker_index,
+            "search_started_at": self.search_started_at,
+            "search_finished_at": self.search_finished_at,
             "benchmark_gpu_device": self.benchmark_gpu_device,
             "benchmark_started_at": self.benchmark_started_at,
             "benchmark_finished_at": self.benchmark_finished_at,
@@ -292,6 +304,8 @@ class QwenMultiObjectiveReport:
     wall_clock_seconds: float
     materialization_policy: str
     finalist_top_k: int
+    search_gpu_devices: tuple[str, ...]
+    search_parallelism: int
     benchmark_gpu_devices: tuple[str, ...]
     benchmark_max_parallelism: int
     pareto_finalist_top_k: int | None
@@ -345,6 +359,8 @@ class QwenMultiObjectiveReport:
             "wall_clock_seconds": self.wall_clock_seconds,
             "materialization_policy": self.materialization_policy,
             "finalist_top_k": self.finalist_top_k,
+            "search_gpu_devices": list(self.search_gpu_devices),
+            "search_parallelism": self.search_parallelism,
             "benchmark_gpu_devices": list(self.benchmark_gpu_devices),
             "benchmark_max_parallelism": self.benchmark_max_parallelism,
             "pareto_finalist_top_k": self.pareto_finalist_top_k,
@@ -412,7 +428,12 @@ def run_qwen_multi_objective_optimization(
     _emit_optimizer_stage("baseline_evaluation", "complete", run_config)
     _emit_optimizer_stage("width_group_discovery", "start", run_config)
     resident_quality_evaluator: QwenResidentQualityEvaluator | _ResidentQualityEvaluatorInitFailure | None = None
-    if run_config.materialization_policy == MATERIALIZATION_POLICY_LEAN:
+    if run_config.materialization_policy == MATERIALIZATION_POLICY_LEAN and _use_parallel_search(
+        run_config,
+        tinybenchmarks_runner,
+    ):
+        run_config = _with_width_pruning_group_preflight(run_config)
+    elif run_config.materialization_policy == MATERIALIZATION_POLICY_LEAN:
         try:
             resident_quality_evaluator = _resident_quality_evaluator_for_lean(run_config)
         except Exception as exc:
@@ -520,6 +541,8 @@ def run_qwen_multi_objective_optimization(
         wall_clock_seconds=wall_clock_seconds,
         materialization_policy=run_config.materialization_policy,
         finalist_top_k=run_config.finalist_top_k,
+        search_gpu_devices=run_config.search_gpu_devices,
+        search_parallelism=run_config.search_parallelism,
         benchmark_gpu_devices=run_config.benchmark_gpu_devices,
         benchmark_max_parallelism=run_config.benchmark_max_parallelism,
         pareto_finalist_top_k=run_config.pareto_finalist_top_k,
@@ -700,6 +723,10 @@ def _rank_trials(
             pareto_candidate=result.trial_number in pareto_numbers,
             materialization_policy=result.materialization_policy,
             finalist_candidate=result.trial_number in finalist_numbers,
+            search_gpu_device=result.search_gpu_device,
+            search_worker_index=result.search_worker_index,
+            search_started_at=result.search_started_at,
+            search_finished_at=result.search_finished_at,
             benchmark_gpu_device=result.benchmark_gpu_device,
             benchmark_started_at=result.benchmark_started_at,
             benchmark_finished_at=result.benchmark_finished_at,
@@ -1072,6 +1099,26 @@ def _use_parallel_benchmarking(
         and tinybenchmarks_runner is run_tinybenchmarks
         and not _kd_requires_multi_device_visibility(config)
     )
+
+
+def _use_parallel_search(
+    config: QwenMultiObjectiveConfig,
+    tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
+) -> bool:
+    return bool(
+        config.use_optuna
+        and config.search_gpu_devices
+        and _effective_search_parallelism(config, config.trial_count) > 1
+        and tinybenchmarks_runner is run_tinybenchmarks
+    )
+
+
+def _effective_search_parallelism(config: QwenMultiObjectiveConfig, trial_count: int) -> int:
+    if trial_count <= 0:
+        return 0
+    if not config.search_gpu_devices:
+        return 1
+    return max(1, min(config.search_parallelism, len(config.search_gpu_devices), trial_count))
 
 
 def _kd_requires_multi_device_visibility(config: QwenMultiObjectiveConfig) -> bool:
@@ -3038,6 +3085,19 @@ def _run_optuna_trials(
     duplicate_candidate_count = 0
     exhausted_search_space = False
 
+    if _use_parallel_search(config, tinybenchmarks_runner):
+        return _run_optuna_trials_parallel(
+            config,
+            trial_results,
+            seen_recipe_keys,
+            start_monotonic,
+            deadline_gate,
+            checkpoint_state,
+            baseline_metrics,
+            study,
+            optuna,
+        )
+
     def objective(trial: object) -> tuple[float, float]:
         nonlocal duplicate_candidate_count
         nonlocal exhausted_search_space
@@ -3078,6 +3138,364 @@ def _run_optuna_trials(
             baseline_metrics,
         )
     return duplicate_candidate_count, exhausted_search_space
+
+
+def _run_optuna_trials_parallel(
+    config: QwenMultiObjectiveConfig,
+    trial_results: list[QwenMultiObjectiveTrialResult],
+    seen_recipe_keys: set[str],
+    start_monotonic: float,
+    deadline_gate: _DeadlineGate | None,
+    checkpoint_state: _CheckpointState,
+    baseline_metrics: Mapping[str, float],
+    study: object,
+    optuna: object,
+) -> tuple[int, bool]:
+    worker_count = _effective_search_parallelism(config, config.trial_count)
+    devices = config.search_gpu_devices[:worker_count]
+    ctx = multiprocessing.get_context("spawn")
+    task_queues = [ctx.Queue() for _ in devices]
+    result_queue = ctx.Queue()
+    workers = [
+        ctx.Process(
+            target=_qwen_search_worker_main,
+            args=(config, index, device, task_queue, result_queue),
+        )
+        for index, (device, task_queue) in enumerate(zip(devices, task_queues))
+    ]
+    for worker in workers:
+        worker.start()
+
+    duplicate_candidate_count = 0
+    exhausted_search_space = False
+    idle_workers = list(range(len(workers)))
+    in_flight: dict[int, tuple[object, _RecipeRecord, int, float, Mapping[str, object]]] = {}
+
+    def schedule_available() -> None:
+        nonlocal duplicate_candidate_count
+        nonlocal exhausted_search_space
+        while idle_workers and _should_start_next_trial(
+            config,
+            start_monotonic,
+            deadline_gate,
+            len(trial_results) + len(in_flight),
+            exhausted_search_space,
+        ):
+            worker_index = idle_workers.pop(0)
+            trial = study.ask()
+            params = sample_qwen_multi_objective_params(trial, config.search_space)
+            deduped = _record_qwen_recipe(params, seen_recipe_keys, config.search_space)
+            duplicate_candidate_count += int(deduped.duplicate)
+            exhausted_search_space = exhausted_search_space or deduped.exhausted_search_space
+            seen_recipe_keys.add(_recipe_key_from_params(params))
+            trial_number = int(getattr(trial, "number"))
+            if deduped.duplicate:
+                result = _duplicate_pruned_trial_result(trial_number, params, config, deduped)
+                trial_results.append(result)
+                study.tell(trial, state=optuna.trial.TrialState.PRUNED)
+                _maybe_materialize_checkpoint(
+                    config,
+                    trial_results,
+                    checkpoint_state,
+                    run_tinybenchmarks,
+                    start_monotonic,
+                    baseline_metrics,
+                )
+                idle_workers.insert(0, worker_index)
+                continue
+            started_at = time.time()
+            in_flight[trial_number] = (trial, deduped, worker_index, started_at, params)
+            task_queues[worker_index].put(
+                {
+                    "trial_number": trial_number,
+                    "params": dict(params),
+                    "baseline_metrics": dict(baseline_metrics),
+                    "started_at": started_at,
+                }
+            )
+
+    try:
+        schedule_available()
+        while in_flight:
+            try:
+                message = result_queue.get(timeout=5)
+            except queue.Empty:
+                _mark_dead_search_workers(
+                    config,
+                    workers,
+                    in_flight,
+                    trial_results,
+                    study,
+                    start_monotonic,
+                    checkpoint_state,
+                    baseline_metrics,
+                    idle_workers,
+                )
+                schedule_available()
+                continue
+            trial_number = int(message["trial_number"])
+            trial, deduped, worker_index, started_at, params = in_flight.pop(trial_number)
+            finished_at = float(message.get("finished_at", time.time()))
+            result = message.get("result")
+            if not isinstance(result, QwenMultiObjectiveTrialResult):
+                result = _search_worker_failure_result(
+                    config,
+                    trial_number,
+                    params,
+                    RuntimeError(str(message.get("error", "search_worker_failed"))),
+                )
+            result = _annotate_search_worker_metrics(
+                result,
+                worker_index=worker_index,
+                gpu_device=str(message.get("gpu_device", devices[worker_index])),
+                started_at=started_at,
+                finished_at=finished_at,
+            )
+            result = _annotate_search_space_metrics(result, deduped)
+            _log_search_worker_assignment_to_mlflow(config, result)
+            trial_results.append(result)
+            study.tell(trial, values=(result.benchmark_score, result.latency_p95_seconds))
+            _maybe_materialize_checkpoint(
+                config,
+                trial_results,
+                checkpoint_state,
+                run_tinybenchmarks,
+                start_monotonic,
+                baseline_metrics,
+            )
+            idle_workers.append(worker_index)
+            schedule_available()
+    finally:
+        for task_queue in task_queues:
+            task_queue.put(None)
+        for worker in workers:
+            worker.join(timeout=10)
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(timeout=5)
+    return duplicate_candidate_count, exhausted_search_space
+
+
+def _qwen_search_worker_main(
+    config: QwenMultiObjectiveConfig,
+    worker_index: int,
+    gpu_device: str,
+    task_queue: object,
+    result_queue: object,
+) -> None:
+    previous_cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_device)
+    os.environ.update(BENCHMARK_WORKER_THREAD_ENV)
+    resident_quality_evaluator: QwenResidentQualityEvaluator | _ResidentQualityEvaluatorInitFailure | None = None
+    if config.materialization_policy == MATERIALIZATION_POLICY_LEAN:
+        try:
+            resident_quality_evaluator = _resident_quality_evaluator_for_lean(config)
+        except Exception as exc:
+            resident_quality_evaluator = _ResidentQualityEvaluatorInitFailure(exc)
+    try:
+        while True:
+            task = task_queue.get()
+            if task is None:
+                return
+            trial_number = int(task["trial_number"])
+            params = dict(task["params"])
+            baseline_metrics = dict(task.get("baseline_metrics", {}))
+            try:
+                result = _run_trial_with_resident_quality_evaluator(
+                    trial_number,
+                    params,
+                    config,
+                    tinybenchmarks_runner=run_tinybenchmarks,
+                    resident_quality_evaluator=resident_quality_evaluator,
+                    baseline_metrics=baseline_metrics,
+                )
+            except Exception as exc:
+                result = _search_worker_failure_result(config, trial_number, params, exc)
+            result_queue.put(
+                {
+                    "worker_index": worker_index,
+                    "gpu_device": str(gpu_device),
+                    "trial_number": trial_number,
+                    "result": result,
+                    "finished_at": time.time(),
+                }
+            )
+    finally:
+        if previous_cuda_visible_devices is None:
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        else:
+            os.environ["CUDA_VISIBLE_DEVICES"] = previous_cuda_visible_devices
+
+
+def _mark_dead_search_workers(
+    config: QwenMultiObjectiveConfig,
+    workers: Sequence[object],
+    in_flight: dict[int, tuple[object, _RecipeRecord, int, float, Mapping[str, object]]],
+    trial_results: list[QwenMultiObjectiveTrialResult],
+    study: object,
+    start_monotonic: float,
+    checkpoint_state: _CheckpointState,
+    baseline_metrics: Mapping[str, float],
+    idle_workers: list[int],
+) -> None:
+    dead_worker_indexes = {
+        index
+        for index, worker in enumerate(workers)
+        if getattr(worker, "exitcode", None) is not None and index not in idle_workers
+    }
+    for trial_number, (trial, deduped, worker_index, started_at, params) in list(in_flight.items()):
+        if worker_index not in dead_worker_indexes:
+            continue
+        result = _search_worker_failure_result(
+            config,
+            trial_number,
+            params,
+            RuntimeError(f"search_worker_exit_code:{getattr(workers[worker_index], 'exitcode', 'unknown')}"),
+        )
+        finished_at = time.time()
+        result = _annotate_search_worker_metrics(
+            result,
+            worker_index=worker_index,
+            gpu_device=config.search_gpu_devices[worker_index],
+            started_at=started_at,
+            finished_at=finished_at,
+        )
+        result = _annotate_search_space_metrics(result, deduped)
+        _log_search_worker_assignment_to_mlflow(config, result)
+        trial_results.append(result)
+        study.tell(trial, values=(result.benchmark_score, result.latency_p95_seconds))
+        in_flight.pop(trial_number, None)
+        _maybe_materialize_checkpoint(
+            config,
+            trial_results,
+            checkpoint_state,
+            run_tinybenchmarks,
+            start_monotonic,
+            baseline_metrics,
+        )
+
+
+def _search_worker_failure_result(
+    config: QwenMultiObjectiveConfig,
+    trial_number: int,
+    params: Mapping[str, object],
+    exc: Exception,
+) -> QwenMultiObjectiveTrialResult:
+    architecture = _trial_architecture_identity(params, config)
+    candidate_id = f"trial-{trial_number:04d}-{architecture['hash_suffix']}"
+    recipe = _candidate_recipe(candidate_id, params, config, architecture=architecture)
+    failure_details = {
+        "schema_version": "qwen-search-worker-failure-v1",
+        "classification": "search_worker_exception",
+        "category": "search_worker",
+        "stage": "optuna_search",
+        "run_id": config.run_id,
+        "trial_number": trial_number,
+        "candidate_id": candidate_id,
+        "error_type": type(exc).__name__,
+        "message": str(exc),
+    }
+    metrics = {
+        "objective.benchmark_score": 0.0,
+        "objective.latency_p95_seconds": FAILED_TRIAL_LATENCY_P95_SECONDS,
+        "search.worker_failed": 1.0,
+        "search.worker_failure_exception": 1.0,
+        "materialization.skipped_per_trial": 1.0,
+        "materialization.retained_artifact": 0.0,
+        **_trial_failure_metrics(failure_details),
+    }
+    mlflow_run_id = _log_trial_to_mlflow(
+        config,
+        candidate_id,
+        params,
+        metrics,
+        artifact_uri=None,
+        failure_modes=(str(exc),),
+        architecture=architecture,
+        trial_number=trial_number,
+        failure_details=failure_details,
+    )
+    return QwenMultiObjectiveTrialResult(
+        trial_number=trial_number,
+        candidate_id=candidate_id,
+        params=dict(params),
+        benchmark_score=0.0,
+        latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+        state="FAIL",
+        pareto_candidate=False,
+        materialization_policy=config.materialization_policy,
+        materialized=False,
+        artifact_uri=None,
+        mlflow_run_id=mlflow_run_id,
+        recipe=recipe,
+        metrics=metrics,
+        failure_modes=(str(exc),),
+        failure_details=failure_details,
+        architecture_hash=str(architecture["hash"]),
+        architecture_hash_suffix=str(architecture["hash_suffix"]),
+        architecture_descriptor=dict(architecture["descriptor"]),
+    )
+
+
+def _annotate_search_worker_metrics(
+    result: QwenMultiObjectiveTrialResult,
+    *,
+    worker_index: int,
+    gpu_device: str,
+    started_at: float,
+    finished_at: float,
+) -> QwenMultiObjectiveTrialResult:
+    metrics = dict(result.metrics)
+    metrics["search.worker_index"] = float(worker_index)
+    metrics["search.started_at"] = float(started_at)
+    metrics["search.finished_at"] = float(finished_at)
+    metrics["search.worker_wall_clock_seconds"] = max(0.0, float(finished_at) - float(started_at))
+    return replace(
+        result,
+        metrics=metrics,
+        search_gpu_device=gpu_device,
+        search_worker_index=worker_index,
+        search_started_at=started_at,
+        search_finished_at=finished_at,
+    )
+
+
+def _log_search_worker_assignment_to_mlflow(
+    config: QwenMultiObjectiveConfig,
+    result: QwenMultiObjectiveTrialResult,
+) -> None:
+    if not config.mlflow_tracking_uri or not result.mlflow_run_id:
+        return
+    try:
+        import mlflow
+    except ImportError as exc:  # pragma: no cover - optional dependency surface
+        raise RuntimeError("install tracking optional dependencies to log Qwen search worker metadata") from exc
+    metrics = {
+        key: float(value)
+        for key, value in result.metrics.items()
+        if key.startswith("search.worker") or key in {"search.started_at", "search.finished_at"}
+    }
+    mlflow.set_tracking_uri(config.mlflow_tracking_uri)
+    mlflow.set_experiment(config.mlflow_experiment_name)
+    with mlflow.start_run(run_id=result.mlflow_run_id):
+        mlflow.log_params(
+            {
+                "search.gpu_device": result.search_gpu_device or "",
+                "search.worker_index": ""
+                if result.search_worker_index is None
+                else str(result.search_worker_index),
+            }
+        )
+        if metrics:
+            mlflow.log_metrics(metrics)
+        mlflow.set_tags(
+            {
+                "slm.search.gpu_device": result.search_gpu_device or "",
+                "slm.search.worker_index": ""
+                if result.search_worker_index is None
+                else str(result.search_worker_index),
+            }
+        )
 
 
 def _duplicate_pruned_trial_result(
@@ -3305,6 +3723,17 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=int(os.environ.get("SLM_QWEN_BENCHMARK_MAX_PARALLELISM", "1")),
     )
+    parser.add_argument(
+        "--search-gpu-devices",
+        default=os.environ.get("SLM_QWEN_SEARCH_GPU_DEVICES", ""),
+        help="Optional comma-separated GPU identifiers for parallel optimization search workers.",
+    )
+    parser.add_argument(
+        "--search-parallelism",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_SEARCH_PARALLELISM", "1")),
+        help="Maximum concurrent optimization search workers. Default: 1",
+    )
     parser.add_argument("--finalist-top-k", type=int, default=int(os.environ.get("SLM_QWEN_FINALIST_TOP_K", "3")))
     parser.add_argument(
         "--pareto-finalist-top-k",
@@ -3479,6 +3908,8 @@ def main(argv: list[str] | None = None) -> int:
             tinybenchmarks_generation_max_tokens=args.tinybenchmarks_generation_max_tokens,
             benchmark_iterations=args.benchmark_iterations,
             benchmark_max_new_tokens=args.benchmark_max_new_tokens,
+            search_gpu_devices=_parse_search_gpu_devices(args.search_gpu_devices),
+            search_parallelism=args.search_parallelism,
             benchmark_gpu_devices=_parse_benchmark_gpu_devices(args.benchmark_gpu_devices),
             benchmark_max_parallelism=args.benchmark_max_parallelism,
             finalist_top_k=args.finalist_top_k,
@@ -3553,6 +3984,12 @@ def _parse_int_csv_values(value: str, *, field_name: str) -> tuple[int, ...]:
 
 
 def _parse_benchmark_gpu_devices(value: str) -> tuple[str, ...]:
+    devices = _parse_optional_csv_values(value)
+    _validate_benchmark_gpu_devices(devices)
+    return devices
+
+
+def _parse_search_gpu_devices(value: str) -> tuple[str, ...]:
     devices = _parse_optional_csv_values(value)
     _validate_benchmark_gpu_devices(devices)
     return devices
@@ -3793,6 +4230,8 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "latency_calibration_enabled": str(report.latency_calibration_enabled).lower(),
         "latency_calibration_count": str(report.latency_calibration_count),
         "finalist_top_k": str(report.finalist_top_k),
+        "search_gpu_devices": ",".join(report.search_gpu_devices),
+        "search_parallelism": str(report.search_parallelism),
         "benchmark_gpu_devices": ",".join(report.benchmark_gpu_devices),
         "benchmark_max_parallelism": str(report.benchmark_max_parallelism),
         "pareto_finalist_top_k": "" if report.pareto_finalist_top_k is None else str(report.pareto_finalist_top_k),
@@ -3819,6 +4258,8 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         params[f"{prefix}.candidate_id"] = trial.candidate_id
         params[f"{prefix}.pareto_candidate"] = str(trial.pareto_candidate).lower()
         params[f"{prefix}.finalist_candidate"] = str(trial.finalist_candidate).lower()
+        params[f"{prefix}.search_gpu_device"] = trial.search_gpu_device or ""
+        params[f"{prefix}.search_worker_index"] = "" if trial.search_worker_index is None else str(trial.search_worker_index)
         params[f"{prefix}.benchmark_gpu_device"] = trial.benchmark_gpu_device or ""
         params[f"{prefix}.pareto_finalist_retained"] = str(trial.pareto_finalist_retained).lower()
         params[f"{prefix}.pareto_finalist_skipped"] = str(trial.pareto_finalist_skipped).lower()
@@ -3844,6 +4285,15 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
         "summary.exhausted_search_space": float(report.exhausted_search_space),
         "summary.actual_duration_seconds": float(report.wall_clock_seconds),
         "summary.finalist_count": float(sum(1 for trial in report.trials if trial.finalist_candidate)),
+        "summary.search_parallelism": float(
+            _effective_search_parallelism(
+                QwenMultiObjectiveConfig(
+                    search_gpu_devices=report.search_gpu_devices,
+                    search_parallelism=report.search_parallelism,
+                ),
+                report.trial_count,
+            )
+        ),
         "summary.benchmark_parallelism": float(
             _effective_benchmark_parallelism(
                 QwenMultiObjectiveConfig(
@@ -4056,6 +4506,8 @@ def _operational_summary(report: QwenMultiObjectiveReport) -> dict[str, object]:
         "pareto_finalist_top_k": report.pareto_finalist_top_k,
         "kd_mode": report.kd_mode,
         "kd_epochs": report.kd_epochs,
+        "search_gpu_devices": list(report.search_gpu_devices),
+        "search_parallelism": report.search_parallelism,
         "benchmark_gpu_devices": list(report.benchmark_gpu_devices),
         "benchmark_max_parallelism": report.benchmark_max_parallelism,
         "width_search_parameters": dict(report.width_search_parameters),
@@ -4295,6 +4747,8 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "kd_teacher_device": config.kd_teacher_device or "",
         "kd_student_device": config.kd_student_device or "",
         "kd_mlflow_log_interval": config.kd_mlflow_log_interval,
+        "search_gpu_devices": list(config.search_gpu_devices),
+        "search_parallelism": config.search_parallelism,
         "benchmark_iterations": config.benchmark_iterations,
         "benchmark_max_new_tokens": config.benchmark_max_new_tokens,
         "benchmark_gpu_devices": list(config.benchmark_gpu_devices),
@@ -4961,6 +5415,7 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             f"| unique/duplicate candidates | {report.unique_candidate_count}/{report.duplicate_candidate_count} |",
             f"| finalist top-k / Pareto cap | {report.finalist_top_k}/{_format_report_value(report.pareto_finalist_top_k)} |",
             f"| KD mode / epochs | {report.kd_mode}/{report.kd_epochs} |",
+            f"| search GPUs / parallelism | {','.join(report.search_gpu_devices)}/{report.search_parallelism} |",
             f"| benchmark GPUs / parallelism | {','.join(report.benchmark_gpu_devices)}/{report.benchmark_max_parallelism} |",
             "",
             "## Stage Timing",
@@ -5000,8 +5455,11 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("tinybenchmarks_tasks cannot be empty")
     if config.benchmark_iterations <= 0:
         raise ValueError("benchmark_iterations must be positive")
+    if config.search_parallelism <= 0:
+        raise ValueError("search_parallelism must be positive")
     if config.benchmark_max_parallelism <= 0:
         raise ValueError("benchmark_max_parallelism must be positive")
+    _validate_benchmark_gpu_devices(config.search_gpu_devices)
     _validate_benchmark_gpu_devices(config.benchmark_gpu_devices)
     if config.finalist_top_k < 0:
         raise ValueError("finalist_top_k cannot be negative")
