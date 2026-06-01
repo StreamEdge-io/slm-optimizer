@@ -5,6 +5,7 @@ import types
 import unittest
 import json
 import io
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -49,6 +50,8 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _parse_search_gpu_devices,
     _move_batch_to_device,
     _move_teacher_logits_to_student_device,
+    _materialize_lean_calibration_candidate_worker_batch,
+    _materialize_lean_finalists,
     _optimizer_exit_code,
     _resolve_kd_devices,
     _run_primitive_kd,
@@ -3061,7 +3064,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertTrue(_use_parallel_search(config, run_tinybenchmarks))
         self.assertFalse(_use_parallel_search(config, lambda _config: None))
 
-    def test_parallel_benchmarking_disabled_for_split_kd(self):
+    def test_parallel_benchmarking_allowed_after_split_kd(self):
         config = QwenMultiObjectiveConfig(
             search_gpu_devices=(),
             search_parallelism=1,
@@ -3073,7 +3076,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             kd_student_device="cuda:1",
         )
 
-        self.assertFalse(_use_parallel_benchmarking(config, run_tinybenchmarks, 2))
+        self.assertTrue(_use_parallel_benchmarking(config, run_tinybenchmarks, 2))
 
     def test_parallel_benchmarking_allowed_for_single_device_kd(self):
         config = QwenMultiObjectiveConfig(
@@ -3100,7 +3103,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         self.assertTrue(_use_parallel_benchmarking(config, run_tinybenchmarks, 2))
 
-    def test_parallel_benchmarking_disables_explicit_split_kd_override(self):
+    def test_parallel_benchmarking_allowed_after_explicit_split_kd_override(self):
         config = QwenMultiObjectiveConfig(
             device="cuda",
             benchmark_gpu_devices=("0", "1"),
@@ -3111,7 +3114,146 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             kd_student_device="cuda:1",
         )
 
-        self.assertFalse(_use_parallel_benchmarking(config, run_tinybenchmarks, 2))
+        self.assertTrue(_use_parallel_benchmarking(config, run_tinybenchmarks, 2))
+
+    def test_split_kd_runs_before_parallel_benchmark_queue(self):
+        events = []
+        candidate_dir = Path("/tmp/finalist")
+        manifest = types.SimpleNamespace(
+            candidate_id="candidate",
+            candidate_dir=candidate_dir,
+            artifact_uri="s3://candidate",
+            pruning={},
+        )
+        materialization_result = types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
+        result = QwenMultiObjectiveTrialResult(
+            trial_number=7,
+            candidate_id="candidate",
+            params={},
+            benchmark_score=0.9,
+            latency_p95_seconds=0.2,
+            state="COMPLETE",
+            pareto_candidate=True,
+            finalist_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            metrics={},
+        )
+        result_2 = replace(result, trial_number=8, candidate_id="candidate-2")
+
+        def fake_kd(*_args, **_kwargs):
+            events.append("kd")
+            return {"kd.wall_clock_seconds": 1.0}
+
+        def fake_parallel(_config, work, _baseline_metrics):
+            events.append("parallel_benchmark")
+            self.assertEqual(len(work), 2)
+            index, materialized, retain_artifact = work[0]
+            self.assertTrue(retain_artifact)
+            self.assertEqual(materialized.artifact_uri, "s3://candidate")
+            self.assertEqual(materialized.metrics["kd.wall_clock_seconds"], 1.0)
+            return {
+                index: replace(materialized, benchmark_gpu_device="0"),
+                work[1][0]: replace(work[1][1], benchmark_gpu_device="1"),
+            }
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            return_value=materialization_result,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._run_candidate_kd",
+            side_effect=fake_kd,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._materialize_lean_calibration_candidates_parallel",
+            side_effect=fake_parallel,
+        ):
+            calibrated = _materialize_lean_finalists(
+                QwenMultiObjectiveConfig(
+                    run_id="split-kd-parallel-bench",
+                    output_dir=Path(directory),
+                    benchmark_gpu_devices=("0", "1"),
+                    benchmark_max_parallelism=2,
+                    kd_mode=KD_MODE_QWEN_TEACHER_STUDENT,
+                    kd_device_strategy=KD_DEVICE_STRATEGY_SPLIT,
+                ),
+                (result, result_2),
+                run_tinybenchmarks,
+                {},
+            )
+
+        self.assertEqual(events, ["kd", "kd", "parallel_benchmark"])
+        self.assertEqual(calibrated[0].benchmark_gpu_device, "0")
+
+    def test_benchmark_worker_does_not_run_kd_for_materialized_candidates(self):
+        result = QwenMultiObjectiveTrialResult(
+            trial_number=7,
+            candidate_id="candidate",
+            params={},
+            benchmark_score=0.9,
+            latency_p95_seconds=0.2,
+            state="COMPLETE",
+            pareto_candidate=True,
+            finalist_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            materialized=True,
+            artifact_uri="s3://candidate",
+            metrics={"kd.wall_clock_seconds": 1.0},
+        )
+        benchmark_candidate = types.SimpleNamespace(
+            latency_p95_seconds=0.33,
+            tokens_per_second=90.0,
+            quality={"loss_regression": 0.01},
+        )
+        benchmark_result = types.SimpleNamespace(failed_count=0, candidates=(benchmark_candidate,))
+
+        def fake_tinybenchmarks(config):
+            return TinyBenchmarksReport(
+                run_id=config.run_id,
+                model_path=config.model_path,
+                tasks=config.tasks,
+                benchmark_score=0.82,
+                task_scores=(TinyBenchmarksTaskScore(task="tinyMMLU", score=0.82, metrics={"acc,none": 0.82}),),
+                raw_results_path=str(config.output_dir / "raw.json"),
+            )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_tinybenchmarks",
+            side_effect=fake_tinybenchmarks,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+            return_value=benchmark_result,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._run_candidate_kd",
+            side_effect=AssertionError("KD must not run in benchmark worker"),
+        ):
+            root = Path(directory)
+            candidate_dir = root / "trial-0007" / "finalist-materialization" / "candidate"
+            candidate_dir.mkdir(parents=True)
+            report_path = root / "trial-0007" / "finalist-materialization" / "qwen-candidate-materialization-report.json"
+            report_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "qwen-candidate-materialization-report-v1",
+                        "candidates": [
+                            {
+                                "candidate_id": "candidate",
+                                "candidate_dir": str(candidate_dir),
+                                "artifact_uri": "s3://candidate",
+                                "pruning": {},
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            worker_results = _materialize_lean_calibration_candidate_worker_batch(
+                QwenMultiObjectiveConfig(run_id="worker", output_dir=root),
+                ((0, result, True),),
+                {},
+                "1",
+            )
+
+        self.assertEqual(worker_results[0].benchmark_gpu_device, "1")
+        self.assertEqual(worker_results[0].benchmark_score, 0.82)
 
     def test_benchmark_worker_failure_marks_trial_failed(self):
         result = QwenMultiObjectiveTrialResult(
