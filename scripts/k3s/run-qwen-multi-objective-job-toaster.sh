@@ -15,15 +15,14 @@ mlflow_s3_endpoint_url="${K3S_MLFLOW_S3_ENDPOINT_URL:-http://minio.mlflow.svc.cl
 run_id="${SLM_QWEN_MULTI_RUN_ID:-width-random-k3s-short-soak}"
 run_until="${SLM_QWEN_RUN_UNTIL:-}"
 min_duration_seconds="${SLM_QWEN_MIN_DURATION_SECONDS:-}"
-host_output_root="${K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT:-/var/lib/slm-optimizer/qwen-multi-objective}"
+experiment="${SLM_QWEN_MULTI_EXPERIMENT:-$job_name}"
+host_output_root="${K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT:-/home/streamedge/projects/slm-platform/job-results}"
+output_timestamp="$(date -u +%Y%m%d%H%M%S)"
 if [[ -n "${SLM_QWEN_MULTI_ROOT:-}" ]]; then
   output_root="$SLM_QWEN_MULTI_ROOT"
-elif [[ -n "$run_until" || -n "$min_duration_seconds" ]]; then
-  output_root="$host_output_root/$run_id"
 else
-  output_root="/tmp/slm-optimizer-width-random-k3s-short-soak"
+  output_root="$host_output_root/$experiment.$output_timestamp"
 fi
-experiment="${SLM_QWEN_MULTI_EXPERIMENT:-$job_name}"
 study="${SLM_QWEN_MULTI_STUDY:-$run_id}"
 trial_count="${SLM_QWEN_MULTI_TRIALS:-2}"
 tinybench_tasks="${SLM_QWEN_TINYBENCH_TASKS:-tinyBenchmarks}"
@@ -138,7 +137,7 @@ Environment:
   K3S_QWEN_MULTI_OBJECTIVE_MEMORY_LIMIT Memory limit. Default: 96Gi
   K3S_QWEN_MULTI_OBJECTIVE_ACTIVE_DEADLINE_SECONDS Override Job activeDeadlineSeconds.
   K3S_QWEN_ACTIVE_DEADLINE_BUFFER_SECONDS Buffer added to deadline/min-duration active deadline. Default: 1800
-  K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT Persistent host output root for long soaks. Default: /var/lib/slm-optimizer/qwen-multi-objective
+  K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT Persistent host output root for long soaks. Default: /home/streamedge/projects/slm-platform/job-results
   K3S_QWEN_LIFECYCLE_VALIDATE          Run post-job lifecycle validation. Default: 1
   K3S_QWEN_LIFECYCLE_EVIDENCE_DIR      Evidence output directory for lifecycle validation.
   SLM_QWEN_MULTI_TRIALS                Trial count. Default: 2
