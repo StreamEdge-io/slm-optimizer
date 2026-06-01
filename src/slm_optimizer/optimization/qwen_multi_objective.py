@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gc
 import hashlib
 import itertools
 import json
@@ -1068,16 +1069,30 @@ def _materialize_lean_finalists(
         index = len(calibrated)
         calibrated.append(None)
         work.append((index, result, result.finalist_candidate))
-    if _use_parallel_benchmarking(config, tinybenchmarks_runner, len(work)):
+    benchmark_ready: list[tuple[int, QwenMultiObjectiveTrialResult, bool]] = []
+    for index, result, retain_artifact in work:
+        materialized = _materialize_lean_calibration_candidate(
+            config,
+            result,
+            tinybenchmarks_runner,
+            retain_artifact=retain_artifact,
+            baseline_metrics=baseline_metrics,
+            skip_benchmark=True,
+        )
+        if materialized.state != "COMPLETE":
+            calibrated[index] = materialized
+            continue
+        benchmark_ready.append((index, materialized, retain_artifact))
+    if _use_parallel_benchmarking(config, tinybenchmarks_runner, len(benchmark_ready)):
         for index, materialized in _materialize_lean_calibration_candidates_parallel(
             config,
-            work,
+            benchmark_ready,
             baseline_metrics,
         ).items():
             calibrated[index] = materialized
     else:
-        for index, result, retain_artifact in work:
-            calibrated[index] = _materialize_lean_calibration_candidate(
+        for index, result, retain_artifact in benchmark_ready:
+            calibrated[index] = _benchmark_materialized_lean_calibration_candidate(
                 config,
                 result,
                 tinybenchmarks_runner,
@@ -1097,7 +1112,6 @@ def _use_parallel_benchmarking(
         and config.benchmark_gpu_devices
         and _effective_benchmark_parallelism(config, candidate_count) > 1
         and tinybenchmarks_runner is run_tinybenchmarks
-        and not _kd_requires_multi_device_visibility(config)
     )
 
 
@@ -1187,7 +1201,9 @@ def _materialize_lean_calibration_candidates_parallel(
                 failure_exc = RuntimeError(f"benchmark_worker_signal:{-return_code}")
             else:
                 failure_exc = RuntimeError(f"benchmark_worker_exit_code:{return_code}")
-        for index, result, _ in batch:
+        for index, result, retain_artifact in batch:
+            if not retain_artifact:
+                _cleanup_materialized_lean_candidate(config, result, retain_artifact=retain_artifact)
             results[index] = _benchmark_worker_failure_result(
                 config,
                 result,
@@ -1198,6 +1214,20 @@ def _materialize_lean_calibration_candidates_parallel(
                 failure_metadata=_benchmark_worker_failure_metadata(worker, return_code),
             )
     return results
+
+
+def _cleanup_materialized_lean_candidate(
+    config: QwenMultiObjectiveConfig,
+    result: QwenMultiObjectiveTrialResult,
+    *,
+    retain_artifact: bool,
+    stage: str | None = None,
+) -> None:
+    if retain_artifact:
+        return
+    stage_name = stage or "calibration"
+    trial_root = config.output_dir / f"trial-{result.trial_number:04d}"
+    shutil.rmtree(trial_root / f"{stage_name}-materialization", ignore_errors=True)
 
 
 def _launch_benchmark_worker_subprocess(
@@ -1305,7 +1335,7 @@ def _materialize_lean_calibration_candidate_worker_batch(
             }
             _append_benchmark_worker_event(worker_log_path, assignment_event)
             print(json.dumps(assignment_event, sort_keys=True), flush=True)
-            results[index] = _materialize_lean_calibration_candidate(
+            results[index] = _benchmark_materialized_lean_calibration_candidate(
                 config,
                 result,
                 run_tinybenchmarks,
@@ -1411,6 +1441,51 @@ def _benchmark_worker_results_from_payload(payload: Mapping[str, object]) -> dic
     if not isinstance(results, Mapping):
         raise ValueError("benchmark worker result payload missing results")
     return {int(index): _trial_result_from_worker_payload(result) for index, result in results.items()}
+
+
+def _candidate_manifest_from_materialization_report(path: Path) -> dict[str, object]:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    candidates = payload.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        raise RuntimeError(f"materialization_report_missing_candidate:{path}")
+    candidate = candidates[0]
+    if not isinstance(candidate, Mapping):
+        raise RuntimeError(f"materialization_report_invalid_candidate:{path}")
+    return dict(candidate)
+
+
+def _ensure_materialization_report_file(path: Path, report: object) -> None:
+    if path.exists():
+        return
+    if hasattr(report, "to_dict"):
+        payload = report.to_dict()
+    else:
+        payload = {
+            "schema_version": "qwen-candidate-materialization-report-v1",
+            "run_id": getattr(report, "run_id", ""),
+            "model_id": getattr(report, "model_id", ""),
+            "source_quality_run_id": getattr(report, "source_quality_run_id", ""),
+            "materialized_count": int(getattr(report, "materialized_count", 0)),
+            "skipped_count": len(tuple(getattr(report, "skipped_candidates", ()))),
+            "wall_clock_seconds": float(getattr(report, "wall_clock_seconds", 0.0)),
+            "candidates": [_materialization_manifest_payload(candidate) for candidate in getattr(report, "candidates", ())],
+            "skipped_candidates": [dict(candidate) for candidate in getattr(report, "skipped_candidates", ())],
+        }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def _materialization_manifest_payload(candidate: object) -> dict[str, object]:
+    if hasattr(candidate, "to_dict"):
+        return dict(candidate.to_dict())
+    return {
+        "candidate_id": str(getattr(candidate, "candidate_id", "")),
+        "artifact_uri": str(getattr(candidate, "artifact_uri", "")),
+        "candidate_dir": str(getattr(candidate, "candidate_dir")),
+        "pruning": dict(getattr(candidate, "pruning", {})),
+        "quality": dict(getattr(candidate, "quality", {})),
+        "validation": dict(getattr(candidate, "validation", {})),
+    }
 
 
 def _config_to_worker_payload(config: QwenMultiObjectiveConfig) -> dict[str, object]:
@@ -1903,13 +1978,12 @@ def _materialize_lean_calibration_candidate(
     checkpoint_trial_count: int | None = None,
     benchmark_gpu_device: str | None = None,
     skip_tinybenchmarks: bool = False,
+    skip_benchmark: bool = False,
 ) -> QwenMultiObjectiveTrialResult:
     trial_root = config.output_dir / f"trial-{result.trial_number:04d}"
     quality_dir = trial_root / "quality"
     stage_name = stage or ("finalist" if retain_artifact else "calibration")
     materialization_dir = trial_root / f"{stage_name}-materialization"
-    tinybench_dir = trial_root / f"{stage_name}-tinybenchmarks"
-    benchmark_dir = trial_root / f"{stage_name}-benchmark"
     artifact_uri: str | None = None
     metrics = dict(result.metrics)
     failure_modes = list(result.failure_modes)
@@ -1934,12 +2008,134 @@ def _materialize_lean_calibration_candidate(
         if materialization_report.materialized_count == 0:
             reasons = ",".join(str(item.get("reason", "unknown")) for item in materialization_report.skipped_candidates)
             raise RuntimeError(f"finalist_materialization_failed: {reasons}")
+        materialization_report_path = materialization_dir / "qwen-candidate-materialization-report.json"
+        _ensure_materialization_report_file(materialization_report_path, materialization_report)
         candidate_manifest = materialization_report.candidates[0]
         artifact_uri = candidate_manifest.artifact_uri
-        kd_loss_curve: tuple[float, ...] = ()
         if retain_artifact and stage_name == "finalist" and tinybenchmarks_runner is run_tinybenchmarks:
             metrics.update(_run_candidate_kd(config, candidate_manifest.candidate_dir, result))
-            kd_loss_curve = _read_candidate_kd_loss_curve(candidate_manifest.candidate_dir)
+        width_materialization = dict(getattr(candidate_manifest, "pruning", {})).get("width_materialization")
+        metrics.update(
+            {
+                "materialization.finalist_retained": 1.0 if retain_artifact else 0.0,
+                "materialization.retained_artifact": 1.0 if retain_artifact else 0.0,
+                "materialization.width_dense_fallback": 1.0 if width_materialization == "dense_mask_fallback" else 0.0,
+                "latency.calibration_sample": 1.0,
+            }
+        )
+        if checkpoint_rank is not None:
+            metrics.update(
+                {
+                    "checkpoint.materialized": 1.0,
+                    "checkpoint.rank": float(checkpoint_rank),
+                    "checkpoint.completed_trial_count": float(checkpoint_trial_count or 0),
+                    "checkpoint.retained": 1.0,
+                    "checkpoint.tinybenchmarks_enabled": 0.0 if skip_tinybenchmarks else 1.0,
+                    "checkpoint.tinybenchmarks_skipped": 1.0 if skip_tinybenchmarks else 0.0,
+                }
+            )
+        metrics = _metrics_with_baseline_deltas(metrics, baseline_metrics)
+        materialized_result = replace(
+            result,
+            materialized=True,
+            artifact_uri=artifact_uri,
+            metrics=metrics,
+        )
+        if skip_benchmark:
+            return materialized_result
+        return _benchmark_materialized_lean_calibration_candidate(
+            config,
+            materialized_result,
+            tinybenchmarks_runner,
+            retain_artifact=retain_artifact,
+            baseline_metrics=baseline_metrics,
+            stage=stage,
+            checkpoint_rank=checkpoint_rank,
+            checkpoint_trial_count=checkpoint_trial_count,
+            benchmark_gpu_device=benchmark_gpu_device,
+            skip_tinybenchmarks=skip_tinybenchmarks,
+        )
+    except Exception as exc:
+        failure_modes.append(str(exc))
+        metrics.update(
+            {
+                "materialization.finalist_retained": 0.0,
+                "materialization.retained_artifact": 0.0,
+                "latency.calibration_sample": 1.0,
+                "benchmark.started_at": benchmark_started_at,
+                "benchmark.finished_at": time.time(),
+            }
+        )
+        if checkpoint_rank is not None:
+            metrics.update(
+                {
+                    "checkpoint.materialized": 0.0,
+                    "checkpoint.rank": float(checkpoint_rank),
+                    "checkpoint.completed_trial_count": float(checkpoint_trial_count or 0),
+                    "checkpoint.retained": 0.0,
+                    "checkpoint.tinybenchmarks_enabled": 0.0 if skip_tinybenchmarks else 1.0,
+                    "checkpoint.tinybenchmarks_ran": 0.0,
+                    "checkpoint.tinybenchmarks_skipped": 1.0 if skip_tinybenchmarks else 0.0,
+                }
+            )
+        metrics = _metrics_with_baseline_deltas(metrics, baseline_metrics)
+        if not retain_artifact:
+            shutil.rmtree(materialization_dir, ignore_errors=True)
+        mlflow_run_id = _log_trial_to_mlflow(
+            config,
+            result.candidate_id,
+            result.params,
+            metrics,
+            artifact_uri if retain_artifact else None,
+            tuple(failure_modes),
+            mlflow_run_id=result.mlflow_run_id,
+            architecture=_architecture_from_result(result),
+            trial_number=result.trial_number,
+            benchmark_gpu_device=benchmark_gpu_device,
+        )
+        return replace(
+            result,
+            state="FAIL",
+            latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+            benchmark_gpu_device=benchmark_gpu_device,
+            benchmark_started_at=metrics["benchmark.started_at"],
+            benchmark_finished_at=metrics["benchmark.finished_at"],
+            materialized=retain_artifact and artifact_uri is not None,
+            artifact_uri=artifact_uri if retain_artifact else None,
+            mlflow_run_id=mlflow_run_id or result.mlflow_run_id,
+            metrics=metrics,
+            failure_modes=tuple(failure_modes),
+        )
+
+
+def _benchmark_materialized_lean_calibration_candidate(
+    config: QwenMultiObjectiveConfig,
+    result: QwenMultiObjectiveTrialResult,
+    tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
+    *,
+    retain_artifact: bool,
+    baseline_metrics: Mapping[str, float],
+    stage: str | None = None,
+    checkpoint_rank: int | None = None,
+    checkpoint_trial_count: int | None = None,
+    benchmark_gpu_device: str | None = None,
+    skip_tinybenchmarks: bool = False,
+) -> QwenMultiObjectiveTrialResult:
+    trial_root = config.output_dir / f"trial-{result.trial_number:04d}"
+    stage_name = stage or ("finalist" if retain_artifact else "calibration")
+    materialization_dir = trial_root / f"{stage_name}-materialization"
+    tinybench_dir = trial_root / f"{stage_name}-tinybenchmarks"
+    benchmark_dir = trial_root / f"{stage_name}-benchmark"
+    materialization_report_path = materialization_dir / "qwen-candidate-materialization-report.json"
+    artifact_uri = result.artifact_uri
+    metrics = dict(result.metrics)
+    failure_modes = list(result.failure_modes)
+    benchmark_started_at = time.time()
+    try:
+        candidate_manifest = _candidate_manifest_from_materialization_report(materialization_report_path)
+        artifact_uri = artifact_uri or str(candidate_manifest.get("artifact_uri", ""))
+        candidate_dir = Path(str(candidate_manifest["candidate_dir"]))
+        kd_loss_curve = _read_candidate_kd_loss_curve(candidate_dir)
 
         if skip_tinybenchmarks:
             tinybench_score = result.benchmark_score
@@ -1949,7 +2145,7 @@ def _materialize_lean_calibration_candidate(
             tinybench_report = tinybenchmarks_runner(
                 TinyBenchmarksConfig(
                     run_id=f"{config.run_id}-{result.candidate_id}-{stage_name}",
-                    model_path=str(candidate_manifest.candidate_dir),
+                    model_path=str(candidate_dir),
                     output_dir=tinybench_dir,
                     tasks=config.tinybenchmarks_tasks,
                     device=config.device,
@@ -1968,7 +2164,7 @@ def _materialize_lean_calibration_candidate(
         benchmark_report = benchmark_qwen_candidates(
             QwenCandidateBenchmarkConfig(
                 run_id=f"{config.run_id}-{result.candidate_id}-{stage_name}",
-                materialization_report_path=materialization_dir / "qwen-candidate-materialization-report.json",
+                materialization_report_path=materialization_report_path,
                 output_dir=benchmark_dir,
                 device=config.device,
                 benchmark_iterations=config.benchmark_iterations,
@@ -1982,7 +2178,7 @@ def _materialize_lean_calibration_candidate(
         if benchmark_report.failed_count:
             raise RuntimeError(";".join(benchmark_report.candidates[0].failure_modes))
         benchmark = benchmark_report.candidates[0]
-        width_materialization = dict(getattr(candidate_manifest, "pruning", {})).get("width_materialization")
+        width_materialization = dict(candidate_manifest.get("pruning", {})).get("width_materialization")
         metrics.update(
             {
                 "objective.benchmark_score": tinybench_score,
@@ -2016,7 +2212,7 @@ def _materialize_lean_calibration_candidate(
         metrics = _metrics_with_baseline_deltas(metrics, baseline_metrics)
         if not retain_artifact:
             artifact_uri = None
-            shutil.rmtree(materialization_dir, ignore_errors=True)
+            _cleanup_materialized_lean_candidate(config, result, retain_artifact=retain_artifact, stage=stage)
         mlflow_run_id = _log_trial_to_mlflow(
             config,
             result.candidate_id,
@@ -2025,7 +2221,7 @@ def _materialize_lean_calibration_candidate(
             artifact_uri,
             tuple(failure_modes),
             mlflow_run_id=result.mlflow_run_id,
-            artifact_paths=(Path(candidate_manifest.candidate_dir),) if retain_artifact else (),
+            artifact_paths=(candidate_dir,) if retain_artifact else (),
             architecture=_architecture_from_result(result),
             trial_number=result.trial_number,
             benchmark_gpu_device=benchmark_gpu_device,
@@ -2068,7 +2264,7 @@ def _materialize_lean_calibration_candidate(
             )
         metrics = _metrics_with_baseline_deltas(metrics, baseline_metrics)
         if not retain_artifact:
-            shutil.rmtree(materialization_dir, ignore_errors=True)
+            _cleanup_materialized_lean_candidate(config, result, retain_artifact=retain_artifact, stage=stage)
         mlflow_run_id = _log_trial_to_mlflow(
             config,
             result.candidate_id,
@@ -2272,8 +2468,50 @@ def _run_qwen_teacher_student_kd(
         "kd.teacher_cuda_memory_peak_bytes": float(teacher_memory_peak),
         "kd.student_cuda_memory_peak_bytes": float(student_memory_peak),
     }
+    teacher = None
+    student = None
+    optimizer = None
+    parameters = None
+    encoded = None
+    teacher_encoded = None
+    student_encoded = None
+    teacher_logits = None
+    student_logits = None
+    teacher_probs = None
+    log_student = None
+    per_token = None
+    loss = None
+    token_mask = None
+    mask = None
+    _release_kd_cuda_memory(torch, teacher_device, student_device)
     _emit_kd_telemetry(config, result, payload)
     return metrics
+
+
+def _release_kd_cuda_memory(torch: object, *devices: str) -> None:
+    """Release parent-process CUDA cache after KD before benchmark workers launch."""
+
+    gc.collect()
+    cuda = getattr(torch, "cuda", None)
+    if cuda is None:
+        return
+    try:
+        if not cuda.is_available():
+            return
+    except Exception:
+        return
+    seen: set[str] = set()
+    for device in devices:
+        if not str(device).startswith("cuda") or device in seen:
+            continue
+        seen.add(device)
+        try:
+            with cuda.device(device):
+                cuda.empty_cache()
+                if hasattr(cuda, "ipc_collect"):
+                    cuda.ipc_collect()
+        except Exception:
+            continue
 
 
 def _run_primitive_kd(

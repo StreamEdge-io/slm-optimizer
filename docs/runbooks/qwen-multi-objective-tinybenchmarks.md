@@ -149,7 +149,9 @@ For host-local toaster runs, set `CUDA_VISIBLE_DEVICES=1,2` before launching Pyt
 Search parallelism and finalist benchmark parallelism are separate controls:
 
 - `SLM_QWEN_SEARCH_GPU_DEVICES=0,1` and `SLM_QWEN_SEARCH_PARALLELISM=2` run two Optuna search trials concurrently in the optimizer pod. The coordinator process owns Optuna suggestions, duplicate-recipe pruning, deadline/trial stop conditions, and checkpoint materialization. Worker processes each keep a resident model evaluator on their assigned in-pod CUDA ordinal and return trial results to the coordinator for MLflow/report logging.
-- `SLM_QWEN_BENCHMARK_GPU_DEVICES=0,1` and `SLM_QWEN_BENCHMARK_MAX_PARALLELISM=2` benchmark retained finalist candidates concurrently after search. Use these for deployment-latency benchmarking; they do not change how many search trials run at the same time.
+- `SLM_QWEN_BENCHMARK_GPU_DEVICES=0,1` and `SLM_QWEN_BENCHMARK_MAX_PARALLELISM=2` benchmark retained finalist candidates concurrently after search and finalist KD complete. Use these for deployment-latency benchmarking; they do not change how many search trials run at the same time and do not change KD device placement.
+
+In lean mode, finalist KD and finalist benchmarking are isolated phases. The optimizer first materializes selected candidates and runs KD with the existing `SLM_QWEN_KD_DEVICE_STRATEGY`, `SLM_QWEN_KD_TEACHER_DEVICE`, and `SLM_QWEN_KD_STUDENT_DEVICE` settings. After a candidate is KD-complete, it is added to the benchmark-ready queue. Benchmark workers then load these finalized artifacts with one `CUDA_VISIBLE_DEVICES=<device>` assignment per worker. This lets split teacher-student KD use both visible GPUs while keeping deployment-latency measurements isolated from KD training activity.
 
 If `SLM_QWEN_BENCHMARK_GPU_DEVICES` is unset and the k3s launcher requests more than one GPU with benchmark parallelism greater than one, the launcher derives `0,1,...` from `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT`. Search devices and search parallelism are also derived from `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT`, so the default two-GPU toaster Job uses `SLM_QWEN_SEARCH_GPU_DEVICES=0,1` and `SLM_QWEN_SEARCH_PARALLELISM=2`, while an explicitly requested one-GPU pod safely uses `SLM_QWEN_SEARCH_GPU_DEVICES=0` and `SLM_QWEN_SEARCH_PARALLELISM=1`.
 Set `SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION=1` for long lean soaks that should periodically materialize current top candidates before the run finishes. Use `SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS`, `SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS`, `SLM_QWEN_CHECKPOINT_TOP_K`, and `SLM_QWEN_CHECKPOINT_RETENTION_LIMIT` to control trigger frequency, selected candidates, and retained local checkpoint generations.
@@ -476,7 +478,7 @@ Use `benchmark_score` and per-task entries in `task_scores` as candidate task-qu
 
 ## Latency calibration
 
-Latency calibration is enabled by default in lean mode. The calibration sample includes all finalists first, then representative complete non-finalists until `latency_calibration_count` is reached. Calibration materializes and benchmarks one candidate at a time. Finalist model artifacts are retained; non-finalist calibration model artifacts are deleted after benchmarking while their reports and metrics remain available.
+Latency calibration is enabled by default in lean mode. The calibration sample includes all finalists first, then representative complete non-finalists until `latency_calibration_count` is reached. Calibration materializes selected candidates first, then benchmarks benchmark-ready artifacts serially or with benchmark workers when `SLM_QWEN_BENCHMARK_GPU_DEVICES` and `SLM_QWEN_BENCHMARK_MAX_PARALLELISM` enable parallel benchmarking. Finalist model artifacts are retained; non-finalist calibration model artifacts are deleted after benchmarking while their reports and metrics remain available.
 
 Reports distinguish masked search latency, stage wall-clock time, and deployment latency with these fields:
 
@@ -519,7 +521,7 @@ Candidate records include baseline-relative deltas when the paired metrics are a
 
 The optimizer checks free space under the output root before starting and again before each materialization. If free space is below `SLM_QWEN_MIN_FREE_DISK_GB`, the run fails early with `free_disk_below_threshold` and writes `qwen-disk-guard-failure.json` with the checked path, free GiB, configured threshold, and failure mode.
 
-Lean calibration materializes candidates sequentially, so only one temporary model materialization is active at a time. Finalist model artifacts are retained. Non-finalist calibration materialization directories are deleted after success or failure; their tinyBenchmarks and benchmark reports remain for diagnostics.
+Lean calibration materializes and KD-processes candidates sequentially, then benchmarks the resulting benchmark-ready artifacts serially or through benchmark workers. Finalist model artifacts are retained. Non-finalist calibration materialization directories are deleted after benchmark success or failure; their tinyBenchmarks and benchmark reports remain for diagnostics.
 
 Do not set `SLM_QWEN_TINYBENCH_LIMIT` for tinyBenchmarks tasks. The IRT aggregation requires the full selected item set.
 
@@ -569,7 +571,7 @@ Failed trial classifications distinguish expected search rejection, model-optimi
 
 Ranking and finalist selection conclude successfully when the Pareto front is computed, finalist trial numbers are selected, and ranked trial results are produced. Unexpected ranking/frontier exceptions stop the run.
 
-`finalist_materialization` runs only in lean mode and concludes successfully when selected finalists are materialized, tinyBenchmarks and deployment latency benchmarking are attempted, retained finalist artifacts are preserved, non-finalist calibration materializations are cleaned up, failures are attached to affected trial results, and `finalist_materialization complete` is emitted. In per-trial mode this stage is skipped because candidates were already materialized during trial execution.
+`finalist_materialization` runs only in lean mode and concludes successfully when selected finalists are materialized, finalist KD has completed or been skipped according to `SLM_QWEN_KD_MODE`, KD-complete candidates have been handed to the benchmark-ready queue, tinyBenchmarks and deployment latency benchmarking are attempted by benchmark workers or the serial fallback, retained finalist artifacts are preserved, non-finalist calibration materializations are cleaned up, failures are attached to affected trial results, and `finalist_materialization complete` is emitted. In per-trial mode this stage is skipped because candidates were already materialized during trial execution.
 
 `reporting` concludes successfully when the final report, Pareto/trade-off artifacts, Prometheus metrics, and MLflow summary are written, `reporting complete` is emitted, and the command returns a `QwenMultiObjectiveReport`.
 
