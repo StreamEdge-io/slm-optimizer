@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gc
 import hashlib
 import itertools
 import json
@@ -2467,8 +2468,50 @@ def _run_qwen_teacher_student_kd(
         "kd.teacher_cuda_memory_peak_bytes": float(teacher_memory_peak),
         "kd.student_cuda_memory_peak_bytes": float(student_memory_peak),
     }
+    teacher = None
+    student = None
+    optimizer = None
+    parameters = None
+    encoded = None
+    teacher_encoded = None
+    student_encoded = None
+    teacher_logits = None
+    student_logits = None
+    teacher_probs = None
+    log_student = None
+    per_token = None
+    loss = None
+    token_mask = None
+    mask = None
+    _release_kd_cuda_memory(torch, teacher_device, student_device)
     _emit_kd_telemetry(config, result, payload)
     return metrics
+
+
+def _release_kd_cuda_memory(torch: object, *devices: str) -> None:
+    """Release parent-process CUDA cache after KD before benchmark workers launch."""
+
+    gc.collect()
+    cuda = getattr(torch, "cuda", None)
+    if cuda is None:
+        return
+    try:
+        if not cuda.is_available():
+            return
+    except Exception:
+        return
+    seen: set[str] = set()
+    for device in devices:
+        if not str(device).startswith("cuda") or device in seen:
+            continue
+        seen.add(device)
+        try:
+            with cuda.device(device):
+                cuda.empty_cache()
+                if hasattr(cuda, "ipc_collect"):
+                    cuda.ipc_collect()
+        except Exception:
+            continue
 
 
 def _run_primitive_kd(

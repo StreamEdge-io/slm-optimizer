@@ -54,6 +54,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _materialize_lean_finalists,
     _optimizer_exit_code,
     _resolve_kd_devices,
+    _release_kd_cuda_memory,
     _run_primitive_kd,
     _run_qwen_teacher_student_kd,
     _validate_kd_memory_mode,
@@ -3254,6 +3255,52 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         self.assertEqual(worker_results[0].benchmark_gpu_device, "1")
         self.assertEqual(worker_results[0].benchmark_score, 0.82)
+
+    def test_release_kd_cuda_memory_clears_unique_cuda_devices(self):
+        calls = []
+
+        class FakeDeviceContext:
+            def __init__(self, device):
+                self.device = device
+
+            def __enter__(self):
+                calls.append(("enter", self.device))
+
+            def __exit__(self, *_args):
+                calls.append(("exit", self.device))
+
+        class FakeCuda:
+            @staticmethod
+            def is_available():
+                return True
+
+            @staticmethod
+            def device(device):
+                return FakeDeviceContext(device)
+
+            @staticmethod
+            def empty_cache():
+                calls.append(("empty_cache", None))
+
+            @staticmethod
+            def ipc_collect():
+                calls.append(("ipc_collect", None))
+
+        _release_kd_cuda_memory(types.SimpleNamespace(cuda=FakeCuda), "cuda:0", "cuda:1", "cuda:0", "cpu")
+
+        self.assertEqual(
+            calls,
+            [
+                ("enter", "cuda:0"),
+                ("empty_cache", None),
+                ("ipc_collect", None),
+                ("exit", "cuda:0"),
+                ("enter", "cuda:1"),
+                ("empty_cache", None),
+                ("ipc_collect", None),
+                ("exit", "cuda:1"),
+            ],
+        )
 
     def test_benchmark_worker_failure_marks_trial_failed(self):
         result = QwenMultiObjectiveTrialResult(
