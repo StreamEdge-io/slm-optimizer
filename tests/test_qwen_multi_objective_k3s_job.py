@@ -136,7 +136,12 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("K3S_QWEN_MULTI_OBJECTIVE_CPU_LIMIT:-16", script)
         self.assertIn("K3S_QWEN_MULTI_OBJECTIVE_MEMORY_REQUEST:-32Gi", script)
         self.assertIn("K3S_QWEN_MULTI_OBJECTIVE_MEMORY_LIMIT:-96Gi", script)
-        self.assertIn("K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT:-/var/lib/slm-optimizer/qwen-multi-objective", script)
+        self.assertIn(
+            "K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT:-/home/streamedge/projects/slm-platform/job-results",
+            script,
+        )
+        self.assertIn("output_timestamp=\"$(date -u +%Y%m%d%H%M%S)\"", script)
+        self.assertIn('output_root="$host_output_root/$experiment.$output_timestamp"', script)
         self.assertIn('experiment="${SLM_QWEN_MULTI_EXPERIMENT:-$job_name}"', script)
         self.assertIn('study="${SLM_QWEN_MULTI_STUDY:-$run_id}"', script)
         self.assertIn("SLM_QWEN_RUN_UNTIL", script)
