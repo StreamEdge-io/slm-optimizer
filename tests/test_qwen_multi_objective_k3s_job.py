@@ -31,6 +31,8 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("--allow-width-dense-fallback", manifest)
         self.assertIn("--search-gpu-devices", manifest)
         self.assertIn("--search-parallelism", manifest)
+        self.assertIn("--baseline-gpu-devices", manifest)
+        self.assertIn("--baseline-max-parallelism", manifest)
         self.assertIn("--benchmark-gpu-devices", manifest)
         self.assertIn("--benchmark-max-parallelism", manifest)
         self.assertIn("--kd-mode", manifest)
@@ -54,6 +56,8 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("SLM_QWEN_JOB_NAME", manifest)
         self.assertIn("SLM_QWEN_SEARCH_GPU_DEVICES", manifest)
         self.assertIn("SLM_QWEN_SEARCH_PARALLELISM", manifest)
+        self.assertIn("SLM_QWEN_BASELINE_GPU_DEVICES", manifest)
+        self.assertIn("SLM_QWEN_BASELINE_MAX_PARALLELISM", manifest)
         self.assertIn("SLM_QWEN_BENCHMARK_GPU_DEVICES", manifest)
         self.assertIn("--max-deadline-trials", manifest)
         self.assertIn("--run-until", manifest)
@@ -111,11 +115,14 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("SLM_QWEN_SEARCH_PARALLELISM", script)
         self.assertIn('search_gpu_devices="$(container_gpu_ordinals "$gpu_count")"', script)
         self.assertIn('search_parallelism="$gpu_count"', script)
+        self.assertIn("SLM_QWEN_BASELINE_GPU_DEVICES", script)
+        self.assertIn("SLM_QWEN_BASELINE_MAX_PARALLELISM", script)
         self.assertIn("SLM_QWEN_BENCHMARK_GPU_DEVICES", script)
         self.assertIn("SLM_QWEN_BENCHMARK_MAX_PARALLELISM", script)
         self.assertIn("container_gpu_ordinals", script)
         self.assertIn("validate_k3s_benchmark_gpu_devices", script)
         self.assertIn("validate_k3s_search_gpu_devices", script)
+        self.assertIn("validate_k3s_baseline_gpu_devices", script)
         self.assertIn("use container-visible CUDA ordinals", script)
         self.assertIn("toaster host physical GPUs 1,2 are remapped inside the pod", script)
         self.assertIn("SLM_QWEN_PARETO_FINALIST_TOP_K", script)
@@ -182,6 +189,8 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT=2", runbook)
         self.assertIn("SLM_QWEN_SEARCH_GPU_DEVICES=0,1", runbook)
         self.assertIn("SLM_QWEN_SEARCH_PARALLELISM=2", runbook)
+        self.assertIn("SLM_QWEN_BASELINE_GPU_DEVICES=0,1", runbook)
+        self.assertIn("SLM_QWEN_BASELINE_MAX_PARALLELISM=2", runbook)
         self.assertIn("SLM_QWEN_BENCHMARK_GPU_DEVICES=0,1", runbook)
         self.assertIn("CUDA_VISIBLE_DEVICES=1,2", runbook)
 
@@ -230,6 +239,30 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("invalid SLM_QWEN_SEARCH_GPU_DEVICES=1,2", result.stderr)
+        self.assertIn("use container-visible CUDA ordinals, for example: 0,1", result.stderr)
+
+    def test_launch_script_rejects_host_physical_gpu_ids_for_baseline_devices(self):
+        env = os.environ.copy()
+        env.update(
+            {
+                "K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT": "2",
+                "SLM_QWEN_BASELINE_GPU_DEVICES": "1,2",
+                "SLM_QWEN_BASELINE_MAX_PARALLELISM": "2",
+            }
+        )
+
+        result = subprocess.run(
+            ["bash", str(LAUNCH_SCRIPT)],
+            cwd=REPO_ROOT,
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid SLM_QWEN_BASELINE_GPU_DEVICES=1,2", result.stderr)
         self.assertIn("use container-visible CUDA ordinals, for example: 0,1", result.stderr)
 
     def test_launch_script_derives_search_defaults_from_one_gpu_pod(self):

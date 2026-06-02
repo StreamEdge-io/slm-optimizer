@@ -46,7 +46,13 @@ from .qwen_quality_search import (
     _require_hf_runtime,
     run_qwen_quality_search,
 )
-from .qwen_tinybenchmarks import DEFAULT_TINYBENCHMARK_TASKS, TinyBenchmarksConfig, TinyBenchmarksReport, run_tinybenchmarks
+from .qwen_tinybenchmarks import (
+    DEFAULT_TINYBENCHMARK_TASKS,
+    TinyBenchmarksConfig,
+    TinyBenchmarksReport,
+    _safe_metric_key,
+    run_tinybenchmarks,
+)
 from .qwen_width_pruning import (
     QwenWidthPruningGroupMap,
     discover_qwen_width_pruning_groups,
@@ -77,6 +83,8 @@ ARCHITECTURE_DESCRIPTOR_VERSION = "qwen-architecture-changes-v1"
 WIDTH_MASK_SEED_DESCRIPTOR_VERSION = "qwen-width-mask-seed-v1"
 BENCHMARK_WORKER_REQUEST_SCHEMA_VERSION = "qwen-benchmark-worker-request-v1"
 BENCHMARK_WORKER_RESULT_SCHEMA_VERSION = "qwen-benchmark-worker-result-v1"
+BASELINE_WORKER_REQUEST_SCHEMA_VERSION = "qwen-baseline-worker-request-v1"
+BASELINE_WORKER_RESULT_SCHEMA_VERSION = "qwen-baseline-worker-result-v1"
 BENCHMARK_WORKER_THREAD_ENV = {
     "OMP_NUM_THREADS": "1",
     "MKL_NUM_THREADS": "1",
@@ -132,6 +140,8 @@ class QwenMultiObjectiveConfig:
     tinybenchmarks_generation_max_tokens: int | None = None
     benchmark_iterations: int = 3
     benchmark_max_new_tokens: int = 16
+    baseline_gpu_devices: tuple[str, ...] = ()
+    baseline_max_parallelism: int = 1
     search_gpu_devices: tuple[str, ...] = ()
     search_parallelism: int = 1
     benchmark_gpu_devices: tuple[str, ...] = ()
@@ -307,6 +317,8 @@ class QwenMultiObjectiveReport:
     finalist_top_k: int
     search_gpu_devices: tuple[str, ...]
     search_parallelism: int
+    baseline_gpu_devices: tuple[str, ...]
+    baseline_max_parallelism: int
     benchmark_gpu_devices: tuple[str, ...]
     benchmark_max_parallelism: int
     pareto_finalist_top_k: int | None
@@ -362,6 +374,8 @@ class QwenMultiObjectiveReport:
             "finalist_top_k": self.finalist_top_k,
             "search_gpu_devices": list(self.search_gpu_devices),
             "search_parallelism": self.search_parallelism,
+            "baseline_gpu_devices": list(self.baseline_gpu_devices),
+            "baseline_max_parallelism": self.baseline_max_parallelism,
             "benchmark_gpu_devices": list(self.benchmark_gpu_devices),
             "benchmark_max_parallelism": self.benchmark_max_parallelism,
             "pareto_finalist_top_k": self.pareto_finalist_top_k,
@@ -544,6 +558,8 @@ def run_qwen_multi_objective_optimization(
         finalist_top_k=run_config.finalist_top_k,
         search_gpu_devices=run_config.search_gpu_devices,
         search_parallelism=run_config.search_parallelism,
+        baseline_gpu_devices=run_config.baseline_gpu_devices,
+        baseline_max_parallelism=run_config.baseline_max_parallelism,
         benchmark_gpu_devices=run_config.benchmark_gpu_devices,
         benchmark_max_parallelism=run_config.benchmark_max_parallelism,
         pareto_finalist_top_k=run_config.pareto_finalist_top_k,
@@ -1161,6 +1177,19 @@ def _effective_benchmark_parallelism(config: QwenMultiObjectiveConfig, candidate
     return max(1, min(config.benchmark_max_parallelism, len(config.benchmark_gpu_devices), candidate_count))
 
 
+def _effective_baseline_parallelism(config: QwenMultiObjectiveConfig) -> int:
+    if not config.baseline_gpu_devices:
+        return 1
+    return max(1, min(config.baseline_max_parallelism, len(config.baseline_gpu_devices)))
+
+
+def _use_parallel_baseline(
+    config: QwenMultiObjectiveConfig,
+    tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
+) -> bool:
+    return bool(_effective_baseline_parallelism(config) > 1 and tinybenchmarks_runner is run_tinybenchmarks)
+
+
 def _materialize_lean_calibration_candidates_parallel(
     config: QwenMultiObjectiveConfig,
     work: Sequence[tuple[int, QwenMultiObjectiveTrialResult, bool]],
@@ -1434,6 +1463,150 @@ def _run_benchmark_worker_request(request_path: Path, result_path: Path) -> None
     result_path.write_text(json.dumps(result_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def _launch_baseline_worker_subprocess(
+    config: QwenMultiObjectiveConfig,
+    baseline_materialization_report: Path,
+    quality_metrics: Mapping[str, float],
+    gpu_device: str,
+    tasks: Sequence[str],
+) -> dict[str, object]:
+    worker_dir = config.output_dir / "baseline-worker-subprocesses"
+    request_dir = worker_dir / "requests"
+    result_dir = worker_dir / "results"
+    stdout_dir = worker_dir / "stdout"
+    stderr_dir = worker_dir / "stderr"
+    for directory in (request_dir, result_dir, stdout_dir, stderr_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+    token = _safe_evidence_token(gpu_device)
+    request_path = request_dir / f"worker-gpu-{token}.json"
+    result_path = result_dir / f"worker-gpu-{token}.json"
+    stdout_path = stdout_dir / f"worker-gpu-{token}.log"
+    stderr_path = stderr_dir / f"worker-gpu-{token}.log"
+    request_payload = {
+        "schema_version": BASELINE_WORKER_REQUEST_SCHEMA_VERSION,
+        "config": _config_to_worker_payload(config),
+        "baseline_materialization_report": str(baseline_materialization_report),
+        "quality_metrics": dict(quality_metrics),
+        "gpu_device": gpu_device,
+        "tasks": list(tasks),
+    }
+    request_path.write_text(json.dumps(request_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    env = os.environ.copy()
+    env.update(BENCHMARK_WORKER_THREAD_ENV)
+    env["CUDA_VISIBLE_DEVICES"] = gpu_device
+    command = [
+        sys.executable,
+        "-m",
+        "slm_optimizer.optimization.qwen_multi_objective_benchmark_worker",
+        "--baseline-request-path",
+        str(request_path),
+        "--result-path",
+        str(result_path),
+    ]
+    stdout_handle = stdout_path.open("wb")
+    stderr_handle = stderr_path.open("wb")
+    try:
+        process = subprocess.Popen(command, env=env, stdout=stdout_handle, stderr=stderr_handle)
+    finally:
+        stdout_handle.close()
+        stderr_handle.close()
+    return {
+        "process": process,
+        "command": command,
+        "device": gpu_device,
+        "request_path": request_path,
+        "result_path": result_path,
+        "stdout_path": stdout_path,
+        "stderr_path": stderr_path,
+    }
+
+
+def _run_baseline_worker_request(request_path: Path, result_path: Path) -> None:
+    payload = json.loads(request_path.read_text(encoding="utf-8"))
+    if payload.get("schema_version") != BASELINE_WORKER_REQUEST_SCHEMA_VERSION:
+        raise ValueError(f"unsupported baseline worker request schema: {payload.get('schema_version')}")
+    config = _config_from_worker_payload(payload["config"])
+    gpu_device = str(payload["gpu_device"])
+    metrics = _run_baseline_worker(
+        config,
+        Path(str(payload["baseline_materialization_report"])),
+        dict(payload.get("quality_metrics", {})),
+        gpu_device,
+        tuple(str(task) for task in payload.get("tasks", config.tinybenchmarks_tasks)),
+    )
+    result_payload = {
+        "schema_version": BASELINE_WORKER_RESULT_SCHEMA_VERSION,
+        "gpu_device": gpu_device,
+        "metrics": metrics,
+    }
+    result_path.parent.mkdir(parents=True, exist_ok=True)
+    result_path.write_text(json.dumps(result_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _run_baseline_worker(
+    config: QwenMultiObjectiveConfig,
+    baseline_materialization_report: Path,
+    quality_metrics: Mapping[str, float],
+    gpu_device: str,
+    tasks: Sequence[str] | None = None,
+) -> dict[str, float]:
+    token = _safe_evidence_token(gpu_device)
+    benchmark_tasks = tuple(tasks or config.tinybenchmarks_tasks)
+    metrics: dict[str, float] = {}
+    tinybench_report = run_tinybenchmarks(
+        TinyBenchmarksConfig(
+            run_id=f"{config.run_id}-baseline-gpu-{token}",
+            model_path=config.model_id,
+            output_dir=config.output_dir / "baseline" / f"tinybenchmarks-gpu-{token}",
+            tasks=benchmark_tasks,
+            device=config.device,
+            batch_size=config.tinybenchmarks_batch_size,
+            local_files_only=config.local_files_only,
+            limit=config.tinybenchmarks_limit,
+            generation_max_tokens=config.tinybenchmarks_generation_max_tokens,
+        )
+    )
+    if tinybench_report.failure_modes:
+        raise RuntimeError(";".join(tinybench_report.failure_modes))
+    metrics.update(tinybench_report.mlflow_metrics())
+
+    benchmark_report = benchmark_qwen_candidates(
+        QwenCandidateBenchmarkConfig(
+            run_id=f"{config.run_id}-baseline-gpu-{token}",
+            materialization_report_path=baseline_materialization_report,
+            output_dir=config.output_dir / "baseline" / f"benchmark-gpu-{token}",
+            device=config.device,
+            benchmark_iterations=config.benchmark_iterations,
+            max_new_tokens=config.benchmark_max_new_tokens,
+            local_files_only=config.local_files_only,
+            mlflow_tracking_uri=config.mlflow_tracking_uri,
+            mlflow_experiment_name=config.mlflow_experiment_name,
+            mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
+        )
+    )
+    if benchmark_report.failed_count:
+        raise RuntimeError(";".join(benchmark_report.candidates[0].failure_modes))
+    benchmark = benchmark_report.candidates[0]
+    metrics.update(
+        {
+            "latency_p50_seconds": benchmark.latency_p50_seconds,
+            "latency_p95_seconds": benchmark.latency_p95_seconds,
+            "tokens_per_second": benchmark.tokens_per_second,
+            "gpu_memory_peak_mb": benchmark.gpu_memory_peak_mb,
+            "gpu_memory_allocated_mb": benchmark.gpu_memory_allocated_mb,
+            "load_time_seconds": benchmark.load_time_seconds,
+        }
+    )
+    metrics.update({key.removeprefix("baseline."): value for key, value in quality_metrics.items() if key.startswith("baseline.")})
+    return {key: float(value) for key, value in metrics.items()}
+
+
+def _baseline_worker_metrics_from_payload(payload: Mapping[str, object]) -> tuple[str, dict[str, float]]:
+    if payload.get("schema_version") != BASELINE_WORKER_RESULT_SCHEMA_VERSION:
+        raise ValueError(f"unsupported baseline worker result schema: {payload.get('schema_version')}")
+    return str(payload["gpu_device"]), {str(key): float(value) for key, value in dict(payload.get("metrics", {})).items()}
+
+
 def _benchmark_worker_results_from_payload(payload: Mapping[str, object]) -> dict[int, QwenMultiObjectiveTrialResult]:
     if payload.get("schema_version") != BENCHMARK_WORKER_RESULT_SCHEMA_VERSION:
         raise ValueError(f"unsupported benchmark worker result schema: {payload.get('schema_version')}")
@@ -1518,6 +1691,7 @@ def _config_from_worker_payload(payload: Mapping[str, object]) -> QwenMultiObjec
     data["search_space"] = QwenMultiObjectiveSearchSpace(**search_space_payload)
     data["output_dir"] = Path(str(data["output_dir"]))
     data["tinybenchmarks_tasks"] = tuple(data.get("tinybenchmarks_tasks", DEFAULT_TINYBENCHMARK_TASKS))
+    data["baseline_gpu_devices"] = tuple(data.get("baseline_gpu_devices", ()))
     data["benchmark_gpu_devices"] = tuple(data.get("benchmark_gpu_devices", ()))
     return QwenMultiObjectiveConfig(**data)
 
@@ -2776,26 +2950,6 @@ def _run_baseline_evaluation(
     except Exception:
         metrics["baseline.quality.failed"] = 1.0
 
-    try:
-        tinybench_report = tinybenchmarks_runner(
-            TinyBenchmarksConfig(
-                run_id=f"{config.run_id}-baseline",
-                model_path=config.model_id,
-                output_dir=baseline_dir / "tinybenchmarks",
-                tasks=config.tinybenchmarks_tasks,
-                device=config.device,
-                batch_size=config.tinybenchmarks_batch_size,
-                local_files_only=config.local_files_only,
-                limit=config.tinybenchmarks_limit,
-                generation_max_tokens=config.tinybenchmarks_generation_max_tokens,
-            )
-        )
-        if tinybench_report.failure_modes:
-            raise RuntimeError(";".join(tinybench_report.failure_modes))
-        metrics.update(_prefix_metrics(tinybench_report.mlflow_metrics(), "baseline."))
-    except Exception:
-        metrics["baseline.tinybenchmarks.failed"] = 1.0
-
     baseline_materialization_report = baseline_dir / "baseline-materialization-report.json"
     baseline_materialization_report.write_text(
         json.dumps(
@@ -2831,6 +2985,32 @@ def _run_baseline_evaluation(
         ),
         encoding="utf-8",
     )
+
+    if _use_parallel_baseline(config, tinybenchmarks_runner):
+        metrics.update(_run_parallel_baseline_workers(config, baseline_materialization_report, metrics))
+        _write_baseline_report(baseline_dir, metrics)
+        _log_baseline_to_mlflow(config, metrics)
+        return metrics
+
+    try:
+        tinybench_report = tinybenchmarks_runner(
+            TinyBenchmarksConfig(
+                run_id=f"{config.run_id}-baseline",
+                model_path=config.model_id,
+                output_dir=baseline_dir / "tinybenchmarks",
+                tasks=config.tinybenchmarks_tasks,
+                device=config.device,
+                batch_size=config.tinybenchmarks_batch_size,
+                local_files_only=config.local_files_only,
+                limit=config.tinybenchmarks_limit,
+                generation_max_tokens=config.tinybenchmarks_generation_max_tokens,
+            )
+        )
+        if tinybench_report.failure_modes:
+            raise RuntimeError(";".join(tinybench_report.failure_modes))
+        metrics.update(_prefix_metrics(tinybench_report.mlflow_metrics(), "baseline."))
+    except Exception:
+        metrics["baseline.tinybenchmarks.failed"] = 1.0
     try:
         benchmark_report = benchmark_qwen_candidates(
             QwenCandidateBenchmarkConfig(
@@ -2865,6 +3045,112 @@ def _run_baseline_evaluation(
     _write_baseline_report(baseline_dir, metrics)
     _log_baseline_to_mlflow(config, metrics)
     return metrics
+
+
+def _run_parallel_baseline_workers(
+    config: QwenMultiObjectiveConfig,
+    baseline_materialization_report: Path,
+    quality_metrics: Mapping[str, float],
+) -> dict[str, float]:
+    worker_count = _effective_baseline_parallelism(config)
+    devices = config.baseline_gpu_devices[:worker_count]
+    task_batches = _baseline_worker_task_batches(config.tinybenchmarks_tasks, len(devices))
+    workers = [
+        _launch_baseline_worker_subprocess(config, baseline_materialization_report, quality_metrics, device, tasks)
+        for device, tasks in zip(devices, task_batches, strict=True)
+    ]
+    worker_metrics: list[tuple[str, dict[str, float]]] = []
+    failures: list[str] = []
+    for worker in workers:
+        return_code = worker["process"].wait()
+        device = str(worker["device"])
+        result_path = Path(worker["result_path"])
+        stderr_path = Path(worker["stderr_path"])
+        if return_code == 0 and result_path.exists():
+            try:
+                worker_metrics.append(_baseline_worker_metrics_from_payload(json.loads(result_path.read_text(encoding="utf-8"))))
+                continue
+            except Exception as exc:
+                failures.append(f"{device}:{type(exc).__name__}:{exc}")
+                continue
+        stderr_tail = stderr_path.read_text(encoding="utf-8")[-500:] if stderr_path.exists() else ""
+        failures.append(f"{device}:exit_{return_code}:{stderr_tail}")
+    if not worker_metrics:
+        return {"baseline.tinybenchmarks.failed": 1.0, "baseline.benchmark.failed": 1.0}
+    merged = _merge_parallel_baseline_metrics(worker_metrics)
+    if failures:
+        merged["baseline.parallel_worker_failed_count"] = float(len(failures))
+    return merged
+
+
+def _baseline_worker_task_batches(tasks: Sequence[str], worker_count: int) -> tuple[tuple[str, ...], ...]:
+    if worker_count <= 0:
+        return ()
+    normalized = tuple(task for task in tasks if task)
+    if len(normalized) >= worker_count:
+        batches: list[list[str]] = [[] for _ in range(worker_count)]
+        for index, task in enumerate(normalized):
+            batches[index % worker_count].append(task)
+        return tuple(tuple(batch) for batch in batches)
+    return tuple(normalized for _ in range(worker_count))
+
+
+def _merge_parallel_baseline_metrics(worker_metrics: Sequence[tuple[str, Mapping[str, float]]]) -> dict[str, float]:
+    merged: dict[str, float] = {
+        "baseline.parallel_worker_count": float(len(worker_metrics)),
+        "baseline.parallel_enabled": 1.0,
+    }
+    tinybench_by_key: dict[str, list[float]] = {}
+    latencies: list[float] = []
+    p50s: list[float] = []
+    throughputs: list[float] = []
+    load_times: list[float] = []
+    allocated_memory: list[float] = []
+    peak_memory: list[float] = []
+
+    for gpu_device, metrics in worker_metrics:
+        token = _safe_metric_key(_safe_evidence_token(gpu_device))
+        for key, value in metrics.items():
+            merged[f"baseline.gpu.{token}.{key}"] = float(value)
+            if key.startswith("tinybenchmarks.") or key == "objective.benchmark_score":
+                tinybench_by_key.setdefault(key, []).append(float(value))
+        _append_positive(metrics.get("latency_p95_seconds"), latencies)
+        _append_positive(metrics.get("latency_p50_seconds"), p50s)
+        _append_positive(metrics.get("tokens_per_second"), throughputs)
+        _append_positive(metrics.get("load_time_seconds"), load_times)
+        _append_positive(metrics.get("gpu_memory_allocated_mb"), allocated_memory)
+        _append_positive(metrics.get("gpu_memory_peak_mb"), peak_memory)
+
+    for key, values in tinybench_by_key.items():
+        merged[f"baseline.{key}"] = round(sum(values) / len(values), 6)
+    if "baseline.tinybenchmarks.composite_score" in merged:
+        merged["baseline.objective.benchmark_score"] = merged["baseline.tinybenchmarks.composite_score"]
+
+    if latencies:
+        latency_mean = sum(latencies) / len(latencies)
+        spread_ratio = ((max(latencies) - min(latencies)) / latency_mean) if latency_mean else 0.0
+        merged["baseline.gpu.latency_p95_spread_ratio"] = round(spread_ratio, 6)
+        merged["baseline.gpu.latency_p95_spread_warning"] = 1.0 if spread_ratio > 0.10 else 0.0
+        merged["baseline.latency_p95_seconds"] = round(max(latencies) if spread_ratio > 0.10 else latency_mean, 6)
+    if p50s:
+        merged["baseline.latency_p50_seconds"] = round(sum(p50s) / len(p50s), 6)
+    if throughputs:
+        merged["baseline.tokens_per_second"] = round(sum(throughputs) / len(throughputs), 6)
+    if load_times:
+        merged["baseline.load_time_seconds"] = round(sum(load_times) / len(load_times), 6)
+    if allocated_memory:
+        merged["baseline.gpu_memory_allocated_mb"] = round(max(allocated_memory), 6)
+    if peak_memory:
+        merged["baseline.gpu_memory_peak_mb"] = round(max(peak_memory), 6)
+    return merged
+
+
+def _append_positive(value: object, values: list[float]) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return
+    numeric = float(value)
+    if math.isfinite(numeric) and numeric > 0:
+        values.append(numeric)
 
 
 def _write_baseline_report(output_dir: Path, metrics: Mapping[str, float]) -> None:
@@ -3952,6 +4238,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--benchmark-iterations", type=int, default=3)
     parser.add_argument("--benchmark-max-new-tokens", type=int, default=16)
     parser.add_argument(
+        "--baseline-gpu-devices",
+        default=os.environ.get("SLM_QWEN_BASELINE_GPU_DEVICES", ""),
+        help="Optional comma-separated GPU identifiers for parallel baseline accuracy and latency benchmarking.",
+    )
+    parser.add_argument(
+        "--baseline-max-parallelism",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_BASELINE_MAX_PARALLELISM", "1")),
+        help="Maximum concurrent baseline benchmark workers. Default: 1",
+    )
+    parser.add_argument(
         "--benchmark-gpu-devices",
         default=os.environ.get("SLM_QWEN_BENCHMARK_GPU_DEVICES", ""),
         help="Optional comma-separated GPU identifiers for parallel finalist benchmarking.",
@@ -4146,6 +4443,8 @@ def main(argv: list[str] | None = None) -> int:
             tinybenchmarks_generation_max_tokens=args.tinybenchmarks_generation_max_tokens,
             benchmark_iterations=args.benchmark_iterations,
             benchmark_max_new_tokens=args.benchmark_max_new_tokens,
+            baseline_gpu_devices=_parse_baseline_gpu_devices(args.baseline_gpu_devices),
+            baseline_max_parallelism=args.baseline_max_parallelism,
             search_gpu_devices=_parse_search_gpu_devices(args.search_gpu_devices),
             search_parallelism=args.search_parallelism,
             benchmark_gpu_devices=_parse_benchmark_gpu_devices(args.benchmark_gpu_devices),
@@ -4222,6 +4521,12 @@ def _parse_int_csv_values(value: str, *, field_name: str) -> tuple[int, ...]:
 
 
 def _parse_benchmark_gpu_devices(value: str) -> tuple[str, ...]:
+    devices = _parse_optional_csv_values(value)
+    _validate_benchmark_gpu_devices(devices)
+    return devices
+
+
+def _parse_baseline_gpu_devices(value: str) -> tuple[str, ...]:
     devices = _parse_optional_csv_values(value)
     _validate_benchmark_gpu_devices(devices)
     return devices
@@ -4470,6 +4775,8 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "finalist_top_k": str(report.finalist_top_k),
         "search_gpu_devices": ",".join(report.search_gpu_devices),
         "search_parallelism": str(report.search_parallelism),
+        "baseline_gpu_devices": ",".join(report.baseline_gpu_devices),
+        "baseline_max_parallelism": str(report.baseline_max_parallelism),
         "benchmark_gpu_devices": ",".join(report.benchmark_gpu_devices),
         "benchmark_max_parallelism": str(report.benchmark_max_parallelism),
         "pareto_finalist_top_k": "" if report.pareto_finalist_top_k is None else str(report.pareto_finalist_top_k),
@@ -4530,6 +4837,14 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
                     search_parallelism=report.search_parallelism,
                 ),
                 report.trial_count,
+            )
+        ),
+        "summary.baseline_parallelism": float(
+            _effective_baseline_parallelism(
+                QwenMultiObjectiveConfig(
+                    baseline_gpu_devices=report.baseline_gpu_devices,
+                    baseline_max_parallelism=report.baseline_max_parallelism,
+                )
             )
         ),
         "summary.benchmark_parallelism": float(
@@ -4987,6 +5302,8 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "kd_mlflow_log_interval": config.kd_mlflow_log_interval,
         "search_gpu_devices": list(config.search_gpu_devices),
         "search_parallelism": config.search_parallelism,
+        "baseline_gpu_devices": list(config.baseline_gpu_devices),
+        "baseline_max_parallelism": config.baseline_max_parallelism,
         "benchmark_iterations": config.benchmark_iterations,
         "benchmark_max_new_tokens": config.benchmark_max_new_tokens,
         "benchmark_gpu_devices": list(config.benchmark_gpu_devices),
@@ -5654,6 +5971,7 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             f"| finalist top-k / Pareto cap | {report.finalist_top_k}/{_format_report_value(report.pareto_finalist_top_k)} |",
             f"| KD mode / epochs | {report.kd_mode}/{report.kd_epochs} |",
             f"| search GPUs / parallelism | {','.join(report.search_gpu_devices)}/{report.search_parallelism} |",
+            f"| baseline GPUs / parallelism | {','.join(report.baseline_gpu_devices)}/{report.baseline_max_parallelism} |",
             f"| benchmark GPUs / parallelism | {','.join(report.benchmark_gpu_devices)}/{report.benchmark_max_parallelism} |",
             "",
             "## Stage Timing",
@@ -5695,9 +6013,12 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("benchmark_iterations must be positive")
     if config.search_parallelism <= 0:
         raise ValueError("search_parallelism must be positive")
+    if config.baseline_max_parallelism <= 0:
+        raise ValueError("baseline_max_parallelism must be positive")
     if config.benchmark_max_parallelism <= 0:
         raise ValueError("benchmark_max_parallelism must be positive")
     _validate_benchmark_gpu_devices(config.search_gpu_devices)
+    _validate_benchmark_gpu_devices(config.baseline_gpu_devices)
     _validate_benchmark_gpu_devices(config.benchmark_gpu_devices)
     if config.finalist_top_k < 0:
         raise ValueError("finalist_top_k cannot be negative")

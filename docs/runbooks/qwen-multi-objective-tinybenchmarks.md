@@ -146,14 +146,15 @@ Set `SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=1` only for smoke validation of width-p
 Set `SLM_QWEN_DISABLE_LATENCY_CALIBRATION=1` or pass `--disable-latency-calibration` to disable non-finalist calibration.
 For host-local toaster runs, set `CUDA_VISIBLE_DEVICES=1,2` before launching Python so the local display GPU is not exposed. For k3s Job runs, set search and benchmark worker devices with in-container CUDA ordinals, not host physical GPU IDs. A pod that requests two GPUs normally sees them as `0,1`, even when the host physical devices are `1,2`.
 
-Search parallelism and finalist benchmark parallelism are separate controls:
+Search parallelism, baseline parallelism, and finalist benchmark parallelism are separate controls:
 
 - `SLM_QWEN_SEARCH_GPU_DEVICES=0,1` and `SLM_QWEN_SEARCH_PARALLELISM=2` run two Optuna search trials concurrently in the optimizer pod. The coordinator process owns Optuna suggestions, duplicate-recipe pruning, deadline/trial stop conditions, and checkpoint materialization. Worker processes each keep a resident model evaluator on their assigned in-pod CUDA ordinal and return trial results to the coordinator for MLflow/report logging.
+- `SLM_QWEN_BASELINE_GPU_DEVICES=0,1` and `SLM_QWEN_BASELINE_MAX_PARALLELISM=2` run baseline tinyBenchmarks accuracy and original-model latency/throughput workers concurrently before search. When the tinyBenchmarks task list contains multiple task names, the optimizer shards those tasks across baseline workers; when the configured task is a single indivisible group such as `tinyBenchmarks`, workers run replicated baseline measurements on each GPU and the report preserves per-GPU metrics under `baseline.gpu.<device>.*`.
 - `SLM_QWEN_BENCHMARK_GPU_DEVICES=0,1` and `SLM_QWEN_BENCHMARK_MAX_PARALLELISM=2` benchmark retained finalist candidates concurrently after search and finalist KD complete. Use these for deployment-latency benchmarking; they do not change how many search trials run at the same time and do not change KD device placement.
 
 In lean mode, finalist KD and finalist benchmarking are isolated phases. The optimizer first materializes selected candidates and runs KD with the existing `SLM_QWEN_KD_DEVICE_STRATEGY`, `SLM_QWEN_KD_TEACHER_DEVICE`, and `SLM_QWEN_KD_STUDENT_DEVICE` settings. After a candidate is KD-complete, it is added to the benchmark-ready queue. Benchmark workers then load these finalized artifacts with one `CUDA_VISIBLE_DEVICES=<device>` assignment per worker. This lets split teacher-student KD use both visible GPUs while keeping deployment-latency measurements isolated from KD training activity.
 
-If `SLM_QWEN_BENCHMARK_GPU_DEVICES` is unset and the k3s launcher requests more than one GPU with benchmark parallelism greater than one, the launcher derives `0,1,...` from `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT`. Search devices and search parallelism are also derived from `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT`, so the default two-GPU toaster Job uses `SLM_QWEN_SEARCH_GPU_DEVICES=0,1` and `SLM_QWEN_SEARCH_PARALLELISM=2`, while an explicitly requested one-GPU pod safely uses `SLM_QWEN_SEARCH_GPU_DEVICES=0` and `SLM_QWEN_SEARCH_PARALLELISM=1`.
+If `SLM_QWEN_BASELINE_GPU_DEVICES` or `SLM_QWEN_BENCHMARK_GPU_DEVICES` is unset and the k3s launcher requests more than one GPU with the corresponding max parallelism greater than one, the launcher derives `0,1,...` from `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT`. Search devices and search parallelism are also derived from `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT`, so the default two-GPU toaster Job uses `SLM_QWEN_SEARCH_GPU_DEVICES=0,1` and `SLM_QWEN_SEARCH_PARALLELISM=2`, while an explicitly requested one-GPU pod safely uses `SLM_QWEN_SEARCH_GPU_DEVICES=0` and `SLM_QWEN_SEARCH_PARALLELISM=1`.
 Set `SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION=1` for long lean soaks that should periodically materialize current top candidates before the run finishes. Use `SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS`, `SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS`, `SLM_QWEN_CHECKPOINT_TOP_K`, and `SLM_QWEN_CHECKPOINT_RETENTION_LIMIT` to control trigger frequency, selected candidates, and retained local checkpoint generations.
 Set `SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS` for short soaks to bound `generate_until` tasks such as `tinyGSM8k`. Leave it unset when preserving the tinyBenchmarks task defaults is more important than predictable soak duration.
 `SLM_QWEN_MIN_FREE_DISK_GB` controls the minimum free disk guard. The default is `50` GiB.
@@ -509,6 +510,9 @@ Baseline metrics include:
 - `baseline.tinybenchmarks.composite_score`
 - `baseline.latency_p50_seconds` and `baseline.latency_p95_seconds`
 - `baseline.tokens_per_second`, `baseline.gpu_memory_peak_mb`, and `baseline.load_time_seconds`
+- `baseline.parallel_enabled`, `baseline.parallel_worker_count`, and per-GPU `baseline.gpu.<device>.*` metrics when baseline parallelism is enabled
+
+Parallel baseline latency uses the same benchmark prompt set on each participating GPU. If GPU p95 latency spread is at most 10%, the aggregate `baseline.latency_p95_seconds` is the mean p95 across workers. If spread exceeds 10%, the aggregate uses the slower GPU p95 and records `baseline.gpu.latency_p95_spread_warning=1.0`.
 
 Candidate records include baseline-relative deltas when the paired metrics are available:
 
