@@ -67,13 +67,17 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _rank_trials,
     _record_qwen_recipe,
     _pruning_intervention_summary_with_channel_counts,
+    _structured_width_budget,
     _parse_optional_int_env,
     _parse_str_env,
+    _parse_width_keep_ratios_by_target,
+    _structured_width_group_choices_from_map,
     _search_space_size,
     _select_finalist_trial_numbers,
     _use_parallel_benchmarking,
     _use_parallel_baseline,
     _use_parallel_search,
+    _validate_config,
     _write_reports,
     main,
     run_qwen_multi_objective_trial,
@@ -81,7 +85,12 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     sample_qwen_multi_objective_params,
 )
 from slm_optimizer.optimization.qwen_tinybenchmarks import TinyBenchmarksReport, TinyBenchmarksTaskScore, run_tinybenchmarks
-from slm_optimizer.optimization.qwen_width_pruning import discover_qwen_width_pruning_groups
+from slm_optimizer.optimization.qwen_width_pruning import (
+    DISCOVERY_VERSION,
+    QwenWidthPruningGroup,
+    QwenWidthPruningGroupMap,
+    discover_qwen_width_pruning_groups,
+)
 
 
 class FakeTrial:
@@ -453,9 +462,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertNotIn("recipe_id", trial.params)
         self.assertEqual(trial.params["width_target_family"], "self_attn")
         self.assertEqual(trial.params["width_layer_index__target_self_attn"], 20)
-        self.assertEqual(trial.params["width_group_count__target_self_attn__layer_20"], 1)
         self.assertEqual(trial.params["width_group_combo_index__target_self_attn__layer_20__count_1"], 0)
         self.assertTrue(params["width_structured"])
+        self.assertEqual(params["width_group_count"], 1)
         self.assertEqual(params["width_group_ids"], ("layer20-attn-head0",))
         self.assertEqual(params["recipe_id"], "depth=22|width=0.95|targets=self_attn,mlp|groups=layer20-attn-head0")
 
@@ -496,6 +505,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             width_group_choices=(
                 QwenStructuredWidthGroupChoice("layer20-attn-head0", 20, "self_attn", 0),
                 QwenStructuredWidthGroupChoice("layer20-attn-head1", 20, "self_attn", 1),
+                QwenStructuredWidthGroupChoice("layer20-attn-head2", 20, "self_attn", 2),
             ),
         )
 
@@ -513,7 +523,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 depth_layer_min=20,
                 depth_layer_max=20,
                 depth_layer_counts=(1,),
-                width_keep_ratios=(0.95,),
+                width_keep_ratios=(0.1,),
                 width_group_choices=(
                     QwenStructuredWidthGroupChoice("layer20-attn-head0", 20, "self_attn", 0),
                     QwenStructuredWidthGroupChoice("layer20-attn-head1", 20, "self_attn", 1),
@@ -522,9 +532,198 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             ),
         )
 
-        self.assertEqual(trial.params["width_group_count__target_self_attn__layer_20"], 2)
         self.assertEqual(trial.params["width_group_combo_index__target_self_attn__layer_20__count_2"], 0)
+        self.assertEqual(params["width_group_count"], 2)
         self.assertEqual(params["width_group_ids"], ("layer20-attn-head0", "layer20-attn-head1"))
+        self.assertEqual(params["width_budget_target_affected_channels"], 2)
+        self.assertEqual(params["width_budget_realized_affected_channels"], 2)
+        self.assertFalse(params["width_budget_cap_applied"])
+
+    def test_structured_width_group_budget_is_derived_from_keep_ratio(self):
+        trial = ScriptedTrial(
+            int_choices={
+                "width_group_combo_index__target_mlp__layer_20__count_1": 0,
+            }
+        )
+        params = sample_qwen_multi_objective_params(
+            trial,
+            QwenMultiObjectiveSearchSpace(
+                depth_layer_min=20,
+                depth_layer_max=20,
+                depth_layer_counts=(1,),
+                width_keep_ratios=(0.95,),
+                width_group_choices=(
+                    QwenStructuredWidthGroupChoice("layer20-mlp-channel0", 20, "mlp", 0, affected_channel_count=3),
+                    QwenStructuredWidthGroupChoice("layer20-mlp-channel1", 20, "mlp", 1, affected_channel_count=1),
+                    QwenStructuredWidthGroupChoice("layer20-mlp-channel2", 20, "mlp", 2, affected_channel_count=1),
+                ),
+                width_group_max_groups_per_trial=3,
+            ),
+        )
+
+        self.assertEqual(params["width_group_count"], 1)
+        self.assertAlmostEqual(params["width_prune_ratio_requested"], 0.05)
+        self.assertEqual(params["width_budget_total_affected_channels"], 5)
+        self.assertEqual(params["width_budget_target_affected_channels"], 1)
+        self.assertEqual(params["width_budget_target_group_count"], 1)
+        self.assertEqual(params["width_budget_realized_group_count"], 1)
+        self.assertEqual(params["width_budget_realized_affected_channels"], 3)
+        self.assertEqual(params["width_budget_group_count_cap"], 3)
+        self.assertFalse(params["width_budget_cap_applied"])
+
+    def test_structured_width_group_budget_records_cap_effect(self):
+        params = sample_qwen_multi_objective_params(
+            FakeTrial(),
+            QwenMultiObjectiveSearchSpace(
+                depth_layer_min=20,
+                depth_layer_max=20,
+                depth_layer_counts=(1,),
+                width_keep_ratios=(0.1,),
+                width_group_choices=(
+                    QwenStructuredWidthGroupChoice("layer20-mlp-channel0", 20, "mlp", 0),
+                    QwenStructuredWidthGroupChoice("layer20-mlp-channel1", 20, "mlp", 1),
+                    QwenStructuredWidthGroupChoice("layer20-mlp-channel2", 20, "mlp", 2),
+                ),
+                width_group_max_groups_per_trial=1,
+            ),
+        )
+
+        self.assertEqual(params["width_budget_target_group_count"], 3)
+        self.assertEqual(params["width_budget_realized_group_count"], 1)
+        self.assertTrue(params["width_budget_cap_applied"])
+
+    def test_target_specific_width_keep_ratio_samples_target_ratio(self):
+        trial = ScriptedTrial(
+            categorical_choices={
+                "width_target_family": "mlp",
+                "width_keep_ratio__target_mlp": 0.9,
+                "width_layer_index__target_mlp": 20,
+            },
+            int_choices={
+                "width_group_combo_index__target_mlp__layer_20__count_1": 0,
+            },
+        )
+        params = sample_qwen_multi_objective_params(
+            trial,
+            QwenMultiObjectiveSearchSpace(
+                depth_layer_min=20,
+                depth_layer_max=20,
+                depth_layer_counts=(1,),
+                width_keep_ratios=(0.95,),
+                width_keep_ratios_by_target={"self_attn": (0.99,), "mlp": (0.9,)},
+                width_targets=("self_attn", "mlp"),
+                width_group_choices=(
+                    QwenStructuredWidthGroupChoice("layer20-attn-head0", 20, "self_attn", 0),
+                    QwenStructuredWidthGroupChoice("layer20-mlp-channel0", 20, "mlp", 1),
+                ),
+                width_group_max_groups_per_trial=1,
+            ),
+        )
+
+        self.assertEqual(params["width_keep_ratio"], 0.9)
+        self.assertEqual(params["width_keep_ratio_source"], "target")
+        self.assertEqual(params["width_keep_ratio_target_family"], "mlp")
+        self.assertEqual(params["width_keep_ratio_by_target"], {"mlp": 0.9})
+        self.assertEqual(params["width_targets"], ("mlp",))
+        self.assertEqual(params["width_group_ids"], ("layer20-mlp-channel0",))
+        self.assertIn("targets=mlp", params["recipe_id"])
+        self.assertIn("width_source=target|width_target=mlp", params["recipe_id"])
+        self.assertNotIn("width_keep_ratio", trial.params)
+        self.assertEqual(trial.params["width_keep_ratio__target_mlp"], 0.9)
+
+    def test_target_specific_width_keep_ratio_falls_back_to_global_ratio_for_unlisted_target(self):
+        trial = ScriptedTrial(
+            categorical_choices={
+                "width_target_family": "self_attn",
+                "width_keep_ratio__target_self_attn": 0.95,
+                "width_layer_index__target_self_attn": 20,
+            },
+            int_choices={
+                "width_group_combo_index__target_self_attn__layer_20__count_1": 0,
+            },
+        )
+        params = sample_qwen_multi_objective_params(
+            trial,
+            QwenMultiObjectiveSearchSpace(
+                depth_layer_min=20,
+                depth_layer_max=20,
+                depth_layer_counts=(1,),
+                width_keep_ratios=(0.95,),
+                width_keep_ratios_by_target={"mlp": (0.9,)},
+                width_targets=("self_attn", "mlp"),
+                width_group_choices=(
+                    QwenStructuredWidthGroupChoice("layer20-attn-head0", 20, "self_attn", 0),
+                    QwenStructuredWidthGroupChoice("layer20-mlp-channel0", 20, "mlp", 1),
+                ),
+                width_group_max_groups_per_trial=1,
+            ),
+        )
+
+        self.assertEqual(params["width_keep_ratio"], 0.95)
+        self.assertEqual(params["width_keep_ratio_by_target"], {"self_attn": 0.95})
+        self.assertEqual(params["width_targets"], ("self_attn",))
+        self.assertEqual(params["width_group_ids"], ("layer20-attn-head0",))
+
+    def test_target_specific_width_keep_ratio_dedup_distinguishes_target_family(self):
+        attn_params = sample_qwen_multi_objective_params(
+            ScriptedTrial(
+                categorical_choices={
+                    "width_target_family": "self_attn",
+                    "width_keep_ratio__target_self_attn": 0.95,
+                    "width_layer_index__target_self_attn": 20,
+                },
+                int_choices={"width_group_combo_index__target_self_attn__layer_20__count_1": 0},
+            ),
+            QwenMultiObjectiveSearchSpace(
+                depth_layer_min=20,
+                depth_layer_max=20,
+                depth_layer_counts=(1,),
+                width_keep_ratios_by_target={"self_attn": (0.95,), "mlp": (0.95,)},
+                width_group_choices=(
+                    QwenStructuredWidthGroupChoice("shared-attn", 20, "self_attn", 0),
+                    QwenStructuredWidthGroupChoice("shared-mlp", 20, "mlp", 1),
+                ),
+            ),
+        )
+        mlp_params = sample_qwen_multi_objective_params(
+            ScriptedTrial(
+                categorical_choices={
+                    "width_target_family": "mlp",
+                    "width_keep_ratio__target_mlp": 0.95,
+                    "width_layer_index__target_mlp": 20,
+                },
+                int_choices={"width_group_combo_index__target_mlp__layer_20__count_1": 0},
+            ),
+            QwenMultiObjectiveSearchSpace(
+                depth_layer_min=20,
+                depth_layer_max=20,
+                depth_layer_counts=(1,),
+                width_keep_ratios_by_target={"self_attn": (0.95,), "mlp": (0.95,)},
+                width_group_choices=(
+                    QwenStructuredWidthGroupChoice("shared-attn", 20, "self_attn", 0),
+                    QwenStructuredWidthGroupChoice("shared-mlp", 20, "mlp", 1),
+                ),
+            ),
+        )
+
+        self.assertNotEqual(attn_params["recipe_id"], mlp_params["recipe_id"])
+        seen = {attn_params["recipe_id"]}
+        record = _record_qwen_recipe(mlp_params, seen, QwenMultiObjectiveSearchSpace())
+        self.assertFalse(record.duplicate)
+
+    def test_structured_width_group_budget_avoids_float_overcount(self):
+        choices = tuple(
+            QwenStructuredWidthGroupChoice(f"layer20-mlp-channel{index}", 20, "mlp", index)
+            for index in range(100)
+        )
+
+        five_percent_budget = _structured_width_budget(0.95, choices, max_groups_per_trial=100)
+        one_percent_budget = _structured_width_budget(0.99, choices, max_groups_per_trial=100)
+
+        self.assertEqual(five_percent_budget["target_affected_channels"], 5)
+        self.assertEqual(five_percent_budget["target_group_count"], 5)
+        self.assertEqual(one_percent_budget["target_affected_channels"], 1)
+        self.assertEqual(one_percent_budget["target_group_count"], 1)
 
     def test_structured_width_group_sampling_uses_stable_optuna_distributions(self):
         try:
@@ -552,7 +751,6 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "width_keep_ratio": 0.95,
                 "width_target_family": "self_attn",
                 "width_layer_index__target_self_attn": 20,
-                "width_group_count__target_self_attn__layer_20": 1,
                 "width_group_combo_index__target_self_attn__layer_20__count_1": 0,
             }
         )
@@ -563,7 +761,6 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "width_keep_ratio": 0.95,
                 "width_target_family": "mlp",
                 "width_layer_index__target_mlp": 21,
-                "width_group_count__target_mlp__layer_21": 1,
                 "width_group_combo_index__target_mlp__layer_21__count_1": 0,
             }
         )
@@ -583,7 +780,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             depth_layer_min=20,
             depth_layer_max=20,
             depth_layer_counts=(1,),
-            width_keep_ratios=(0.95,),
+            width_keep_ratios=(0.1,),
             width_group_choices=(
                 QwenStructuredWidthGroupChoice("layer20-attn-head0", 20, "self_attn", 0),
                 QwenStructuredWidthGroupChoice("layer20-attn-head1", 20, "self_attn", 1),
@@ -595,7 +792,6 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         params = sample_qwen_multi_objective_params(
             ScriptedTrial(
                 int_choices={
-                    "width_group_count__target_self_attn__layer_20": 2,
                     "width_group_combo_index__target_self_attn__layer_20__count_2": 2,
                 }
             ),
@@ -603,7 +799,111 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         )
 
         self.assertEqual(params["width_group_ids"], ("layer20-attn-head1", "layer20-attn-head2"))
-        self.assertEqual(params["recipe_id"], "depth=20|width=0.95|targets=self_attn,mlp|groups=layer20-attn-head1,layer20-attn-head2")
+        self.assertEqual(params["recipe_id"], "depth=20|width=0.1|targets=self_attn,mlp|groups=layer20-attn-head1,layer20-attn-head2")
+
+    def test_width_group_weight_magnitude_scoring_ranks_and_filters_choices(self):
+        group_map = QwenWidthPruningGroupMap(
+            model_id="tiny-qwen",
+            discovery_version=DISCOVERY_VERSION,
+            width_targets=("self_attn", "mlp"),
+            layers=(20, 21),
+            groups=(
+                QwenWidthPruningGroup(
+                    "attn-low",
+                    20,
+                    "self_attn",
+                    "attention_head",
+                    ("model.layers.20.self_attn.q_proj",),
+                    (0,),
+                    score=0.1,
+                ),
+                QwenWidthPruningGroup(
+                    "attn-high",
+                    20,
+                    "self_attn",
+                    "attention_head",
+                    ("model.layers.20.self_attn.k_proj",),
+                    (1,),
+                    score=0.9,
+                ),
+                QwenWidthPruningGroup(
+                    "attn-mid",
+                    20,
+                    "self_attn",
+                    "attention_head",
+                    ("model.layers.20.self_attn.v_proj",),
+                    (2,),
+                    score=0.4,
+                ),
+                QwenWidthPruningGroup(
+                    "mlp-only",
+                    21,
+                    "mlp",
+                    "mlp_channel",
+                    ("model.layers.21.mlp.gate_proj",),
+                    (3,),
+                    score=0.2,
+                ),
+            ),
+        )
+
+        choices = _structured_width_group_choices_from_map(
+            QwenMultiObjectiveConfig(
+                width_group_score_strategy="weight_magnitude",
+                width_group_score_top_k_per_bucket=2,
+            ),
+            group_map,
+        )
+
+        self.assertEqual([choice.group_id for choice in choices], ["attn-high", "attn-mid", "mlp-only"])
+        self.assertEqual([choice.ordinal for choice in choices], [0, 1, 0])
+        self.assertEqual([choice.score_rank for choice in choices], [1, 2, 1])
+        self.assertEqual([choice.score for choice in choices], [0.9, 0.4, 0.2])
+
+    def test_weight_magnitude_scoring_rejects_unscored_group_maps(self):
+        group_map = QwenWidthPruningGroupMap(
+            model_id="tiny-qwen",
+            discovery_version=DISCOVERY_VERSION,
+            width_targets=("self_attn",),
+            layers=(20,),
+            groups=(
+                QwenWidthPruningGroup(
+                    "attn-unscored",
+                    20,
+                    "self_attn",
+                    "attention_head",
+                    ("model.layers.20.self_attn.q_proj",),
+                    (0,),
+                ),
+            ),
+        )
+
+        with self.assertRaisesRegex(ValueError, "requires scored width groups"):
+            _structured_width_group_choices_from_map(
+                QwenMultiObjectiveConfig(
+                    width_group_score_strategy="weight_magnitude",
+                    width_group_score_top_k_per_bucket=1,
+                ),
+                group_map,
+            )
+
+    def test_structured_width_group_sampling_preserves_score_metadata(self):
+        search_space = QwenMultiObjectiveSearchSpace(
+            depth_layer_min=20,
+            depth_layer_max=20,
+            depth_layer_counts=(1,),
+            width_keep_ratios=(0.95,),
+            width_group_choices=(
+                QwenStructuredWidthGroupChoice("layer20-attn-head0", 20, "self_attn", 0, score=0.75, score_rank=1),
+            ),
+            width_group_max_groups_per_trial=1,
+        )
+
+        params = sample_qwen_multi_objective_params(FakeTrial(), search_space)
+
+        self.assertEqual(params["width_group_ids"], ("layer20-attn-head0",))
+        self.assertEqual(params["width_group_scores"], (0.75,))
+        self.assertEqual(params["width_group_score_ranks"], (1,))
 
     def test_structured_width_group_parameter_names_are_padded(self):
         trial = ScriptedTrial(
@@ -611,7 +911,6 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "width_layer_index__target_self_attn": 10,
             },
             int_choices={
-                "width_group_count__target_self_attn__layer_10": 1,
                 "width_group_combo_index__target_self_attn__layer_10__count_01": 0,
             },
         )
@@ -630,8 +929,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             ),
         )
 
-        self.assertIn("width_group_count__target_self_attn__layer_10", trial.params)
         self.assertIn("width_group_combo_index__target_self_attn__layer_10__count_01", trial.params)
+        self.assertEqual(params["width_group_count"], 1)
         self.assertEqual(params["width_group_ids"], ("layer10-attn-head0",))
 
     def test_structured_width_group_sampling_does_not_fall_back_to_first_bucket_group(self):
@@ -641,7 +940,6 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "width_layer_index__target_mlp": 21,
             },
             int_choices={
-                "width_group_count__target_mlp__layer_21": 1,
                 "width_group_combo_index__target_mlp__layer_21__count_1": 1,
             },
         )
@@ -679,7 +977,6 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         )
 
         self.assertEqual(params["width_group_count"], 1)
-        self.assertEqual(trial.params["width_group_count__target_self_attn__layer_20"], 1)
         self.assertNotIn("width_group_combo_index__target_self_attn__layer_20__count_2", trial.params)
         self.assertEqual(params["width_group_ids"], ("layer20-attn-head0",))
 
@@ -688,7 +985,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             depth_layer_min=20,
             depth_layer_max=20,
             depth_layer_counts=(1,),
-            width_keep_ratios=(0.95,),
+            width_keep_ratios=(0.1,),
             width_group_choices=(QwenStructuredWidthGroupChoice("layer20-attn-head0", 20, "self_attn", 0),),
         )
         params = sample_qwen_multi_objective_params(FakeTrial(), search_space)
@@ -704,10 +1001,11 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             depth_layer_min=20,
             depth_layer_max=22,
             depth_layer_counts=(2,),
-            width_keep_ratios=(0.95,),
+            width_keep_ratios=(0.1,),
             width_group_choices=(
                 QwenStructuredWidthGroupChoice("layer20-attn-head0", 20, "self_attn", 0),
                 QwenStructuredWidthGroupChoice("layer20-attn-head1", 20, "self_attn", 1),
+                QwenStructuredWidthGroupChoice("layer20-attn-head2", 20, "self_attn", 2),
             ),
             width_group_max_groups_per_trial=2,
         )
@@ -733,6 +1031,32 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                         ),
                     )
                 )
+
+    def test_parse_width_keep_ratios_by_target(self):
+        parsed = _parse_width_keep_ratios_by_target("self_attn=0.95,0.99; mlp:0.90")
+
+        self.assertEqual(parsed, {"self_attn": (0.95, 0.99), "mlp": (0.9,)})
+
+        with self.assertRaisesRegex(ValueError, "target=ratio"):
+            _parse_width_keep_ratios_by_target("self_attn")
+
+    def test_invalid_width_keep_ratios_by_target_fails_validation(self):
+        with self.assertRaisesRegex(ValueError, "unknown width targets"):
+            _validate_config(
+                QwenMultiObjectiveConfig(
+                    search_space=QwenMultiObjectiveSearchSpace(
+                        width_targets=("self_attn",),
+                        width_keep_ratios_by_target={"mlp": (0.9,)},
+                    )
+                )
+            )
+
+    def test_invalid_width_group_score_config_fails_validation(self):
+        with self.assertRaisesRegex(ValueError, "width_group_score_strategy"):
+            _validate_config(QwenMultiObjectiveConfig(width_group_score_strategy="activation_norm"))
+
+        with self.assertRaisesRegex(ValueError, "width_group_score_top_k_per_bucket"):
+            _validate_config(QwenMultiObjectiveConfig(width_group_score_top_k_per_bucket=0))
 
     def test_parallel_search_does_not_keep_coordinator_resident_evaluator(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch(
@@ -3571,6 +3895,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             benchmark_gpu_devices=("0", "1"),
             search_space=QwenMultiObjectiveSearchSpace(
                 width_keep_ratios=(0.9, 0.99),
+                width_keep_ratios_by_target={"self_attn": (0.95,), "mlp": (0.9, 0.99)},
                 width_group_choices=(QwenStructuredWidthGroupChoice("layer0.self_attn.head0", 0, "self_attn", 0),),
             ),
         )
@@ -3584,6 +3909,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(restored_config.output_dir, Path("/tmp/roundtrip"))
         self.assertEqual(restored_config.benchmark_gpu_devices, ("0", "1"))
         self.assertEqual(restored_config.search_space.width_keep_ratios, (0.9, 0.99))
+        self.assertEqual(
+            restored_config.search_space.width_keep_ratios_by_target,
+            {"self_attn": (0.95,), "mlp": (0.9, 0.99)},
+        )
         self.assertEqual(restored_config.search_space.width_group_choices[0].group_id, "layer0.self_attn.head0")
         self.assertEqual(restored_results[3].candidate_id, "candidate-roundtrip")
         self.assertEqual(restored_results[3].params["depth_layers"], (20,))
