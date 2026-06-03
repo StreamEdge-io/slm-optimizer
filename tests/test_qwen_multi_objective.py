@@ -67,6 +67,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _rank_trials,
     _record_qwen_recipe,
     _pruning_intervention_summary_with_channel_counts,
+    _structured_width_budget,
     _parse_optional_int_env,
     _parse_str_env,
     _parse_width_keep_ratios_by_target,
@@ -709,6 +710,20 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         seen = {attn_params["recipe_id"]}
         record = _record_qwen_recipe(mlp_params, seen, QwenMultiObjectiveSearchSpace())
         self.assertFalse(record.duplicate)
+
+    def test_structured_width_group_budget_avoids_float_overcount(self):
+        choices = tuple(
+            QwenStructuredWidthGroupChoice(f"layer20-mlp-channel{index}", 20, "mlp", index)
+            for index in range(100)
+        )
+
+        five_percent_budget = _structured_width_budget(0.95, choices, max_groups_per_trial=100)
+        one_percent_budget = _structured_width_budget(0.99, choices, max_groups_per_trial=100)
+
+        self.assertEqual(five_percent_budget["target_affected_channels"], 5)
+        self.assertEqual(five_percent_budget["target_group_count"], 5)
+        self.assertEqual(one_percent_budget["target_affected_channels"], 1)
+        self.assertEqual(one_percent_budget["target_group_count"], 1)
 
     def test_structured_width_group_sampling_uses_stable_optuna_distributions(self):
         try:
