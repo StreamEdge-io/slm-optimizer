@@ -3331,7 +3331,9 @@ def _structured_width_budget(
         raise ValueError("structured width budget cap must be positive")
     prune_ratio = max(0.0, min(1.0, 1.0 - float(width_keep_ratio)))
     total_affected_channels = sum(_structured_width_choice_channel_count(choice) for choice in bucket)
-    target_affected_channels = max(1, math.ceil(prune_ratio * total_affected_channels)) if prune_ratio > 0 else 0
+    target_affected_channels = (
+        max(1, _ceil_width_budget_channels(prune_ratio * total_affected_channels)) if prune_ratio > 0 else 0
+    )
     average_group_channels = total_affected_channels / len(bucket)
     target_group_count = 0
     if target_affected_channels > 0:
@@ -3348,6 +3350,11 @@ def _structured_width_budget(
         "cap_applied": target_group_count > group_count_cap,
         "average_group_channels": average_group_channels,
     }
+
+
+def _ceil_width_budget_channels(value: float) -> int:
+    rounded = round(float(value), 9)
+    return math.ceil(rounded)
 
 
 def _structured_width_choice_channel_count(choice: QwenStructuredWidthGroupChoice) -> int:
