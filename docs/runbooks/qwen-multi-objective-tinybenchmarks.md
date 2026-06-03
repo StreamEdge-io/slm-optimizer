@@ -638,6 +638,7 @@ Alternatively, set `SLM_QWEN_INSTALL_BENCHMARK_DEPS=1` for the toaster script to
 - `qwen-multi-objective-trials.csv`
 - `qwen-pareto-front.json`
 - `qwen-ranked-tradeoff-table.json`
+- `qwen-finalist-summary.md`: Markdown finalist report with baseline metrics, finalist quality/latency/throughput, structural materialization validation, failed finalists, quality assessment, operational settings, and stage timing
 - `qwen-checkpoint-materialization-report.json`: present only when checkpoint materialization is enabled and at least one checkpoint runs
 - `baseline/qwen-baseline-report.json`: original-model quality, tinyBenchmarks, latency, throughput, and memory metrics
 - lean mode: per-trial quality reports and recipe/metric records for every trial, plus finalist-only materialization, tinyBenchmarks, and latency benchmark reports under each finalist trial directory
@@ -655,6 +656,15 @@ Each trial record includes:
 - `failure_details`: structured failure classification, benchmark worker device, batch context, and evidence paths when a benchmark worker failure is captured
 - `failure_details.classification`: normalized failure classification such as `quality_gate_rejection`, `model_optimization_runtime_failure`, `pruning_runtime_exception`, `materialization_failure`, `tinybenchmarks_failure`, or `benchmark_failure`
 - `failure_details.category`: normalized category used for summary and Prometheus metrics, such as `quality_gate`, `model_optimization_runtime`, `pruning_runtime`, `materialization`, `tinybenchmarks`, or `benchmark`
+
+Finalist reports include structural width validation evidence:
+
+- `structural_materialization_validation_summary` in `qwen-multi-objective-report.json`
+- `Structural Materialization Validation` in `qwen-finalist-summary.md`
+- `width_materialization`: `structural_tensor_surgery` for deployment-latency-ready width-pruned artifacts, `dense_mask_fallback` for smoke-only dense masked artifacts, or empty when no width materialization mode applies
+- `latency_claim_ready`: true only when the artifact represents a deployable structural change that can support deployment latency claims
+- `search_latency_p95_seconds`, `deployment_latency_p50_seconds`, `deployment_latency_p95_seconds`, `deployment_tokens_per_second`, `deployment_gpu_memory_peak_mb`, and `deployment_load_time_seconds`
+- `latency_calibration_error_seconds` and `latency_calibration_error_percent`, comparing masked search latency to materialized deployment latency
 
 ## MLflow metrics
 
@@ -690,12 +700,20 @@ Summary MLflow runs include `slm.run_status`, `slm.failed_count`, and `slm.compl
 - `materialization.skipped_per_trial`
 - `materialization.finalist_retained`
 - `materialization.retained_artifact`
+- `materialization.width_structural_tensor_surgery`
+- `materialization.width_dense_fallback`
+- `materialization.width_surgery_group_count`
+- `materialization.latency_claim_ready`
 - `search.latency_p95_seconds`
 - `search.wall_clock_seconds`
 - `baseline.latency_p95_seconds`
 - `baseline.tinybenchmarks.composite_score`
 - `baseline.heldout_loss`
+- `deployment.latency_p50_seconds`
 - `deployment.latency_p95_seconds`
+- `deployment.tokens_per_second`
+- `deployment.gpu_memory_peak_mb`
+- `deployment.load_time_seconds`
 - `deployment.latency_p95_delta_seconds`
 - `deployment.latency_p95_delta_percent`
 - `objective.latency_source.search_masked`
