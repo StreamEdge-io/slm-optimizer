@@ -55,6 +55,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _move_teacher_logits_to_student_device,
     _materialize_lean_calibration_candidate_worker_batch,
     _materialize_lean_finalists,
+    _metrics_with_single_latency_calibration,
     _merge_parallel_baseline_metrics,
     _optimizer_exit_code,
     _resolve_kd_devices,
@@ -1476,6 +1477,18 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("latency.calibration.search_to_deployment_rank_correlation", finalists[0].metrics)
         self.assertTrue(finalist_dir_exists)
         self.assertFalse(calibration_dir_exists)
+
+    def test_per_trial_latency_calibration_metrics_compare_search_and_deployment_p95(self):
+        metrics = _metrics_with_single_latency_calibration(
+            {
+                "search.latency_p95_seconds": 0.25,
+                "deployment.latency_p95_seconds": 0.3,
+            },
+            trial_latency_p95_seconds=0.3,
+        )
+
+        self.assertAlmostEqual(metrics["latency.calibration.search_to_deployment_error_seconds"], 0.05)
+        self.assertAlmostEqual(metrics["latency.calibration.search_to_deployment_error_percent"], 20.0)
 
     def test_checkpoint_materialization_runs_periodically_and_prunes_old_local_artifacts(self):
         quality_results = [fake_quality_report(loss_regression) for loss_regression in (0.01, 0.02, 0.03)]

@@ -979,6 +979,7 @@ def run_qwen_multi_objective_trial(
                 "materialization.retained_artifact": 1.0,
             }
         )
+        metrics = _metrics_with_single_latency_calibration(metrics, benchmark.latency_p95_seconds)
         metrics = _metrics_with_baseline_deltas(metrics, baseline_metrics or {})
         mlflow_run_id = _log_trial_to_mlflow(
             config,
@@ -6635,6 +6636,22 @@ def _add_latency_calibration_metrics(
                 metrics["latency.calibration.search_to_deployment_rank_correlation"] = correlation
         updated.append(replace(trial, metrics=metrics))
     return tuple(updated)
+
+
+def _metrics_with_single_latency_calibration(
+    metrics: Mapping[str, float],
+    trial_latency_p95_seconds: float,
+) -> dict[str, float]:
+    updated = dict(metrics)
+    if "deployment.latency_p95_seconds" not in updated:
+        return updated
+    proxy_latency = float(updated.get("search.latency_p95_seconds", trial_latency_p95_seconds))
+    deployment_latency = float(updated["deployment.latency_p95_seconds"])
+    error_seconds = deployment_latency - proxy_latency
+    updated["latency.calibration.search_to_deployment_error_seconds"] = error_seconds
+    if proxy_latency:
+        updated["latency.calibration.search_to_deployment_error_percent"] = error_seconds / proxy_latency * 100.0
+    return updated
 
 
 def _rank_correlation(left: Sequence[float], right: Sequence[float]) -> float | None:
