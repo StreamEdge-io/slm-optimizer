@@ -3272,6 +3272,7 @@ def _sample_structured_width_params(trial: object, search_space: QwenMultiObject
     else:
         width_keep_ratio = float(trial.suggest_categorical("width_keep_ratio", tuple(search_space.width_keep_ratios)))
         width_keep_ratio_source = "global"
+    active_width_targets = (sampled_width_target_family,) if sampled_width_target_family else tuple(search_space.width_targets)
     params: dict[str, object] = {
         "depth_layer": depth_layer,
         "depth_layers": depth_layers,
@@ -3282,7 +3283,7 @@ def _sample_structured_width_params(trial: object, search_space: QwenMultiObject
         "width_keep_ratio_by_target": {sampled_width_target_family: width_keep_ratio}
         if sampled_width_target_family
         else {},
-        "width_targets": tuple(search_space.width_targets),
+        "width_targets": active_width_targets,
     }
     if width_keep_ratio < 1.0:
         structured = _sample_width_group_variables(

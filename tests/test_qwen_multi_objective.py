@@ -617,7 +617,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(params["width_keep_ratio_source"], "target")
         self.assertEqual(params["width_keep_ratio_target_family"], "mlp")
         self.assertEqual(params["width_keep_ratio_by_target"], {"mlp": 0.9})
+        self.assertEqual(params["width_targets"], ("mlp",))
         self.assertEqual(params["width_group_ids"], ("layer20-mlp-channel0",))
+        self.assertIn("targets=mlp", params["recipe_id"])
         self.assertIn("width_source=target|width_target=mlp", params["recipe_id"])
         self.assertNotIn("width_keep_ratio", trial.params)
         self.assertEqual(trial.params["width_keep_ratio__target_mlp"], 0.9)
@@ -652,6 +654,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         self.assertEqual(params["width_keep_ratio"], 0.95)
         self.assertEqual(params["width_keep_ratio_by_target"], {"self_attn": 0.95})
+        self.assertEqual(params["width_targets"], ("self_attn",))
         self.assertEqual(params["width_group_ids"], ("layer20-attn-head0",))
 
     def test_target_specific_width_keep_ratio_dedup_distinguishes_target_family(self):
