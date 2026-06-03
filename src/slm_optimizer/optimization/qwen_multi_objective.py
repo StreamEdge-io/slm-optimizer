@@ -815,12 +815,14 @@ def _ensure_quality_report_width_group_map(config: QwenMultiObjectiveConfig, qua
         return
     source = Path(config.width_pruning_group_map_path)
     target = quality_dir / "qwen-width-pruning-group-map.json"
-    if not source.exists() or target.exists():
+    if not source.exists():
         return
     try:
         if source.resolve() == target.resolve():
             return
     except FileNotFoundError:
+        return
+    if target.exists() and source.read_bytes() == target.read_bytes():
         return
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source, target)

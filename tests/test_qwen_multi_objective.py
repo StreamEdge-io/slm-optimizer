@@ -1797,6 +1797,26 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             self.assertTrue(copied.exists())
             self.assertEqual(copied.read_text(encoding="utf-8"), source.read_text(encoding="utf-8"))
 
+    def test_root_width_group_map_refreshes_stale_trial_materialization_map(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            source = output_dir / "qwen-width-pruning-group-map.json"
+            quality_dir = output_dir / "trial-0001" / "quality"
+            target = quality_dir / "qwen-width-pruning-group-map.json"
+            quality_dir.mkdir(parents=True)
+            source.write_text('{"schema_version":"current"}', encoding="utf-8")
+            target.write_text('{"schema_version":"stale"}', encoding="utf-8")
+
+            _ensure_quality_report_width_group_map(
+                QwenMultiObjectiveConfig(
+                    output_dir=output_dir,
+                    width_pruning_group_map_path=str(source),
+                ),
+                quality_dir,
+            )
+
+            self.assertEqual(target.read_text(encoding="utf-8"), source.read_text(encoding="utf-8"))
+
     def test_lean_policy_proxy_score_prevents_every_trial_becoming_pareto(self):
         quality_results = [fake_quality_report(loss_regression) for loss_regression in (0.01, 0.03, 0.05)]
         manifest = types.SimpleNamespace(candidate_dir=Path("/tmp/finalist"), artifact_uri="s3://finalist")
