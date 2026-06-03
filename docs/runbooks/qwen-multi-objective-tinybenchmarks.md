@@ -137,7 +137,8 @@ Qwen teacher-student KD emits structured `qwen_kd_telemetry` logs and MLflow met
 - `kd.teacher_logits_transfer_bytes`
 
 Use `nvidia-smi topo -m` as validation evidence when evaluating whether NVLink is expected to help. The optimizer reports measured transfer p95 plus CUDA peer-access context; do not infer NVLink usage from GPU model names alone.
-`SLM_QWEN_WIDTH_KEEP_RATIOS` accepts comma-separated width keep ratios. Any value below `1.0` enables width-pruning group discovery before search.
+`SLM_QWEN_WIDTH_KEEP_RATIOS` accepts comma-separated global width keep ratios. Any value below `1.0` enables width-pruning group discovery before search.
+`SLM_QWEN_WIDTH_KEEP_RATIOS_BY_TARGET` optionally overrides those global ratios for specific target families using semicolon-separated entries, for example `self_attn=0.95,0.99;mlp=0.90,0.95`. Targets not listed in this map fall back to `SLM_QWEN_WIDTH_KEEP_RATIOS`.
 `SLM_QWEN_WIDTH_TARGETS` accepts comma-separated width targets. The default is `self_attn,mlp`.
 Set `SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=1` only for smoke validation of width-pruned finalist materialization before structural width compaction lands. Dense fallback artifacts are marked as `dense_mask_fallback` and are not deployment-latency claim evidence.
 `SLM_QWEN_FINALIST_TOP_K` controls how many additional top-quality candidates are marked as finalists beyond the Pareto set. The default is `3`.
@@ -172,12 +173,14 @@ Use `--disable-width-group-discovery` only for compatibility/debug runs. Use `--
 
 When width pruning is active and a group map is available, the optimizer samples explicit structured decision variables:
 
-- `width_keep_ratio`
+- `width_keep_ratio` for global WKR mode, or `width_keep_ratio__target_<target>` when `SLM_QWEN_WIDTH_KEEP_RATIOS_BY_TARGET` is set
 - `width_target_family`
 - `width_layer_index`
 - `width_group_combo_index__...`, keyed by the selected target, layer, and derived group count
 
-The resolved candidate params and recipe still include `width_group_count` and the exact `width_group_ids` used by the trial. Group IDs are selected only from the discovered dependency-safe map; unknown group references fail validation before objective evaluation. The search space can constrain width group layer range, target family, and maximum groups per trial through `QwenMultiObjectiveSearchSpace`.
+The resolved candidate params and recipe still include `width_keep_ratio`, `width_keep_ratio_source`, `width_keep_ratio_target_family`, `width_keep_ratio_by_target`, `width_group_count`, and the exact `width_group_ids` used by the trial. Group IDs are selected only from the discovered dependency-safe map; unknown group references fail validation before objective evaluation. The search space can constrain width group layer range, target family, and maximum groups per trial through `QwenMultiObjectiveSearchSpace`.
+
+Global WKR remains the default and preserves legacy Optuna parameter names and recipe keys. Target-specific WKR samples `width_target_family` first, then selects the ratio from that target's configured list or from the global fallback. Target-specific recipe keys include `width_source=target` and `width_target=<target>` so duplicate detection, MLflow params, candidate recipes, and reports can distinguish otherwise similar recipes across `self_attn` and `mlp`.
 
 `width_keep_ratio` now defines the requested structured width-pruning budget for the selected target/layer bucket. The optimizer computes `1.0 - width_keep_ratio` as the requested prune ratio, converts that into a target affected-channel budget for the bucket, derives a target group count, and then applies `width_group_max_groups_per_trial` as an upper safety cap. For equal-size groups this behaves like a group-count budget. For unequal-size groups, the affected-channel budget is primary and the realized affected channels may differ from the target depending on which dependency-safe groups are selected.
 
@@ -270,6 +273,7 @@ SLM_QWEN_MULTI_TRIALS=100 \
 SLM_QWEN_MAX_DEADLINE_TRIALS=100000 \
 SLM_QWEN_MATERIALIZATION_POLICY=lean \
 SLM_QWEN_WIDTH_KEEP_RATIOS=0.90,0.95,0.99 \
+SLM_QWEN_WIDTH_KEEP_RATIOS_BY_TARGET= \
 SLM_QWEN_WIDTH_TARGETS=self_attn,mlp \
 SLM_QWEN_WIDTH_GROUP_TARGETS=self_attn,mlp \
 SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL=1 \
