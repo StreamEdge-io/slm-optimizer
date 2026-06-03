@@ -101,6 +101,8 @@ class QwenStructuredWidthGroupChoice:
     layer_index: int
     target: str
     ordinal: int
+    score: float | None = None
+    score_rank: int | None = None
 
 
 @dataclass(frozen=True)
@@ -178,6 +180,8 @@ class QwenMultiObjectiveConfig:
     width_group_discovery_enabled: bool = True
     width_group_discovery_max_workers: int | None = None
     width_group_include_weight_magnitude: bool = False
+    width_group_score_strategy: str = "none"
+    width_group_score_top_k_per_bucket: int | None = None
     width_pruning_group_map_path: str | None = None
     width_pruning_group_map_hash: str | None = None
     allow_width_dense_fallback: bool = False
@@ -636,7 +640,7 @@ def _with_width_pruning_group_preflight(config: QwenMultiObjectiveConfig) -> Qwe
         model_id=config.model_id,
         width_targets=config.search_space.width_targets,
         max_workers=config.width_group_discovery_max_workers,
-        include_weight_magnitude=config.width_group_include_weight_magnitude,
+        include_weight_magnitude=_width_group_requires_weight_magnitude(config),
     )
     path = config.output_dir / "qwen-width-pruning-group-map.json"
     path.write_text(qwen_width_group_map_to_json(group_map), encoding="utf-8")
@@ -653,15 +657,7 @@ def _with_structured_width_group_choices(
     *,
     width_pruning_group_map_path: str | None = None,
 ) -> QwenMultiObjectiveConfig:
-    choices = tuple(
-        QwenStructuredWidthGroupChoice(
-            group_id=group.group_id,
-            layer_index=group.layer_index,
-            target=group.target,
-            ordinal=index,
-        )
-        for index, group in enumerate(group_map.groups)
-    )
+    choices = _structured_width_group_choices_from_map(config, group_map)
     return replace(
         config,
         search_space=replace(
@@ -672,6 +668,66 @@ def _with_structured_width_group_choices(
         width_pruning_group_map_path=width_pruning_group_map_path or config.width_pruning_group_map_path,
         width_pruning_group_map_hash=group_map.artifact_hash,
     )
+
+
+def _width_group_requires_weight_magnitude(config: QwenMultiObjectiveConfig) -> bool:
+    return config.width_group_include_weight_magnitude or config.width_group_score_strategy == "weight_magnitude"
+
+
+def _structured_width_group_choices_from_map(
+    config: QwenMultiObjectiveConfig,
+    group_map: QwenWidthPruningGroupMap,
+) -> tuple[QwenStructuredWidthGroupChoice, ...]:
+    raw_choices = tuple(
+        QwenStructuredWidthGroupChoice(
+            group_id=group.group_id,
+            layer_index=group.layer_index,
+            target=group.target,
+            ordinal=index,
+            score=group.score,
+        )
+        for index, group in enumerate(group_map.groups)
+    )
+    if config.width_group_score_strategy == "none":
+        return raw_choices
+    if config.width_group_score_strategy != "weight_magnitude":
+        raise ValueError(f"unsupported width_group_score_strategy: {config.width_group_score_strategy}")
+    return _rank_and_filter_width_group_choices(
+        raw_choices,
+        top_k_per_bucket=config.width_group_score_top_k_per_bucket,
+    )
+
+
+def _rank_and_filter_width_group_choices(
+    choices: Sequence[QwenStructuredWidthGroupChoice],
+    *,
+    top_k_per_bucket: int | None,
+) -> tuple[QwenStructuredWidthGroupChoice, ...]:
+    ranked: list[QwenStructuredWidthGroupChoice] = []
+    buckets: dict[tuple[str, int], list[QwenStructuredWidthGroupChoice]] = {}
+    for choice in choices:
+        buckets.setdefault((choice.target, choice.layer_index), []).append(choice)
+    for bucket in buckets.values():
+        ordered = sorted(
+            bucket,
+            key=lambda choice: (
+                _width_group_score_sort_value(choice.score),
+                choice.ordinal,
+            ),
+        )
+        if top_k_per_bucket is not None:
+            ordered = ordered[:top_k_per_bucket]
+        ranked.extend(
+            replace(choice, ordinal=rank, score_rank=rank + 1)
+            for rank, choice in enumerate(ordered)
+        )
+    return tuple(ranked)
+
+
+def _width_group_score_sort_value(score: float | None) -> float:
+    if score is None:
+        return math.inf
+    return -float(score)
 
 
 def _resident_quality_evaluator_for_lean(config: QwenMultiObjectiveConfig) -> QwenResidentQualityEvaluator:
@@ -698,7 +754,7 @@ def _resident_quality_evaluator_for_lean(config: QwenMultiObjectiveConfig) -> Qw
         artifact_root=config.artifact_root,
         width_group_discovery_enabled=config.width_group_discovery_enabled,
         width_group_discovery_max_workers=config.width_group_discovery_max_workers,
-        width_group_include_weight_magnitude=config.width_group_include_weight_magnitude,
+        width_group_include_weight_magnitude=_width_group_requires_weight_magnitude(config),
         width_pruning_group_map_path=config.width_pruning_group_map_path,
     )
     return QwenResidentQualityEvaluator.from_config(evaluator_config)
@@ -3304,6 +3360,8 @@ def _sample_width_group_variables(trial: object, search_space: QwenMultiObjectiv
         "width_layer_index": layer_index,
         "width_group_count": group_count,
         "width_group_ids": canonical_selected,
+        "width_group_scores": tuple(choice.score for choice in selected),
+        "width_group_score_ranks": tuple(choice.score_rank for choice in selected),
     }
 
 
@@ -3542,6 +3600,8 @@ def _architecture_descriptor(
         "width_layer_index": _optional_int(params.get("width_layer_index")),
         "width_group_count": int(params.get("width_group_count", len(tuple(params.get("width_group_ids", ()))))),
         "width_group_ids": sorted(str(group_id) for group_id in params.get("width_group_ids", ())),
+        "width_group_scores": list(params.get("width_group_scores", ())),
+        "width_group_score_ranks": list(params.get("width_group_score_ranks", ())),
         "width_pruning_group_map_hash": config.width_pruning_group_map_hash or "",
     }
 
@@ -4333,6 +4393,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--disable-width-group-discovery", action="store_true")
     parser.add_argument("--width-group-discovery-max-workers", type=int)
     parser.add_argument("--width-group-include-weight-magnitude", action="store_true")
+    parser.add_argument(
+        "--width-group-score-strategy",
+        choices=("none", "weight_magnitude"),
+        default=os.environ.get("SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY", "none"),
+    )
+    parser.add_argument(
+        "--width-group-score-top-k-per-bucket",
+        type=int,
+        default=_parse_optional_int_env("SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET"),
+    )
     parser.add_argument("--width-group-layer-min", type=int)
     parser.add_argument("--width-group-layer-max", type=int)
     parser.add_argument(
@@ -4491,6 +4561,8 @@ def main(argv: list[str] | None = None) -> int:
             width_group_discovery_enabled=not args.disable_width_group_discovery,
             width_group_discovery_max_workers=args.width_group_discovery_max_workers,
             width_group_include_weight_magnitude=args.width_group_include_weight_magnitude,
+            width_group_score_strategy=args.width_group_score_strategy,
+            width_group_score_top_k_per_bucket=args.width_group_score_top_k_per_bucket,
             allow_width_dense_fallback=args.allow_width_dense_fallback,
         )
     )
@@ -5293,6 +5365,8 @@ def _width_search_parameters(config: QwenMultiObjectiveConfig) -> dict[str, obje
         "width_group_layer_max": space.width_group_layer_max,
         "width_group_max_groups_per_trial": space.width_group_max_groups_per_trial,
         "width_group_choice_count": len(space.width_group_choices),
+        "width_group_score_strategy": config.width_group_score_strategy,
+        "width_group_score_top_k_per_bucket": config.width_group_score_top_k_per_bucket,
     }
 
 
@@ -5388,6 +5462,8 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "benchmark_score",
                 "latency_p95_seconds",
                 "depth_layers",
+                "width_group_scores",
+                "width_group_score_ranks",
                 "search_wall_clock_seconds",
                 "kd_started_at",
                 "kd_finished_at",
@@ -5425,6 +5501,10 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "benchmark_score": trial.benchmark_score,
                     "latency_p95_seconds": trial.latency_p95_seconds,
                     "depth_layers": ",".join(str(index) for index in _depth_layers_from_params(trial.params)),
+                    "width_group_scores": ",".join(str(score) for score in trial.params.get("width_group_scores", ())),
+                    "width_group_score_ranks": ",".join(
+                        str(rank) for rank in trial.params.get("width_group_score_ranks", ())
+                    ),
                     "search_wall_clock_seconds": trial.metrics.get("search.wall_clock_seconds", ""),
                     "kd_started_at": trial.metrics.get("kd.started_at", ""),
                     "kd_finished_at": trial.metrics.get("kd.finished_at", ""),
@@ -5459,6 +5539,8 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
             "benchmark_score": trial.benchmark_score,
             "latency_p95_seconds": trial.latency_p95_seconds,
             "depth_layers": list(_depth_layers_from_params(trial.params)),
+            "width_group_scores": list(trial.params.get("width_group_scores", ())),
+            "width_group_score_ranks": list(trial.params.get("width_group_score_ranks", ())),
             "search_wall_clock_seconds": trial.metrics.get("search.wall_clock_seconds"),
             "kd_started_at": trial.metrics.get("kd.started_at"),
             "kd_finished_at": trial.metrics.get("kd.finished_at"),
@@ -6073,6 +6155,10 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("width_targets cannot be empty")
     if config.search_space.width_group_max_groups_per_trial <= 0:
         raise ValueError("width_group_max_groups_per_trial must be positive")
+    if config.width_group_score_strategy not in ("none", "weight_magnitude"):
+        raise ValueError("width_group_score_strategy must be one of none, weight_magnitude")
+    if config.width_group_score_top_k_per_bucket is not None and config.width_group_score_top_k_per_bucket <= 0:
+        raise ValueError("width_group_score_top_k_per_bucket must be positive when set")
     if (
         config.search_space.width_group_layer_min is not None
         and config.search_space.width_group_layer_max is not None
@@ -6319,6 +6405,8 @@ def _candidate_recipe(
             "width_layer_index": params.get("width_layer_index"),
             "width_group_count": params.get("width_group_count", len(tuple(params.get("width_group_ids", ())))),
             "width_group_ids": [str(group_id) for group_id in params.get("width_group_ids", ())],
+            "width_group_scores": [score for score in params.get("width_group_scores", ())],
+            "width_group_score_ranks": [rank for rank in params.get("width_group_score_ranks", ())],
             "width_pruning_group_map_path": config.width_pruning_group_map_path,
             "width_pruning_group_map_hash": config.width_pruning_group_map_hash,
         },
