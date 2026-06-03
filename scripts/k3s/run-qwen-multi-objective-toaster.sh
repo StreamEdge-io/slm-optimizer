@@ -42,6 +42,7 @@ min_cuda_compute_capability="${SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY:-7.0}"
 tinybench_limit="${SLM_QWEN_TINYBENCH_LIMIT:-}"
 tinybench_generation_max_tokens="${SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS:-}"
 width_keep_ratios="${SLM_QWEN_WIDTH_KEEP_RATIOS:-1.0}"
+width_keep_ratios_by_target="${SLM_QWEN_WIDTH_KEEP_RATIOS_BY_TARGET:-}"
 width_targets="${SLM_QWEN_WIDTH_TARGETS:-self_attn,mlp}"
 width_group_layer_min="${SLM_QWEN_WIDTH_GROUP_LAYER_MIN:-}"
 width_group_layer_max="${SLM_QWEN_WIDTH_GROUP_LAYER_MAX:-}"
@@ -73,6 +74,7 @@ Environment:
   SLM_QWEN_TINYBENCH_LIMIT           Optional lm-eval limit for quick smoke.
   SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS Optional max generated tokens for tinyBenchmarks generate_until tasks.
   SLM_QWEN_WIDTH_KEEP_RATIOS         Comma-separated width keep ratios. Default: 1.0
+  SLM_QWEN_WIDTH_KEEP_RATIOS_BY_TARGET Optional target-specific ratios, e.g. self_attn=0.95,0.99;mlp=0.90,0.95
   SLM_QWEN_WIDTH_TARGETS             Comma-separated width targets. Default: self_attn,mlp
   SLM_QWEN_WIDTH_GROUP_LAYER_MIN     Optional structured width-group minimum layer.
   SLM_QWEN_WIDTH_GROUP_LAYER_MAX     Optional structured width-group maximum layer.
@@ -253,6 +255,7 @@ args=(
   --study-name "$study_name"
   --tinybenchmarks-tasks "$tasks"
   --width-keep-ratios "$width_keep_ratios"
+  --width-keep-ratios-by-target "$width_keep_ratios_by_target"
   --width-targets "$width_targets"
   --width-group-max-groups-per-trial "$width_group_max_groups_per_trial"
   --width-group-score-strategy "$width_group_score_strategy"

@@ -28,6 +28,7 @@ trial_count="${SLM_QWEN_MULTI_TRIALS:-2}"
 tinybench_tasks="${SLM_QWEN_TINYBENCH_TASKS:-tinyBenchmarks}"
 tinybench_generation_max_tokens="${SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS:-}"
 width_keep_ratios="${SLM_QWEN_WIDTH_KEEP_RATIOS:-0.95}"
+width_keep_ratios_by_target="${SLM_QWEN_WIDTH_KEEP_RATIOS_BY_TARGET:-}"
 width_targets="${SLM_QWEN_WIDTH_TARGETS:-self_attn,mlp}"
 width_group_layer_min="${SLM_QWEN_WIDTH_GROUP_LAYER_MIN:-}"
 width_group_layer_max="${SLM_QWEN_WIDTH_GROUP_LAYER_MAX:-}"
@@ -177,6 +178,7 @@ Environment:
   SLM_QWEN_CHECKPOINT_TINYBENCHMARKS   Set to 0 to skip tinyBenchmarks for checkpoint materializations. Default: 1
   SLM_QWEN_PARETO_FINALIST_TOP_K       Optional cap for retained Pareto finalists. Unset keeps all.
   SLM_QWEN_WIDTH_KEEP_RATIOS           Width keep ratios. Default: 0.95
+  SLM_QWEN_WIDTH_KEEP_RATIOS_BY_TARGET Optional target-specific ratios, e.g. self_attn=0.95,0.99;mlp=0.90,0.95
   SLM_QWEN_WIDTH_TARGETS               Width targets. Default: self_attn,mlp
   SLM_QWEN_WIDTH_GROUP_LAYER_MIN       Optional structured width-group minimum layer.
   SLM_QWEN_WIDTH_GROUP_LAYER_MAX       Optional structured width-group maximum layer.
@@ -307,6 +309,7 @@ sed \
   -e "s|__TINYBENCH_TASKS__|$tinybench_tasks|g" \
   -e "s|__TINYBENCH_GENERATION_MAX_TOKENS__|$tinybench_generation_max_tokens|g" \
   -e "s|__WIDTH_KEEP_RATIOS__|$width_keep_ratios|g" \
+  -e "s|__WIDTH_KEEP_RATIOS_BY_TARGET__|$width_keep_ratios_by_target|g" \
   -e "s|__WIDTH_TARGETS__|$width_targets|g" \
   -e "s|__WIDTH_GROUP_LAYER_MIN__|$width_group_layer_min|g" \
   -e "s|__WIDTH_GROUP_LAYER_MAX__|$width_group_layer_max|g" \
