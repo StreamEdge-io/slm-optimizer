@@ -569,21 +569,28 @@ def _apply_manifest_structural_width_surgery(model: Any, width_surgery: Mapping[
 
 def _update_attention_head_metadata_from_surgery_manifest(modules: Mapping[str, Any], groups: Sequence[Mapping[str, object]]) -> None:
     removed_heads_by_module: dict[str, int] = {}
-    removed_kv_heads_by_module: dict[str, int] = {}
+    removed_kv_keys_by_module: dict[str, set[tuple[tuple[str, tuple[int, ...]], ...]]] = {}
     for group in groups:
         if group.get("kind") != "attention_head":
             continue
-        module_names = tuple(
-            str(change.get("module", ""))
-            for change in group.get("modules", ()) or ()
-            if isinstance(change, Mapping) and str(change.get("module", ""))
-        )
+        module_changes = tuple(change for change in group.get("modules", ()) or () if isinstance(change, Mapping))
+        module_names = tuple(str(change.get("module", "")) for change in module_changes if str(change.get("module", "")))
         parent_name = next((name.rsplit(".", 1)[0] for name in module_names if ".self_attn." in name), "")
         if not parent_name:
             continue
         removed_heads_by_module[parent_name] = removed_heads_by_module.get(parent_name, 0) + 1
-        if any(name.endswith(("k_proj", "v_proj")) for name in module_names):
-            removed_kv_heads_by_module[parent_name] = removed_kv_heads_by_module.get(parent_name, 0) + 1
+        kv_key = tuple(
+            sorted(
+                (
+                    str(change.get("module", "")),
+                    tuple(int(index) for index in change.get("removed_indices", ()) or ()),
+                )
+                for change in module_changes
+                if str(change.get("module", "")).endswith(("k_proj", "v_proj"))
+            )
+        )
+        if kv_key:
+            removed_kv_keys_by_module.setdefault(parent_name, set()).add(kv_key)
     for module_name, removed_heads in removed_heads_by_module.items():
         attention_module = modules.get(module_name)
         if attention_module is None:
@@ -591,7 +598,7 @@ def _update_attention_head_metadata_from_surgery_manifest(modules: Mapping[str, 
         for attr in ("num_heads", "num_attention_heads"):
             if hasattr(attention_module, attr):
                 setattr(attention_module, attr, max(1, int(getattr(attention_module, attr)) - removed_heads))
-        removed_kv_heads = removed_kv_heads_by_module.get(module_name, 0)
+        removed_kv_heads = len(removed_kv_keys_by_module.get(module_name, set()))
         if removed_kv_heads and hasattr(attention_module, "num_key_value_heads"):
             setattr(
                 attention_module,

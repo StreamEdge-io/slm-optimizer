@@ -656,6 +656,68 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
         self.assertEqual(model.model.layers[1].self_attn.num_heads, 1)
         self.assertEqual(model.model.layers[1].self_attn.num_key_value_heads, 1)
 
+    def test_structural_candidate_reload_deduplicates_shared_kv_head_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            candidate_dir = Path(directory) / "candidate"
+            candidate_dir.mkdir()
+            q_indices = [0]
+            modules = [
+                {
+                    "module": "model.layers.0.self_attn.q_proj",
+                    "axis": "out_features",
+                    "removed_indices": q_indices,
+                },
+                {
+                    "module": "model.layers.0.self_attn.k_proj",
+                    "axis": "out_features",
+                    "removed_indices": [0],
+                },
+                {
+                    "module": "model.layers.0.self_attn.v_proj",
+                    "axis": "out_features",
+                    "removed_indices": [0],
+                },
+                {
+                    "module": "model.layers.0.self_attn.o_proj",
+                    "axis": "in_features",
+                    "removed_indices": q_indices,
+                },
+            ]
+            (candidate_dir / "pruning_metadata.json").write_text(
+                json.dumps(
+                    {
+                        "base_model_id": "Qwen/Qwen2-1.5B",
+                        "pruning": {
+                            "depth_layers": [],
+                            "width_materialization": "structural_tensor_surgery",
+                            "width_surgery": {
+                                "groups": [
+                                    {"kind": "attention_head", "group_id": "head0", "modules": modules},
+                                    {
+                                        "kind": "attention_head",
+                                        "group_id": "head1",
+                                        "modules": [
+                                            {**module, "removed_indices": [1]}
+                                            if module["module"].endswith(("q_proj", "o_proj"))
+                                            else module
+                                            for module in modules
+                                        ],
+                                    },
+                                ]
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            model = StructuralFakeModel()
+            model.model.layers[0].self_attn.num_heads = 4
+            model.model.layers[0].self_attn.num_key_value_heads = 3
+            prepare_qwen_candidate_model_for_structural_reload(model, candidate_dir)
+
+        self.assertEqual(model.model.layers[0].self_attn.num_heads, 2)
+        self.assertEqual(model.model.layers[0].self_attn.num_key_value_heads, 2)
+
     def test_gqa_attention_width_surgery_keeps_shared_kv_until_all_query_heads_removed(self):
         groups = (
             QwenWidthPruningGroup(
