@@ -107,6 +107,9 @@ spec:
               if [[ -n "${SLM_QWEN_WIDTH_GROUP_TARGETS:-}" ]]; then
                 width_group_args+=(--width-group-targets "$SLM_QWEN_WIDTH_GROUP_TARGETS")
               fi
+              if [[ "${SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED:-0}" == "1" ]]; then
+                width_group_args+=(--enable-width-group-slots)
+              fi
               depth_args=()
               if [[ -n "${SLM_QWEN_DEPTH_LAYER_MIN:-}" ]]; then
                 depth_args+=(--depth-layer-min "$SLM_QWEN_DEPTH_LAYER_MIN")
@@ -225,6 +228,8 @@ spec:
               value: "__WIDTH_GROUP_TARGETS__"
             - name: SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL
               value: "__WIDTH_GROUP_MAX_GROUPS_PER_TRIAL__"
+            - name: SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED
+              value: "__WIDTH_GROUP_SLOTS_ENABLED__"
             - name: SLM_QWEN_DEPTH_LAYER_MIN
               value: "__DEPTH_LAYER_MIN__"
             - name: SLM_QWEN_DEPTH_LAYER_MAX

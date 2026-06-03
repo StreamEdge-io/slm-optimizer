@@ -29,6 +29,7 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("--width-group-layer-min", manifest)
         self.assertIn("--width-group-layer-max", manifest)
         self.assertIn("--width-group-targets", manifest)
+        self.assertIn("--enable-width-group-slots", manifest)
         self.assertIn("--allow-width-dense-fallback", manifest)
         self.assertIn("--search-gpu-devices", manifest)
         self.assertIn("--search-parallelism", manifest)
@@ -67,6 +68,7 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("SLM_QWEN_PARETO_FINALIST_TOP_K", manifest)
         self.assertIn("--disable-checkpoint-tinybenchmarks", manifest)
         self.assertIn("SLM_QWEN_CHECKPOINT_TINYBENCHMARKS", manifest)
+        self.assertIn("SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED", manifest)
 
     def test_job_template_uses_in_cluster_tracking_and_secrets(self):
         manifest = JOB_TEMPLATE.read_text(encoding="utf-8")
@@ -114,6 +116,8 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("__WIDTH_KEEP_RATIOS_BY_TARGET__", script)
         self.assertIn("SLM_QWEN_WIDTH_GROUP_TARGETS", script)
         self.assertIn("SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL", script)
+        self.assertIn("SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED", script)
+        self.assertIn("__WIDTH_GROUP_SLOTS_ENABLED__", script)
         self.assertIn("SLM_QWEN_SEARCH_GPU_DEVICES", script)
         self.assertIn("SLM_QWEN_SEARCH_PARALLELISM", script)
         self.assertIn('search_gpu_devices="$(container_gpu_ordinals "$gpu_count")"', script)
@@ -193,6 +197,7 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("SLM_QWEN_SEARCH_GPU_DEVICES=0,1", runbook)
         self.assertIn("SLM_QWEN_SEARCH_PARALLELISM=2", runbook)
         self.assertIn("SLM_QWEN_WIDTH_KEEP_RATIOS_BY_TARGET", runbook)
+        self.assertIn("SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED=1", runbook)
         self.assertIn("SLM_QWEN_BASELINE_GPU_DEVICES=0,1", runbook)
         self.assertIn("SLM_QWEN_BASELINE_MAX_PARALLELISM=2", runbook)
         self.assertIn("SLM_QWEN_BENCHMARK_GPU_DEVICES=0,1", runbook)

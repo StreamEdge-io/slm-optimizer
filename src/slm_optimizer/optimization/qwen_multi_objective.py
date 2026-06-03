@@ -120,6 +120,7 @@ class QwenMultiObjectiveSearchSpace:
     width_group_layer_max: int | None = None
     width_group_targets: tuple[str, ...] = ()
     width_group_max_groups_per_trial: int = 1
+    width_group_slots_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -1704,6 +1705,7 @@ def _config_from_worker_payload(payload: Mapping[str, object]) -> QwenMultiObjec
     search_space_payload["width_targets"] = tuple(search_space_payload.get("width_targets", ("self_attn", "mlp")))
     search_space_payload["width_group_ids"] = tuple(search_space_payload.get("width_group_ids", ()))
     search_space_payload["width_group_targets"] = tuple(search_space_payload.get("width_group_targets", ()))
+    search_space_payload["width_group_slots_enabled"] = bool(search_space_payload.get("width_group_slots_enabled", False))
     search_space_payload["width_group_choices"] = tuple(
         QwenStructuredWidthGroupChoice(**dict(choice)) for choice in search_space_payload.get("width_group_choices", ())
     )
@@ -3317,6 +3319,13 @@ def _sample_width_group_variables(
     *,
     target_family: str | None = None,
 ) -> dict[str, object]:
+    if search_space.width_group_slots_enabled:
+        return _sample_width_group_slots(
+            trial,
+            search_space,
+            width_keep_ratio,
+            target_family=target_family,
+        )
     if target_family is None:
         target_choices = _structured_width_target_choices(search_space)
         if not target_choices:
@@ -3368,6 +3377,118 @@ def _sample_width_group_variables(
         "width_budget_cap_applied": bool(budget["cap_applied"]),
         "width_budget_average_group_channels": budget["average_group_channels"],
     }
+
+
+def _sample_width_group_slots(
+    trial: object,
+    search_space: QwenMultiObjectiveSearchSpace,
+    width_keep_ratio: float,
+    *,
+    target_family: str | None = None,
+) -> dict[str, object]:
+    target_choices = (str(target_family),) if target_family else _structured_width_target_choices(search_space)
+    if not target_choices:
+        raise ValueError("structured width slot sampling has no enabled target families")
+    available_choices = _structured_width_available_choices(search_space, target_choices)
+    if not available_choices:
+        raise ValueError("structured width slot sampling has no eligible groups")
+    budget = _structured_width_budget(width_keep_ratio, available_choices, search_space.width_group_max_groups_per_trial)
+    group_count = int(budget["realized_group_count"])
+    max_group_count = int(budget["group_count_cap"])
+    if group_count <= 0 or group_count > max_group_count:
+        raise ValueError("structured width slot budget produced an invalid group count")
+
+    selected_by_id: dict[str, QwenStructuredWidthGroupChoice] = {}
+    slot_details: list[dict[str, object]] = []
+    for slot_index in range(group_count):
+        slot = _padded_structured_width_slot(search_space, slot_index + 1)
+        if target_family:
+            target = str(target_family)
+        else:
+            target = str(
+                trial.suggest_categorical(
+                    _structured_width_slot_target_param_name(slot),
+                    target_choices,
+                )
+            )
+        layer_choices = _structured_width_layer_choices(search_space, target)
+        if not layer_choices:
+            raise ValueError(f"structured width slot {slot} has no layers for target family {target!r}")
+        layer_index = int(
+            trial.suggest_categorical(
+                _structured_width_slot_layer_param_name(slot, target),
+                layer_choices,
+            )
+        )
+        bucket = _structured_width_bucket(search_space, target, layer_index)
+        if not bucket:
+            raise ValueError(f"structured width slot {slot} has no groups for target={target!r} layer={layer_index}")
+        group_id = str(
+            trial.suggest_categorical(
+                _structured_width_slot_group_param_name(search_space, slot, target, layer_index),
+                tuple(choice.group_id for choice in bucket),
+            )
+        )
+        if group_id in selected_by_id:
+            raise ValueError(f"duplicate structured width group selected across slots: {group_id}")
+        selected = next((choice for choice in bucket if choice.group_id == group_id), None)
+        if selected is None:
+            raise ValueError(f"structured width slot {slot} selected unknown group: {group_id}")
+        selected_by_id[group_id] = selected
+        slot_details.append(
+            {
+                "slot": int(slot_index + 1),
+                "target_family": target,
+                "layer_index": layer_index,
+                "group_id": group_id,
+            }
+        )
+
+    selected_groups = tuple(sorted(selected_by_id.values(), key=lambda choice: choice.group_id))
+    canonical_selected = tuple(choice.group_id for choice in selected_groups)
+    realized_affected_channels = sum(_structured_width_choice_channel_count(choice) for choice in selected_groups)
+    selected_targets = tuple(sorted({choice.target for choice in selected_groups}))
+    selected_layers = tuple(sorted({choice.layer_index for choice in selected_groups}))
+    return {
+        "width_structured": True,
+        "width_group_slots_enabled": True,
+        "width_group_slot_count": group_count,
+        "width_group_slots": tuple(slot_details),
+        "width_target_family": selected_targets[0] if len(selected_targets) == 1 else "multiple",
+        "width_layer_index": selected_layers[0] if len(selected_layers) == 1 else None,
+        "width_group_count": group_count,
+        "width_group_ids": canonical_selected,
+        "width_prune_ratio_requested": budget["prune_ratio_requested"],
+        "width_budget_total_affected_channels": budget["total_affected_channels"],
+        "width_budget_target_affected_channels": budget["target_affected_channels"],
+        "width_budget_target_group_count": budget["target_group_count"],
+        "width_budget_realized_group_count": group_count,
+        "width_budget_realized_affected_channels": realized_affected_channels,
+        "width_budget_group_count_cap": budget["group_count_cap"],
+        "width_budget_cap_applied": bool(budget["cap_applied"]),
+        "width_budget_average_group_channels": budget["average_group_channels"],
+    }
+
+
+def _structured_width_available_choices(
+    search_space: QwenMultiObjectiveSearchSpace,
+    target_choices: Sequence[str],
+) -> tuple[QwenStructuredWidthGroupChoice, ...]:
+    target_set = set(target_choices)
+    lower = search_space.width_group_layer_min
+    upper = search_space.width_group_layer_max
+    return tuple(
+        sorted(
+            (
+                choice
+                for choice in search_space.width_group_choices
+                if choice.target in target_set
+                and (lower is None or choice.layer_index >= lower)
+                and (upper is None or choice.layer_index <= upper)
+            ),
+            key=lambda item: (item.target, item.layer_index, item.ordinal, item.group_id),
+        )
+    )
 
 
 def _structured_width_budget(
@@ -3455,6 +3576,29 @@ def _width_keep_ratio_param_name(target: str) -> str:
     return f"width_keep_ratio__target_{target}"
 
 
+def _padded_structured_width_slot(search_space: QwenMultiObjectiveSearchSpace, slot_index: int) -> str:
+    width = max(1, len(str(max(1, int(search_space.width_group_max_groups_per_trial)))))
+    return f"{slot_index:0{width}d}"
+
+
+def _structured_width_slot_target_param_name(slot: str) -> str:
+    return f"width_group_slot_{slot}_target_family"
+
+
+def _structured_width_slot_layer_param_name(slot: str, target: str) -> str:
+    return f"width_group_slot_{slot}_layer_index__target_{target}"
+
+
+def _structured_width_slot_group_param_name(
+    search_space: QwenMultiObjectiveSearchSpace,
+    slot: str,
+    target: str,
+    layer_index: int,
+) -> str:
+    layer = _padded_structured_width_layer(search_space, layer_index)
+    return f"width_group_slot_{slot}_group_id__target_{target}__layer_{layer}"
+
+
 def _structured_width_group_combo_index_param_name(
     search_space: QwenMultiObjectiveSearchSpace,
     target: str,
@@ -3527,6 +3671,11 @@ def _search_space_size(search_space: QwenMultiObjectiveSearchSpace) -> int:
                 if float(ratio) >= 1.0:
                     width_choice_count += 1
                     continue
+                if search_space.width_group_slots_enabled:
+                    choices = _structured_width_available_choices(search_space, (target,))
+                    budget = _structured_width_budget(float(ratio), choices, search_space.width_group_max_groups_per_trial)
+                    width_choice_count += _combination_count(len(choices), int(budget["realized_group_count"]))
+                    continue
                 for layer_index in _structured_width_layer_choices(search_space, target):
                     bucket = _structured_width_bucket(search_space, target, layer_index)
                     budget = _structured_width_budget(float(ratio), bucket, search_space.width_group_max_groups_per_trial)
@@ -3535,6 +3684,11 @@ def _search_space_size(search_space: QwenMultiObjectiveSearchSpace) -> int:
     for ratio in search_space.width_keep_ratios:
         if float(ratio) >= 1.0:
             width_choice_count += 1
+            continue
+        if search_space.width_group_slots_enabled:
+            choices = _structured_width_available_choices(search_space, _structured_width_target_choices(search_space))
+            budget = _structured_width_budget(float(ratio), choices, search_space.width_group_max_groups_per_trial)
+            width_choice_count += _combination_count(len(choices), int(budget["realized_group_count"]))
             continue
         for target in _structured_width_target_choices(search_space):
             for layer_index in _structured_width_layer_choices(search_space, target):
@@ -3658,6 +3812,9 @@ def _architecture_descriptor(
         "width_selection_strategy": _width_selection_strategy(params),
         "width_mask_seed": int(width_mask_seed),
         "width_structured": bool(params.get("width_structured", False)),
+        "width_group_slots_enabled": bool(params.get("width_group_slots_enabled", False)),
+        "width_group_slot_count": _optional_int(params.get("width_group_slot_count")),
+        "width_group_slots": _width_group_slots_payload(params.get("width_group_slots", ())),
         "width_target_family": _optional_string(params.get("width_target_family")),
         "width_layer_index": _optional_int(params.get("width_layer_index")),
         "width_group_count": int(params.get("width_group_count", len(tuple(params.get("width_group_ids", ()))))),
@@ -3684,10 +3841,30 @@ def _width_mask_seed_descriptor(params: Mapping[str, object], config: QwenMultiO
 
 def _width_selection_strategy(params: Mapping[str, object]) -> str:
     if params.get("width_group_ids"):
+        if params.get("width_group_slots_enabled"):
+            return "structured_group_slots"
         return "structured_groups" if params.get("width_structured") else "explicit_groups"
     if float(params["width_keep_ratio"]) < 1.0:
         return "ratio_random"
     return "none"
+
+
+def _width_group_slots_payload(value: object) -> list[dict[str, object]]:
+    slots: list[dict[str, object]] = []
+    if isinstance(value, str) or not isinstance(value, Sequence):
+        return slots
+    for slot in value:
+        if not isinstance(slot, Mapping):
+            continue
+        slots.append(
+            {
+                "slot": _optional_int(slot.get("slot")),
+                "target_family": str(slot.get("target_family", "")),
+                "layer_index": _optional_int(slot.get("layer_index")),
+                "group_id": str(slot.get("group_id", "")),
+            }
+        )
+    return slots
 
 
 def _optional_string(value: object) -> str | None:
@@ -4484,6 +4661,12 @@ def main(argv: list[str] | None = None) -> int:
         default=int(os.environ.get("SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL", "1")),
     )
     parser.add_argument(
+        "--enable-width-group-slots",
+        action="store_true",
+        default=os.environ.get("SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED", "0") == "1",
+        help="Enable multi-slot structured width-group selection across target families and layers.",
+    )
+    parser.add_argument(
         "--depth-layer-min",
         type=int,
         default=_parse_optional_int_env("SLM_QWEN_DEPTH_LAYER_MIN", default=20),
@@ -4588,6 +4771,7 @@ def main(argv: list[str] | None = None) -> int:
                 width_group_layer_max=args.width_group_layer_max,
                 width_group_targets=_parse_optional_csv_values(args.width_group_targets),
                 width_group_max_groups_per_trial=args.width_group_max_groups_per_trial,
+                width_group_slots_enabled=args.enable_width_group_slots,
             ),
             tinybenchmarks_tasks=tuple(task.strip() for task in args.tinybenchmarks_tasks.split(",") if task.strip()),
             tinybenchmarks_limit=args.tinybenchmarks_limit,
@@ -5471,6 +5655,7 @@ def _width_search_parameters(config: QwenMultiObjectiveConfig) -> dict[str, obje
         "width_group_layer_min": space.width_group_layer_min,
         "width_group_layer_max": space.width_group_layer_max,
         "width_group_max_groups_per_trial": space.width_group_max_groups_per_trial,
+        "width_group_slots_enabled": space.width_group_slots_enabled,
         "width_group_choice_count": len(space.width_group_choices),
     }
 
@@ -5571,6 +5756,7 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "width_keep_ratio_source",
                 "width_keep_ratio_target_family",
                 "width_prune_ratio_requested",
+                "width_group_slot_count",
                 "width_budget_target_affected_channels",
                 "width_budget_target_group_count",
                 "width_budget_realized_group_count",
@@ -5618,6 +5804,7 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "width_keep_ratio_source": trial.params.get("width_keep_ratio_source", ""),
                     "width_keep_ratio_target_family": trial.params.get("width_keep_ratio_target_family", ""),
                     "width_prune_ratio_requested": trial.params.get("width_prune_ratio_requested", ""),
+                    "width_group_slot_count": trial.params.get("width_group_slot_count", ""),
                     "width_budget_target_affected_channels": trial.params.get("width_budget_target_affected_channels", ""),
                     "width_budget_target_group_count": trial.params.get("width_budget_target_group_count", ""),
                     "width_budget_realized_group_count": trial.params.get("width_budget_realized_group_count", ""),
@@ -5663,6 +5850,8 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
             "width_keep_ratio_target_family": trial.params.get("width_keep_ratio_target_family"),
             "width_keep_ratio_by_target": dict(trial.params.get("width_keep_ratio_by_target", {})),
             "width_prune_ratio_requested": trial.params.get("width_prune_ratio_requested"),
+            "width_group_slot_count": trial.params.get("width_group_slot_count"),
+            "width_group_slots": _width_group_slots_payload(trial.params.get("width_group_slots", ())),
             "width_budget_target_affected_channels": trial.params.get("width_budget_target_affected_channels"),
             "width_budget_target_group_count": trial.params.get("width_budget_target_group_count"),
             "width_budget_realized_group_count": trial.params.get("width_budget_realized_group_count"),
@@ -6381,6 +6570,9 @@ def _trial_failure_details(
         "depth_layers": list(_depth_layers_from_params(params)),
         "width_target_family": pruning.get("width_target_family"),
         "width_layer_index": pruning.get("width_layer_index"),
+        "width_group_slots_enabled": pruning.get("width_group_slots_enabled"),
+        "width_group_slot_count": pruning.get("width_group_slot_count"),
+        "width_group_slots": pruning.get("width_group_slots"),
         "width_group_count": pruning.get("width_group_count"),
         "width_group_ids": list(pruning.get("width_group_ids", [])),
         "width_keep_ratio": pruning.get("width_keep_ratio"),
@@ -6544,8 +6736,11 @@ def _candidate_recipe(
             "width_keep_ratio_target_family": params.get("width_keep_ratio_target_family"),
             "width_keep_ratio_by_target": dict(params.get("width_keep_ratio_by_target", {})),
             "width_targets": [str(target) for target in params["width_targets"]],
-            "width_structured": bool(params.get("width_structured", False)),
-            "width_target_family": params.get("width_target_family"),
+        "width_structured": bool(params.get("width_structured", False)),
+        "width_group_slots_enabled": bool(params.get("width_group_slots_enabled", False)),
+        "width_group_slot_count": _optional_int(params.get("width_group_slot_count")),
+        "width_group_slots": _width_group_slots_payload(params.get("width_group_slots", ())),
+        "width_target_family": params.get("width_target_family"),
             "width_layer_index": params.get("width_layer_index"),
             "width_group_count": params.get("width_group_count", len(tuple(params.get("width_group_ids", ())))),
             "width_group_ids": [str(group_id) for group_id in params.get("width_group_ids", ())],
