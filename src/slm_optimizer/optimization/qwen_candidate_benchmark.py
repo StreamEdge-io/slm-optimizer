@@ -192,7 +192,13 @@ def _benchmark_one_candidate(
         tokenizer = _load_tokenizer(tokenizer_cls, candidate_dir, config.local_files_only)
         if hasattr(tokenizer, "padding_side"):
             tokenizer.padding_side = "left"
-        model = model_cls.from_pretrained(candidate_dir, local_files_only=config.local_files_only)
+        from .qwen_candidate_materialization import load_materialized_qwen_candidate_model
+
+        model = load_materialized_qwen_candidate_model(
+            candidate_dir,
+            model_cls=model_cls,
+            local_files_only=config.local_files_only,
+        )
         model.to(device)
         model.eval()
         load_time = time.monotonic() - load_start

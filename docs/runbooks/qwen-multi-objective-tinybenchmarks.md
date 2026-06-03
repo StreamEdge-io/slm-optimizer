@@ -600,6 +600,8 @@ Do not set `SLM_QWEN_TINYBENCH_LIMIT` for tinyBenchmarks tasks. The IRT aggregat
 
 For pipeline validation soaks, set `SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS` to cap `lm-eval --gen_kwargs max_gen_toks=<value>`. This avoids one masked finalist consuming most of the Job deadline when a generative task does not emit its stop string promptly. The tinyBenchmarks report includes `wall_clock_seconds`, `raw_total_evaluation_time_seconds`, and parsed runtime observations from the `lm-eval` progress log to help identify future duration outliers.
 
+Per-layer structural width-pruned finalists require the optimizer's manifest-aware loader because generic Hugging Face loading cannot represent layer-specific tensor dimensions in the global Qwen config. For those finalists, the optimizer skips generic final tinyBenchmarks, preserves the search quality proxy, and still runs manifest-aware KD and deployment latency benchmarking. Metrics include `tinybenchmarks.skipped=1` and `tinybenchmarks.skipped_structural_manifest_loader=1` for this path.
+
 ## Search space uniqueness
 
 The default Qwen search space keeps width pruning disabled for latency claims with `width_keep_ratio=1.0`, and expands depth pruning across one-layer and two-layer removal recipes. Optuna suggests a canonical `recipe_id` directly, and the optimizer expands that recipe into `depth_layers`, `depth_removed_layer_count`, `width_keep_ratio`, and `width_targets`; candidate reports and trade-off tables preserve the complete removed-layer set.
