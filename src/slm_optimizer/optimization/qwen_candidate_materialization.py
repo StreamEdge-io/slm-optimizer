@@ -11,6 +11,7 @@ from typing import Any, Mapping, Sequence
 
 from .pruning import ArtifactConvention
 from .qwen_quality_search import DEFAULT_QWEN_MODEL_ID
+from .qwen_width_pruning import QwenWidthPruningGroup, QwenWidthPruningGroupMap, load_qwen_width_group_map
 
 MLFLOW_LOGGING_STANDALONE = "standalone"
 MLFLOW_LOGGING_CALLER_OWNED = "caller-owned"
@@ -216,9 +217,10 @@ def _materialize_one_candidate(
     width_keep_ratio = float(candidate["width_keep_ratio"])
     depth_layers = tuple(int(index) for index in candidate.get("depth_layers", ()))
     width_targets = _candidate_width_targets(candidate, width_keep_ratio)
-    if width_keep_ratio < 1.0 and not config.allow_width_dense_fallback:
+    width_group_ids = _candidate_width_group_ids(candidate)
+    if width_keep_ratio < 1.0 and not width_group_ids and not config.allow_width_dense_fallback:
         raise ValueError(
-            "width-pruned candidates require --allow-width-dense-fallback until structural width compaction is implemented"
+            "width-pruned candidates without width_group_ids require --allow-width-dense-fallback for dense materialization"
         )
 
     candidate_dir = config.output_dir / candidate_id
@@ -233,9 +235,17 @@ def _materialize_one_candidate(
         local_files_only=config.local_files_only,
         trust_remote_code=True,
     )
-    original_layer_count, final_layer_count = _apply_depth_materialization(model, depth_layers)
+    width_materialization = "none"
+    width_surgery: Mapping[str, object] = {}
     if width_keep_ratio < 1.0:
-        _apply_dense_width_fallback(model, width_keep_ratio, width_targets)
+        if width_group_ids:
+            group_map = _load_width_group_map_for_quality_report(config, quality_report)
+            width_surgery = _apply_structural_width_surgery(model, group_map, width_group_ids)
+            width_materialization = "structural_tensor_surgery"
+        else:
+            _apply_dense_width_fallback(model, width_keep_ratio, width_targets)
+            width_materialization = "dense_mask_fallback"
+    original_layer_count, final_layer_count = _apply_depth_materialization(model, depth_layers)
     model.save_pretrained(candidate_dir)
     tokenizer.save_pretrained(candidate_dir)
 
@@ -252,8 +262,10 @@ def _materialize_one_candidate(
         "final_layer_count": final_layer_count,
         "width_keep_ratio": width_keep_ratio,
         "width_targets": list(width_targets),
-        "width_materialization": "dense_mask_fallback" if width_keep_ratio < 1.0 else "none",
-        "structural_pruning": bool(depth_layers),
+        "width_group_ids": list(width_group_ids),
+        "width_materialization": width_materialization,
+        "structural_pruning": bool(depth_layers or width_surgery),
+        "width_surgery": dict(width_surgery),
     }
     quality = {
         "base_heldout_loss": float(quality_report["base_heldout_loss"]),
@@ -278,8 +290,8 @@ def _materialize_one_candidate(
         "accepted": True,
         "required_files": list(required_files),
         "required_files_present": bool((candidate_dir / "config.json").exists() and model_file_present and tokenizer_file_present),
-        "latency_claim_ready": bool(depth_layers and width_keep_ratio == 1.0),
-        "serving_notes": "Depth-skipped Hugging Face causal LM artifact; vLLM serving validation is Epic 6 work.",
+        "latency_claim_ready": bool(depth_layers or width_surgery),
+        "serving_notes": _serving_notes(width_materialization),
     }
     manifest = QwenCandidateArtifactManifest(
         candidate_id=candidate_id,
@@ -327,6 +339,343 @@ def _candidate_width_targets(candidate: Mapping[str, object], width_keep_ratio: 
     if not width_targets:
         raise ValueError("width_targets cannot be empty")
     return width_targets
+
+
+def _candidate_width_group_ids(candidate: Mapping[str, object]) -> tuple[str, ...]:
+    raw_group_ids = candidate.get("width_group_ids", ())
+    if isinstance(raw_group_ids, str):
+        return (raw_group_ids,) if raw_group_ids else ()
+    return tuple(str(group_id) for group_id in raw_group_ids if str(group_id))
+
+
+def _load_width_group_map_for_quality_report(
+    config: QwenCandidateMaterializationConfig,
+    quality_report: Mapping[str, object],
+) -> QwenWidthPruningGroupMap:
+    payload = quality_report.get("width_pruning_group_map")
+    candidates: list[Path] = []
+    if isinstance(payload, Mapping):
+        artifact_path = str(payload.get("artifact_path", "")).strip()
+        if artifact_path:
+            path = Path(artifact_path)
+            candidates.append(path if path.is_absolute() else config.quality_report_path.parent / path)
+    candidates.append(config.quality_report_path.parent / "qwen-width-pruning-group-map.json")
+    for path in candidates:
+        if path.exists():
+            return load_qwen_width_group_map(str(path))
+    raise ValueError("structural width materialization requires qwen-width-pruning-group-map.json")
+
+
+def _apply_structural_width_surgery(
+    model: Any,
+    group_map: QwenWidthPruningGroupMap,
+    width_group_ids: Sequence[str],
+) -> dict[str, object]:
+    groups_by_id = {group.group_id: group for group in group_map.groups}
+    missing = tuple(group_id for group_id in width_group_ids if group_id not in groups_by_id)
+    if missing:
+        raise ValueError(f"unknown structural width_group_ids: {', '.join(missing)}")
+    modules = dict(model.named_modules())
+    selected_groups = tuple(groups_by_id[group_id] for group_id in width_group_ids)
+    prunable_kv_keys = _fully_selected_attention_kv_keys(group_map.groups, width_group_ids)
+    module_operations: dict[str, dict[str, object]] = {}
+    for group in selected_groups:
+        for module_name, axis, indices in _group_module_operations(group, prunable_kv_keys=prunable_kv_keys):
+            operation = module_operations.setdefault(
+                module_name,
+                {"axis": axis, "indices": set(), "group_ids": []},
+            )
+            if operation["axis"] != axis:
+                raise ValueError(f"conflicting structural width axes for module {module_name}")
+            operation["indices"].update(int(index) for index in indices)
+            operation["group_ids"].append(group.group_id)
+    module_changes: dict[str, dict[str, object]] = {}
+    for module_name, operation in module_operations.items():
+        module = _required_module(modules, module_name, ",".join(str(group_id) for group_id in operation["group_ids"]))
+        removed_indices = tuple(sorted(operation["indices"]))
+        if operation["axis"] == "out_features":
+            module_changes[module_name] = _prune_linear_out_features(module, module_name, removed_indices)
+        elif operation["axis"] == "in_features":
+            module_changes[module_name] = _prune_linear_in_features(module, module_name, removed_indices)
+        else:
+            raise ValueError(f"unsupported structural width axis {operation['axis']!r} for {module_name}")
+    _update_attention_head_metadata(modules, selected_groups, prunable_kv_keys)
+    _update_config_for_structural_width_surgery(model, modules, module_changes)
+    changes = [
+        _group_surgery_record(group, _module_changes_for_group(group, module_changes, prunable_kv_keys))
+        for group in selected_groups
+    ]
+    return {
+        "schema_version": "qwen-width-structural-surgery-v1",
+        "group_count": len(changes),
+        "groups": changes,
+    }
+
+
+def _group_module_operations(
+    group: QwenWidthPruningGroup,
+    *,
+    prunable_kv_keys: set[tuple[tuple[str, tuple[int, ...]], ...]] | None = None,
+) -> tuple[tuple[str, str, tuple[int, ...]], ...]:
+    if group.kind == "mlp_intermediate_channel":
+        return tuple(_mlp_width_group_operations(group))
+    if group.kind == "attention_head":
+        return tuple(_attention_width_group_operations(group, prunable_kv_keys=prunable_kv_keys))
+    raise ValueError(f"unsupported structural width group kind {group.kind!r} for {group.group_id}")
+
+
+def _mlp_width_group_operations(group: QwenWidthPruningGroup) -> tuple[tuple[str, str, tuple[int, ...]], ...]:
+    module_indices = _module_channel_indices(group)
+    operations: list[tuple[str, str, tuple[int, ...]]] = []
+    for module_name, indices in module_indices.items():
+        if module_name.endswith(("gate_proj", "up_proj")):
+            operations.append((module_name, "out_features", tuple(indices)))
+        elif module_name.endswith("down_proj"):
+            operations.append((module_name, "in_features", tuple(indices)))
+        else:
+            raise ValueError(f"unsupported MLP projection {module_name!r} for {group.group_id}")
+    return tuple(operations)
+
+
+def _attention_width_group_operations(
+    group: QwenWidthPruningGroup,
+    *,
+    prunable_kv_keys: set[tuple[tuple[str, tuple[int, ...]], ...]] | None = None,
+) -> tuple[tuple[str, str, tuple[int, ...]], ...]:
+    module_indices = _module_channel_indices(group)
+    kv_key = _attention_kv_share_key(group)
+    operations: list[tuple[str, str, tuple[int, ...]]] = []
+    for module_name, indices in module_indices.items():
+        if module_name.endswith("q_proj"):
+            operations.append((module_name, "out_features", tuple(indices)))
+        elif module_name.endswith(("k_proj", "v_proj")):
+            if prunable_kv_keys is None or (kv_key is not None and kv_key in prunable_kv_keys):
+                operations.append((module_name, "out_features", tuple(indices)))
+        elif module_name.endswith("o_proj"):
+            operations.append((module_name, "in_features", tuple(indices)))
+        else:
+            raise ValueError(f"unsupported attention projection {module_name!r} for {group.group_id}")
+    return tuple(operations)
+
+
+def _attention_kv_share_key(group: QwenWidthPruningGroup) -> tuple[tuple[str, tuple[int, ...]], ...] | None:
+    if group.kind != "attention_head":
+        return None
+    module_indices = _module_channel_indices(group)
+    kv_items = tuple(
+        sorted(
+            (module_name, tuple(indices))
+            for module_name, indices in module_indices.items()
+            if module_name.endswith(("k_proj", "v_proj"))
+        )
+    )
+    return kv_items or None
+
+
+def _fully_selected_attention_kv_keys(
+    groups: Sequence[QwenWidthPruningGroup],
+    selected_group_ids: Sequence[str],
+) -> set[tuple[tuple[str, tuple[int, ...]], ...]]:
+    selected = set(str(group_id) for group_id in selected_group_ids)
+    grouped: dict[tuple[tuple[str, tuple[int, ...]], ...], set[str]] = {}
+    for group in groups:
+        key = _attention_kv_share_key(group)
+        if key is None:
+            continue
+        grouped.setdefault(key, set()).add(group.group_id)
+    return {key for key, group_ids in grouped.items() if group_ids <= selected}
+
+
+def _update_attention_head_metadata(
+    modules: Mapping[str, Any],
+    groups: Sequence[QwenWidthPruningGroup],
+    prunable_kv_keys: set[tuple[tuple[str, tuple[int, ...]], ...]],
+) -> None:
+    heads_removed_by_module: dict[str, int] = {}
+    kv_heads_removed_by_module: dict[str, int] = {}
+    counted_kv_keys: set[tuple[str, tuple[tuple[str, tuple[int, ...]], ...]]] = set()
+    for group in groups:
+        if group.kind != "attention_head":
+            continue
+        module_indices = _module_channel_indices(group)
+        if not module_indices:
+            continue
+        parent_name = next(iter(module_indices)).rsplit(".", 1)[0]
+        heads_removed_by_module[parent_name] = heads_removed_by_module.get(parent_name, 0) + 1
+        kv_key = _attention_kv_share_key(group)
+        counted_key = (parent_name, kv_key) if kv_key is not None else None
+        if kv_key is not None and kv_key in prunable_kv_keys and counted_key not in counted_kv_keys:
+            kv_heads_removed_by_module[parent_name] = kv_heads_removed_by_module.get(parent_name, 0) + 1
+            counted_kv_keys.add(counted_key)
+    for module_name, removed_heads in heads_removed_by_module.items():
+        attention_module = modules.get(module_name)
+        if attention_module is None:
+            continue
+        for attr in ("num_heads", "num_attention_heads"):
+            if hasattr(attention_module, attr):
+                setattr(attention_module, attr, max(1, int(getattr(attention_module, attr)) - removed_heads))
+        removed_kv_heads = kv_heads_removed_by_module.get(module_name, 0)
+        if removed_kv_heads and hasattr(attention_module, "num_key_value_heads"):
+            setattr(
+                attention_module,
+                "num_key_value_heads",
+                max(1, int(getattr(attention_module, "num_key_value_heads")) - removed_kv_heads),
+            )
+
+
+def _update_config_for_structural_width_surgery(
+    model: Any,
+    modules: Mapping[str, Any],
+    module_changes: Mapping[str, Mapping[str, object]],
+) -> None:
+    config = getattr(model, "config", None)
+    if config is None:
+        return
+    for module_name in module_changes:
+        if module_name.endswith("mlp.gate_proj"):
+            module = modules.get(module_name)
+            if module is not None and hasattr(config, "intermediate_size"):
+                setattr(config, "intermediate_size", int(getattr(module, "out_features")))
+        if module_name.endswith("self_attn.q_proj"):
+            attention_module = modules.get(module_name.rsplit(".", 1)[0])
+            for attr in ("num_attention_heads", "num_heads"):
+                if attention_module is not None and hasattr(attention_module, attr) and hasattr(config, "num_attention_heads"):
+                    setattr(config, "num_attention_heads", max(1, int(getattr(attention_module, attr))))
+                    break
+        if module_name.endswith("self_attn.k_proj"):
+            attention_module = modules.get(module_name.rsplit(".", 1)[0])
+            if attention_module is not None and hasattr(attention_module, "num_key_value_heads") and hasattr(config, "num_key_value_heads"):
+                setattr(config, "num_key_value_heads", max(1, int(getattr(attention_module, "num_key_value_heads"))))
+
+
+def _module_changes_for_group(
+    group: QwenWidthPruningGroup,
+    module_changes: Mapping[str, Mapping[str, object]],
+    prunable_kv_keys: set[tuple[tuple[str, tuple[int, ...]], ...]] | None = None,
+) -> tuple[Mapping[str, object], ...]:
+    changes: list[Mapping[str, object]] = []
+    for module_name, _, indices in _group_module_operations(group, prunable_kv_keys=prunable_kv_keys):
+        change = dict(module_changes[module_name])
+        change["group_removed_indices"] = list(indices)
+        changes.append(change)
+    return tuple(changes)
+
+
+def _module_channel_indices(group: QwenWidthPruningGroup) -> Mapping[str, tuple[int, ...]]:
+    if group.module_channel_indices:
+        return {str(name): tuple(int(index) for index in indices) for name, indices in group.module_channel_indices.items()}
+    return {str(name): tuple(int(index) for index in group.channel_indices) for name in group.module_names}
+
+
+def _required_module(modules: Mapping[str, Any], module_name: str, group_id: str) -> Any:
+    module = modules.get(module_name)
+    if module is None:
+        raise ValueError(f"width group {group_id} references missing module {module_name}")
+    return module
+
+
+def _prune_linear_out_features(module: Any, module_name: str, removed_indices: Sequence[int]) -> dict[str, object]:
+    weight = getattr(module, "weight", None)
+    if weight is None:
+        raise ValueError(f"{module_name} does not expose weight")
+    before = _linear_shape(module)
+    keep = _keep_indices(_size_at_dim(weight, 0), removed_indices)
+    _replace_weight_data(module, _index_select(weight, 0, keep))
+    bias = getattr(module, "bias", None)
+    if bias is not None:
+        _replace_bias_data(module, _index_select(bias, 0, keep))
+    setattr(module, "out_features", len(keep))
+    return {"module": module_name, "axis": "out_features", "removed_indices": list(removed_indices), "before": before, "after": _linear_shape(module)}
+
+
+def _prune_linear_in_features(module: Any, module_name: str, removed_indices: Sequence[int]) -> dict[str, object]:
+    weight = getattr(module, "weight", None)
+    if weight is None:
+        raise ValueError(f"{module_name} does not expose weight")
+    before = _linear_shape(module)
+    keep = _keep_indices(_size_at_dim(weight, 1), removed_indices)
+    _replace_weight_data(module, _index_select(weight, 1, keep))
+    setattr(module, "in_features", len(keep))
+    return {"module": module_name, "axis": "in_features", "removed_indices": list(removed_indices), "before": before, "after": _linear_shape(module)}
+
+
+def _keep_indices(size: int, removed_indices: Sequence[int]) -> list[int]:
+    removed = {int(index) for index in removed_indices}
+    if any(index < 0 or index >= size for index in removed):
+        raise ValueError(f"removed channel index out of range for size {size}: {sorted(removed)}")
+    if len(removed) >= size:
+        raise ValueError("structural width surgery cannot remove every channel from a tensor dimension")
+    return [index for index in range(size) if index not in removed]
+
+
+def _index_select(value: Any, dim: int, keep: Sequence[int]) -> Any:
+    try:
+        import torch
+
+        index = torch.tensor(list(keep), dtype=torch.long, device=value.device)
+        with torch.no_grad():
+            return value.index_select(dim, index).clone()
+    except Exception:
+        if dim == 0:
+            return value[list(keep)]
+        return value[:, list(keep)]
+
+
+def _replace_weight_data(module: Any, value: Any) -> None:
+    try:
+        import torch
+
+        if isinstance(getattr(module, "weight", None), torch.nn.Parameter):
+            module.weight = torch.nn.Parameter(value)
+            return
+    except Exception:
+        pass
+    module.weight = value
+
+
+def _replace_bias_data(module: Any, value: Any) -> None:
+    try:
+        import torch
+
+        if isinstance(getattr(module, "bias", None), torch.nn.Parameter):
+            module.bias = torch.nn.Parameter(value)
+            return
+    except Exception:
+        pass
+    module.bias = value
+
+
+def _size_at_dim(value: Any, dim: int) -> int:
+    shape = getattr(value, "shape", None)
+    if shape is not None:
+        return int(shape[dim])
+    return len(value) if dim == 0 else len(value[0])
+
+
+def _linear_shape(module: Any) -> dict[str, int]:
+    return {
+        "in_features": int(getattr(module, "in_features", 0) or _size_at_dim(getattr(module, "weight"), 1)),
+        "out_features": int(getattr(module, "out_features", 0) or _size_at_dim(getattr(module, "weight"), 0)),
+    }
+
+
+def _group_surgery_record(group: QwenWidthPruningGroup, modules: Sequence[Mapping[str, object]]) -> dict[str, object]:
+    return {
+        "group_id": group.group_id,
+        "layer_index": group.layer_index,
+        "target": group.target,
+        "kind": group.kind,
+        "affected_channel_count": len(group.channel_indices),
+        "modules": [dict(module) for module in modules],
+    }
+
+
+def _serving_notes(width_materialization: str) -> str:
+    if width_materialization == "structural_tensor_surgery":
+        return "Structurally width-pruned Hugging Face causal LM artifact; vLLM serving validation is Epic 6 work."
+    if width_materialization == "dense_mask_fallback":
+        return "Dense masked width fallback artifact; not deployment-latency claim evidence."
+    return "Depth-skipped Hugging Face causal LM artifact; vLLM serving validation is Epic 6 work."
 
 
 def _write_candidate_metadata(candidate_dir: Path, manifest: QwenCandidateArtifactManifest) -> None:
