@@ -35,7 +35,11 @@ from .kd import (
 )
 from .pruning import PruningMetadata
 from .qwen_candidate_benchmark import QwenCandidateBenchmarkConfig, _percentile, benchmark_qwen_candidates
-from .qwen_candidate_materialization import QwenCandidateMaterializationConfig, materialize_qwen_candidates
+from .qwen_candidate_materialization import (
+    QwenCandidateMaterializationConfig,
+    load_materialized_qwen_candidate_model,
+    materialize_qwen_candidates,
+)
 from .qwen_quality_search import (
     DEFAULT_HELDOUT_PROMPTS,
     DEFAULT_QWEN_MODEL_ID,
@@ -1733,6 +1737,18 @@ def _candidate_manifest_from_materialization_report(path: Path) -> dict[str, obj
     return dict(candidate)
 
 
+def _candidate_requires_manifest_loader(candidate_dir: Path) -> bool:
+    metadata_path = candidate_dir / "pruning_metadata.json"
+    if not metadata_path.exists():
+        return False
+    try:
+        payload = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    pruning = payload.get("pruning", {})
+    return isinstance(pruning, Mapping) and pruning.get("width_materialization") == "structural_tensor_surgery"
+
+
 def _ensure_materialization_report_file(path: Path, report: object) -> None:
     if path.exists():
         return
@@ -2422,10 +2438,14 @@ def _benchmark_materialized_lean_calibration_candidate(
         candidate_dir = Path(str(candidate_manifest["candidate_dir"]))
         kd_loss_curve = _read_candidate_kd_loss_curve(candidate_dir)
 
-        if skip_tinybenchmarks:
+        structural_manifest_loader_required = _candidate_requires_manifest_loader(candidate_dir)
+        effective_skip_tinybenchmarks = skip_tinybenchmarks or structural_manifest_loader_required
+
+        if effective_skip_tinybenchmarks:
             tinybench_score = result.benchmark_score
             tinybench_ran = 0.0
             metrics["tinybenchmarks.skipped"] = 1.0
+            metrics["tinybenchmarks.skipped_structural_manifest_loader"] = 1.0 if structural_manifest_loader_required else 0.0
         else:
             tinybench_report = tinybenchmarks_runner(
                 TinyBenchmarksConfig(
@@ -2445,6 +2465,7 @@ def _benchmark_materialized_lean_calibration_candidate(
             tinybench_score = tinybench_report.benchmark_score
             tinybench_ran = 1.0
             metrics.update(tinybench_report.mlflow_metrics())
+            metrics["tinybenchmarks.skipped_structural_manifest_loader"] = 0.0
 
         benchmark_report = benchmark_qwen_candidates(
             QwenCandidateBenchmarkConfig(
@@ -2488,7 +2509,7 @@ def _benchmark_materialized_lean_calibration_candidate(
                     "checkpoint.retained": 1.0,
                     "checkpoint.tinybenchmarks_enabled": 0.0 if skip_tinybenchmarks else 1.0,
                     "checkpoint.tinybenchmarks_ran": tinybench_ran,
-                    "checkpoint.tinybenchmarks_skipped": 1.0 if skip_tinybenchmarks else 0.0,
+                    "checkpoint.tinybenchmarks_skipped": 1.0 if effective_skip_tinybenchmarks else 0.0,
                 }
             )
         metrics = _metrics_with_baseline_deltas(metrics, baseline_metrics)
@@ -2604,7 +2625,12 @@ def _run_qwen_teacher_student_kd(
         tokenizer.pad_token = tokenizer.eos_token
     model_kwargs = {"torch_dtype": dtype} if dtype is not None else {}
     teacher = model_cls.from_pretrained(config.model_id, local_files_only=config.local_files_only, **model_kwargs)
-    student = model_cls.from_pretrained(candidate_dir, local_files_only=True, **model_kwargs)
+    student = load_materialized_qwen_candidate_model(
+        candidate_dir,
+        model_cls=model_cls,
+        local_files_only=True,
+        model_kwargs=model_kwargs,
+    )
     teacher.to(teacher_device)
     student.to(student_device)
     teacher.eval()

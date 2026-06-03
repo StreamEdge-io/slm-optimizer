@@ -491,6 +491,151 @@ def _apply_structural_width_surgery(
     }
 
 
+def load_materialized_qwen_candidate_model(
+    candidate_dir: str | Path,
+    *,
+    model_cls: Any,
+    local_files_only: bool = True,
+    model_kwargs: Mapping[str, object] | None = None,
+) -> Any:
+    """Load a materialized candidate, replaying per-layer structural surgery when needed."""
+
+    candidate_path = Path(candidate_dir)
+    metadata = _read_candidate_pruning_metadata(candidate_path)
+    pruning = dict(metadata.get("pruning", {}))
+    if pruning.get("width_materialization") != "structural_tensor_surgery":
+        return model_cls.from_pretrained(str(candidate_path), local_files_only=local_files_only, **dict(model_kwargs or {}))
+    base_model_id = str(metadata.get("base_model_id") or DEFAULT_QWEN_MODEL_ID)
+    model = model_cls.from_pretrained(base_model_id, local_files_only=local_files_only, trust_remote_code=True, **dict(model_kwargs or {}))
+    prepare_qwen_candidate_model_for_structural_reload(model, candidate_path)
+    _load_materialized_candidate_state_dict(model, candidate_path)
+    return model
+
+
+def prepare_qwen_candidate_model_for_structural_reload(model: Any, candidate_dir: str | Path) -> None:
+    """Replay recorded structural pruning so a candidate state dict can load strictly."""
+
+    metadata = _read_candidate_pruning_metadata(Path(candidate_dir))
+    pruning = dict(metadata.get("pruning", {}))
+    width_surgery = pruning.get("width_surgery")
+    if isinstance(width_surgery, Mapping) and pruning.get("width_materialization") == "structural_tensor_surgery":
+        _apply_manifest_structural_width_surgery(model, width_surgery)
+    depth_layers = tuple(int(index) for index in pruning.get("depth_layers", ()) or ())
+    if depth_layers:
+        _apply_depth_materialization(model, depth_layers)
+
+
+def _read_candidate_pruning_metadata(candidate_dir: Path) -> dict[str, object]:
+    for name in ("pruning_metadata.json", "manifest.json"):
+        path = candidate_dir / name
+        if path.exists():
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if name == "manifest.json":
+                return {
+                    "base_model_id": payload.get("base_model_id"),
+                    "pruning": payload.get("pruning", {}),
+                }
+            return payload
+    return {}
+
+
+def _apply_manifest_structural_width_surgery(model: Any, width_surgery: Mapping[str, object]) -> None:
+    groups = tuple(group for group in width_surgery.get("groups", ()) if isinstance(group, Mapping))
+    modules = dict(model.named_modules())
+    module_operations: dict[str, dict[str, object]] = {}
+    for group in groups:
+        for change in group.get("modules", ()) or ():
+            if not isinstance(change, Mapping):
+                continue
+            module_name = str(change.get("module", ""))
+            axis = str(change.get("axis", ""))
+            if not module_name or axis not in {"in_features", "out_features"}:
+                continue
+            operation = module_operations.setdefault(module_name, {"axis": axis, "indices": set()})
+            if operation["axis"] != axis:
+                raise ValueError(f"conflicting structural width axes for module {module_name}")
+            operation["indices"].update(int(index) for index in change.get("removed_indices", ()) or ())
+    module_changes: dict[str, dict[str, object]] = {}
+    for module_name, operation in module_operations.items():
+        module = _required_module(modules, module_name, "candidate-manifest")
+        removed_indices = tuple(sorted(operation["indices"]))
+        if operation["axis"] == "out_features":
+            module_changes[module_name] = _prune_linear_out_features(module, module_name, removed_indices)
+        elif operation["axis"] == "in_features":
+            module_changes[module_name] = _prune_linear_in_features(module, module_name, removed_indices)
+    _update_attention_head_metadata_from_surgery_manifest(modules, groups)
+    _update_config_for_structural_width_surgery(model, modules, module_changes)
+
+
+def _update_attention_head_metadata_from_surgery_manifest(modules: Mapping[str, Any], groups: Sequence[Mapping[str, object]]) -> None:
+    removed_heads_by_module: dict[str, int] = {}
+    removed_kv_heads_by_module: dict[str, int] = {}
+    for group in groups:
+        if group.get("kind") != "attention_head":
+            continue
+        module_names = tuple(
+            str(change.get("module", ""))
+            for change in group.get("modules", ()) or ()
+            if isinstance(change, Mapping) and str(change.get("module", ""))
+        )
+        parent_name = next((name.rsplit(".", 1)[0] for name in module_names if ".self_attn." in name), "")
+        if not parent_name:
+            continue
+        removed_heads_by_module[parent_name] = removed_heads_by_module.get(parent_name, 0) + 1
+        if any(name.endswith(("k_proj", "v_proj")) for name in module_names):
+            removed_kv_heads_by_module[parent_name] = removed_kv_heads_by_module.get(parent_name, 0) + 1
+    for module_name, removed_heads in removed_heads_by_module.items():
+        attention_module = modules.get(module_name)
+        if attention_module is None:
+            continue
+        for attr in ("num_heads", "num_attention_heads"):
+            if hasattr(attention_module, attr):
+                setattr(attention_module, attr, max(1, int(getattr(attention_module, attr)) - removed_heads))
+        removed_kv_heads = removed_kv_heads_by_module.get(module_name, 0)
+        if removed_kv_heads and hasattr(attention_module, "num_key_value_heads"):
+            setattr(
+                attention_module,
+                "num_key_value_heads",
+                max(1, int(getattr(attention_module, "num_key_value_heads")) - removed_kv_heads),
+            )
+
+
+def _load_materialized_candidate_state_dict(model: Any, candidate_dir: Path) -> None:
+    state_dict = _read_materialized_candidate_state_dict(candidate_dir)
+    load_result = model.load_state_dict(state_dict, strict=True)
+    missing = tuple(str(name) for name in getattr(load_result, "missing_keys", ()) or ())
+    unexpected = tuple(str(name) for name in getattr(load_result, "unexpected_keys", ()) or ())
+    if missing or unexpected:
+        raise RuntimeError(
+            "materialized_candidate_state_dict_mismatch"
+            f" missing_keys={list(missing)} unexpected_keys={list(unexpected)}"
+        )
+
+
+def _read_materialized_candidate_state_dict(candidate_dir: Path) -> Mapping[str, object]:
+    safetensors_file = candidate_dir / "model.safetensors"
+    if safetensors_file.exists():
+        from safetensors.torch import load_file
+
+        return load_file(str(safetensors_file), device="cpu")
+    index_file = candidate_dir / "model.safetensors.index.json"
+    if index_file.exists():
+        from safetensors.torch import load_file
+
+        index = json.loads(index_file.read_text(encoding="utf-8"))
+        shards = sorted(set(str(path) for path in dict(index.get("weight_map", {})).values()))
+        state_dict: dict[str, object] = {}
+        for shard in shards:
+            state_dict.update(load_file(str(candidate_dir / shard), device="cpu"))
+        return state_dict
+    bin_file = candidate_dir / "pytorch_model.bin"
+    if bin_file.exists():
+        import torch
+
+        return torch.load(bin_file, map_location="cpu")
+    raise FileNotFoundError(f"no materialized candidate weights found in {candidate_dir}")
+
+
 def _group_module_operations(
     group: QwenWidthPruningGroup,
     *,
