@@ -25,6 +25,10 @@ MATERIALIZATION_POLICY_PER_TRIAL = "per-trial"
 MATERIALIZATION_POLICIES = (MATERIALIZATION_POLICY_LEAN, MATERIALIZATION_POLICY_PER_TRIAL)
 
 
+class DuplicateRecipeError(ValueError):
+    """Raised when Optuna samples a recipe that has already been evaluated."""
+
+
 @dataclass(frozen=True)
 class QwenMultiObjectiveSearchSpace:
     """Qwen pruning variables sampled by one Optuna trial."""
@@ -631,9 +635,9 @@ def _run_optuna_trials(
             params = sample_qwen_multi_objective_params(trial, config.search_space)
             recipe_key = _canonical_recipe_key(params)
             if recipe_key in seen_recipe_keys:
-                raise ValueError(f"duplicate_recipe: {recipe_key}")
+                raise DuplicateRecipeError(f"duplicate_recipe: {recipe_key}")
             seen_recipe_keys.add(recipe_key)
-        except ValueError as exc:
+        except DuplicateRecipeError as exc:
             result = _pruned_trial_result(int(getattr(trial, "number")), config, str(exc))
             trial_results.append(result)
             raise optuna.TrialPruned(str(exc)) from exc
@@ -965,7 +969,10 @@ def _candidate_recipe(candidate_id: str, params: Mapping[str, object], config: Q
 
 
 def _encoded_depth_layer_choices(space: QwenMultiObjectiveSearchSpace) -> tuple[str, ...]:
-    raw_choices = space.depth_layer_choices or _default_depth_layer_choices(space)
+    if space.depth_layer_choices is None:
+        raw_choices = _default_depth_layer_choices(space)
+    else:
+        raw_choices = space.depth_layer_choices
     encoded: list[str] = []
     seen: set[str] = set()
     for raw_choice in raw_choices:

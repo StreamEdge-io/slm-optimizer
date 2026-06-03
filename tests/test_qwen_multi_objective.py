@@ -110,6 +110,27 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         run_trial_mock.assert_not_called()
 
+    def test_explicit_empty_depth_recipe_config_fails_before_objective_evaluation(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_trial"
+        ) as run_trial_mock:
+            with self.assertRaisesRegex(ValueError, "depth_layer_choices cannot be empty"):
+                run_qwen_multi_objective_optimization(
+                    QwenMultiObjectiveConfig(
+                        run_id="multi",
+                        output_dir=Path(directory),
+                        trial_count=1,
+                        use_optuna=False,
+                        search_space=QwenMultiObjectiveSearchSpace(
+                            depth_layer_min=20,
+                            depth_layer_max=22,
+                            depth_layer_choices=(),
+                        ),
+                    )
+                )
+
+        run_trial_mock.assert_not_called()
+
     def test_trial_params_match_evaluated_recipe_exactly(self):
         quality_result = fake_quality_report(0.01)
         params = {
@@ -633,6 +654,42 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         pruned = [trial for trial in report.trials if trial.state == "PRUNED"]
         self.assertEqual(len(pruned), 1)
         self.assertIn("duplicate_recipe", pruned[0].failure_modes[0])
+
+    def test_optuna_sampling_value_error_is_not_pruned(self):
+        class FakeTrialPruned(Exception):
+            pass
+
+        class FakeSampler:
+            def __init__(self, population_size, seed):
+                self.population_size = population_size
+                self.seed = seed
+
+        class FakeStudy:
+            def optimize(self, objective, n_trials):
+                objective(FakeTrial())
+
+        fake_optuna = types.SimpleNamespace(
+            TrialPruned=FakeTrialPruned,
+            samplers=types.SimpleNamespace(NSGAIISampler=FakeSampler),
+            create_study=mock.MagicMock(return_value=FakeStudy()),
+        )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(sys.modules, {"optuna": fake_optuna}), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.sample_qwen_multi_objective_params",
+            side_effect=ValueError("invalid categorical space"),
+        ), mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_trial") as run_trial_mock:
+            with self.assertRaisesRegex(ValueError, "invalid categorical space"):
+                run_qwen_multi_objective_optimization(
+                    QwenMultiObjectiveConfig(
+                        run_id="multi",
+                        output_dir=Path(directory),
+                        trial_count=1,
+                        use_optuna=True,
+                        materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    )
+                )
+
+        run_trial_mock.assert_not_called()
 
     def test_finalists_include_pareto_and_top_quality_candidates(self):
         trial_results = [
