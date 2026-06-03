@@ -281,6 +281,8 @@ SLM_QWEN_WIDTH_GROUP_TARGETS=self_attn,mlp \
 SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL=1 \
 SLM_QWEN_WIDTH_GROUP_LAYER_MIN= \
 SLM_QWEN_WIDTH_GROUP_LAYER_MAX= \
+SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY=none \
+SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET= \
 SLM_QWEN_KD_MODE=qwen-teacher-student \
 SLM_QWEN_KD_EPOCHS=200 \
 SLM_QWEN_KD_DEVICE_STRATEGY=auto \
@@ -376,6 +378,16 @@ Checkpoint outputs are clearly separated from final finalists:
 `SLM_QWEN_CHECKPOINT_RETENTION_LIMIT` bounds local checkpoint disk use by retaining only the latest N checkpoint generations. Pruned checkpoints keep their metadata in `qwen-checkpoint-materialization-report.json`, including candidate recipe, trial number, artifact URI/path, rank, trigger, and failure modes.
 
 Set `SLM_QWEN_CHECKPOINT_TINYBENCHMARKS=0` to skip tinyBenchmarks for checkpoint materializations while still materializing checkpoint artifacts and preserving final finalist tinyBenchmarks. Checkpoint trial metrics include `checkpoint.tinybenchmarks_enabled`, `checkpoint.tinybenchmarks_ran`, and `checkpoint.tinybenchmarks_skipped` so MLflow and the checkpoint report show whether the expensive checkpoint quality benchmark was intentionally skipped.
+
+## Width-group importance scoring
+
+Width-group discovery can attach deterministic local importance scores to dependency-safe width groups before search. This is separate from raw channel pruning: Optuna still selects dependency-safe groups, and scoring only changes which discovered groups are exposed to the search space.
+
+Set `SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY=weight_magnitude` to score groups by the magnitude of their associated model weights during discovery. This automatically enables weight-magnitude capture even when `SLM_QWEN_WIDTH_GROUP_INCLUDE_WEIGHT_MAGNITUDE` is not set. The default `none` preserves the unscored structured baseline.
+
+Set `SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET=N` with `weight_magnitude` to retain only the top N scored groups within each `(target_family, layer_index)` bucket. Leave it empty to rank all discovered groups without filtering.
+
+Selected trial metadata includes `width_group_scores` and `width_group_score_ranks` in the candidate recipe, architecture descriptor, `qwen-multi-objective-trials.csv`, and `qwen-ranked-tradeoff-table.json`. Use these fields to compare scored selection against the structured baseline and to confirm whether selected groups came from the highest-ranked groups in their target/layer bucket.
 
 
 ## Standalone tinyBenchmarks for materialized candidates
@@ -628,6 +640,7 @@ Alternatively, set `SLM_QWEN_INSTALL_BENCHMARK_DEPS=1` for the toaster script to
 - `qwen-multi-objective-trials.csv`
 - `qwen-pareto-front.json`
 - `qwen-ranked-tradeoff-table.json`
+- `qwen-finalist-summary.md`: Markdown finalist report with baseline metrics, finalist quality/latency/throughput, structural materialization validation, failed finalists, quality assessment, operational settings, and stage timing
 - `qwen-checkpoint-materialization-report.json`: present only when checkpoint materialization is enabled and at least one checkpoint runs
 - `baseline/qwen-baseline-report.json`: original-model quality, tinyBenchmarks, latency, throughput, and memory metrics
 - lean mode: per-trial quality reports and recipe/metric records for every trial, plus finalist-only materialization, tinyBenchmarks, and latency benchmark reports under each finalist trial directory
@@ -645,6 +658,15 @@ Each trial record includes:
 - `failure_details`: structured failure classification, benchmark worker device, batch context, and evidence paths when a benchmark worker failure is captured
 - `failure_details.classification`: normalized failure classification such as `quality_gate_rejection`, `model_optimization_runtime_failure`, `pruning_runtime_exception`, `materialization_failure`, `tinybenchmarks_failure`, or `benchmark_failure`
 - `failure_details.category`: normalized category used for summary and Prometheus metrics, such as `quality_gate`, `model_optimization_runtime`, `pruning_runtime`, `materialization`, `tinybenchmarks`, or `benchmark`
+
+Finalist reports include structural width validation evidence:
+
+- `structural_materialization_validation_summary` in `qwen-multi-objective-report.json`
+- `Structural Materialization Validation` in `qwen-finalist-summary.md`
+- `width_materialization`: `structural_tensor_surgery` for deployment-latency-ready width-pruned artifacts, `dense_mask_fallback` for smoke-only dense masked artifacts, or empty when no width materialization mode applies
+- `latency_claim_ready`: true only when the artifact represents a deployable structural change that can support deployment latency claims
+- `search_latency_p95_seconds`, `deployment_latency_p50_seconds`, `deployment_latency_p95_seconds`, `deployment_tokens_per_second`, `deployment_gpu_memory_peak_mb`, and `deployment_load_time_seconds`
+- `latency_calibration_error_seconds` and `latency_calibration_error_percent`, comparing masked search latency to materialized deployment latency
 
 ## MLflow metrics
 
@@ -680,12 +702,20 @@ Summary MLflow runs include `slm.run_status`, `slm.failed_count`, and `slm.compl
 - `materialization.skipped_per_trial`
 - `materialization.finalist_retained`
 - `materialization.retained_artifact`
+- `materialization.width_structural_tensor_surgery`
+- `materialization.width_dense_fallback`
+- `materialization.width_surgery_group_count`
+- `materialization.latency_claim_ready`
 - `search.latency_p95_seconds`
 - `search.wall_clock_seconds`
 - `baseline.latency_p95_seconds`
 - `baseline.tinybenchmarks.composite_score`
 - `baseline.heldout_loss`
+- `deployment.latency_p50_seconds`
 - `deployment.latency_p95_seconds`
+- `deployment.tokens_per_second`
+- `deployment.gpu_memory_peak_mb`
+- `deployment.load_time_seconds`
 - `deployment.latency_p95_delta_seconds`
 - `deployment.latency_p95_delta_percent`
 - `objective.latency_source.search_masked`

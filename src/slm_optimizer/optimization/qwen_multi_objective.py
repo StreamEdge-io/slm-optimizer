@@ -102,6 +102,8 @@ class QwenStructuredWidthGroupChoice:
     target: str
     ordinal: int
     affected_channel_count: int = 1
+    score: float | None = None
+    score_rank: int | None = None
 
 
 @dataclass(frozen=True)
@@ -181,6 +183,8 @@ class QwenMultiObjectiveConfig:
     width_group_discovery_enabled: bool = True
     width_group_discovery_max_workers: int | None = None
     width_group_include_weight_magnitude: bool = False
+    width_group_score_strategy: str = "none"
+    width_group_score_top_k_per_bucket: int | None = None
     width_pruning_group_map_path: str | None = None
     width_pruning_group_map_hash: str | None = None
     allow_width_dense_fallback: bool = False
@@ -412,6 +416,7 @@ class QwenMultiObjectiveReport:
             "baseline_metrics": dict(self.baseline_metrics),
             "baseline_performance_summary": _baseline_performance_summary(self.baseline_metrics),
             "finalist_performance_summary": _finalist_performance_summary(self),
+            "structural_materialization_validation_summary": _structural_materialization_validation_summary(self),
             "finalist_failure_summary": _finalist_failure_summary(self),
             "quality_assessment_summary": _quality_assessment_summary(self),
             "operational_summary": _operational_summary(self),
@@ -648,7 +653,7 @@ def _with_width_pruning_group_preflight(config: QwenMultiObjectiveConfig) -> Qwe
         model_id=config.model_id,
         width_targets=config.search_space.width_targets,
         max_workers=config.width_group_discovery_max_workers,
-        include_weight_magnitude=config.width_group_include_weight_magnitude,
+        include_weight_magnitude=_width_group_requires_weight_magnitude(config),
     )
     path = config.output_dir / "qwen-width-pruning-group-map.json"
     path.write_text(qwen_width_group_map_to_json(group_map), encoding="utf-8")
@@ -665,16 +670,7 @@ def _with_structured_width_group_choices(
     *,
     width_pruning_group_map_path: str | None = None,
 ) -> QwenMultiObjectiveConfig:
-    choices = tuple(
-        QwenStructuredWidthGroupChoice(
-            group_id=group.group_id,
-            layer_index=group.layer_index,
-            target=group.target,
-            ordinal=index,
-            affected_channel_count=max(1, len(group.channel_indices)),
-        )
-        for index, group in enumerate(group_map.groups)
-    )
+    choices = _structured_width_group_choices_from_map(config, group_map)
     return replace(
         config,
         search_space=replace(
@@ -685,6 +681,74 @@ def _with_structured_width_group_choices(
         width_pruning_group_map_path=width_pruning_group_map_path or config.width_pruning_group_map_path,
         width_pruning_group_map_hash=group_map.artifact_hash,
     )
+
+
+def _width_group_requires_weight_magnitude(config: QwenMultiObjectiveConfig) -> bool:
+    return config.width_group_include_weight_magnitude or config.width_group_score_strategy == "weight_magnitude"
+
+
+def _structured_width_group_choices_from_map(
+    config: QwenMultiObjectiveConfig,
+    group_map: QwenWidthPruningGroupMap,
+) -> tuple[QwenStructuredWidthGroupChoice, ...]:
+    raw_choices = tuple(
+        QwenStructuredWidthGroupChoice(
+            group_id=group.group_id,
+            layer_index=group.layer_index,
+            target=group.target,
+            ordinal=index,
+            affected_channel_count=max(1, len(group.channel_indices)),
+            score=group.score,
+        )
+        for index, group in enumerate(group_map.groups)
+    )
+    if config.width_group_score_strategy == "none":
+        return raw_choices
+    if config.width_group_score_strategy != "weight_magnitude":
+        raise ValueError(f"unsupported width_group_score_strategy: {config.width_group_score_strategy}")
+    missing_scores = tuple(choice.group_id for choice in raw_choices if choice.score is None)
+    if missing_scores:
+        raise ValueError(
+            "width_group_score_strategy=weight_magnitude requires scored width groups; "
+            "regenerate the width-pruning group map with weight magnitudes or disable scoring/top-k. "
+            f"Missing scores for: {', '.join(missing_scores[:10])}"
+        )
+    return _rank_and_filter_width_group_choices(
+        raw_choices,
+        top_k_per_bucket=config.width_group_score_top_k_per_bucket,
+    )
+
+
+def _rank_and_filter_width_group_choices(
+    choices: Sequence[QwenStructuredWidthGroupChoice],
+    *,
+    top_k_per_bucket: int | None,
+) -> tuple[QwenStructuredWidthGroupChoice, ...]:
+    ranked: list[QwenStructuredWidthGroupChoice] = []
+    buckets: dict[tuple[str, int], list[QwenStructuredWidthGroupChoice]] = {}
+    for choice in choices:
+        buckets.setdefault((choice.target, choice.layer_index), []).append(choice)
+    for bucket in buckets.values():
+        ordered = sorted(
+            bucket,
+            key=lambda choice: (
+                _width_group_score_sort_value(choice.score),
+                choice.ordinal,
+            ),
+        )
+        if top_k_per_bucket is not None:
+            ordered = ordered[:top_k_per_bucket]
+        ranked.extend(
+            replace(choice, ordinal=rank, score_rank=rank + 1)
+            for rank, choice in enumerate(ordered)
+        )
+    return tuple(ranked)
+
+
+def _width_group_score_sort_value(score: float | None) -> float:
+    if score is None:
+        return math.inf
+    return -float(score)
 
 
 def _resident_quality_evaluator_for_lean(config: QwenMultiObjectiveConfig) -> QwenResidentQualityEvaluator:
@@ -711,7 +775,7 @@ def _resident_quality_evaluator_for_lean(config: QwenMultiObjectiveConfig) -> Qw
         artifact_root=config.artifact_root,
         width_group_discovery_enabled=config.width_group_discovery_enabled,
         width_group_discovery_max_workers=config.width_group_discovery_max_workers,
-        width_group_include_weight_magnitude=config.width_group_include_weight_magnitude,
+        width_group_include_weight_magnitude=_width_group_requires_weight_magnitude(config),
         width_pruning_group_map_path=config.width_pruning_group_map_path,
     )
     return QwenResidentQualityEvaluator.from_config(evaluator_config)
@@ -988,23 +1052,21 @@ def run_qwen_multi_objective_trial(
         if benchmark_report.failed_count:
             raise RuntimeError(";".join(benchmark_report.candidates[0].failure_modes))
         benchmark = benchmark_report.candidates[0]
-        width_materialization = dict(getattr(candidate_manifest, "pruning", {})).get("width_materialization")
         metrics.update(tinybench_report.mlflow_metrics())
+        metrics.update(_deployment_benchmark_metrics(benchmark))
+        metrics.update(_candidate_materialization_metrics(candidate_manifest))
         metrics.update(
             {
                 "objective.benchmark_score": tinybench_report.benchmark_score,
                 "objective.latency_p95_seconds": benchmark.latency_p95_seconds,
                 "objective.latency_source.search_masked": 0.0,
                 "objective.latency_source.deployment": 1.0,
-                "deployment.latency_p95_seconds": benchmark.latency_p95_seconds,
-                "benchmark.latency_p95_seconds": benchmark.latency_p95_seconds,
-                "benchmark.tokens_per_second": benchmark.tokens_per_second,
                 "quality.loss_regression": float(dict(benchmark.quality).get("loss_regression", 0.0)),
                 "materialization.skipped_per_trial": 0.0,
                 "materialization.retained_artifact": 1.0,
-                "materialization.width_dense_fallback": 1.0 if width_materialization == "dense_mask_fallback" else 0.0,
             }
         )
+        metrics = _metrics_with_single_latency_calibration(metrics, benchmark.latency_p95_seconds)
         metrics = _metrics_with_baseline_deltas(metrics, baseline_metrics or {})
         mlflow_run_id = _log_trial_to_mlflow(
             config,
@@ -2218,12 +2280,11 @@ def _materialize_lean_calibration_candidate(
         artifact_uri = candidate_manifest.artifact_uri
         if retain_artifact and stage_name == "finalist" and tinybenchmarks_runner is run_tinybenchmarks:
             metrics.update(_run_candidate_kd(config, candidate_manifest.candidate_dir, result))
-        width_materialization = dict(getattr(candidate_manifest, "pruning", {})).get("width_materialization")
+        metrics.update(_candidate_materialization_metrics(candidate_manifest))
         metrics.update(
             {
                 "materialization.finalist_retained": 1.0 if retain_artifact else 0.0,
                 "materialization.retained_artifact": 1.0 if retain_artifact else 0.0,
-                "materialization.width_dense_fallback": 1.0 if width_materialization == "dense_mask_fallback" else 0.0,
                 "latency.calibration_sample": 1.0,
             }
         )
@@ -2382,20 +2443,17 @@ def _benchmark_materialized_lean_calibration_candidate(
         if benchmark_report.failed_count:
             raise RuntimeError(";".join(benchmark_report.candidates[0].failure_modes))
         benchmark = benchmark_report.candidates[0]
-        width_materialization = dict(candidate_manifest.get("pruning", {})).get("width_materialization")
+        metrics.update(_deployment_benchmark_metrics(benchmark))
+        metrics.update(_candidate_materialization_metrics(candidate_manifest))
         metrics.update(
             {
                 "objective.benchmark_score": tinybench_score,
                 "objective.latency_p95_seconds": benchmark.latency_p95_seconds,
                 "objective.latency_source.search_masked": 0.0,
                 "objective.latency_source.deployment": 1.0,
-                "deployment.latency_p95_seconds": benchmark.latency_p95_seconds,
-                "benchmark.latency_p95_seconds": benchmark.latency_p95_seconds,
-                "benchmark.tokens_per_second": benchmark.tokens_per_second,
                 "quality.loss_regression": float(dict(benchmark.quality).get("loss_regression", metrics.get("quality.loss_regression", 0.0))),
                 "materialization.finalist_retained": 1.0 if retain_artifact else 0.0,
                 "materialization.retained_artifact": 1.0 if retain_artifact else 0.0,
-                "materialization.width_dense_fallback": 1.0 if width_materialization == "dense_mask_fallback" else 0.0,
                 "latency.calibration_sample": 1.0,
                 "benchmark.started_at": benchmark_started_at,
                 "benchmark.finished_at": time.time(),
@@ -3228,6 +3286,60 @@ def _metrics_with_baseline_deltas(
     return enriched
 
 
+def _candidate_materialization_metrics(candidate_manifest: object) -> dict[str, float]:
+    pruning = _manifest_section(candidate_manifest, "pruning")
+    validation = _manifest_section(candidate_manifest, "validation")
+    width_materialization = str(pruning.get("width_materialization", ""))
+    width_surgery = pruning.get("width_surgery", {})
+    if isinstance(width_surgery, Mapping):
+        width_surgery_group_count = _optional_float(width_surgery.get("group_count")) or 0.0
+    else:
+        width_surgery_group_count = 0.0
+    return {
+        "materialization.width_dense_fallback": 1.0 if width_materialization == "dense_mask_fallback" else 0.0,
+        "materialization.width_structural_tensor_surgery": 1.0
+        if width_materialization == "structural_tensor_surgery"
+        else 0.0,
+        "materialization.width_surgery_group_count": width_surgery_group_count,
+        "materialization.latency_claim_ready": 1.0 if _truthy(validation.get("latency_claim_ready")) else 0.0,
+    }
+
+
+def _deployment_benchmark_metrics(benchmark: object) -> dict[str, float]:
+    return {
+        "deployment.latency_p50_seconds": float(getattr(benchmark, "latency_p50_seconds", 0.0)),
+        "deployment.latency_p95_seconds": float(getattr(benchmark, "latency_p95_seconds")),
+        "deployment.tokens_per_second": float(getattr(benchmark, "tokens_per_second", 0.0)),
+        "deployment.gpu_memory_allocated_mb": float(getattr(benchmark, "gpu_memory_allocated_mb", 0.0)),
+        "deployment.gpu_memory_peak_mb": float(getattr(benchmark, "gpu_memory_peak_mb", 0.0)),
+        "deployment.load_time_seconds": float(getattr(benchmark, "load_time_seconds", 0.0)),
+        "benchmark.latency_p50_seconds": float(getattr(benchmark, "latency_p50_seconds", 0.0)),
+        "benchmark.latency_p95_seconds": float(getattr(benchmark, "latency_p95_seconds")),
+        "benchmark.tokens_per_second": float(getattr(benchmark, "tokens_per_second", 0.0)),
+        "benchmark.gpu_memory_allocated_mb": float(getattr(benchmark, "gpu_memory_allocated_mb", 0.0)),
+        "benchmark.gpu_memory_peak_mb": float(getattr(benchmark, "gpu_memory_peak_mb", 0.0)),
+        "benchmark.load_time_seconds": float(getattr(benchmark, "load_time_seconds", 0.0)),
+    }
+
+
+def _manifest_section(candidate_manifest: object, key: str) -> Mapping[str, object]:
+    if isinstance(candidate_manifest, Mapping):
+        section = candidate_manifest.get(key, {})
+    else:
+        section = getattr(candidate_manifest, key, {})
+    return section if isinstance(section, Mapping) else {}
+
+
+def _truthy(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "y"}
+    return False
+
+
 def _prefix_metrics(metrics: Mapping[str, float], prefix: str) -> dict[str, float]:
     return {f"{prefix}{key}": float(value) for key, value in metrics.items()}
 
@@ -3283,6 +3395,7 @@ def _sample_structured_width_params(trial: object, search_space: QwenMultiObject
     else:
         width_keep_ratio = float(trial.suggest_categorical("width_keep_ratio", tuple(search_space.width_keep_ratios)))
         width_keep_ratio_source = "global"
+    active_width_targets = (sampled_width_target_family,) if sampled_width_target_family else tuple(search_space.width_targets)
     params: dict[str, object] = {
         "depth_layer": depth_layer,
         "depth_layers": depth_layers,
@@ -3293,7 +3406,7 @@ def _sample_structured_width_params(trial: object, search_space: QwenMultiObject
         "width_keep_ratio_by_target": {sampled_width_target_family: width_keep_ratio}
         if sampled_width_target_family
         else {},
-        "width_targets": tuple(search_space.width_targets),
+        "width_targets": active_width_targets,
     }
     if width_keep_ratio < 1.0:
         try:
@@ -3389,6 +3502,8 @@ def _sample_width_group_variables(
         "width_budget_group_count_cap": budget["group_count_cap"],
         "width_budget_cap_applied": bool(budget["cap_applied"]),
         "width_budget_average_group_channels": budget["average_group_channels"],
+        "width_group_scores": tuple(choice.score for choice in selected),
+        "width_group_score_ranks": tuple(choice.score_rank for choice in selected),
     }
 
 
@@ -3457,7 +3572,7 @@ def _sample_width_group_slots(
             }
         )
 
-    selected_groups = tuple(sorted(selected_by_id.values(), key=lambda choice: choice.group_id))
+    selected_groups = tuple(sorted(selected_by_id.values(), key=lambda choice: choice.ordinal))
     canonical_selected = tuple(choice.group_id for choice in selected_groups)
     realized_affected_channels = sum(_structured_width_choice_channel_count(choice) for choice in selected_groups)
     selected_targets = tuple(sorted({choice.target for choice in selected_groups}))
@@ -3480,6 +3595,8 @@ def _sample_width_group_slots(
         "width_budget_group_count_cap": budget["group_count_cap"],
         "width_budget_cap_applied": bool(budget["cap_applied"]),
         "width_budget_average_group_channels": budget["average_group_channels"],
+        "width_group_scores": tuple(choice.score for choice in selected_groups),
+        "width_group_score_ranks": tuple(choice.score_rank for choice in selected_groups),
     }
 
 
@@ -3529,7 +3646,7 @@ def _structured_width_available_choices(
                 and (lower is None or choice.layer_index >= lower)
                 and (upper is None or choice.layer_index <= upper)
             ),
-            key=lambda item: (item.target, item.layer_index, item.ordinal, item.group_id),
+            key=lambda item: item.ordinal,
         )
     )
 
@@ -3545,7 +3662,9 @@ def _structured_width_budget(
         raise ValueError("structured width budget cap must be positive")
     prune_ratio = max(0.0, min(1.0, 1.0 - float(width_keep_ratio)))
     total_affected_channels = sum(_structured_width_choice_channel_count(choice) for choice in bucket)
-    target_affected_channels = max(1, math.ceil(prune_ratio * total_affected_channels)) if prune_ratio > 0 else 0
+    target_affected_channels = (
+        max(1, _ceil_width_budget_channels(prune_ratio * total_affected_channels)) if prune_ratio > 0 else 0
+    )
     average_group_channels = total_affected_channels / len(bucket)
     target_group_count = 0
     if target_affected_channels > 0:
@@ -3562,6 +3681,11 @@ def _structured_width_budget(
         "cap_applied": target_group_count > group_count_cap,
         "average_group_channels": average_group_channels,
     }
+
+
+def _ceil_width_budget_channels(value: float) -> int:
+    rounded = round(float(value), 9)
+    return math.ceil(rounded)
 
 
 def _structured_width_choice_channel_count(choice: QwenStructuredWidthGroupChoice) -> int:
@@ -3871,6 +3995,8 @@ def _architecture_descriptor(
         "width_budget_group_count_cap": _optional_int(params.get("width_budget_group_count_cap")),
         "width_budget_cap_applied": bool(params.get("width_budget_cap_applied", False)),
         "width_budget_average_group_channels": _optional_float(params.get("width_budget_average_group_channels")),
+        "width_group_scores": list(params.get("width_group_scores", ())),
+        "width_group_score_ranks": list(params.get("width_group_score_ranks", ())),
         "width_pruning_group_map_hash": config.width_pruning_group_map_hash or "",
     }
 
@@ -4480,6 +4606,7 @@ def _duplicate_slot_pruned_trial_result(
         "materialization.skipped_per_trial": 1.0,
         "materialization.retained_artifact": 0.0,
     }
+    failure_details = {"classification": "duplicate_width_group_slot", "group_id": exc.group_id}
     mlflow_run_id = _log_trial_to_mlflow(
         config,
         candidate_id,
@@ -4487,6 +4614,7 @@ def _duplicate_slot_pruned_trial_result(
         metrics,
         artifact_uri=None,
         failure_modes=(),
+        failure_details=failure_details,
         architecture=architecture,
         trial_number=trial_number,
         trial_state="PRUNED",
@@ -4505,8 +4633,7 @@ def _duplicate_slot_pruned_trial_result(
         mlflow_run_id=mlflow_run_id,
         recipe=recipe,
         metrics=metrics,
-        failure_modes=(),
-        failure_details={"classification": "duplicate_width_group_slot", "group_id": exc.group_id},
+        failure_details=failure_details,
         architecture_hash=str(architecture["hash"]),
         architecture_hash_suffix=str(architecture["hash_suffix"]),
         architecture_descriptor=dict(architecture["descriptor"]),
@@ -4771,6 +4898,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--disable-width-group-discovery", action="store_true")
     parser.add_argument("--width-group-discovery-max-workers", type=int)
     parser.add_argument("--width-group-include-weight-magnitude", action="store_true")
+    parser.add_argument(
+        "--width-group-score-strategy",
+        choices=("none", "weight_magnitude"),
+        default=os.environ.get("SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY", "none"),
+    )
+    parser.add_argument(
+        "--width-group-score-top-k-per-bucket",
+        type=int,
+        default=_parse_optional_int_env("SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET"),
+    )
     parser.add_argument("--width-group-layer-min", type=int)
     parser.add_argument("--width-group-layer-max", type=int)
     parser.add_argument(
@@ -4937,6 +5074,8 @@ def main(argv: list[str] | None = None) -> int:
             width_group_discovery_enabled=not args.disable_width_group_discovery,
             width_group_discovery_max_workers=args.width_group_discovery_max_workers,
             width_group_include_weight_magnitude=args.width_group_include_weight_magnitude,
+            width_group_score_strategy=args.width_group_score_strategy,
+            width_group_score_top_k_per_bucket=args.width_group_score_top_k_per_bucket,
             allow_width_dense_fallback=args.allow_width_dense_fallback,
         )
     )
@@ -5437,9 +5576,55 @@ def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict
                 "kd_knowledge_recovery_proportion": accuracy_proportion,
                 "kd_loss_initial": _optional_float(metrics.get("kd.loss_initial")),
                 "kd_loss_final": _optional_float(metrics.get("kd.loss_final")),
+                "width_materialization": _width_materialization_label(metrics),
+                "latency_claim_ready": _latency_claim_ready_label(metrics),
+                "search_latency_p95_seconds": _optional_float(metrics.get("search.latency_p95_seconds")),
+                "deployment_latency_p50_seconds": _optional_float(metrics.get("deployment.latency_p50_seconds")),
+                "deployment_latency_p95_seconds": _optional_float(metrics.get("deployment.latency_p95_seconds")),
+                "deployment_gpu_memory_peak_mb": _optional_float(metrics.get("deployment.gpu_memory_peak_mb")),
+                "deployment_load_time_seconds": _optional_float(metrics.get("deployment.load_time_seconds")),
+                "latency_calibration_error_seconds": _optional_float(
+                    metrics.get("latency.calibration.search_to_deployment_error_seconds")
+                ),
+                "latency_calibration_error_percent": _optional_float(
+                    metrics.get("latency.calibration.search_to_deployment_error_percent")
+                ),
+                "width_surgery_group_count": _optional_float(metrics.get("materialization.width_surgery_group_count")),
                 "architecture_hash": trial.architecture_hash,
                 "equivalent_profile_key": key,
                 "equivalent_profile_count": architecture_counts.get(key, 1),
+            }
+        )
+    return rows
+
+
+def _structural_materialization_validation_summary(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    for trial in report.trials:
+        if not _successful_finalized_candidate(trial):
+            continue
+        metrics = dict(trial.metrics)
+        rows.append(
+            {
+                "trial_number": trial.trial_number,
+                "candidate_id": trial.candidate_id,
+                "width_materialization": _width_materialization_label(metrics),
+                "latency_claim_ready": _latency_claim_ready_label(metrics),
+                "search_latency_p95_seconds": _optional_float(metrics.get("search.latency_p95_seconds")),
+                "deployment_latency_p50_seconds": _optional_float(metrics.get("deployment.latency_p50_seconds")),
+                "deployment_latency_p95_seconds": _optional_float(metrics.get("deployment.latency_p95_seconds")),
+                "deployment_tokens_per_second": _optional_float(metrics.get("deployment.tokens_per_second")),
+                "deployment_gpu_memory_peak_mb": _optional_float(metrics.get("deployment.gpu_memory_peak_mb")),
+                "deployment_load_time_seconds": _optional_float(metrics.get("deployment.load_time_seconds")),
+                "latency_calibration_error_seconds": _optional_float(
+                    metrics.get("latency.calibration.search_to_deployment_error_seconds")
+                ),
+                "latency_calibration_error_percent": _optional_float(
+                    metrics.get("latency.calibration.search_to_deployment_error_percent")
+                ),
+                "width_surgery_group_count": _optional_float(metrics.get("materialization.width_surgery_group_count")),
+                "objective_latency_source": _objective_latency_source(metrics),
+                "artifact_uri": trial.artifact_uri or "",
             }
         )
     return rows
@@ -5780,6 +5965,8 @@ def _width_search_parameters(config: QwenMultiObjectiveConfig) -> dict[str, obje
         "width_group_max_groups_per_trial": space.width_group_max_groups_per_trial,
         "width_group_slots_enabled": space.width_group_slots_enabled,
         "width_group_choice_count": len(space.width_group_choices),
+        "width_group_score_strategy": config.width_group_score_strategy,
+        "width_group_score_top_k_per_bucket": config.width_group_score_top_k_per_bucket,
     }
 
 
@@ -5886,16 +6073,27 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "width_budget_realized_affected_channels",
                 "width_budget_group_count_cap",
                 "width_budget_cap_applied",
+                "width_group_scores",
+                "width_group_score_ranks",
                 "search_wall_clock_seconds",
                 "kd_started_at",
                 "kd_finished_at",
                 "kd_wall_clock_seconds",
                 "search_latency_p95_seconds",
+                "deployment_latency_p50_seconds",
                 "deployment_latency_p95_seconds",
+                "deployment_tokens_per_second",
+                "deployment_gpu_memory_peak_mb",
+                "deployment_load_time_seconds",
+                "width_materialization",
+                "latency_claim_ready",
+                "width_surgery_group_count",
                 "checkpoint_materialized",
                 "checkpoint_rank",
                 "deployment_latency_p95_delta_seconds",
                 "deployment_latency_p95_delta_percent",
+                "latency_calibration_error_seconds",
+                "latency_calibration_error_percent",
                 "tinybenchmarks_composite_score_delta",
                 "artifact_uri",
                 "failure_modes",
@@ -5934,16 +6132,33 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "width_budget_realized_affected_channels": trial.params.get("width_budget_realized_affected_channels", ""),
                     "width_budget_group_count_cap": trial.params.get("width_budget_group_count_cap", ""),
                     "width_budget_cap_applied": trial.params.get("width_budget_cap_applied", ""),
+                    "width_group_scores": ",".join(str(score) for score in trial.params.get("width_group_scores", ())),
+                    "width_group_score_ranks": ",".join(
+                        str(rank) for rank in trial.params.get("width_group_score_ranks", ())
+                    ),
                     "search_wall_clock_seconds": trial.metrics.get("search.wall_clock_seconds", ""),
                     "kd_started_at": trial.metrics.get("kd.started_at", ""),
                     "kd_finished_at": trial.metrics.get("kd.finished_at", ""),
                     "kd_wall_clock_seconds": trial.metrics.get("kd.wall_clock_seconds", ""),
                     "search_latency_p95_seconds": trial.metrics.get("search.latency_p95_seconds", ""),
+                    "deployment_latency_p50_seconds": trial.metrics.get("deployment.latency_p50_seconds", ""),
                     "deployment_latency_p95_seconds": trial.metrics.get("deployment.latency_p95_seconds", ""),
+                    "deployment_tokens_per_second": trial.metrics.get("deployment.tokens_per_second", ""),
+                    "deployment_gpu_memory_peak_mb": trial.metrics.get("deployment.gpu_memory_peak_mb", ""),
+                    "deployment_load_time_seconds": trial.metrics.get("deployment.load_time_seconds", ""),
+                    "width_materialization": _width_materialization_label(trial.metrics),
+                    "latency_claim_ready": trial.metrics.get("materialization.latency_claim_ready", ""),
+                    "width_surgery_group_count": trial.metrics.get("materialization.width_surgery_group_count", ""),
                     "checkpoint_materialized": trial.metrics.get("checkpoint.materialized", ""),
                     "checkpoint_rank": trial.metrics.get("checkpoint.rank", ""),
                     "deployment_latency_p95_delta_seconds": trial.metrics.get("deployment.latency_p95_delta_seconds", ""),
                     "deployment_latency_p95_delta_percent": trial.metrics.get("deployment.latency_p95_delta_percent", ""),
+                    "latency_calibration_error_seconds": trial.metrics.get(
+                        "latency.calibration.search_to_deployment_error_seconds", ""
+                    ),
+                    "latency_calibration_error_percent": trial.metrics.get(
+                        "latency.calibration.search_to_deployment_error_percent", ""
+                    ),
                     "tinybenchmarks_composite_score_delta": trial.metrics.get("tinybenchmarks.composite_score_delta", ""),
                     "artifact_uri": trial.artifact_uri or "",
                     "failure_modes": "|".join(trial.failure_modes),
@@ -5981,17 +6196,32 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
             "width_budget_realized_affected_channels": trial.params.get("width_budget_realized_affected_channels"),
             "width_budget_group_count_cap": trial.params.get("width_budget_group_count_cap"),
             "width_budget_cap_applied": trial.params.get("width_budget_cap_applied"),
+            "width_group_scores": list(trial.params.get("width_group_scores", ())),
+            "width_group_score_ranks": list(trial.params.get("width_group_score_ranks", ())),
             "search_wall_clock_seconds": trial.metrics.get("search.wall_clock_seconds"),
             "kd_started_at": trial.metrics.get("kd.started_at"),
             "kd_finished_at": trial.metrics.get("kd.finished_at"),
             "kd_wall_clock_seconds": trial.metrics.get("kd.wall_clock_seconds"),
             "search_latency_p95_seconds": trial.metrics.get("search.latency_p95_seconds"),
+            "deployment_latency_p50_seconds": trial.metrics.get("deployment.latency_p50_seconds"),
             "deployment_latency_p95_seconds": trial.metrics.get("deployment.latency_p95_seconds"),
+            "deployment_tokens_per_second": trial.metrics.get("deployment.tokens_per_second"),
+            "deployment_gpu_memory_peak_mb": trial.metrics.get("deployment.gpu_memory_peak_mb"),
+            "deployment_load_time_seconds": trial.metrics.get("deployment.load_time_seconds"),
+            "width_materialization": _width_materialization_label(trial.metrics),
+            "latency_claim_ready": _latency_claim_ready_label(trial.metrics),
+            "width_surgery_group_count": trial.metrics.get("materialization.width_surgery_group_count"),
             "checkpoint_materialized": trial.metrics.get("checkpoint.materialized"),
             "checkpoint_rank": trial.metrics.get("checkpoint.rank"),
             "checkpoint_completed_trial_count": trial.metrics.get("checkpoint.completed_trial_count"),
             "deployment_latency_p95_delta_seconds": trial.metrics.get("deployment.latency_p95_delta_seconds"),
             "deployment_latency_p95_delta_percent": trial.metrics.get("deployment.latency_p95_delta_percent"),
+            "latency_calibration_error_seconds": trial.metrics.get(
+                "latency.calibration.search_to_deployment_error_seconds"
+            ),
+            "latency_calibration_error_percent": trial.metrics.get(
+                "latency.calibration.search_to_deployment_error_percent"
+            ),
             "tinybenchmarks_composite_score_delta": trial.metrics.get("tinybenchmarks.composite_score_delta"),
             "quality_heldout_loss_delta_percent": trial.metrics.get("quality.heldout_loss_delta_percent"),
             "objective_latency_source": _objective_latency_source(trial.metrics),
@@ -6166,6 +6396,19 @@ def _finalist_tradeoff_rows(report: QwenMultiObjectiveReport) -> list[dict[str, 
                 "latency_p95_seconds": _trial_latency_value(trial),
                 "throughput_tokens_per_second": _trial_throughput_value(trial),
                 "kd_recovery_proportion": _ratio_or_none(quality, baseline_score),
+                "width_materialization": _width_materialization_label(trial.metrics),
+                "latency_claim_ready": _latency_claim_ready_label(trial.metrics),
+                "search_latency_p95_seconds": _optional_float(trial.metrics.get("search.latency_p95_seconds")),
+                "deployment_latency_p50_seconds": _optional_float(trial.metrics.get("deployment.latency_p50_seconds")),
+                "deployment_latency_p95_seconds": _optional_float(trial.metrics.get("deployment.latency_p95_seconds")),
+                "deployment_gpu_memory_peak_mb": _optional_float(trial.metrics.get("deployment.gpu_memory_peak_mb")),
+                "deployment_load_time_seconds": _optional_float(trial.metrics.get("deployment.load_time_seconds")),
+                "latency_calibration_error_seconds": _optional_float(
+                    trial.metrics.get("latency.calibration.search_to_deployment_error_seconds")
+                ),
+                "latency_calibration_error_percent": _optional_float(
+                    trial.metrics.get("latency.calibration.search_to_deployment_error_percent")
+                ),
                 "architecture_hash": trial.architecture_hash,
                 "materialized": int(trial.materialized),
             }
@@ -6413,6 +6656,7 @@ def _trial_intervention_family(params: Mapping[str, object]) -> str:
 def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
     baseline = _baseline_performance_summary(report.baseline_metrics)
     finalists = _finalist_performance_summary(report)
+    structural_validation = _structural_materialization_validation_summary(report)
     failed_finalists = _finalist_failure_summary(report)
     assessment = _quality_assessment_summary(report)
     operational = _operational_summary(report)
@@ -6455,6 +6699,33 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
         )
     if not finalists:
         lines.append("| | | | No finalized finalists selected | | | | | | | | | |")
+    lines.extend(
+        [
+            "",
+            "## Structural Materialization Validation",
+            "",
+            "| Trial | Candidate | Materialization | Latency claim ready | Search p95 | Deployment p50 | Deployment p95 | Throughput | GPU memory MB | Load seconds | Calibration error |",
+            "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for row in structural_validation:
+        lines.append(
+            "| {trial_number} | {candidate_id} | {width_materialization} | {latency_claim_ready} | {search_p95} | {deployment_p50} | {deployment_p95} | {throughput} | {gpu_memory} | {load_time} | {calibration_error} |".format(
+                trial_number=row["trial_number"],
+                candidate_id=row["candidate_id"],
+                width_materialization=row["width_materialization"],
+                latency_claim_ready=row["latency_claim_ready"],
+                search_p95=_format_report_value(row["search_latency_p95_seconds"]),
+                deployment_p50=_format_report_value(row["deployment_latency_p50_seconds"]),
+                deployment_p95=_format_report_value(row["deployment_latency_p95_seconds"]),
+                throughput=_format_report_value(row["deployment_tokens_per_second"]),
+                gpu_memory=_format_report_value(row["deployment_gpu_memory_peak_mb"]),
+                load_time=_format_report_value(row["deployment_load_time_seconds"]),
+                calibration_error=_format_report_value(row["latency_calibration_error_percent"]),
+            )
+        )
+    if not structural_validation:
+        lines.append("| | | No finalized materialized candidates | | | | | | | | |")
     if failed_finalists:
         lines.extend(
             [
@@ -6601,6 +6872,10 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError(f"width_keep_ratios_by_target contains unknown width targets: {unknown_ratio_targets}")
     if config.search_space.width_group_max_groups_per_trial <= 0:
         raise ValueError("width_group_max_groups_per_trial must be positive")
+    if config.width_group_score_strategy not in ("none", "weight_magnitude"):
+        raise ValueError("width_group_score_strategy must be one of none, weight_magnitude")
+    if config.width_group_score_top_k_per_bucket is not None and config.width_group_score_top_k_per_bucket <= 0:
+        raise ValueError("width_group_score_top_k_per_bucket must be positive when set")
     if (
         config.search_space.width_group_layer_min is not None
         and config.search_space.width_group_layer_max is not None
@@ -6859,11 +7134,11 @@ def _candidate_recipe(
             "width_keep_ratio_target_family": params.get("width_keep_ratio_target_family"),
             "width_keep_ratio_by_target": dict(params.get("width_keep_ratio_by_target", {})),
             "width_targets": [str(target) for target in params["width_targets"]],
-        "width_structured": bool(params.get("width_structured", False)),
-        "width_group_slots_enabled": bool(params.get("width_group_slots_enabled", False)),
-        "width_group_slot_count": _optional_int(params.get("width_group_slot_count")),
-        "width_group_slots": _width_group_slots_payload(params.get("width_group_slots", ())),
-        "width_target_family": params.get("width_target_family"),
+            "width_structured": bool(params.get("width_structured", False)),
+            "width_group_slots_enabled": bool(params.get("width_group_slots_enabled", False)),
+            "width_group_slot_count": _optional_int(params.get("width_group_slot_count")),
+            "width_group_slots": _width_group_slots_payload(params.get("width_group_slots", ())),
+            "width_target_family": params.get("width_target_family"),
             "width_layer_index": params.get("width_layer_index"),
             "width_group_count": params.get("width_group_count", len(tuple(params.get("width_group_ids", ())))),
             "width_group_ids": [str(group_id) for group_id in params.get("width_group_ids", ())],
@@ -6876,6 +7151,8 @@ def _candidate_recipe(
             "width_budget_group_count_cap": _optional_int(params.get("width_budget_group_count_cap")),
             "width_budget_cap_applied": bool(params.get("width_budget_cap_applied", False)),
             "width_budget_average_group_channels": _optional_float(params.get("width_budget_average_group_channels")),
+            "width_group_scores": [score for score in params.get("width_group_scores", ())],
+            "width_group_score_ranks": [rank for rank in params.get("width_group_score_ranks", ())],
             "width_pruning_group_map_path": config.width_pruning_group_map_path,
             "width_pruning_group_map_hash": config.width_pruning_group_map_hash,
         },
@@ -7024,6 +7301,22 @@ def _add_latency_calibration_metrics(
     return tuple(updated)
 
 
+def _metrics_with_single_latency_calibration(
+    metrics: Mapping[str, float],
+    trial_latency_p95_seconds: float,
+) -> dict[str, float]:
+    updated = dict(metrics)
+    if "deployment.latency_p95_seconds" not in updated:
+        return updated
+    proxy_latency = float(updated.get("search.latency_p95_seconds", trial_latency_p95_seconds))
+    deployment_latency = float(updated["deployment.latency_p95_seconds"])
+    error_seconds = deployment_latency - proxy_latency
+    updated["latency.calibration.search_to_deployment_error_seconds"] = error_seconds
+    if proxy_latency:
+        updated["latency.calibration.search_to_deployment_error_percent"] = error_seconds / proxy_latency * 100.0
+    return updated
+
+
 def _rank_correlation(left: Sequence[float], right: Sequence[float]) -> float | None:
     if len(left) < 2 or len(right) < 2 or len(left) != len(right):
         return None
@@ -7161,6 +7454,18 @@ def _objective_latency_source(metrics: Mapping[str, float]) -> str:
     if metrics.get("objective.latency_source.search_masked") == 1.0:
         return "search_masked"
     return "unknown"
+
+
+def _width_materialization_label(metrics: Mapping[str, float]) -> str:
+    if metrics.get("materialization.width_structural_tensor_surgery") == 1.0:
+        return "structural_tensor_surgery"
+    if metrics.get("materialization.width_dense_fallback") == 1.0:
+        return "dense_mask_fallback"
+    return ""
+
+
+def _latency_claim_ready_label(metrics: Mapping[str, float]) -> bool:
+    return metrics.get("materialization.latency_claim_ready") == 1.0
 
 
 def _prometheus_label_value(value: str) -> str:

@@ -112,6 +112,7 @@ class QwenCandidateQualityResult:
     search_tokens_per_second: float
     search_benchmark_iterations: int
     search_benchmark_warmup_iterations: int
+    width_group_ids: tuple[str, ...] = ()
     width_mask_metadata: Mapping[str, object] = field(default_factory=dict)
     mlflow: Mapping[str, object] = field(default_factory=dict)
 
@@ -125,6 +126,7 @@ class QwenCandidateQualityResult:
             "depth_layers": list(self.depth_layers),
             "width_keep_ratio": self.width_keep_ratio,
             "width_targets": list(self.width_targets),
+            "width_group_ids": list(self.width_group_ids),
             "masks_applied": self.masks_applied,
             "masks_restored": self.masks_restored,
             "search_latency_p50_seconds": self.search_latency_p50_seconds,
@@ -301,6 +303,7 @@ class QwenResidentQualityEvaluator:
                     depth_layers=candidate.depth_layers,
                     width_keep_ratio=candidate.width_keep_ratio,
                     width_targets=candidate.width_targets,
+                    width_group_ids=candidate.width_group_ids,
                     masks_applied=masks.count,
                     masks_restored=masks.restored,
                     search_latency_p50_seconds=round(_percentile(search_latencies, 50), 6),
