@@ -121,6 +121,7 @@ def write_quality_report(
     width_group_ids: list[str] | None = None,
     width_group_map: QwenWidthPruningGroupMap | None = None,
     depth_layers: list[int] | None = None,
+    width_metadata: dict[str, object] | None = None,
 ) -> None:
     accepted_candidate = {
         "candidate_id": "depth1",
@@ -135,6 +136,8 @@ def write_quality_report(
         accepted_candidate["width_targets"] = ["self_attn", "mlp"]
     if width_group_ids is not None:
         accepted_candidate["width_group_ids"] = width_group_ids
+    if width_metadata:
+        accepted_candidate.update(width_metadata)
     if width_group_map is not None:
         (path.parent / "qwen-width-pruning-group-map.json").write_text(
             qwen_width_group_map_to_json(width_group_map),
@@ -289,6 +292,13 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
                 width_group_ids=["layer0.mlp.channel1"],
                 width_group_map=group_map,
                 depth_layers=[],
+                width_metadata={
+                    "width_target_family": "mlp",
+                    "width_layer_index": 0,
+                    "width_group_count": 1,
+                    "width_budget_realized_group_count": 1,
+                    "width_budget_realized_affected_channels": 1,
+                },
             )
 
             report = materialize_qwen_candidates(
@@ -301,6 +311,7 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
                 model_cls=StructuralFakeModel,
             )
             manifest = json.loads((output_dir / "depth1" / "manifest.json").read_text(encoding="utf-8"))
+            model_card = (output_dir / "depth1" / "README.md").read_text(encoding="utf-8")
             saved_config = json.loads((output_dir / "depth1" / "config.json").read_text(encoding="utf-8"))
 
         self.assertEqual(report.materialized_count, 1)
@@ -308,7 +319,16 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
         self.assertEqual(saved_config["mlp_down_in_features"], 3)
         self.assertEqual(manifest["pruning"]["width_materialization"], "structural_tensor_surgery")
         self.assertEqual(manifest["pruning"]["width_group_ids"], ["layer0.mlp.channel1"])
+        self.assertEqual(manifest["pruning"]["width_pruning_group_map_hash"], group_map.artifact_hash)
+        self.assertEqual(manifest["pruning"]["width_target_family"], "mlp")
+        self.assertEqual(manifest["pruning"]["width_layer_index"], 0)
+        self.assertEqual(manifest["pruning"]["width_budget_realized_affected_channels"], 1)
         self.assertTrue(manifest["validation"]["latency_claim_ready"])
+        self.assertIn("Width group IDs", model_card)
+        self.assertIn(group_map.artifact_hash, model_card)
+        self.assertEqual(report.candidates[0].mlflow_params()["width_materialization"], "structural_tensor_surgery")
+        self.assertEqual(report.candidates[0].mlflow_params()["width_pruning_group_map_hash"], group_map.artifact_hash)
+        self.assertEqual(report.candidates[0].mlflow_metrics()["pruning.width_surgery_group_count"], 1.0)
         module_changes = {
             change["module"]: change["after"] for change in manifest["pruning"]["width_surgery"]["groups"][0]["modules"]
         }

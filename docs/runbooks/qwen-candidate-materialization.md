@@ -34,6 +34,15 @@ The command writes one directory per materialized candidate, plus:
 - `<candidate>/pruning_metadata.json`
 - `<candidate>/README.md`
 
+For structurally width-pruned candidates, `manifest.json`, `pruning_metadata.json`, and `README.md` include:
+
+- `width_materialization=structural_tensor_surgery`
+- selected `width_group_ids`
+- `width_pruning_group_map_hash`
+- `width_target_family` and `width_layer_index` when supplied by the optimizer
+- realized width budget fields such as `width_budget_realized_group_count` and `width_budget_realized_affected_channels`
+- `width_surgery.groups[*].modules[*]` records with affected modules, removed indices, and before/after tensor shapes
+
 ## Toaster MLflow Command
 
 ```bash

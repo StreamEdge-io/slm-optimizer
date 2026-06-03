@@ -84,6 +84,12 @@ class QwenCandidateArtifactManifest:
             "depth_layers": ",".join(str(index) for index in pruning.get("depth_layers", ())),
             "width_keep_ratio": str(pruning.get("width_keep_ratio", "")),
             "width_targets": ",".join(str(target) for target in pruning.get("width_targets", ())),
+            "width_group_ids": ",".join(str(group_id) for group_id in pruning.get("width_group_ids", ())),
+            "width_target_family": str(pruning.get("width_target_family", "")),
+            "width_layer_index": str(pruning.get("width_layer_index", "")),
+            "width_materialization": str(pruning.get("width_materialization", "")),
+            "width_pruning_group_map_hash": str(pruning.get("width_pruning_group_map_hash", "")),
+            "structural_pruning": str(pruning.get("structural_pruning", False)).lower(),
             "latency_claim_ready": str(validation.get("latency_claim_ready", False)).lower(),
         }
 
@@ -97,6 +103,7 @@ class QwenCandidateArtifactManifest:
             "quality.loss_regression": float(quality["loss_regression"]),
             "pruning.removed_layer_count": float(pruning["removed_layer_count"]),
             "pruning.width_keep_ratio": float(pruning["width_keep_ratio"]),
+            "pruning.width_surgery_group_count": float(dict(pruning.get("width_surgery", {})).get("group_count", 0.0)),
             "artifact.required_files_present": float(validation["required_files_present"]),
             "artifact.latency_claim_ready": float(validation["latency_claim_ready"]),
         }
@@ -238,9 +245,11 @@ def _materialize_one_candidate(
     original_layer_count, final_layer_count = _apply_depth_materialization(model, depth_layers)
     width_materialization = "none"
     width_surgery: Mapping[str, object] = {}
+    width_group_map_hash = ""
     if width_keep_ratio < 1.0:
         if width_group_ids:
             group_map = _load_width_group_map_for_quality_report(config, quality_report)
+            width_group_map_hash = group_map.artifact_hash
             width_surgery = _apply_structural_width_surgery(model, group_map, width_group_ids)
             width_materialization = "structural_tensor_surgery"
         else:
@@ -263,10 +272,12 @@ def _materialize_one_candidate(
         "width_keep_ratio": width_keep_ratio,
         "width_targets": list(width_targets),
         "width_group_ids": list(width_group_ids),
+        "width_pruning_group_map_hash": width_group_map_hash,
         "width_materialization": width_materialization,
         "structural_pruning": bool(depth_layers or width_surgery),
         "width_surgery": dict(width_surgery),
     }
+    pruning.update(_candidate_width_pruning_metadata(candidate))
     quality = {
         "base_heldout_loss": float(quality_report["base_heldout_loss"]),
         "heldout_loss": float(candidate["heldout_loss"]),
@@ -346,6 +357,27 @@ def _candidate_width_group_ids(candidate: Mapping[str, object]) -> tuple[str, ..
     if isinstance(raw_group_ids, str):
         return (raw_group_ids,) if raw_group_ids else ()
     return tuple(str(group_id) for group_id in raw_group_ids if str(group_id))
+
+
+def _candidate_width_pruning_metadata(candidate: Mapping[str, object]) -> dict[str, object]:
+    metadata: dict[str, object] = {}
+    for key in (
+        "width_target_family",
+        "width_layer_index",
+        "width_group_count",
+        "width_prune_ratio_requested",
+        "width_budget_total_affected_channels",
+        "width_budget_target_affected_channels",
+        "width_budget_target_group_count",
+        "width_budget_realized_group_count",
+        "width_budget_realized_affected_channels",
+        "width_budget_group_count_cap",
+        "width_budget_cap_applied",
+        "width_budget_average_group_channels",
+    ):
+        if key in candidate:
+            metadata[key] = candidate[key]
+    return metadata
 
 
 def _load_width_group_map_for_quality_report(
@@ -629,6 +661,12 @@ def _model_card(manifest: QwenCandidateArtifactManifest) -> str:
             f"- Final layer count: `{pruning['final_layer_count']}`",
             f"- Width keep ratio: `{pruning['width_keep_ratio']}`",
             f"- Width materialization: `{pruning['width_materialization']}`",
+            f"- Width group IDs: `{pruning.get('width_group_ids', [])}`",
+            f"- Width group-map hash: `{pruning.get('width_pruning_group_map_hash', '')}`",
+            f"- Width target family: `{pruning.get('width_target_family', '')}`",
+            f"- Width layer index: `{pruning.get('width_layer_index', '')}`",
+            f"- Realized width groups: `{pruning.get('width_budget_realized_group_count', '')}`",
+            f"- Realized affected channels: `{pruning.get('width_budget_realized_affected_channels', '')}`",
             "",
             "## Quality",
             "",
