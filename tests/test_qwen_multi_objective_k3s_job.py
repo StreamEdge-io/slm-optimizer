@@ -29,6 +29,8 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("--width-group-layer-min", manifest)
         self.assertIn("--width-group-layer-max", manifest)
         self.assertIn("--width-group-targets", manifest)
+        self.assertIn("--width-group-score-strategy", manifest)
+        self.assertIn("--width-group-score-top-k-per-bucket", manifest)
         self.assertIn("--allow-width-dense-fallback", manifest)
         self.assertIn("--search-gpu-devices", manifest)
         self.assertIn("--search-parallelism", manifest)
@@ -114,6 +116,10 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("__WIDTH_KEEP_RATIOS_BY_TARGET__", script)
         self.assertIn("SLM_QWEN_WIDTH_GROUP_TARGETS", script)
         self.assertIn("SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL", script)
+        self.assertIn("SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY", script)
+        self.assertIn("SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET", script)
+        self.assertIn("__WIDTH_GROUP_SCORE_STRATEGY__", script)
+        self.assertIn("__WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET__", script)
         self.assertIn("SLM_QWEN_SEARCH_GPU_DEVICES", script)
         self.assertIn("SLM_QWEN_SEARCH_PARALLELISM", script)
         self.assertIn('search_gpu_devices="$(container_gpu_ordinals "$gpu_count")"', script)
@@ -197,6 +203,17 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("SLM_QWEN_BASELINE_MAX_PARALLELISM=2", runbook)
         self.assertIn("SLM_QWEN_BENCHMARK_GPU_DEVICES=0,1", runbook)
         self.assertIn("CUDA_VISIBLE_DEVICES=1,2", runbook)
+
+    def test_runbook_documents_width_group_importance_scoring(self):
+        runbook = (REPO_ROOT / "docs/runbooks/qwen-multi-objective-tinybenchmarks.md").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertIn("Width-group importance scoring", runbook)
+        self.assertIn("SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY=weight_magnitude", runbook)
+        self.assertIn("SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET", runbook)
+        self.assertIn("width_group_scores", runbook)
+        self.assertIn("width_group_score_ranks", runbook)
 
     def test_launch_script_rejects_host_physical_gpu_ids_for_two_gpu_pod(self):
         env = os.environ.copy()

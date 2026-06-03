@@ -70,6 +70,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _parse_optional_int_env,
     _parse_str_env,
     _parse_width_keep_ratios_by_target,
+    _structured_width_group_choices_from_map,
     _search_space_size,
     _select_finalist_trial_numbers,
     _use_parallel_benchmarking,
@@ -83,7 +84,12 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     sample_qwen_multi_objective_params,
 )
 from slm_optimizer.optimization.qwen_tinybenchmarks import TinyBenchmarksReport, TinyBenchmarksTaskScore, run_tinybenchmarks
-from slm_optimizer.optimization.qwen_width_pruning import discover_qwen_width_pruning_groups
+from slm_optimizer.optimization.qwen_width_pruning import (
+    DISCOVERY_VERSION,
+    QwenWidthPruningGroup,
+    QwenWidthPruningGroupMap,
+    discover_qwen_width_pruning_groups,
+)
 
 
 class FakeTrial:
@@ -780,6 +786,110 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(params["width_group_ids"], ("layer20-attn-head1", "layer20-attn-head2"))
         self.assertEqual(params["recipe_id"], "depth=20|width=0.1|targets=self_attn,mlp|groups=layer20-attn-head1,layer20-attn-head2")
 
+    def test_width_group_weight_magnitude_scoring_ranks_and_filters_choices(self):
+        group_map = QwenWidthPruningGroupMap(
+            model_id="tiny-qwen",
+            discovery_version=DISCOVERY_VERSION,
+            width_targets=("self_attn", "mlp"),
+            layers=(20, 21),
+            groups=(
+                QwenWidthPruningGroup(
+                    "attn-low",
+                    20,
+                    "self_attn",
+                    "attention_head",
+                    ("model.layers.20.self_attn.q_proj",),
+                    (0,),
+                    score=0.1,
+                ),
+                QwenWidthPruningGroup(
+                    "attn-high",
+                    20,
+                    "self_attn",
+                    "attention_head",
+                    ("model.layers.20.self_attn.k_proj",),
+                    (1,),
+                    score=0.9,
+                ),
+                QwenWidthPruningGroup(
+                    "attn-mid",
+                    20,
+                    "self_attn",
+                    "attention_head",
+                    ("model.layers.20.self_attn.v_proj",),
+                    (2,),
+                    score=0.4,
+                ),
+                QwenWidthPruningGroup(
+                    "mlp-only",
+                    21,
+                    "mlp",
+                    "mlp_channel",
+                    ("model.layers.21.mlp.gate_proj",),
+                    (3,),
+                    score=0.2,
+                ),
+            ),
+        )
+
+        choices = _structured_width_group_choices_from_map(
+            QwenMultiObjectiveConfig(
+                width_group_score_strategy="weight_magnitude",
+                width_group_score_top_k_per_bucket=2,
+            ),
+            group_map,
+        )
+
+        self.assertEqual([choice.group_id for choice in choices], ["attn-high", "attn-mid", "mlp-only"])
+        self.assertEqual([choice.ordinal for choice in choices], [0, 1, 0])
+        self.assertEqual([choice.score_rank for choice in choices], [1, 2, 1])
+        self.assertEqual([choice.score for choice in choices], [0.9, 0.4, 0.2])
+
+    def test_weight_magnitude_scoring_rejects_unscored_group_maps(self):
+        group_map = QwenWidthPruningGroupMap(
+            model_id="tiny-qwen",
+            discovery_version=DISCOVERY_VERSION,
+            width_targets=("self_attn",),
+            layers=(20,),
+            groups=(
+                QwenWidthPruningGroup(
+                    "attn-unscored",
+                    20,
+                    "self_attn",
+                    "attention_head",
+                    ("model.layers.20.self_attn.q_proj",),
+                    (0,),
+                ),
+            ),
+        )
+
+        with self.assertRaisesRegex(ValueError, "requires scored width groups"):
+            _structured_width_group_choices_from_map(
+                QwenMultiObjectiveConfig(
+                    width_group_score_strategy="weight_magnitude",
+                    width_group_score_top_k_per_bucket=1,
+                ),
+                group_map,
+            )
+
+    def test_structured_width_group_sampling_preserves_score_metadata(self):
+        search_space = QwenMultiObjectiveSearchSpace(
+            depth_layer_min=20,
+            depth_layer_max=20,
+            depth_layer_counts=(1,),
+            width_keep_ratios=(0.95,),
+            width_group_choices=(
+                QwenStructuredWidthGroupChoice("layer20-attn-head0", 20, "self_attn", 0, score=0.75, score_rank=1),
+            ),
+            width_group_max_groups_per_trial=1,
+        )
+
+        params = sample_qwen_multi_objective_params(FakeTrial(), search_space)
+
+        self.assertEqual(params["width_group_ids"], ("layer20-attn-head0",))
+        self.assertEqual(params["width_group_scores"], (0.75,))
+        self.assertEqual(params["width_group_score_ranks"], (1,))
+
     def test_structured_width_group_parameter_names_are_padded(self):
         trial = ScriptedTrial(
             categorical_choices={
@@ -925,6 +1035,13 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     )
                 )
             )
+
+    def test_invalid_width_group_score_config_fails_validation(self):
+        with self.assertRaisesRegex(ValueError, "width_group_score_strategy"):
+            _validate_config(QwenMultiObjectiveConfig(width_group_score_strategy="activation_norm"))
+
+        with self.assertRaisesRegex(ValueError, "width_group_score_top_k_per_bucket"):
+            _validate_config(QwenMultiObjectiveConfig(width_group_score_top_k_per_bucket=0))
 
     def test_parallel_search_does_not_keep_coordinator_resident_evaluator(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch(

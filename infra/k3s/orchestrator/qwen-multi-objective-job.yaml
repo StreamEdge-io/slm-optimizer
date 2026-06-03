@@ -107,6 +107,12 @@ spec:
               if [[ -n "${SLM_QWEN_WIDTH_GROUP_TARGETS:-}" ]]; then
                 width_group_args+=(--width-group-targets "$SLM_QWEN_WIDTH_GROUP_TARGETS")
               fi
+              if [[ "${SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY:-none}" != "none" ]]; then
+                width_group_args+=(--width-group-score-strategy "$SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY")
+              fi
+              if [[ -n "${SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET:-}" ]]; then
+                width_group_args+=(--width-group-score-top-k-per-bucket "$SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET")
+              fi
               depth_args=()
               if [[ -n "${SLM_QWEN_DEPTH_LAYER_MIN:-}" ]]; then
                 depth_args+=(--depth-layer-min "$SLM_QWEN_DEPTH_LAYER_MIN")
@@ -225,6 +231,10 @@ spec:
               value: "__WIDTH_GROUP_TARGETS__"
             - name: SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL
               value: "__WIDTH_GROUP_MAX_GROUPS_PER_TRIAL__"
+            - name: SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY
+              value: "__WIDTH_GROUP_SCORE_STRATEGY__"
+            - name: SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET
+              value: "__WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET__"
             - name: SLM_QWEN_DEPTH_LAYER_MIN
               value: "__DEPTH_LAYER_MIN__"
             - name: SLM_QWEN_DEPTH_LAYER_MAX

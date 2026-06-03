@@ -279,6 +279,8 @@ SLM_QWEN_WIDTH_GROUP_TARGETS=self_attn,mlp \
 SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL=1 \
 SLM_QWEN_WIDTH_GROUP_LAYER_MIN= \
 SLM_QWEN_WIDTH_GROUP_LAYER_MAX= \
+SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY=none \
+SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET= \
 SLM_QWEN_KD_MODE=qwen-teacher-student \
 SLM_QWEN_KD_EPOCHS=200 \
 SLM_QWEN_KD_DEVICE_STRATEGY=auto \
@@ -374,6 +376,16 @@ Checkpoint outputs are clearly separated from final finalists:
 `SLM_QWEN_CHECKPOINT_RETENTION_LIMIT` bounds local checkpoint disk use by retaining only the latest N checkpoint generations. Pruned checkpoints keep their metadata in `qwen-checkpoint-materialization-report.json`, including candidate recipe, trial number, artifact URI/path, rank, trigger, and failure modes.
 
 Set `SLM_QWEN_CHECKPOINT_TINYBENCHMARKS=0` to skip tinyBenchmarks for checkpoint materializations while still materializing checkpoint artifacts and preserving final finalist tinyBenchmarks. Checkpoint trial metrics include `checkpoint.tinybenchmarks_enabled`, `checkpoint.tinybenchmarks_ran`, and `checkpoint.tinybenchmarks_skipped` so MLflow and the checkpoint report show whether the expensive checkpoint quality benchmark was intentionally skipped.
+
+## Width-group importance scoring
+
+Width-group discovery can attach deterministic local importance scores to dependency-safe width groups before search. This is separate from raw channel pruning: Optuna still selects dependency-safe groups, and scoring only changes which discovered groups are exposed to the search space.
+
+Set `SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY=weight_magnitude` to score groups by the magnitude of their associated model weights during discovery. This automatically enables weight-magnitude capture even when `SLM_QWEN_WIDTH_GROUP_INCLUDE_WEIGHT_MAGNITUDE` is not set. The default `none` preserves the unscored structured baseline.
+
+Set `SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET=N` with `weight_magnitude` to retain only the top N scored groups within each `(target_family, layer_index)` bucket. Leave it empty to rank all discovered groups without filtering.
+
+Selected trial metadata includes `width_group_scores` and `width_group_score_ranks` in the candidate recipe, architecture descriptor, `qwen-multi-objective-trials.csv`, and `qwen-ranked-tradeoff-table.json`. Use these fields to compare scored selection against the structured baseline and to confirm whether selected groups came from the highest-ranked groups in their target/layer bucket.
 
 
 ## Standalone tinyBenchmarks for materialized candidates
