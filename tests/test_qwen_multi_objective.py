@@ -38,20 +38,24 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _benchmark_worker_results_from_payload,
     _config_from_worker_payload,
     _launch_benchmark_worker_subprocess,
+    _baseline_worker_task_batches,
     _CheckpointTrigger,
     _checkpoint_selection_for_trigger,
     _classify_trial_failure,
     _effective_benchmark_parallelism,
+    _effective_baseline_parallelism,
     _effective_search_parallelism,
     _log_baseline_to_mlflow,
     _log_trial_to_mlflow,
     _log_report_summary_to_mlflow,
     _parse_benchmark_gpu_devices,
+    _parse_baseline_gpu_devices,
     _parse_search_gpu_devices,
     _move_batch_to_device,
     _move_teacher_logits_to_student_device,
     _materialize_lean_calibration_candidate_worker_batch,
     _materialize_lean_finalists,
+    _merge_parallel_baseline_metrics,
     _optimizer_exit_code,
     _resolve_kd_devices,
     _release_kd_cuda_memory,
@@ -68,6 +72,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _search_space_size,
     _select_finalist_trial_numbers,
     _use_parallel_benchmarking,
+    _use_parallel_baseline,
     _use_parallel_search,
     _write_reports,
     main,
@@ -387,6 +392,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             finalist_top_k=1,
             search_gpu_devices=(),
             search_parallelism=1,
+            baseline_gpu_devices=(),
+            baseline_max_parallelism=1,
             benchmark_gpu_devices=(),
             benchmark_max_parallelism=1,
             pareto_finalist_top_k=0,
@@ -3052,6 +3059,98 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(_effective_benchmark_parallelism(config, 1), 1)
         self.assertEqual(_effective_benchmark_parallelism(QwenMultiObjectiveConfig(), 3), 1)
 
+    def test_baseline_gpu_devices_parse_parallelism_and_task_batches(self):
+        self.assertEqual(_parse_baseline_gpu_devices("0, 1,GPU-abc:def"), ("0", "1", "GPU-abc:def"))
+        self.assertEqual(_parse_baseline_gpu_devices(""), ())
+        with self.assertRaises(ValueError):
+            _parse_baseline_gpu_devices("0,0")
+
+        config = QwenMultiObjectiveConfig(baseline_gpu_devices=("0", "1"), baseline_max_parallelism=4)
+        self.assertEqual(_effective_baseline_parallelism(config), 2)
+        self.assertEqual(_effective_baseline_parallelism(QwenMultiObjectiveConfig()), 1)
+        self.assertTrue(_use_parallel_baseline(config, run_tinybenchmarks))
+        self.assertFalse(_use_parallel_baseline(config, lambda _config: None))
+        self.assertEqual(_baseline_worker_task_batches(("a", "b", "c"), 2), (("a", "c"), ("b",)))
+        self.assertEqual(_baseline_worker_task_batches(("tinyBenchmarks",), 2), (("tinyBenchmarks",), ("tinyBenchmarks",)))
+
+    def test_parallel_baseline_metrics_preserve_gpu_metrics_and_aggregate_latency(self):
+        merged = _merge_parallel_baseline_metrics(
+            (
+                (
+                    "0",
+                    {
+                        "tinybenchmarks.composite_score": 0.9,
+                        "objective.benchmark_score": 0.9,
+                        "baseline_worker.task_coverage_count": 1.0,
+                        "latency_p50_seconds": 0.08,
+                        "latency_p95_seconds": 0.1,
+                        "tokens_per_second": 100.0,
+                        "load_time_seconds": 2.0,
+                        "gpu_memory_peak_mb": 1000.0,
+                    },
+                ),
+                (
+                    "1",
+                    {
+                        "tinybenchmarks.composite_score": 0.94,
+                        "objective.benchmark_score": 0.94,
+                        "baseline_worker.task_coverage_count": 1.0,
+                        "latency_p50_seconds": 0.09,
+                        "latency_p95_seconds": 0.11,
+                        "tokens_per_second": 110.0,
+                        "load_time_seconds": 2.2,
+                        "gpu_memory_peak_mb": 1200.0,
+                    },
+                ),
+            )
+        )
+
+        self.assertEqual(merged["baseline.parallel_enabled"], 1.0)
+        self.assertEqual(merged["baseline.parallel_worker_count"], 2.0)
+        self.assertEqual(merged["baseline.gpu.0.tinybenchmarks.composite_score"], 0.9)
+        self.assertEqual(merged["baseline.gpu.1.latency_p95_seconds"], 0.11)
+        self.assertEqual(merged["baseline.tinybenchmarks.composite_score"], 0.92)
+        self.assertEqual(merged["baseline.objective.benchmark_score"], 0.92)
+        self.assertEqual(merged["baseline.gpu.latency_p95_spread_warning"], 0.0)
+        self.assertAlmostEqual(merged["baseline.latency_p95_seconds"], 0.105)
+        self.assertEqual(merged["baseline.gpu_memory_peak_mb"], 1200.0)
+
+        warning = _merge_parallel_baseline_metrics(
+            (
+                ("0", {"latency_p95_seconds": 0.1}),
+                ("1", {"latency_p95_seconds": 0.14}),
+            )
+        )
+        self.assertEqual(warning["baseline.gpu.latency_p95_spread_warning"], 1.0)
+        self.assertEqual(warning["baseline.latency_p95_seconds"], 0.14)
+
+    def test_parallel_baseline_composite_score_is_weighted_by_task_coverage(self):
+        merged = _merge_parallel_baseline_metrics(
+            (
+                (
+                    "0",
+                    {
+                        "tinybenchmarks.composite_score": 0.8,
+                        "objective.benchmark_score": 0.8,
+                        "baseline_worker.task_coverage_count": 2.0,
+                    },
+                ),
+                (
+                    "1",
+                    {
+                        "tinybenchmarks.composite_score": 1.0,
+                        "objective.benchmark_score": 1.0,
+                        "baseline_worker.task_coverage_count": 1.0,
+                    },
+                ),
+            )
+        )
+
+        self.assertEqual(merged["baseline.gpu.0.baseline_worker.task_coverage_count"], 2.0)
+        self.assertEqual(merged["baseline.gpu.1.baseline_worker.task_coverage_count"], 1.0)
+        self.assertEqual(merged["baseline.tinybenchmarks.composite_score"], 0.866667)
+        self.assertEqual(merged["baseline.objective.benchmark_score"], 0.866667)
+
     def test_search_gpu_devices_parse_and_parallelism(self):
         self.assertEqual(_parse_search_gpu_devices("0, 1,GPU-abc:def"), ("0", "1", "GPU-abc:def"))
         self.assertEqual(_parse_search_gpu_devices(""), ())
@@ -3522,10 +3621,12 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(env["MKL_NUM_THREADS"], "1")
         self.assertIn("qwen_multi_objective_benchmark_worker", " ".join(popen_mock.call_args.args[0]))
 
-    def test_cli_accepts_parallel_benchmark_settings_from_environment(self):
+    def test_cli_accepts_parallel_baseline_and_benchmark_settings_from_environment(self):
         with mock.patch.dict(
             "os.environ",
             {
+                "SLM_QWEN_BASELINE_GPU_DEVICES": "1,2",
+                "SLM_QWEN_BASELINE_MAX_PARALLELISM": "2",
                 "SLM_QWEN_BENCHMARK_GPU_DEVICES": "1,2",
                 "SLM_QWEN_BENCHMARK_MAX_PARALLELISM": "2",
             },
@@ -3535,6 +3636,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         self.assertEqual(exit_code, 0)
         config = run_mock.call_args.args[0]
+        self.assertEqual(config.baseline_gpu_devices, ("1", "2"))
+        self.assertEqual(config.baseline_max_parallelism, 2)
         self.assertEqual(config.benchmark_gpu_devices, ("1", "2"))
         self.assertEqual(config.benchmark_max_parallelism, 2)
 
@@ -4129,6 +4232,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             finalist_top_k=3,
             search_gpu_devices=("0", "1"),
             search_parallelism=2,
+            baseline_gpu_devices=("0", "1"),
+            baseline_max_parallelism=2,
             benchmark_gpu_devices=("1", "2"),
             benchmark_max_parallelism=2,
             pareto_finalist_top_k=1,
@@ -4182,11 +4287,14 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertNotIn("trial.0.failure_evidence_path", params)
         self.assertEqual(params["search_gpu_devices"], "0,1")
         self.assertEqual(params["search_parallelism"], "2")
+        self.assertEqual(params["baseline_gpu_devices"], "0,1")
+        self.assertEqual(params["baseline_max_parallelism"], "2")
         self.assertEqual(params["benchmark_gpu_devices"], "1,2")
         self.assertEqual(params["benchmark_max_parallelism"], "2")
         self.assertEqual(params["pareto_finalist_top_k"], "1")
         self.assertEqual(metrics["summary.finalist_count"], 1.0)
         self.assertEqual(metrics["summary.search_parallelism"], 1.0)
+        self.assertEqual(metrics["summary.baseline_parallelism"], 2.0)
         self.assertEqual(metrics["summary.benchmark_parallelism"], 1.0)
         self.assertEqual(metrics["summary.pareto_retained_count"], 1.0)
         self.assertEqual(metrics["summary.pareto_skipped_count"], 0.0)
@@ -4329,6 +4437,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             finalist_top_k=1,
             search_gpu_devices=(),
             search_parallelism=1,
+            baseline_gpu_devices=("1", "2"),
+            baseline_max_parallelism=2,
             benchmark_gpu_devices=("1", "2"),
             benchmark_max_parallelism=2,
             pareto_finalist_top_k=1,
@@ -4637,6 +4747,8 @@ class QwenBaselineMetricsTests(unittest.TestCase):
             finalist_top_k=1,
             search_gpu_devices=(),
             search_parallelism=1,
+            baseline_gpu_devices=(),
+            baseline_max_parallelism=1,
             benchmark_gpu_devices=("1",),
             benchmark_max_parallelism=1,
             pareto_finalist_top_k=1,

@@ -62,6 +62,8 @@ benchmark_iterations="${SLM_QWEN_BENCHMARK_ITERATIONS:-2}"
 benchmark_max_new_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
 search_gpu_devices="${SLM_QWEN_SEARCH_GPU_DEVICES:-}"
 search_parallelism="${SLM_QWEN_SEARCH_PARALLELISM:-}"
+baseline_gpu_devices="${SLM_QWEN_BASELINE_GPU_DEVICES:-}"
+baseline_max_parallelism="${SLM_QWEN_BASELINE_MAX_PARALLELISM:-1}"
 benchmark_gpu_devices="${SLM_QWEN_BENCHMARK_GPU_DEVICES:-}"
 benchmark_max_parallelism="${SLM_QWEN_BENCHMARK_MAX_PARALLELISM:-1}"
 min_free_disk_gb="${SLM_QWEN_MIN_FREE_DISK_GB:-50}"
@@ -116,6 +118,10 @@ validate_k3s_search_gpu_devices() {
   validate_k3s_gpu_devices "$1" "$2" SLM_QWEN_SEARCH_GPU_DEVICES
 }
 
+validate_k3s_baseline_gpu_devices() {
+  validate_k3s_gpu_devices "$1" "$2" SLM_QWEN_BASELINE_GPU_DEVICES
+}
+
 usage() {
   cat <<USAGE
 Usage: scripts/k3s/run-qwen-multi-objective-job-toaster.sh
@@ -156,6 +162,8 @@ Environment:
   SLM_QWEN_KD_MLFLOW_LOG_INTERVAL      Log KD loss to MLflow every N epochs and always final epoch. Default: 1
   SLM_QWEN_SEARCH_GPU_DEVICES          Comma-separated in-pod CUDA ordinals for parallel search workers. Default: derived from requested GPU count
   SLM_QWEN_SEARCH_PARALLELISM          Max concurrent search trials. Default: requested GPU count
+  SLM_QWEN_BASELINE_GPU_DEVICES        Optional comma-separated in-pod CUDA ordinals for parallel baseline accuracy/latency workers.
+  SLM_QWEN_BASELINE_MAX_PARALLELISM    Max concurrent baseline workers. Default: 1
   SLM_QWEN_BENCHMARK_GPU_DEVICES       Optional comma-separated in-pod CUDA ordinals for parallel finalist benchmarking.
   SLM_QWEN_BENCHMARK_MAX_PARALLELISM   Max concurrent benchmark workers. Default: 1
   SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION Set to 1 for periodic checkpoint finalist materialization.
@@ -198,8 +206,13 @@ if [[ -z "$benchmark_gpu_devices" && "$gpu_count" =~ ^[0-9]+$ && "$benchmark_max
   ((gpu_count > 1 && benchmark_max_parallelism > 1)); then
   benchmark_gpu_devices="$(container_gpu_ordinals "$gpu_count")"
 fi
+if [[ -z "$baseline_gpu_devices" && "$gpu_count" =~ ^[0-9]+$ && "$baseline_max_parallelism" =~ ^[0-9]+$ ]] &&
+  ((gpu_count > 1 && baseline_max_parallelism > 1)); then
+  baseline_gpu_devices="$(container_gpu_ordinals "$gpu_count")"
+fi
 if [[ "$gpu_count" =~ ^[0-9]+$ ]]; then
   validate_k3s_search_gpu_devices "$search_gpu_devices" "$gpu_count"
+  validate_k3s_baseline_gpu_devices "$baseline_gpu_devices" "$gpu_count"
   validate_k3s_benchmark_gpu_devices "$benchmark_gpu_devices" "$gpu_count"
 fi
 
@@ -324,6 +337,8 @@ sed \
   -e "s|__BENCHMARK_MAX_NEW_TOKENS__|$benchmark_max_new_tokens|g" \
   -e "s|__SEARCH_GPU_DEVICES__|$search_gpu_devices|g" \
   -e "s|__SEARCH_PARALLELISM__|$search_parallelism|g" \
+  -e "s|__BASELINE_GPU_DEVICES__|$baseline_gpu_devices|g" \
+  -e "s|__BASELINE_MAX_PARALLELISM__|$baseline_max_parallelism|g" \
   -e "s|__BENCHMARK_GPU_DEVICES__|$benchmark_gpu_devices|g" \
   -e "s|__BENCHMARK_MAX_PARALLELISM__|$benchmark_max_parallelism|g" \
   -e "s|__MIN_FREE_DISK_GB__|$min_free_disk_gb|g" \
