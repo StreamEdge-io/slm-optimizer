@@ -516,6 +516,7 @@ Parallel baseline aggregation rules:
 
 - Per-GPU metrics are always preserved under `baseline.gpu.<device>.*`.
 - `baseline.tinybenchmarks.composite_score` and `baseline.objective.benchmark_score` are weighted by each worker's assigned tinyBenchmarks task coverage. For example, if GPU 0 runs two requested task names and GPU 1 runs one requested task name, GPU 0 contributes twice the weight to the aggregate composite. When `SLM_QWEN_TINYBENCH_TASKS=tinyBenchmarks`, the task group is treated as one indivisible replicated measurement on each worker, so each worker has equal weight.
+- Weighted composite example: if GPU 0 covers two task names with composite `0.80` and GPU 1 covers one task name with composite `1.00`, the aggregate is `((0.80 * 2) + (1.00 * 1)) / (2 + 1) = 0.866667`.
 - Task-specific tinyBenchmarks metrics such as `baseline.tinybenchmarks.<task>.score` are averaged only across workers that emit that specific metric.
 - `baseline.latency_p95_seconds` uses the same benchmark prompt set on each participating GPU. If per-GPU p95 latency spread is at most 10%, the aggregate is the mean p95 across workers. If spread exceeds 10%, the aggregate uses the slower GPU p95 and records `baseline.gpu.latency_p95_spread_warning=1.0`.
 - `baseline.latency_p50_seconds`, `baseline.tokens_per_second`, and `baseline.load_time_seconds` are averaged across workers. `baseline.gpu_memory_allocated_mb` and `baseline.gpu_memory_peak_mb` use the maximum observed worker value.
