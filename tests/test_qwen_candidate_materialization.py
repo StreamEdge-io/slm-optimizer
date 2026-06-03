@@ -8,10 +8,15 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+import torch
+
 from slm_optimizer.optimization import (
     QwenCandidateMaterializationConfig,
+    QwenWidthPruningGroup,
+    QwenWidthPruningGroupMap,
     materialize_qwen_candidates,
 )
+from slm_optimizer.optimization.qwen_width_pruning import qwen_width_group_map_to_json
 
 
 class FakeTokenizer:
@@ -53,18 +58,88 @@ class FakeModel:
         Path(path, "model.safetensors").write_bytes(b"fake-weights")
 
 
-def write_quality_report(path: Path, *, width_keep_ratio: float = 1.0, include_width_targets: bool = True) -> None:
+class TinyQwenLayer(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.self_attn = torch.nn.Module()
+        self.self_attn.num_heads = 2
+        self.self_attn.q_proj = torch.nn.Linear(4, 4, bias=False)
+        self.self_attn.k_proj = torch.nn.Linear(4, 4, bias=False)
+        self.self_attn.v_proj = torch.nn.Linear(4, 4, bias=False)
+        self.self_attn.o_proj = torch.nn.Linear(4, 4, bias=False)
+        self.mlp = torch.nn.Module()
+        self.mlp.gate_proj = torch.nn.Linear(4, 4, bias=False)
+        self.mlp.up_proj = torch.nn.Linear(4, 4, bias=False)
+        self.mlp.down_proj = torch.nn.Linear(4, 4, bias=False)
+
+
+class StructuralFakeModel(torch.nn.Module):
+    load_kwargs = {}
+
+    def __init__(self):
+        super().__init__()
+        self.config = types.SimpleNamespace(
+            num_hidden_layers=1,
+            layer_types=["full_attention"],
+            hidden_size=4,
+            intermediate_size=4,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+        )
+        self.model = torch.nn.Module()
+        self.model.layers = torch.nn.ModuleList([TinyQwenLayer()])
+
+    @classmethod
+    def from_pretrained(cls, model_id, **kwargs):
+        cls.load_kwargs = {"model_id": model_id, **kwargs}
+        return cls()
+
+    def save_pretrained(self, path):
+        layer = self.model.layers[0]
+        Path(path, "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "qwen2",
+                    "num_hidden_layers": self.config.num_hidden_layers,
+                    "mlp_gate_out_features": layer.mlp.gate_proj.out_features,
+                    "mlp_down_in_features": layer.mlp.down_proj.in_features,
+                    "attn_q_out_features": layer.self_attn.q_proj.out_features,
+                    "attn_o_in_features": layer.self_attn.o_proj.in_features,
+                    "attn_num_heads": layer.self_attn.num_heads,
+                }
+            ),
+            encoding="utf-8",
+        )
+        Path(path, "model.safetensors").write_bytes(b"fake-weights")
+
+
+def write_quality_report(
+    path: Path,
+    *,
+    width_keep_ratio: float = 1.0,
+    include_width_targets: bool = True,
+    width_group_ids: list[str] | None = None,
+    width_group_map: QwenWidthPruningGroupMap | None = None,
+    depth_layers: list[int] | None = None,
+) -> None:
     accepted_candidate = {
         "candidate_id": "depth1",
         "accepted": True,
         "heldout_loss": 5.1,
         "perplexity": 164.021907,
         "loss_regression": 0.02,
-        "depth_layers": [1],
+        "depth_layers": [1] if depth_layers is None else depth_layers,
         "width_keep_ratio": width_keep_ratio,
     }
     if include_width_targets:
         accepted_candidate["width_targets"] = ["self_attn", "mlp"]
+    if width_group_ids is not None:
+        accepted_candidate["width_group_ids"] = width_group_ids
+    if width_group_map is not None:
+        (path.parent / "qwen-width-pruning-group-map.json").write_text(
+            qwen_width_group_map_to_json(width_group_map),
+            encoding="utf-8",
+        )
     path.write_text(
         json.dumps(
             {
@@ -86,6 +161,12 @@ def write_quality_report(path: Path, *, width_keep_ratio: float = 1.0, include_w
                         "width_targets": ["self_attn"],
                     },
                 ],
+                "width_pruning_group_map": {
+                    "artifact_path": "qwen-width-pruning-group-map.json",
+                    "artifact_hash": width_group_map.artifact_hash if width_group_map else "",
+                }
+                if width_group_map
+                else None,
             }
         ),
         encoding="utf-8",
@@ -172,6 +253,226 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
         self.assertEqual(report.materialized_count, 0)
         self.assertEqual(report.skipped_count, 1)
         self.assertIn("width_targets metadata", report.skipped_candidates[0]["reason"])
+
+    def test_structural_mlp_width_group_materialization_updates_coupled_shapes(self):
+        group_map = QwenWidthPruningGroupMap(
+            model_id="Qwen/Qwen2-1.5B",
+            discovery_version="qwen-width-pruning-groups-v1",
+            width_targets=("mlp",),
+            layers=(0,),
+            groups=(
+                QwenWidthPruningGroup(
+                    group_id="layer0.mlp.channel1",
+                    layer_index=0,
+                    target="mlp",
+                    kind="mlp_intermediate_channel",
+                    module_names=(
+                        "model.layers.0.mlp.gate_proj",
+                        "model.layers.0.mlp.up_proj",
+                        "model.layers.0.mlp.down_proj",
+                    ),
+                    channel_indices=(1,),
+                    module_channel_indices={
+                        "model.layers.0.mlp.gate_proj": (1,),
+                        "model.layers.0.mlp.up_proj": (1,),
+                        "model.layers.0.mlp.down_proj": (1,),
+                    },
+                ),
+            ),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report_path = Path(directory) / "quality-report.json"
+            output_dir = Path(directory) / "candidates"
+            write_quality_report(
+                report_path,
+                width_keep_ratio=0.95,
+                width_group_ids=["layer0.mlp.channel1"],
+                width_group_map=group_map,
+                depth_layers=[],
+            )
+
+            report = materialize_qwen_candidates(
+                QwenCandidateMaterializationConfig(
+                    run_id="materialize-structural-mlp",
+                    quality_report_path=report_path,
+                    output_dir=output_dir,
+                ),
+                tokenizer_cls=FakeTokenizer,
+                model_cls=StructuralFakeModel,
+            )
+            manifest = json.loads((output_dir / "depth1" / "manifest.json").read_text(encoding="utf-8"))
+            saved_config = json.loads((output_dir / "depth1" / "config.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(report.materialized_count, 1)
+        self.assertEqual(saved_config["mlp_gate_out_features"], 3)
+        self.assertEqual(saved_config["mlp_down_in_features"], 3)
+        self.assertEqual(manifest["pruning"]["width_materialization"], "structural_tensor_surgery")
+        self.assertEqual(manifest["pruning"]["width_group_ids"], ["layer0.mlp.channel1"])
+        self.assertTrue(manifest["validation"]["latency_claim_ready"])
+        module_changes = {
+            change["module"]: change["after"] for change in manifest["pruning"]["width_surgery"]["groups"][0]["modules"]
+        }
+        self.assertEqual(module_changes["model.layers.0.mlp.gate_proj"]["out_features"], 3)
+        self.assertEqual(module_changes["model.layers.0.mlp.down_proj"]["in_features"], 3)
+
+    def test_structural_attention_width_group_materialization_updates_coupled_shapes(self):
+        group_map = QwenWidthPruningGroupMap(
+            model_id="Qwen/Qwen2-1.5B",
+            discovery_version="qwen-width-pruning-groups-v1",
+            width_targets=("self_attn",),
+            layers=(0,),
+            groups=(
+                QwenWidthPruningGroup(
+                    group_id="layer0.self_attn.head0",
+                    layer_index=0,
+                    target="self_attn",
+                    kind="attention_head",
+                    module_names=(
+                        "model.layers.0.self_attn.q_proj",
+                        "model.layers.0.self_attn.k_proj",
+                        "model.layers.0.self_attn.v_proj",
+                        "model.layers.0.self_attn.o_proj",
+                    ),
+                    channel_indices=(0, 1),
+                    module_channel_indices={
+                        "model.layers.0.self_attn.q_proj": (0, 1),
+                        "model.layers.0.self_attn.k_proj": (0, 1),
+                        "model.layers.0.self_attn.v_proj": (0, 1),
+                        "model.layers.0.self_attn.o_proj": (0, 1),
+                    },
+                ),
+            ),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report_path = Path(directory) / "quality-report.json"
+            output_dir = Path(directory) / "candidates"
+            write_quality_report(
+                report_path,
+                width_keep_ratio=0.95,
+                width_group_ids=["layer0.self_attn.head0"],
+                width_group_map=group_map,
+                depth_layers=[],
+            )
+
+            report = materialize_qwen_candidates(
+                QwenCandidateMaterializationConfig(
+                    run_id="materialize-structural-attn",
+                    quality_report_path=report_path,
+                    output_dir=output_dir,
+                ),
+                tokenizer_cls=FakeTokenizer,
+                model_cls=StructuralFakeModel,
+            )
+            saved_config = json.loads((output_dir / "depth1" / "config.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(report.materialized_count, 1)
+        self.assertEqual(saved_config["attn_q_out_features"], 2)
+        self.assertEqual(saved_config["attn_o_in_features"], 2)
+        self.assertEqual(saved_config["attn_num_heads"], 1)
+
+    def test_structural_width_surgery_aggregates_multiple_groups_before_resizing(self):
+        groups = tuple(
+            QwenWidthPruningGroup(
+                group_id=f"layer0.mlp.channel{index}",
+                layer_index=0,
+                target="mlp",
+                kind="mlp_intermediate_channel",
+                module_names=(
+                    "model.layers.0.mlp.gate_proj",
+                    "model.layers.0.mlp.up_proj",
+                    "model.layers.0.mlp.down_proj",
+                ),
+                channel_indices=(index,),
+                module_channel_indices={
+                    "model.layers.0.mlp.gate_proj": (index,),
+                    "model.layers.0.mlp.up_proj": (index,),
+                    "model.layers.0.mlp.down_proj": (index,),
+                },
+            )
+            for index in (1, 3)
+        )
+        group_map = QwenWidthPruningGroupMap(
+            model_id="Qwen/Qwen2-1.5B",
+            discovery_version="qwen-width-pruning-groups-v1",
+            width_targets=("mlp",),
+            layers=(0,),
+            groups=groups,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report_path = Path(directory) / "quality-report.json"
+            output_dir = Path(directory) / "candidates"
+            write_quality_report(
+                report_path,
+                width_keep_ratio=0.95,
+                width_group_ids=["layer0.mlp.channel1", "layer0.mlp.channel3"],
+                width_group_map=group_map,
+                depth_layers=[],
+            )
+
+            report = materialize_qwen_candidates(
+                QwenCandidateMaterializationConfig(
+                    run_id="materialize-structural-aggregate",
+                    quality_report_path=report_path,
+                    output_dir=output_dir,
+                ),
+                tokenizer_cls=FakeTokenizer,
+                model_cls=StructuralFakeModel,
+            )
+            saved_config = json.loads((output_dir / "depth1" / "config.json").read_text(encoding="utf-8"))
+            manifest = json.loads((output_dir / "depth1" / "manifest.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(report.materialized_count, 1)
+        self.assertEqual(saved_config["mlp_gate_out_features"], 2)
+        self.assertEqual(saved_config["mlp_down_in_features"], 2)
+        gate_changes = [
+            module
+            for group in manifest["pruning"]["width_surgery"]["groups"]
+            for module in group["modules"]
+            if module["module"] == "model.layers.0.mlp.gate_proj"
+        ]
+        self.assertTrue(all(change["removed_indices"] == [1, 3] for change in gate_changes))
+
+    def test_unsupported_structural_width_group_fails_early(self):
+        group_map = QwenWidthPruningGroupMap(
+            model_id="Qwen/Qwen2-1.5B",
+            discovery_version="qwen-width-pruning-groups-v1",
+            width_targets=("self_attn",),
+            layers=(0,),
+            groups=(
+                QwenWidthPruningGroup(
+                    group_id="layer0.self_attn.all",
+                    layer_index=0,
+                    target="self_attn",
+                    kind="attention_all_channels",
+                    module_names=("model.layers.0.self_attn.q_proj",),
+                    channel_indices=(0, 1, 2, 3),
+                ),
+            ),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report_path = Path(directory) / "quality-report.json"
+            output_dir = Path(directory) / "candidates"
+            write_quality_report(
+                report_path,
+                width_keep_ratio=0.95,
+                width_group_ids=["layer0.self_attn.all"],
+                width_group_map=group_map,
+                depth_layers=[],
+            )
+
+            report = materialize_qwen_candidates(
+                QwenCandidateMaterializationConfig(
+                    run_id="materialize-unsupported",
+                    quality_report_path=report_path,
+                    output_dir=output_dir,
+                ),
+                tokenizer_cls=FakeTokenizer,
+                model_cls=StructuralFakeModel,
+            )
+
+        self.assertEqual(report.materialized_count, 0)
+        self.assertEqual(report.skipped_count, 1)
+        self.assertIn("unsupported structural width group kind", report.skipped_candidates[0]["reason"])
 
     def test_manifest_exposes_mlflow_lineage_payload_and_logs_artifact(self):
         mlflow = mock.MagicMock()
