@@ -48,6 +48,7 @@ width_group_layer_min="${SLM_QWEN_WIDTH_GROUP_LAYER_MIN:-}"
 width_group_layer_max="${SLM_QWEN_WIDTH_GROUP_LAYER_MAX:-}"
 width_group_targets="${SLM_QWEN_WIDTH_GROUP_TARGETS:-}"
 width_group_max_groups_per_trial="${SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL:-1}"
+width_group_slots_enabled="${SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED:-0}"
 width_group_score_strategy="${SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY:-none}"
 width_group_score_top_k_per_bucket="${SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET:-}"
 namespace="${K3S_MLFLOW_NAMESPACE:-mlflow}"
@@ -80,6 +81,7 @@ Environment:
   SLM_QWEN_WIDTH_GROUP_LAYER_MAX     Optional structured width-group maximum layer.
   SLM_QWEN_WIDTH_GROUP_TARGETS       Optional structured width-group target-family constraint.
   SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL Maximum structured width groups per trial. Default: 1
+  SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED Set to 1 to enable multi-slot structured group selection.
   SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY Width-group scoring strategy: none or weight_magnitude. Default: none
   SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET Optional top-k scored groups retained per target/layer bucket.
   SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK Set to 1 for smoke-only dense width artifact materialization.
@@ -340,6 +342,10 @@ fi
 
 if [[ -n "$width_group_score_top_k_per_bucket" ]]; then
   args+=(--width-group-score-top-k-per-bucket "$width_group_score_top_k_per_bucket")
+fi
+
+if [[ "$width_group_slots_enabled" == "1" ]]; then
+  args+=(--enable-width-group-slots)
 fi
 
 if [[ -n "$run_until" ]]; then
