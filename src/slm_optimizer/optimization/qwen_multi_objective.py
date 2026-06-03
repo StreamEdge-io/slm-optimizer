@@ -692,6 +692,13 @@ def _structured_width_group_choices_from_map(
         return raw_choices
     if config.width_group_score_strategy != "weight_magnitude":
         raise ValueError(f"unsupported width_group_score_strategy: {config.width_group_score_strategy}")
+    missing_scores = tuple(choice.group_id for choice in raw_choices if choice.score is None)
+    if missing_scores:
+        raise ValueError(
+            "width_group_score_strategy=weight_magnitude requires scored width groups; "
+            "regenerate the width-pruning group map with weight magnitudes or disable scoring/top-k. "
+            f"Missing scores for: {', '.join(missing_scores[:10])}"
+        )
     return _rank_and_filter_width_group_choices(
         raw_choices,
         top_k_per_bucket=config.width_group_score_top_k_per_bucket,

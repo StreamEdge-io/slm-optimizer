@@ -671,6 +671,33 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual([choice.score_rank for choice in choices], [1, 2, 1])
         self.assertEqual([choice.score for choice in choices], [0.9, 0.4, 0.2])
 
+    def test_weight_magnitude_scoring_rejects_unscored_group_maps(self):
+        group_map = QwenWidthPruningGroupMap(
+            model_id="tiny-qwen",
+            discovery_version=DISCOVERY_VERSION,
+            width_targets=("self_attn",),
+            layers=(20,),
+            groups=(
+                QwenWidthPruningGroup(
+                    "attn-unscored",
+                    20,
+                    "self_attn",
+                    "attention_head",
+                    ("model.layers.20.self_attn.q_proj",),
+                    (0,),
+                ),
+            ),
+        )
+
+        with self.assertRaisesRegex(ValueError, "requires scored width groups"):
+            _structured_width_group_choices_from_map(
+                QwenMultiObjectiveConfig(
+                    width_group_score_strategy="weight_magnitude",
+                    width_group_score_top_k_per_bucket=1,
+                ),
+                group_map,
+            )
+
     def test_structured_width_group_sampling_preserves_score_metadata(self):
         search_space = QwenMultiObjectiveSearchSpace(
             depth_layer_min=20,
