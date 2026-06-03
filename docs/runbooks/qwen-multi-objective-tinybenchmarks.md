@@ -175,10 +175,24 @@ When width pruning is active and a group map is available, the optimizer samples
 - `width_keep_ratio`
 - `width_target_family`
 - `width_layer_index`
-- `width_group_count`
-- `width_group_id_0`, and additional indexed IDs when `width_group_max_groups_per_trial` is greater than one
+- `width_group_combo_index__...`, keyed by the selected target, layer, and derived group count
 
-The resolved candidate params and recipe still include the exact `width_group_ids` used by the trial. Group IDs are selected only from the discovered dependency-safe map; unknown group references fail validation before objective evaluation. The search space can constrain width group layer range, target family, and maximum groups per trial through `QwenMultiObjectiveSearchSpace`.
+The resolved candidate params and recipe still include `width_group_count` and the exact `width_group_ids` used by the trial. Group IDs are selected only from the discovered dependency-safe map; unknown group references fail validation before objective evaluation. The search space can constrain width group layer range, target family, and maximum groups per trial through `QwenMultiObjectiveSearchSpace`.
+
+`width_keep_ratio` now defines the requested structured width-pruning budget for the selected target/layer bucket. The optimizer computes `1.0 - width_keep_ratio` as the requested prune ratio, converts that into a target affected-channel budget for the bucket, derives a target group count, and then applies `width_group_max_groups_per_trial` as an upper safety cap. For equal-size groups this behaves like a group-count budget. For unequal-size groups, the affected-channel budget is primary and the realized affected channels may differ from the target depending on which dependency-safe groups are selected.
+
+Candidate params, recipes, MLflow params, and report artifacts record requested versus realized budget fields:
+
+- `width_prune_ratio_requested`
+- `width_budget_total_affected_channels`
+- `width_budget_target_affected_channels`
+- `width_budget_target_group_count`
+- `width_budget_realized_group_count`
+- `width_budget_realized_affected_channels`
+- `width_budget_group_count_cap`
+- `width_budget_cap_applied`
+
+For example, with `width_keep_ratio=0.95`, a bucket with 100 one-channel groups requests a 5-channel budget. If `width_group_max_groups_per_trial=3`, only 3 groups can be selected, `width_budget_cap_applied=true`, and reports show the realized 3-channel budget rather than implying a full 5-channel prune occurred.
 
 Width-group slot order is only an Optuna parameterization detail. The optimizer samples later `width_group_id_N` slots from the remaining groups in the selected target/layer bucket, so one trial cannot select the same group twice. After sampling, the resolved mask set is canonicalized by the discovered group ordinal before building `width_group_ids` and `recipe_id`; for example, selecting `groupA` then `groupB` and selecting `groupB` then `groupA` both represent the same mask set and produce the same recipe key. `width_group_count` is capped to the selected bucket size, even when `width_group_max_groups_per_trial` is larger than the available groups.
 
