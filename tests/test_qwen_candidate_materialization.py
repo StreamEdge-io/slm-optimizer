@@ -390,6 +390,89 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
         self.assertEqual(saved_config["attn_o_in_features"], 2)
         self.assertEqual(saved_config["attn_num_heads"], 1)
 
+    def test_width_metadata_is_read_from_quality_search_width_mask_metadata(self):
+        group_map = QwenWidthPruningGroupMap(
+            model_id="Qwen/Qwen2-1.5B",
+            discovery_version="qwen-width-pruning-groups-v1",
+            width_targets=("mlp",),
+            layers=(0,),
+            groups=(
+                QwenWidthPruningGroup(
+                    group_id="layer0.mlp.channel1",
+                    layer_index=0,
+                    target="mlp",
+                    kind="mlp_intermediate_channel",
+                    module_names=(
+                        "model.layers.0.mlp.gate_proj",
+                        "model.layers.0.mlp.up_proj",
+                        "model.layers.0.mlp.down_proj",
+                    ),
+                    channel_indices=(1,),
+                    module_channel_indices={
+                        "model.layers.0.mlp.gate_proj": (1,),
+                        "model.layers.0.mlp.up_proj": (1,),
+                        "model.layers.0.mlp.down_proj": (1,),
+                    },
+                ),
+            ),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report_path = Path(directory) / "quality-report.json"
+            output_dir = Path(directory) / "candidates"
+            write_quality_report(
+                report_path,
+                width_keep_ratio=0.95,
+                width_group_ids=["layer0.mlp.channel1"],
+                width_group_map=group_map,
+                depth_layers=[],
+                width_metadata={
+                    "width_mask_metadata": {
+                        "schema_version": "qwen-width-mask-v1",
+                        "selection_strategy": "structured_groups",
+                        "seed": 123,
+                        "attention_head_dim": None,
+                        "groups": [
+                            {
+                                "group_id": "layer0-mlp-out4",
+                                "layer_index": 0,
+                                "target": "mlp",
+                                "out_features": 4,
+                                "keep_count": 3,
+                                "module_names": [
+                                    "model.layers.0.mlp.gate_proj",
+                                    "model.layers.0.mlp.up_proj",
+                                    "model.layers.0.mlp.down_proj",
+                                ],
+                                "selected_indices": [0, 2, 3],
+                            }
+                        ],
+                    }
+                },
+            )
+
+            report = materialize_qwen_candidates(
+                QwenCandidateMaterializationConfig(
+                    run_id="materialize-width-mask-metadata",
+                    quality_report_path=report_path,
+                    output_dir=output_dir,
+                ),
+                tokenizer_cls=FakeTokenizer,
+                model_cls=StructuralFakeModel,
+            )
+            manifest = json.loads((output_dir / "depth1" / "manifest.json").read_text(encoding="utf-8"))
+            pruning_metadata = json.loads((output_dir / "depth1" / "pruning_metadata.json").read_text(encoding="utf-8"))
+            model_card = (output_dir / "depth1" / "README.md").read_text(encoding="utf-8")
+
+        self.assertEqual(report.materialized_count, 1)
+        self.assertEqual(manifest["pruning"]["width_target_family"], "mlp")
+        self.assertEqual(manifest["pruning"]["width_layer_index"], 0)
+        self.assertEqual(manifest["pruning"]["width_group_count"], 1)
+        self.assertEqual(manifest["pruning"]["width_budget_total_affected_channels"], 4)
+        self.assertEqual(manifest["pruning"]["width_budget_realized_affected_channels"], 1)
+        self.assertEqual(pruning_metadata["pruning"]["width_selection_strategy"], "structured_groups")
+        self.assertIn("Width group IDs", model_card)
+        self.assertEqual(report.candidates[0].mlflow_params()["width_target_family"], "mlp")
+
     def test_structural_width_surgery_aggregates_multiple_groups_before_resizing(self):
         groups = tuple(
             QwenWidthPruningGroup(

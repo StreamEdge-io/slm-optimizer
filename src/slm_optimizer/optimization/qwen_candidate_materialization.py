@@ -361,6 +361,9 @@ def _candidate_width_group_ids(candidate: Mapping[str, object]) -> tuple[str, ..
 
 def _candidate_width_pruning_metadata(candidate: Mapping[str, object]) -> dict[str, object]:
     metadata: dict[str, object] = {}
+    width_mask_metadata = candidate.get("width_mask_metadata")
+    if isinstance(width_mask_metadata, Mapping):
+        metadata.update(_width_mask_pruning_metadata(width_mask_metadata))
     for key in (
         "width_target_family",
         "width_layer_index",
@@ -378,6 +381,50 @@ def _candidate_width_pruning_metadata(candidate: Mapping[str, object]) -> dict[s
         if key in candidate:
             metadata[key] = candidate[key]
     return metadata
+
+
+def _width_mask_pruning_metadata(width_mask_metadata: Mapping[str, object]) -> dict[str, object]:
+    groups = width_mask_metadata.get("groups", ())
+    if not isinstance(groups, Sequence) or isinstance(groups, (str, bytes)):
+        groups = ()
+    group_payloads = tuple(group for group in groups if isinstance(group, Mapping))
+    targets = tuple(sorted({str(group.get("target")) for group in group_payloads if group.get("target") is not None}))
+    layers = tuple(
+        sorted(
+            {
+                int(group["layer_index"])
+                for group in group_payloads
+                if group.get("layer_index") is not None
+            }
+        )
+    )
+    total_channels = sum(_metadata_int(group.get("out_features")) for group in group_payloads)
+    kept_channels = sum(_metadata_int(group.get("keep_count")) for group in group_payloads)
+    pruned_channels = max(0, total_channels - kept_channels)
+    metadata: dict[str, object] = {
+        "width_mask_schema_version": str(width_mask_metadata.get("schema_version", "")),
+        "width_selection_strategy": str(width_mask_metadata.get("selection_strategy", "")),
+        "width_mask_seed": width_mask_metadata.get("seed", ""),
+        "width_attention_head_dim": width_mask_metadata.get("attention_head_dim", ""),
+        "width_group_count": len(group_payloads),
+        "width_budget_total_affected_channels": total_channels,
+        "width_budget_realized_group_count": len(group_payloads),
+        "width_budget_realized_affected_channels": pruned_channels,
+    }
+    if targets:
+        metadata["width_target_family"] = targets[0] if len(targets) == 1 else ",".join(targets)
+        metadata["width_target_families"] = list(targets)
+    if layers:
+        metadata["width_layer_index"] = layers[0] if len(layers) == 1 else ",".join(str(layer) for layer in layers)
+        metadata["width_layer_indices"] = list(layers)
+    return metadata
+
+
+def _metadata_int(value: object) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _load_width_group_map_for_quality_report(
