@@ -27,6 +27,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     KD_OPTIMIZER_SGD,
     MATERIALIZATION_POLICY_LEAN,
     MATERIALIZATION_POLICY_PER_TRIAL,
+    DuplicateStructuredWidthSlotSelection,
     QwenMultiObjectiveConfig,
     QwenMultiObjectiveReport,
     QwenMultiObjectiveSearchSpace,
@@ -1297,6 +1298,77 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(report.trials[1].metrics["materialization.skipped_per_trial"], 1.0)
         self.assertEqual(report.trials[1].latency_p95_seconds, FAILED_TRIAL_LATENCY_P95_SECONDS)
         self.assertEqual([trial.state for trial in study.trials], [optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.PRUNED])
+
+    def test_optuna_duplicate_width_group_slot_sample_is_pruned_without_aborting(self):
+        try:
+            import optuna
+        except ImportError:
+            self.skipTest("optuna is not installed")
+
+        def duplicate_slot_sample(_trial, _search_space):
+            exc = DuplicateStructuredWidthSlotSelection("layer20-mlp-channel0")
+            exc.partial_params = {
+                "depth_layer": 20,
+                "depth_layers": (20,),
+                "depth_removed_layer_count": 1,
+                "width_keep_ratio": 0.9,
+                "width_keep_ratio_source": "global",
+                "width_keep_ratio_target_family": None,
+                "width_keep_ratio_by_target": {},
+                "width_targets": ("mlp",),
+                "width_structured": True,
+                "width_group_slots_enabled": True,
+                "width_group_ids": (),
+                "width_group_count": 0,
+                "width_group_slot_count": 2,
+                "width_group_slots": (),
+                "width_target_family": "duplicate_slot_sample",
+                "width_layer_index": None,
+                "width_duplicate_slot_group_id": "layer20-mlp-channel0",
+                "recipe_id": "depth=20|width=0.9|targets=mlp|duplicate_slot=layer20-mlp-channel0",
+            }
+            raise exc
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.sample_qwen_multi_objective_params",
+            side_effect=duplicate_slot_sample,
+        ):
+            storage_url = f"sqlite:///{Path(directory) / 'study.db'}"
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="optuna-duplicate-slot-prune",
+                    study_name="optuna-duplicate-slot-prune",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=1,
+                    search_space=QwenMultiObjectiveSearchSpace(
+                        depth_layer_min=20,
+                        depth_layer_max=20,
+                        depth_layer_counts=(1,),
+                        width_keep_ratios=(0.9,),
+                        width_targets=("mlp",),
+                        width_group_choices=(
+                            QwenStructuredWidthGroupChoice("layer20-mlp-channel0", 20, "mlp", 0),
+                            QwenStructuredWidthGroupChoice("layer20-mlp-channel1", 20, "mlp", 1),
+                        ),
+                        width_group_max_groups_per_trial=2,
+                        width_group_slots_enabled=True,
+                    ),
+                    use_optuna=True,
+                    optuna_storage_url=storage_url,
+                    materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                    width_group_discovery_enabled=False,
+                    min_free_disk_gb=0.0,
+                )
+            )
+            study = optuna.load_study(study_name="optuna-duplicate-slot-prune", storage=storage_url)
+
+        self.assertEqual(report.pruned_count, 1)
+        self.assertEqual(report.failed_count, 0)
+        self.assertEqual(report.trials[0].state, "PRUNED")
+        self.assertEqual(report.trials[0].metrics["search_space.duplicate_slot_pruned"], 1.0)
+        self.assertEqual(report.trials[0].failure_details["classification"], "duplicate_width_group_slot")
+        self.assertEqual([trial.state for trial in study.trials], [optuna.trial.TrialState.PRUNED])
 
     def test_min_duration_mode_runs_additional_trials_and_reports_stop_reason(self):
         def fake_trial(trial_number, params, config, *, tinybenchmarks_runner):

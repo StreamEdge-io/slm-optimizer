@@ -203,6 +203,15 @@ class _ResidentQualityEvaluatorInitFailure:
         raise RuntimeError(f"resident_quality_runtime_init_failed: {self.error}") from self.error
 
 
+class DuplicateStructuredWidthSlotSelection(ValueError):
+    """Raised when independent structured width slots sample the same group."""
+
+    def __init__(self, group_id: str):
+        super().__init__(f"duplicate structured width group selected across slots: {group_id}")
+        self.group_id = str(group_id)
+        self.partial_params: dict[str, object] = {}
+
+
 @dataclass(frozen=True)
 class QwenMultiObjectiveTrialResult:
     trial_number: int
@@ -3287,12 +3296,16 @@ def _sample_structured_width_params(trial: object, search_space: QwenMultiObject
         "width_targets": tuple(search_space.width_targets),
     }
     if width_keep_ratio < 1.0:
-        structured = _sample_width_group_variables(
-            trial,
-            search_space,
-            width_keep_ratio,
-            target_family=sampled_width_target_family,
-        )
+        try:
+            structured = _sample_width_group_variables(
+                trial,
+                search_space,
+                width_keep_ratio,
+                target_family=sampled_width_target_family,
+            )
+        except DuplicateStructuredWidthSlotSelection as exc:
+            exc.partial_params = _duplicate_slot_pruned_params(params, search_space, exc.group_id)
+            raise
         params.update(structured)
     else:
         params.update(
@@ -3430,7 +3443,7 @@ def _sample_width_group_slots(
             )
         )
         if group_id in selected_by_id:
-            raise ValueError(f"duplicate structured width group selected across slots: {group_id}")
+            raise DuplicateStructuredWidthSlotSelection(group_id)
         selected = next((choice for choice in bucket if choice.group_id == group_id), None)
         if selected is None:
             raise ValueError(f"structured width slot {slot} selected unknown group: {group_id}")
@@ -3468,6 +3481,36 @@ def _sample_width_group_slots(
         "width_budget_cap_applied": bool(budget["cap_applied"]),
         "width_budget_average_group_channels": budget["average_group_channels"],
     }
+
+
+def _duplicate_slot_pruned_params(
+    params: Mapping[str, object],
+    search_space: QwenMultiObjectiveSearchSpace,
+    duplicate_group_id: str,
+) -> dict[str, object]:
+    pruned = dict(params)
+    pruned.update(
+        {
+            "width_structured": True,
+            "width_group_slots_enabled": True,
+            "width_group_ids": (),
+            "width_group_count": 0,
+            "width_group_slot_count": int(search_space.width_group_max_groups_per_trial),
+            "width_group_slots": (),
+            "width_target_family": "duplicate_slot_sample",
+            "width_layer_index": None,
+            "width_duplicate_slot_group_id": str(duplicate_group_id),
+            "width_budget_realized_group_count": 0,
+            "width_budget_realized_affected_channels": 0,
+            "width_budget_group_count_cap": int(search_space.width_group_max_groups_per_trial),
+            "width_budget_cap_applied": False,
+        }
+    )
+    pruned["recipe_id"] = (
+        f"{_recipe_id(_depth_layers_from_params(pruned), float(pruned['width_keep_ratio']), tuple(str(target) for target in pruned['width_targets']))}"
+        f"|duplicate_slot={duplicate_group_id}"
+    )
+    return pruned
 
 
 def _structured_width_available_choices(
@@ -3943,7 +3986,17 @@ def _run_optuna_trials(
     def objective(trial: object) -> tuple[float, float]:
         nonlocal duplicate_candidate_count
         nonlocal exhausted_search_space
-        params = sample_qwen_multi_objective_params(trial, config.search_space)
+        try:
+            params = sample_qwen_multi_objective_params(trial, config.search_space)
+        except DuplicateStructuredWidthSlotSelection as exc:
+            result = _duplicate_slot_pruned_trial_result(
+                int(getattr(trial, "number")),
+                exc.partial_params,
+                config,
+                exc,
+            )
+            trial_results.append(result)
+            raise optuna.TrialPruned(f"duplicate_width_group_slot:{exc.group_id}") from exc
         deduped = _record_qwen_recipe(params, seen_recipe_keys, config.search_space)
         duplicate_candidate_count += int(deduped.duplicate)
         exhausted_search_space = exhausted_search_space or deduped.exhausted_search_space
@@ -4025,7 +4078,23 @@ def _run_optuna_trials_parallel(
         ):
             worker_index = idle_workers.pop(0)
             trial = study.ask()
-            params = sample_qwen_multi_objective_params(trial, config.search_space)
+            try:
+                params = sample_qwen_multi_objective_params(trial, config.search_space)
+            except DuplicateStructuredWidthSlotSelection as exc:
+                trial_number = int(getattr(trial, "number"))
+                result = _duplicate_slot_pruned_trial_result(trial_number, exc.partial_params, config, exc)
+                trial_results.append(result)
+                study.tell(trial, state=optuna.trial.TrialState.PRUNED)
+                _maybe_materialize_checkpoint(
+                    config,
+                    trial_results,
+                    checkpoint_state,
+                    run_tinybenchmarks,
+                    start_monotonic,
+                    baseline_metrics,
+                )
+                idle_workers.insert(0, worker_index)
+                continue
             deduped = _record_qwen_recipe(params, seen_recipe_keys, config.search_space)
             duplicate_candidate_count += int(deduped.duplicate)
             exhausted_search_space = exhausted_search_space or deduped.exhausted_search_space
@@ -4384,6 +4453,60 @@ def _duplicate_pruned_trial_result(
         mlflow_run_id=mlflow_run_id,
         recipe=recipe,
         metrics=metrics,
+        architecture_hash=str(architecture["hash"]),
+        architecture_hash_suffix=str(architecture["hash_suffix"]),
+        architecture_descriptor=dict(architecture["descriptor"]),
+    )
+
+
+def _duplicate_slot_pruned_trial_result(
+    trial_number: int,
+    params: Mapping[str, object],
+    config: QwenMultiObjectiveConfig,
+    exc: DuplicateStructuredWidthSlotSelection,
+) -> QwenMultiObjectiveTrialResult:
+    architecture = _trial_architecture_identity(params, config)
+    candidate_id = f"trial-{trial_number:04d}-{architecture['hash_suffix']}"
+    recipe = _candidate_recipe(candidate_id, params, config, architecture=architecture)
+    metrics = {
+        "objective.benchmark_score": 0.0,
+        "objective.latency_p95_seconds": FAILED_TRIAL_LATENCY_P95_SECONDS,
+        "search_space.duplicate_sampled": 1.0,
+        "search_space.duplicate_resampled": 0.0,
+        "search_space.duplicate_pruned": 1.0,
+        "search_space.duplicate_slot_sampled": 1.0,
+        "search_space.duplicate_slot_pruned": 1.0,
+        "search_space.exhausted": 0.0,
+        "materialization.skipped_per_trial": 1.0,
+        "materialization.retained_artifact": 0.0,
+    }
+    mlflow_run_id = _log_trial_to_mlflow(
+        config,
+        candidate_id,
+        params,
+        metrics,
+        artifact_uri=None,
+        failure_modes=(),
+        architecture=architecture,
+        trial_number=trial_number,
+        trial_state="PRUNED",
+    )
+    return QwenMultiObjectiveTrialResult(
+        trial_number=trial_number,
+        candidate_id=candidate_id,
+        params=dict(params),
+        benchmark_score=0.0,
+        latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+        state="PRUNED",
+        pareto_candidate=False,
+        materialization_policy=config.materialization_policy,
+        materialized=False,
+        artifact_uri=None,
+        mlflow_run_id=mlflow_run_id,
+        recipe=recipe,
+        metrics=metrics,
+        failure_modes=(),
+        failure_details={"classification": "duplicate_width_group_slot", "group_id": exc.group_id},
         architecture_hash=str(architecture["hash"]),
         architecture_hash_suffix=str(architecture["hash_suffix"]),
         architecture_descriptor=dict(architecture["descriptor"]),
