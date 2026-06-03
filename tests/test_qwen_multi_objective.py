@@ -4349,12 +4349,22 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             materialized=True,
             metrics={
                 "tinybenchmarks.composite_score": 0.9,
+                "search.latency_p95_seconds": 0.31,
+                "deployment.latency_p50_seconds": 0.22,
                 "deployment.latency_p95_seconds": 0.25,
+                "deployment.tokens_per_second": 80.0,
+                "deployment.gpu_memory_peak_mb": 4100.0,
+                "deployment.load_time_seconds": 2.5,
                 "benchmark.tokens_per_second": 80.0,
                 "kd.loss_initial": 0.7,
                 "kd.loss_final": 0.4,
                 "kd.wall_clock_seconds": 12.0,
                 "search.wall_clock_seconds": 1.0,
+                "materialization.width_structural_tensor_surgery": 1.0,
+                "materialization.latency_claim_ready": 1.0,
+                "materialization.width_surgery_group_count": 1.0,
+                "latency.calibration.search_to_deployment_error_seconds": -0.06,
+                "latency.calibration.search_to_deployment_error_percent": -19.354839,
                 "benchmark.started_at": 100.0,
                 "benchmark.finished_at": 103.0,
             },
@@ -4381,12 +4391,22 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             materialized=True,
             metrics={
                 "tinybenchmarks.composite_score": 0.85,
+                "search.latency_p95_seconds": 0.24,
+                "deployment.latency_p50_seconds": 0.18,
                 "deployment.latency_p95_seconds": 0.2,
+                "deployment.tokens_per_second": 90.0,
+                "deployment.gpu_memory_peak_mb": 3900.0,
+                "deployment.load_time_seconds": 2.0,
                 "benchmark.tokens_per_second": 90.0,
                 "kd.loss_initial": 0.8,
                 "kd.loss_final": 0.5,
                 "kd.wall_clock_seconds": 10.0,
                 "search.wall_clock_seconds": 2.0,
+                "materialization.width_structural_tensor_surgery": 1.0,
+                "materialization.latency_claim_ready": 1.0,
+                "materialization.width_surgery_group_count": 1.0,
+                "latency.calibration.search_to_deployment_error_seconds": -0.04,
+                "latency.calibration.search_to_deployment_error_percent": -16.666667,
                 "benchmark.started_at": 110.0,
                 "benchmark.finished_at": 112.0,
             },
@@ -4461,9 +4481,11 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             _write_reports(Path(directory), report, ())
             payload = json.loads((Path(directory) / "qwen-multi-objective-report.json").read_text(encoding="utf-8"))
+            tradeoff = json.loads((Path(directory) / "qwen-ranked-tradeoff-table.json").read_text(encoding="utf-8"))
             markdown = (Path(directory) / "qwen-finalist-summary.md").read_text(encoding="utf-8")
 
         row = payload["finalist_performance_summary"][0]
+        validation_row = payload["structural_materialization_validation_summary"][0]
         finalist_ids = {row["candidate_id"] for row in payload["finalist_performance_summary"]}
         self.assertEqual(payload["baseline_performance_summary"]["tinybenchmarks_composite_score"], 1.0)
         self.assertNotIn("failed-finalist", finalist_ids)
@@ -4472,6 +4494,20 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(row["latency_proportion_of_baseline"], 0.5)
         self.assertEqual(row["throughput_proportion_of_baseline"], 0.8)
         self.assertEqual(row["kd_knowledge_recovery_proportion"], 0.9)
+        self.assertEqual(row["width_materialization"], "structural_tensor_surgery")
+        self.assertTrue(row["latency_claim_ready"])
+        self.assertEqual(row["deployment_latency_p50_seconds"], 0.22)
+        self.assertEqual(row["deployment_gpu_memory_peak_mb"], 4100.0)
+        self.assertEqual(row["deployment_load_time_seconds"], 2.5)
+        self.assertEqual(row["latency_calibration_error_percent"], -19.354839)
+        self.assertEqual(validation_row["width_materialization"], "structural_tensor_surgery")
+        self.assertTrue(validation_row["latency_claim_ready"])
+        self.assertEqual(validation_row["search_latency_p95_seconds"], 0.31)
+        self.assertEqual(validation_row["deployment_latency_p95_seconds"], 0.25)
+        self.assertEqual(validation_row["width_surgery_group_count"], 1.0)
+        self.assertEqual(tradeoff[0]["width_materialization"], "structural_tensor_surgery")
+        self.assertTrue(tradeoff[0]["latency_claim_ready"])
+        self.assertEqual(tradeoff[0]["latency_calibration_error_percent"], -19.354839)
         self.assertIn("attn", row["pruning_intervention"])
         self.assertIn("group_ids [layer20-self_attn-head0]", row["pruning_intervention"])
         self.assertNotIn("groups 1", row["pruning_intervention"])
@@ -4482,6 +4518,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         )
         self.assertIn("attn", markdown)
         self.assertIn("topk-mlp", markdown)
+        self.assertIn("Structural Materialization Validation", markdown)
+        self.assertIn("structural_tensor_surgery", markdown)
         self.assertIn("Failed Finalists", markdown)
         self.assertIn("failed-finalist", markdown)
 
