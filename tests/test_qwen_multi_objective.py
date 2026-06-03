@@ -3081,6 +3081,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     {
                         "tinybenchmarks.composite_score": 0.9,
                         "objective.benchmark_score": 0.9,
+                        "baseline_worker.task_coverage_count": 1.0,
                         "latency_p50_seconds": 0.08,
                         "latency_p95_seconds": 0.1,
                         "tokens_per_second": 100.0,
@@ -3093,6 +3094,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     {
                         "tinybenchmarks.composite_score": 0.94,
                         "objective.benchmark_score": 0.94,
+                        "baseline_worker.task_coverage_count": 1.0,
                         "latency_p50_seconds": 0.09,
                         "latency_p95_seconds": 0.11,
                         "tokens_per_second": 110.0,
@@ -3121,6 +3123,33 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         )
         self.assertEqual(warning["baseline.gpu.latency_p95_spread_warning"], 1.0)
         self.assertEqual(warning["baseline.latency_p95_seconds"], 0.14)
+
+    def test_parallel_baseline_composite_score_is_weighted_by_task_coverage(self):
+        merged = _merge_parallel_baseline_metrics(
+            (
+                (
+                    "0",
+                    {
+                        "tinybenchmarks.composite_score": 0.8,
+                        "objective.benchmark_score": 0.8,
+                        "baseline_worker.task_coverage_count": 2.0,
+                    },
+                ),
+                (
+                    "1",
+                    {
+                        "tinybenchmarks.composite_score": 1.0,
+                        "objective.benchmark_score": 1.0,
+                        "baseline_worker.task_coverage_count": 1.0,
+                    },
+                ),
+            )
+        )
+
+        self.assertEqual(merged["baseline.gpu.0.baseline_worker.task_coverage_count"], 2.0)
+        self.assertEqual(merged["baseline.gpu.1.baseline_worker.task_coverage_count"], 1.0)
+        self.assertEqual(merged["baseline.tinybenchmarks.composite_score"], 0.866667)
+        self.assertEqual(merged["baseline.objective.benchmark_score"], 0.866667)
 
     def test_search_gpu_devices_parse_and_parallelism(self):
         self.assertEqual(_parse_search_gpu_devices("0, 1,GPU-abc:def"), ("0", "1", "GPU-abc:def"))

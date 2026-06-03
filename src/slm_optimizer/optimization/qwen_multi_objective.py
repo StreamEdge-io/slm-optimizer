@@ -1569,6 +1569,7 @@ def _run_baseline_worker(
     if tinybench_report.failure_modes:
         raise RuntimeError(";".join(tinybench_report.failure_modes))
     metrics.update(tinybench_report.mlflow_metrics())
+    metrics["baseline_worker.task_coverage_count"] = float(max(1, len(benchmark_tasks)))
 
     benchmark_report = benchmark_qwen_candidates(
         QwenCandidateBenchmarkConfig(
@@ -3101,6 +3102,7 @@ def _merge_parallel_baseline_metrics(worker_metrics: Sequence[tuple[str, Mapping
         "baseline.parallel_enabled": 1.0,
     }
     tinybench_by_key: dict[str, list[float]] = {}
+    weighted_tinybench_by_key: dict[str, list[tuple[float, float]]] = {}
     latencies: list[float] = []
     p50s: list[float] = []
     throughputs: list[float] = []
@@ -3110,9 +3112,12 @@ def _merge_parallel_baseline_metrics(worker_metrics: Sequence[tuple[str, Mapping
 
     for gpu_device, metrics in worker_metrics:
         token = _safe_metric_key(_safe_evidence_token(gpu_device))
+        coverage_weight = _positive_float(metrics.get("baseline_worker.task_coverage_count")) or 1.0
         for key, value in metrics.items():
             merged[f"baseline.gpu.{token}.{key}"] = float(value)
-            if key.startswith("tinybenchmarks.") or key == "objective.benchmark_score":
+            if key in {"tinybenchmarks.composite_score", "objective.benchmark_score"}:
+                weighted_tinybench_by_key.setdefault(key, []).append((float(value), coverage_weight))
+            elif key.startswith("tinybenchmarks."):
                 tinybench_by_key.setdefault(key, []).append(float(value))
         _append_positive(metrics.get("latency_p95_seconds"), latencies)
         _append_positive(metrics.get("latency_p50_seconds"), p50s)
@@ -3123,6 +3128,13 @@ def _merge_parallel_baseline_metrics(worker_metrics: Sequence[tuple[str, Mapping
 
     for key, values in tinybench_by_key.items():
         merged[f"baseline.{key}"] = round(sum(values) / len(values), 6)
+    for key, weighted_values in weighted_tinybench_by_key.items():
+        total_weight = sum(weight for _, weight in weighted_values)
+        if total_weight > 0:
+            merged[f"baseline.{key}"] = round(
+                sum(value * weight for value, weight in weighted_values) / total_weight,
+                6,
+            )
     if "baseline.tinybenchmarks.composite_score" in merged:
         merged["baseline.objective.benchmark_score"] = merged["baseline.tinybenchmarks.composite_score"]
 
