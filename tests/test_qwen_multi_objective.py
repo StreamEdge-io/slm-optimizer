@@ -46,6 +46,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _effective_benchmark_parallelism,
     _effective_baseline_parallelism,
     _effective_search_parallelism,
+    _ensure_quality_report_width_group_map,
     _log_baseline_to_mlflow,
     _log_trial_to_mlflow,
     _log_report_summary_to_mlflow,
@@ -1775,6 +1776,26 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertTrue(report.trials[0].recipe["pruning"]["width_structured"])
         search_config = resident_evaluator.evaluate.call_args.args[0]
         self.assertEqual(search_config.width_pruning_group_map_path, report.width_pruning_group_map_path)
+
+    def test_root_width_group_map_is_available_to_trial_materialization(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            source = output_dir / "qwen-width-pruning-group-map.json"
+            quality_dir = output_dir / "trial-0001" / "quality"
+            quality_dir.mkdir(parents=True)
+            source.write_text('{"schema_version":"test"}', encoding="utf-8")
+
+            _ensure_quality_report_width_group_map(
+                QwenMultiObjectiveConfig(
+                    output_dir=output_dir,
+                    width_pruning_group_map_path=str(source),
+                ),
+                quality_dir,
+            )
+
+            copied = quality_dir / "qwen-width-pruning-group-map.json"
+            self.assertTrue(copied.exists())
+            self.assertEqual(copied.read_text(encoding="utf-8"), source.read_text(encoding="utf-8"))
 
     def test_lean_policy_proxy_score_prevents_every_trial_becoming_pareto(self):
         quality_results = [fake_quality_report(loss_regression) for loss_regression in (0.01, 0.03, 0.05)]

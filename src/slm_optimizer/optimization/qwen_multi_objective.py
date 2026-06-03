@@ -810,6 +810,22 @@ def _with_resident_width_pruning_group_map(
     )
 
 
+def _ensure_quality_report_width_group_map(config: QwenMultiObjectiveConfig, quality_dir: Path) -> None:
+    if not config.width_pruning_group_map_path:
+        return
+    source = Path(config.width_pruning_group_map_path)
+    target = quality_dir / "qwen-width-pruning-group-map.json"
+    if not source.exists() or target.exists():
+        return
+    try:
+        if source.resolve() == target.resolve():
+            return
+    except FileNotFoundError:
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, target)
+
+
 def _rank_trials(
     trial_results: Sequence[QwenMultiObjectiveTrialResult],
     pareto_numbers: set[int],
@@ -991,6 +1007,7 @@ def run_qwen_multi_objective_trial(
             )
 
         failure_stage = "materialization"
+        _ensure_quality_report_width_group_map(config, quality_dir)
         materialization_report = materialize_qwen_candidates(
             QwenCandidateMaterializationConfig(
                 run_id=f"{config.run_id}-{candidate_id}",
@@ -2256,6 +2273,7 @@ def _materialize_lean_calibration_candidate(
     benchmark_started_at = time.time()
     try:
         _ensure_min_free_disk(config.output_dir, config.min_free_disk_gb)
+        _ensure_quality_report_width_group_map(config, quality_dir)
         materialization_report = materialize_qwen_candidates(
             QwenCandidateMaterializationConfig(
                 run_id=f"{config.run_id}-{result.candidate_id}-{stage_name}",
