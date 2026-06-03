@@ -47,6 +47,8 @@ width_group_layer_min="${SLM_QWEN_WIDTH_GROUP_LAYER_MIN:-}"
 width_group_layer_max="${SLM_QWEN_WIDTH_GROUP_LAYER_MAX:-}"
 width_group_targets="${SLM_QWEN_WIDTH_GROUP_TARGETS:-}"
 width_group_max_groups_per_trial="${SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL:-1}"
+width_group_score_strategy="${SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY:-none}"
+width_group_score_top_k_per_bucket="${SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET:-}"
 namespace="${K3S_MLFLOW_NAMESPACE:-mlflow}"
 secret_name="${K3S_MLFLOW_SECRET_NAME:-mlflow-stack-secrets}"
 mlflow_port="${K3S_MLFLOW_PORT:-15000}"
@@ -76,6 +78,8 @@ Environment:
   SLM_QWEN_WIDTH_GROUP_LAYER_MAX     Optional structured width-group maximum layer.
   SLM_QWEN_WIDTH_GROUP_TARGETS       Optional structured width-group target-family constraint.
   SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL Maximum structured width groups per trial. Default: 1
+  SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY Width-group scoring strategy: none or weight_magnitude. Default: none
+  SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET Optional top-k scored groups retained per target/layer bucket.
   SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK Set to 1 for smoke-only dense width artifact materialization.
   SLM_QWEN_BENCHMARK_ITERATIONS      Latency benchmark iterations. Default: 3
   SLM_QWEN_BASELINE_GPU_DEVICES      Optional comma-separated GPU IDs for parallel baseline accuracy/latency benchmarking.
@@ -251,6 +255,7 @@ args=(
   --width-keep-ratios "$width_keep_ratios"
   --width-targets "$width_targets"
   --width-group-max-groups-per-trial "$width_group_max_groups_per_trial"
+  --width-group-score-strategy "$width_group_score_strategy"
   --benchmark-iterations "$benchmark_iterations"
   --benchmark-max-new-tokens "$benchmark_tokens"
   --baseline-max-parallelism "$baseline_max_parallelism"
@@ -328,6 +333,10 @@ fi
 
 if [[ -n "$width_group_targets" ]]; then
   args+=(--width-group-targets "$width_group_targets")
+fi
+
+if [[ -n "$width_group_score_top_k_per_bucket" ]]; then
+  args+=(--width-group-score-top-k-per-bucket "$width_group_score_top_k_per_bucket")
 fi
 
 if [[ -n "$run_until" ]]; then

@@ -33,6 +33,8 @@ width_group_layer_min="${SLM_QWEN_WIDTH_GROUP_LAYER_MIN:-}"
 width_group_layer_max="${SLM_QWEN_WIDTH_GROUP_LAYER_MAX:-}"
 width_group_targets="${SLM_QWEN_WIDTH_GROUP_TARGETS:-}"
 width_group_max_groups_per_trial="${SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL:-1}"
+width_group_score_strategy="${SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY:-none}"
+width_group_score_top_k_per_bucket="${SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET:-}"
 depth_layer_min="${SLM_QWEN_DEPTH_LAYER_MIN:-20}"
 depth_layer_max="${SLM_QWEN_DEPTH_LAYER_MAX:-26}"
 depth_layer_counts="${SLM_QWEN_DEPTH_LAYER_COUNTS:-1,2}"
@@ -180,6 +182,8 @@ Environment:
   SLM_QWEN_WIDTH_GROUP_LAYER_MAX       Optional structured width-group maximum layer.
   SLM_QWEN_WIDTH_GROUP_TARGETS         Optional structured width-group target-family constraint.
   SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL Maximum structured width groups per trial. Default: 1
+  SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY  Width-group scoring strategy: none or weight_magnitude. Default: none
+  SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET Optional top-k scored groups retained per target/layer bucket.
   SLM_QWEN_DEPTH_LAYER_MIN              Optional depth layer minimum index.
   SLM_QWEN_DEPTH_LAYER_MAX              Optional depth layer maximum index.
   SLM_QWEN_DEPTH_LAYER_COUNTS           Optional comma-separated depth removal window sizes (e.g. 1,2).
@@ -308,6 +312,8 @@ sed \
   -e "s|__WIDTH_GROUP_LAYER_MAX__|$width_group_layer_max|g" \
   -e "s|__WIDTH_GROUP_TARGETS__|$width_group_targets|g" \
   -e "s|__WIDTH_GROUP_MAX_GROUPS_PER_TRIAL__|$width_group_max_groups_per_trial|g" \
+  -e "s|__WIDTH_GROUP_SCORE_STRATEGY__|$width_group_score_strategy|g" \
+  -e "s|__WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET__|$width_group_score_top_k_per_bucket|g" \
   -e "s|__DEPTH_LAYER_MIN__|$depth_layer_min|g" \
   -e "s|__DEPTH_LAYER_MAX__|$depth_layer_max|g" \
   -e "s|__DEPTH_LAYER_COUNTS__|$depth_layer_counts|g" \
