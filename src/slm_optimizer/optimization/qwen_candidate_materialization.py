@@ -242,7 +242,6 @@ def _materialize_one_candidate(
         local_files_only=config.local_files_only,
         trust_remote_code=True,
     )
-    original_layer_count, final_layer_count = _apply_depth_materialization(model, depth_layers)
     width_materialization = "none"
     width_surgery: Mapping[str, object] = {}
     width_group_map_hash = ""
@@ -255,6 +254,7 @@ def _materialize_one_candidate(
         else:
             _apply_dense_width_fallback(model, width_keep_ratio, width_targets)
             width_materialization = "dense_mask_fallback"
+    original_layer_count, final_layer_count = _apply_depth_materialization(model, depth_layers)
     model.save_pretrained(candidate_dir)
     tokenizer.save_pretrained(candidate_dir)
 
@@ -361,6 +361,9 @@ def _candidate_width_group_ids(candidate: Mapping[str, object]) -> tuple[str, ..
 
 def _candidate_width_pruning_metadata(candidate: Mapping[str, object]) -> dict[str, object]:
     metadata: dict[str, object] = {}
+    width_mask_metadata = candidate.get("width_mask_metadata")
+    if isinstance(width_mask_metadata, Mapping):
+        metadata.update(_width_mask_pruning_metadata(width_mask_metadata))
     for key in (
         "width_target_family",
         "width_layer_index",
@@ -378,6 +381,50 @@ def _candidate_width_pruning_metadata(candidate: Mapping[str, object]) -> dict[s
         if key in candidate:
             metadata[key] = candidate[key]
     return metadata
+
+
+def _width_mask_pruning_metadata(width_mask_metadata: Mapping[str, object]) -> dict[str, object]:
+    groups = width_mask_metadata.get("groups", ())
+    if not isinstance(groups, Sequence) or isinstance(groups, (str, bytes)):
+        groups = ()
+    group_payloads = tuple(group for group in groups if isinstance(group, Mapping))
+    targets = tuple(sorted({str(group.get("target")) for group in group_payloads if group.get("target") is not None}))
+    layers = tuple(
+        sorted(
+            {
+                int(group["layer_index"])
+                for group in group_payloads
+                if group.get("layer_index") is not None
+            }
+        )
+    )
+    total_channels = sum(_metadata_int(group.get("out_features")) for group in group_payloads)
+    kept_channels = sum(_metadata_int(group.get("keep_count")) for group in group_payloads)
+    pruned_channels = max(0, total_channels - kept_channels)
+    metadata: dict[str, object] = {
+        "width_mask_schema_version": str(width_mask_metadata.get("schema_version", "")),
+        "width_selection_strategy": str(width_mask_metadata.get("selection_strategy", "")),
+        "width_mask_seed": width_mask_metadata.get("seed", ""),
+        "width_attention_head_dim": width_mask_metadata.get("attention_head_dim", ""),
+        "width_group_count": len(group_payloads),
+        "width_budget_total_affected_channels": total_channels,
+        "width_budget_realized_group_count": len(group_payloads),
+        "width_budget_realized_affected_channels": pruned_channels,
+    }
+    if targets:
+        metadata["width_target_family"] = targets[0] if len(targets) == 1 else ",".join(targets)
+        metadata["width_target_families"] = list(targets)
+    if layers:
+        metadata["width_layer_index"] = layers[0] if len(layers) == 1 else ",".join(str(layer) for layer in layers)
+        metadata["width_layer_indices"] = list(layers)
+    return metadata
+
+
+def _metadata_int(value: object) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _load_width_group_map_for_quality_report(
@@ -409,9 +456,10 @@ def _apply_structural_width_surgery(
         raise ValueError(f"unknown structural width_group_ids: {', '.join(missing)}")
     modules = dict(model.named_modules())
     selected_groups = tuple(groups_by_id[group_id] for group_id in width_group_ids)
+    prunable_kv_keys = _fully_selected_attention_kv_keys(group_map.groups, width_group_ids)
     module_operations: dict[str, dict[str, object]] = {}
     for group in selected_groups:
-        for module_name, axis, indices in _group_module_operations(group):
+        for module_name, axis, indices in _group_module_operations(group, prunable_kv_keys=prunable_kv_keys):
             operation = module_operations.setdefault(
                 module_name,
                 {"axis": axis, "indices": set(), "group_ids": []},
@@ -430,8 +478,12 @@ def _apply_structural_width_surgery(
             module_changes[module_name] = _prune_linear_in_features(module, module_name, removed_indices)
         else:
             raise ValueError(f"unsupported structural width axis {operation['axis']!r} for {module_name}")
-    _update_attention_head_metadata(modules, selected_groups)
-    changes = [_group_surgery_record(group, _module_changes_for_group(group, module_changes)) for group in selected_groups]
+    _update_attention_head_metadata(modules, selected_groups, prunable_kv_keys)
+    _update_config_for_structural_width_surgery(model, modules, module_changes)
+    changes = [
+        _group_surgery_record(group, _module_changes_for_group(group, module_changes, prunable_kv_keys))
+        for group in selected_groups
+    ]
     return {
         "schema_version": "qwen-width-structural-surgery-v1",
         "group_count": len(changes),
@@ -439,11 +491,15 @@ def _apply_structural_width_surgery(
     }
 
 
-def _group_module_operations(group: QwenWidthPruningGroup) -> tuple[tuple[str, str, tuple[int, ...]], ...]:
+def _group_module_operations(
+    group: QwenWidthPruningGroup,
+    *,
+    prunable_kv_keys: set[tuple[tuple[str, tuple[int, ...]], ...]] | None = None,
+) -> tuple[tuple[str, str, tuple[int, ...]], ...]:
     if group.kind == "mlp_intermediate_channel":
         return tuple(_mlp_width_group_operations(group))
     if group.kind == "attention_head":
-        return tuple(_attention_width_group_operations(group))
+        return tuple(_attention_width_group_operations(group, prunable_kv_keys=prunable_kv_keys))
     raise ValueError(f"unsupported structural width group kind {group.kind!r} for {group.group_id}")
 
 
@@ -460,12 +516,20 @@ def _mlp_width_group_operations(group: QwenWidthPruningGroup) -> tuple[tuple[str
     return tuple(operations)
 
 
-def _attention_width_group_operations(group: QwenWidthPruningGroup) -> tuple[tuple[str, str, tuple[int, ...]], ...]:
+def _attention_width_group_operations(
+    group: QwenWidthPruningGroup,
+    *,
+    prunable_kv_keys: set[tuple[tuple[str, tuple[int, ...]], ...]] | None = None,
+) -> tuple[tuple[str, str, tuple[int, ...]], ...]:
     module_indices = _module_channel_indices(group)
+    kv_key = _attention_kv_share_key(group)
     operations: list[tuple[str, str, tuple[int, ...]]] = []
     for module_name, indices in module_indices.items():
-        if module_name.endswith(("q_proj", "k_proj", "v_proj")):
+        if module_name.endswith("q_proj"):
             operations.append((module_name, "out_features", tuple(indices)))
+        elif module_name.endswith(("k_proj", "v_proj")):
+            if prunable_kv_keys is None or (kv_key is not None and kv_key in prunable_kv_keys):
+                operations.append((module_name, "out_features", tuple(indices)))
         elif module_name.endswith("o_proj"):
             operations.append((module_name, "in_features", tuple(indices)))
         else:
@@ -473,8 +537,42 @@ def _attention_width_group_operations(group: QwenWidthPruningGroup) -> tuple[tup
     return tuple(operations)
 
 
-def _update_attention_head_metadata(modules: Mapping[str, Any], groups: Sequence[QwenWidthPruningGroup]) -> None:
+def _attention_kv_share_key(group: QwenWidthPruningGroup) -> tuple[tuple[str, tuple[int, ...]], ...] | None:
+    if group.kind != "attention_head":
+        return None
+    module_indices = _module_channel_indices(group)
+    kv_items = tuple(
+        sorted(
+            (module_name, tuple(indices))
+            for module_name, indices in module_indices.items()
+            if module_name.endswith(("k_proj", "v_proj"))
+        )
+    )
+    return kv_items or None
+
+
+def _fully_selected_attention_kv_keys(
+    groups: Sequence[QwenWidthPruningGroup],
+    selected_group_ids: Sequence[str],
+) -> set[tuple[tuple[str, tuple[int, ...]], ...]]:
+    selected = set(str(group_id) for group_id in selected_group_ids)
+    grouped: dict[tuple[tuple[str, tuple[int, ...]], ...], set[str]] = {}
+    for group in groups:
+        key = _attention_kv_share_key(group)
+        if key is None:
+            continue
+        grouped.setdefault(key, set()).add(group.group_id)
+    return {key for key, group_ids in grouped.items() if group_ids <= selected}
+
+
+def _update_attention_head_metadata(
+    modules: Mapping[str, Any],
+    groups: Sequence[QwenWidthPruningGroup],
+    prunable_kv_keys: set[tuple[tuple[str, tuple[int, ...]], ...]],
+) -> None:
     heads_removed_by_module: dict[str, int] = {}
+    kv_heads_removed_by_module: dict[str, int] = {}
+    counted_kv_keys: set[tuple[str, tuple[tuple[str, tuple[int, ...]], ...]]] = set()
     for group in groups:
         if group.kind != "attention_head":
             continue
@@ -483,6 +581,11 @@ def _update_attention_head_metadata(modules: Mapping[str, Any], groups: Sequence
             continue
         parent_name = next(iter(module_indices)).rsplit(".", 1)[0]
         heads_removed_by_module[parent_name] = heads_removed_by_module.get(parent_name, 0) + 1
+        kv_key = _attention_kv_share_key(group)
+        counted_key = (parent_name, kv_key) if kv_key is not None else None
+        if kv_key is not None and kv_key in prunable_kv_keys and counted_key not in counted_kv_keys:
+            kv_heads_removed_by_module[parent_name] = kv_heads_removed_by_module.get(parent_name, 0) + 1
+            counted_kv_keys.add(counted_key)
     for module_name, removed_heads in heads_removed_by_module.items():
         attention_module = modules.get(module_name)
         if attention_module is None:
@@ -490,14 +593,47 @@ def _update_attention_head_metadata(modules: Mapping[str, Any], groups: Sequence
         for attr in ("num_heads", "num_attention_heads"):
             if hasattr(attention_module, attr):
                 setattr(attention_module, attr, max(1, int(getattr(attention_module, attr)) - removed_heads))
+        removed_kv_heads = kv_heads_removed_by_module.get(module_name, 0)
+        if removed_kv_heads and hasattr(attention_module, "num_key_value_heads"):
+            setattr(
+                attention_module,
+                "num_key_value_heads",
+                max(1, int(getattr(attention_module, "num_key_value_heads")) - removed_kv_heads),
+            )
+
+
+def _update_config_for_structural_width_surgery(
+    model: Any,
+    modules: Mapping[str, Any],
+    module_changes: Mapping[str, Mapping[str, object]],
+) -> None:
+    config = getattr(model, "config", None)
+    if config is None:
+        return
+    for module_name in module_changes:
+        if module_name.endswith("mlp.gate_proj"):
+            module = modules.get(module_name)
+            if module is not None and hasattr(config, "intermediate_size"):
+                setattr(config, "intermediate_size", int(getattr(module, "out_features")))
+        if module_name.endswith("self_attn.q_proj"):
+            attention_module = modules.get(module_name.rsplit(".", 1)[0])
+            for attr in ("num_attention_heads", "num_heads"):
+                if attention_module is not None and hasattr(attention_module, attr) and hasattr(config, "num_attention_heads"):
+                    setattr(config, "num_attention_heads", max(1, int(getattr(attention_module, attr))))
+                    break
+        if module_name.endswith("self_attn.k_proj"):
+            attention_module = modules.get(module_name.rsplit(".", 1)[0])
+            if attention_module is not None and hasattr(attention_module, "num_key_value_heads") and hasattr(config, "num_key_value_heads"):
+                setattr(config, "num_key_value_heads", max(1, int(getattr(attention_module, "num_key_value_heads"))))
 
 
 def _module_changes_for_group(
     group: QwenWidthPruningGroup,
     module_changes: Mapping[str, Mapping[str, object]],
+    prunable_kv_keys: set[tuple[tuple[str, tuple[int, ...]], ...]] | None = None,
 ) -> tuple[Mapping[str, object], ...]:
     changes: list[Mapping[str, object]] = []
-    for module_name, _, indices in _group_module_operations(group):
+    for module_name, _, indices in _group_module_operations(group, prunable_kv_keys=prunable_kv_keys):
         change = dict(module_changes[module_name])
         change["group_removed_indices"] = list(indices)
         changes.append(change)
