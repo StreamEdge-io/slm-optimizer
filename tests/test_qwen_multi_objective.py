@@ -41,6 +41,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _launch_benchmark_worker_subprocess,
     _baseline_worker_task_batches,
     _CheckpointTrigger,
+    _align_qwen_kd_logits_and_mask,
     _checkpoint_selection_for_trigger,
     _classify_trial_failure,
     _effective_benchmark_parallelism,
@@ -3496,6 +3497,29 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(kd_payload["epochs"], 2)
         self.assertEqual(kd_payload["optimizer"], KD_OPTIMIZER_SGD)
         self.assertTrue(kd_payload["teacher_student_same_device"])
+
+    def test_qwen_kd_logits_align_to_common_sequence_length(self):
+        teacher_logits = torch.randn(2, 12, 8)
+        student_logits = torch.randn(2, 11, 8)
+        token_mask = torch.ones(2, 12, dtype=torch.bool)
+
+        aligned_teacher, aligned_student, aligned_mask = _align_qwen_kd_logits_and_mask(
+            teacher_logits,
+            student_logits,
+            token_mask,
+        )
+
+        self.assertEqual(tuple(aligned_teacher.shape), (2, 11, 8))
+        self.assertEqual(tuple(aligned_student.shape), (2, 11, 8))
+        self.assertEqual(tuple(aligned_mask.shape), (2, 11))
+
+    def test_qwen_kd_logits_reject_vocab_size_mismatch(self):
+        with self.assertRaisesRegex(RuntimeError, "qwen_kd_vocab_size_mismatch"):
+            _align_qwen_kd_logits_and_mask(
+                torch.randn(2, 11, 8),
+                torch.randn(2, 11, 7),
+                torch.ones(2, 11, dtype=torch.bool),
+            )
 
     def test_qwen_teacher_student_kd_rejects_single_gpu_adamw_without_override(self):
         with self.assertRaisesRegex(RuntimeError, "single_gpu_adamw"):
