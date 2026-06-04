@@ -650,6 +650,14 @@ Ranking and finalist selection conclude successfully when the Pareto front is co
 
 `reporting` concludes successfully when the final report, Pareto/trade-off artifacts, Prometheus metrics, and MLflow summary are written, `reporting complete` is emitted, and the command returns a `QwenMultiObjectiveReport`.
 
+## CLI and Kubernetes Job exit-code contract
+
+The optimizer distinguishes hard run failures from completed runs that discovered failed candidates. A run that reaches a successful stop reason (`trial_count_reached`, `deadline_reached`, `min_duration_satisfied`, `search_space_exhausted`, or `max_deadline_trials_reached`) and has at least one completed candidate exits `0` by default when every failed trial or finalist has a structured failure classification in `failure_details`. The failed candidates still remain visible in `qwen-multi-objective-report.json`, `qwen-finalist-summary.md`, MLflow candidate tags, MLflow summary metrics, and Prometheus metrics.
+
+The optimizer exits non-zero when no candidate completed, when the stop reason is not a successful stop reason, when a failed candidate is unclassified, or when strict mode is enabled. Use `SLM_QWEN_FAIL_HARD_ON_CANDIDATE_FAILURES=1` or `--fail-hard-on-candidate-failures` for CI or strict smoke tests that should fail the Kubernetes Job when any trial or finalist fails.
+
+The selected decision is written to `exit_decision` in `qwen-multi-objective-report.json`, the `Exit Decision` section in `qwen-finalist-summary.md`, summary MLflow params/tags/metrics, and `qwen-optimizer-metrics.prom`. The CLI also prints a `qwen optimizer exit decision` line that includes the exit code, reason, stop reason, completed/failed counts, classified/unclassified failure counts, and fail-hard setting.
+
 If `optuna` or `lm_eval` is missing, install dependencies first:
 
 ```bash
@@ -672,14 +680,21 @@ Alternatively, set `SLM_QWEN_INSTALL_BENCHMARK_DEPS=1` for the toaster script to
 - `qwen-multi-objective-trials.csv`
 - `qwen-pareto-front.json`
 - `qwen-ranked-tradeoff-table.json`
-- `qwen-finalist-summary.md`: Markdown finalist report with baseline metrics, finalist quality/latency/throughput, structural materialization validation, failed finalists, quality assessment, operational settings, and stage timing
+- `qwen-finalist-summary.md`: Markdown finalist report with baseline metrics, finalist quality/latency/throughput, structural materialization validation, failed finalists, quality assessment, operational settings, exit decision, and stage timing
 - `qwen-checkpoint-materialization-report.json`: present only when checkpoint materialization is enabled and at least one checkpoint runs
 - `baseline/qwen-baseline-report.json`: original-model quality, tinyBenchmarks, latency, throughput, and memory metrics
 - lean mode: per-trial quality reports and recipe/metric records for every trial, plus finalist-only materialization, tinyBenchmarks, and latency benchmark reports under each finalist trial directory
 - per-trial mode: per-trial quality, materialization, tinyBenchmarks, and latency benchmark reports
 - `benchmark-worker-evidence/*.jsonl`: per-worker start, GPU assignment, candidate completion, and Python exception events for parallel finalist benchmarking
 - `benchmark-worker-failures/*.json`: per-candidate structured failure evidence when a parallel benchmark worker fails or exits abruptly
-- `qwen-optimizer-metrics.prom`: Prometheus textfile metrics for trials, finalists, materialized candidates, calibrated candidates, failures, disk free space, and per-trial latency state
+- `qwen-optimizer-metrics.prom`: Prometheus textfile metrics for trials, finalists, materialized candidates, calibrated candidates, failures, exit decision, disk free space, and per-trial latency state
+
+Report-level exit fields include:
+
+- `exit_decision.exit_code`: process exit code selected for the run
+- `exit_decision.reason`: normalized reason such as `completed_without_candidate_failures`, `completed_with_classified_candidate_failures`, `no_completed_candidates`, `unclassified_candidate_failures`, `non_success_stop_reason`, or `fail_hard_candidate_failures`
+- `exit_decision.classified_failure_count` and `exit_decision.unclassified_failure_count`: failure records considered by the exit decision
+- `fail_hard_on_candidate_failures`: true when strict candidate-failure behavior was requested
 
 Each trial record includes:
 
@@ -727,7 +742,7 @@ tags.`slm.trial.failed` = 'true' AND tags.`slm.failure.category` = 'quality_gate
 tags.`slm.trial.state` = 'FAIL' AND tags.`slm.failure.classification` = 'quality_gate_rejection'
 ```
 
-Summary MLflow runs include `slm.run_status`, `slm.failed_count`, and `slm.completed_count` tags. `slm.run_status=completed_with_failures` means the optimizer finished reporting but at least one trial failed and was captured as data.
+Summary MLflow runs include `slm.run_status`, `slm.failed_count`, `slm.completed_count`, `slm.exit.code`, and `slm.exit.reason` tags. `slm.run_status=completed_with_failures` means the optimizer finished reporting but at least one trial failed and was captured as data; use `slm.exit.code` to distinguish completed-with-classified-failures runs from strict or hard failures.
 
 - `materialization.policy.lean`
 - `materialization.policy.per_trial`

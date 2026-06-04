@@ -137,6 +137,10 @@ spec:
               if [[ -n "${SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS:-}" ]]; then
                 tinybench_args+=(--tinybenchmarks-generation-max-tokens "$SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS")
               fi
+              fail_hard_args=()
+              if [[ "${SLM_QWEN_FAIL_HARD_ON_CANDIDATE_FAILURES:-0}" == "1" ]]; then
+                fail_hard_args+=(--fail-hard-on-candidate-failures)
+              fi
 
               PYTHONPATH="${PYTHONPATH:-src}" python3 -m slm_optimizer.optimization.qwen_multi_objective \
                 --run-id "$SLM_QWEN_MULTI_RUN_ID" \
@@ -178,6 +182,7 @@ spec:
                 "${pareto_finalist_args[@]}" \
                 "${checkpoint_args[@]}" \
                 "${tinybench_args[@]}" \
+                "${fail_hard_args[@]}" \
                 "${width_group_args[@]}" \
                 "${depth_args[@]}" \
                 "${deadline_args[@]}"
@@ -314,6 +319,8 @@ spec:
               value: "__MIN_DURATION_SECONDS__"
             - name: SLM_QWEN_MAX_DEADLINE_TRIALS
               value: "__MAX_DEADLINE_TRIALS__"
+            - name: SLM_QWEN_FAIL_HARD_ON_CANDIDATE_FAILURES
+              value: "__FAIL_HARD_ON_CANDIDATE_FAILURES__"
           volumeMounts:
             - name: huggingface-cache
               mountPath: "/home/streamedge/.cache/huggingface"
