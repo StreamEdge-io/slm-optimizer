@@ -612,7 +612,7 @@ def _load_materialized_candidate_state_dict(model: Any, candidate_dir: Path) -> 
     load_result = model.load_state_dict(state_dict, strict=False)
     missing = tuple(str(name) for name in getattr(load_result, "missing_keys", ()) or ())
     unexpected = tuple(str(name) for name in getattr(load_result, "unexpected_keys", ()) or ())
-    allowed_missing = {"lm_head.weight"} if hasattr(model, "tie_weights") else set()
+    allowed_missing = {"lm_head.weight"} if _model_uses_tied_lm_head(model) and hasattr(model, "tie_weights") else set()
     disallowed_missing = tuple(name for name in missing if name not in allowed_missing)
     if allowed_missing and missing and not disallowed_missing:
         model.tie_weights()
@@ -621,6 +621,19 @@ def _load_materialized_candidate_state_dict(model: Any, candidate_dir: Path) -> 
             "materialized_candidate_state_dict_mismatch"
             f" missing_keys={list(disallowed_missing)} unexpected_keys={list(unexpected)}"
         )
+
+
+def _model_uses_tied_lm_head(model: Any) -> bool:
+    config = getattr(model, "config", None)
+    tied = getattr(config, "tie_word_embeddings", None)
+    if tied is not None:
+        return bool(tied)
+    try:
+        input_embeddings = model.get_input_embeddings()
+        output_embeddings = model.get_output_embeddings()
+        return getattr(input_embeddings, "weight", None) is getattr(output_embeddings, "weight", None)
+    except Exception:
+        return False
 
 
 def _read_materialized_candidate_state_dict(candidate_dir: Path) -> Mapping[str, object]:

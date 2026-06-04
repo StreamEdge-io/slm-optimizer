@@ -138,8 +138,9 @@ class FakeLoadResult:
 
 
 class TiedWeightFakeModel:
-    def __init__(self, load_result):
+    def __init__(self, load_result, *, tie_word_embeddings=True):
         self.load_result = load_result
+        self.config = types.SimpleNamespace(tie_word_embeddings=tie_word_embeddings)
         self.strict_values = []
         self.tie_weights_called = False
 
@@ -754,6 +755,18 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
 
     def test_structural_candidate_state_load_rejects_unrelated_missing_key(self):
         model = TiedWeightFakeModel(FakeLoadResult(missing_keys=("model.layers.0.mlp.gate_proj.weight",)))
+        with mock.patch(
+            "slm_optimizer.optimization.qwen_candidate_materialization._read_materialized_candidate_state_dict",
+            return_value={},
+        ):
+            with self.assertRaisesRegex(RuntimeError, "materialized_candidate_state_dict_mismatch"):
+                _load_materialized_candidate_state_dict(model, Path("/tmp/candidate"))
+
+        self.assertEqual(model.strict_values, [False])
+        self.assertFalse(model.tie_weights_called)
+
+    def test_structural_candidate_state_load_rejects_untied_lm_head_missing_key(self):
+        model = TiedWeightFakeModel(FakeLoadResult(missing_keys=("lm_head.weight",)), tie_word_embeddings=False)
         with mock.patch(
             "slm_optimizer.optimization.qwen_candidate_materialization._read_materialized_candidate_state_dict",
             return_value={},
