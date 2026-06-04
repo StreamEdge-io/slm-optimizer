@@ -675,6 +675,7 @@ Alternatively, set `SLM_QWEN_INSTALL_BENCHMARK_DEPS=1` for the toaster script to
 - `qwen-pareto-front.json`
 - `qwen-ranked-tradeoff-table.json`
 - `qwen-finalist-summary.md`: Markdown finalist report with baseline metrics, finalist quality/latency/throughput, structural materialization validation, failed finalists, quality assessment, operational settings, and stage timing
+- `qwen-finalist-failure-details.json`: compact finalist failure artifact with candidate ID, trial number, stage, classification, exception type/message, traceback tail, artifact URI/path, GPU assignment when available, timestamp, and Loki query hints
 - `qwen-checkpoint-materialization-report.json`: present only when checkpoint materialization is enabled and at least one checkpoint runs
 - `baseline/qwen-baseline-report.json`: original-model quality, tinyBenchmarks, latency, throughput, and memory metrics
 - lean mode: per-trial quality reports and recipe/metric records for every trial, plus finalist-only materialization, tinyBenchmarks, and latency benchmark reports under each finalist trial directory
@@ -689,7 +690,7 @@ Each trial record includes:
 - `finalist_candidate`: true when selected from the Pareto frontier or top-K quality list
 - `materialized`: true only when the trial produced a retained model artifact
 - `artifact_uri`: empty for recipe-only trials
-- `failure_details`: structured failure classification, benchmark worker device, batch context, and evidence paths when a benchmark worker failure is captured
+- `failure_details`: structured failure classification, stage, exception summary, traceback tail, timestamp, Loki hint, and GPU/device assignment when a trial or finalist finalization failure is captured
 - `failure_details.classification`: normalized failure classification such as `quality_gate_rejection`, `model_optimization_runtime_failure`, `pruning_runtime_exception`, `materialization_failure`, `tinybenchmarks_failure`, or `benchmark_failure`
 - `failure_details.category`: normalized category used for summary and Prometheus metrics, such as `quality_gate`, `model_optimization_runtime`, `pruning_runtime`, `materialization`, `tinybenchmarks`, or `benchmark`
 
