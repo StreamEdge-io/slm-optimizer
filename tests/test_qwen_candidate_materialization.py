@@ -435,6 +435,118 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
         self.assertEqual(saved_config["attn_num_key_value_heads"], 1)
         self.assertEqual(saved_config["num_key_value_heads"], 1)
 
+    def test_sparse_attention_width_group_uses_dense_fallback_when_allowed(self):
+        group_map = QwenWidthPruningGroupMap(
+            model_id="Qwen/Qwen2-1.5B",
+            discovery_version="qwen-width-pruning-groups-v1",
+            width_targets=("self_attn",),
+            layers=(0, 1),
+            groups=(
+                QwenWidthPruningGroup(
+                    group_id="layer0.self_attn.head0",
+                    layer_index=0,
+                    target="self_attn",
+                    kind="attention_head",
+                    module_names=(
+                        "model.layers.0.self_attn.q_proj",
+                        "model.layers.0.self_attn.k_proj",
+                        "model.layers.0.self_attn.v_proj",
+                        "model.layers.0.self_attn.o_proj",
+                    ),
+                    channel_indices=(0, 1),
+                    module_channel_indices={
+                        "model.layers.0.self_attn.q_proj": (0, 1),
+                        "model.layers.0.self_attn.k_proj": (0, 1),
+                        "model.layers.0.self_attn.v_proj": (0, 1),
+                        "model.layers.0.self_attn.o_proj": (0, 1),
+                    },
+                ),
+            ),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report_path = Path(directory) / "quality-report.json"
+            output_dir = Path(directory) / "candidates"
+            write_quality_report(
+                report_path,
+                width_keep_ratio=0.95,
+                width_group_ids=["layer0.self_attn.head0"],
+                width_group_map=group_map,
+                depth_layers=[],
+            )
+
+            report = materialize_qwen_candidates(
+                QwenCandidateMaterializationConfig(
+                    run_id="materialize-sparse-attn-fallback",
+                    quality_report_path=report_path,
+                    output_dir=output_dir,
+                    allow_width_dense_fallback=True,
+                ),
+                tokenizer_cls=FakeTokenizer,
+                model_cls=TwoLayerStructuralFakeModel,
+            )
+            manifest = json.loads((output_dir / "depth1" / "manifest.json").read_text(encoding="utf-8"))
+            saved_config = json.loads((output_dir / "depth1" / "config.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(report.materialized_count, 1)
+        self.assertEqual(manifest["pruning"]["width_materialization"], "dense_mask_fallback")
+        self.assertEqual(manifest["pruning"]["width_surgery"], {})
+        self.assertEqual(saved_config["num_attention_heads"], 2)
+        self.assertEqual(saved_config["attn_num_heads"], 2)
+        self.assertFalse(manifest["validation"]["latency_claim_ready"])
+
+    def test_sparse_attention_width_group_without_dense_fallback_is_skipped(self):
+        group_map = QwenWidthPruningGroupMap(
+            model_id="Qwen/Qwen2-1.5B",
+            discovery_version="qwen-width-pruning-groups-v1",
+            width_targets=("self_attn",),
+            layers=(0, 1),
+            groups=(
+                QwenWidthPruningGroup(
+                    group_id="layer0.self_attn.head0",
+                    layer_index=0,
+                    target="self_attn",
+                    kind="attention_head",
+                    module_names=(
+                        "model.layers.0.self_attn.q_proj",
+                        "model.layers.0.self_attn.k_proj",
+                        "model.layers.0.self_attn.v_proj",
+                        "model.layers.0.self_attn.o_proj",
+                    ),
+                    channel_indices=(0, 1),
+                    module_channel_indices={
+                        "model.layers.0.self_attn.q_proj": (0, 1),
+                        "model.layers.0.self_attn.k_proj": (0, 1),
+                        "model.layers.0.self_attn.v_proj": (0, 1),
+                        "model.layers.0.self_attn.o_proj": (0, 1),
+                    },
+                ),
+            ),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report_path = Path(directory) / "quality-report.json"
+            output_dir = Path(directory) / "candidates"
+            write_quality_report(
+                report_path,
+                width_keep_ratio=0.95,
+                width_group_ids=["layer0.self_attn.head0"],
+                width_group_map=group_map,
+                depth_layers=[],
+            )
+
+            report = materialize_qwen_candidates(
+                QwenCandidateMaterializationConfig(
+                    run_id="materialize-sparse-attn-no-fallback",
+                    quality_report_path=report_path,
+                    output_dir=output_dir,
+                ),
+                tokenizer_cls=FakeTokenizer,
+                model_cls=TwoLayerStructuralFakeModel,
+            )
+
+        self.assertEqual(report.materialized_count, 0)
+        self.assertEqual(report.skipped_count, 1)
+        self.assertIn("global Qwen config", report.skipped_candidates[0]["reason"])
+
     def test_width_metadata_is_read_from_quality_search_width_mask_metadata(self):
         group_map = QwenWidthPruningGroupMap(
             model_id="Qwen/Qwen2-1.5B",
@@ -629,25 +741,25 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
             model_id="Qwen/Qwen2-1.5B",
             discovery_version="qwen-width-pruning-groups-v1",
             width_targets=("self_attn",),
-            layers=(1,),
+            layers=(0,),
             groups=(
                 QwenWidthPruningGroup(
-                    group_id="layer1.self_attn.head0",
-                    layer_index=1,
+                    group_id="layer0.self_attn.head0",
+                    layer_index=0,
                     target="self_attn",
                     kind="attention_head",
                     module_names=(
-                        "model.layers.1.self_attn.q_proj",
-                        "model.layers.1.self_attn.k_proj",
-                        "model.layers.1.self_attn.v_proj",
-                        "model.layers.1.self_attn.o_proj",
+                        "model.layers.0.self_attn.q_proj",
+                        "model.layers.0.self_attn.k_proj",
+                        "model.layers.0.self_attn.v_proj",
+                        "model.layers.0.self_attn.o_proj",
                     ),
                     channel_indices=(0, 1),
                     module_channel_indices={
-                        "model.layers.1.self_attn.q_proj": (0, 1),
-                        "model.layers.1.self_attn.k_proj": (0, 1),
-                        "model.layers.1.self_attn.v_proj": (0, 1),
-                        "model.layers.1.self_attn.o_proj": (0, 1),
+                        "model.layers.0.self_attn.q_proj": (0, 1),
+                        "model.layers.0.self_attn.k_proj": (0, 1),
+                        "model.layers.0.self_attn.v_proj": (0, 1),
+                        "model.layers.0.self_attn.o_proj": (0, 1),
                     },
                 ),
             ),
@@ -658,7 +770,7 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
             write_quality_report(
                 report_path,
                 width_keep_ratio=0.95,
-                width_group_ids=["layer1.self_attn.head0"],
+                width_group_ids=["layer0.self_attn.head0"],
                 width_group_map=group_map,
                 depth_layers=[],
             )
@@ -669,16 +781,15 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
                     output_dir=output_dir,
                 ),
                 tokenizer_cls=FakeTokenizer,
-                model_cls=TwoLayerStructuralFakeModel,
+                model_cls=StructuralFakeModel,
             )
-            model = TwoLayerStructuralFakeModel(layer_count=2)
+            model = StructuralFakeModel(layer_count=1)
             prepare_qwen_candidate_model_for_structural_reload(model, output_dir / "depth1")
 
-        self.assertEqual(model.model.layers[0].self_attn.q_proj.out_features, 4)
-        self.assertEqual(model.model.layers[1].self_attn.q_proj.out_features, 2)
-        self.assertEqual(model.model.layers[1].self_attn.o_proj.in_features, 2)
-        self.assertEqual(model.model.layers[1].self_attn.num_heads, 1)
-        self.assertEqual(model.model.layers[1].self_attn.num_key_value_heads, 1)
+        self.assertEqual(model.model.layers[0].self_attn.q_proj.out_features, 2)
+        self.assertEqual(model.model.layers[0].self_attn.o_proj.in_features, 2)
+        self.assertEqual(model.model.layers[0].self_attn.num_heads, 1)
+        self.assertEqual(model.model.layers[0].self_attn.num_key_value_heads, 1)
 
     def test_structural_candidate_reload_deduplicates_shared_kv_head_metadata(self):
         with tempfile.TemporaryDirectory() as directory:
