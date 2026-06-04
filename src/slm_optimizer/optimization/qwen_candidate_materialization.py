@@ -249,8 +249,18 @@ def _materialize_one_candidate(
         if width_group_ids:
             group_map = _load_width_group_map_for_quality_report(config, quality_report)
             width_group_map_hash = group_map.artifact_hash
-            width_surgery = _apply_structural_width_surgery(model, group_map, width_group_ids)
-            width_materialization = "structural_tensor_surgery"
+            selected_groups = _selected_width_groups(group_map, width_group_ids)
+            if _structural_width_groups_are_config_compatible(model, selected_groups, group_map.groups, width_group_ids):
+                width_surgery = _apply_structural_width_surgery(model, group_map, width_group_ids)
+                width_materialization = "structural_tensor_surgery"
+            elif config.allow_width_dense_fallback:
+                _apply_dense_width_fallback(model, width_keep_ratio, width_targets)
+                width_materialization = "dense_mask_fallback"
+            else:
+                raise ValueError(
+                    "per-layer attention-head structural materialization is not compatible with global Qwen config; "
+                    "enable --allow-width-dense-fallback or restrict structural width groups to MLP/global-compatible attention"
+                )
         else:
             _apply_dense_width_fallback(model, width_keep_ratio, width_targets)
             width_materialization = "dense_mask_fallback"
@@ -443,6 +453,54 @@ def _load_width_group_map_for_quality_report(
         if path.exists():
             return load_qwen_width_group_map(str(path))
     raise ValueError("structural width materialization requires qwen-width-pruning-group-map.json")
+
+
+def _selected_width_groups(
+    group_map: QwenWidthPruningGroupMap,
+    selected_group_ids: Sequence[str],
+) -> tuple[QwenWidthPruningGroup, ...]:
+    selected = set(str(group_id) for group_id in selected_group_ids)
+    return tuple(group for group in group_map.groups if group.group_id in selected)
+
+
+def _structural_width_groups_are_config_compatible(
+    model: Any,
+    selected_groups: Sequence[QwenWidthPruningGroup],
+    all_groups: Sequence[QwenWidthPruningGroup],
+    selected_group_ids: Sequence[str],
+) -> bool:
+    attention_groups = tuple(group for group in selected_groups if group.kind == "attention_head")
+    if not attention_groups:
+        return True
+    layer_count = _qwen_layer_count(model)
+    if layer_count <= 0:
+        return False
+    removed_heads_by_layer: dict[int, int] = {}
+    for group in attention_groups:
+        removed_heads_by_layer[group.layer_index] = removed_heads_by_layer.get(group.layer_index, 0) + 1
+    if set(removed_heads_by_layer) != set(range(layer_count)):
+        return False
+    if len(set(removed_heads_by_layer.values())) != 1:
+        return False
+    prunable_kv_keys = _fully_selected_attention_kv_keys(all_groups, selected_group_ids)
+    removed_kv_heads_by_layer: dict[int, set[tuple[tuple[str, tuple[int, ...]], ...]]] = {}
+    for group in attention_groups:
+        kv_key = _attention_kv_share_key(group)
+        if kv_key is not None and kv_key in prunable_kv_keys:
+            removed_kv_heads_by_layer.setdefault(group.layer_index, set()).add(kv_key)
+    removed_kv_counts = [len(removed_kv_heads_by_layer.get(layer_index, set())) for layer_index in range(layer_count)]
+    return len(set(removed_kv_counts)) == 1
+
+
+def _qwen_layer_count(model: Any) -> int:
+    config = getattr(model, "config", None)
+    configured = getattr(config, "num_hidden_layers", None)
+    if configured is not None:
+        return int(configured)
+    try:
+        return len(_qwen_layers(model))
+    except Exception:
+        return 0
 
 
 def _apply_structural_width_surgery(
