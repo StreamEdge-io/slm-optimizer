@@ -1090,6 +1090,13 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
                 width_group_ids=["layer0.mlp.channel1", "layer0.mlp.channel3"],
                 width_group_map=group_map,
                 depth_layers=[],
+                width_metadata={
+                    "width_group_count": 112,
+                    "width_budget_realized_group_count": 112,
+                    "width_budget_realized_affected_channels": 112,
+                    "width_target_family": "mlp",
+                    "width_layer_index": 0,
+                },
             )
 
             report = materialize_qwen_candidates(
@@ -1103,10 +1110,31 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
             )
             saved_config = json.loads((output_dir / "depth1" / "config.json").read_text(encoding="utf-8"))
             manifest = json.loads((output_dir / "depth1" / "manifest.json").read_text(encoding="utf-8"))
+            pruning_metadata = json.loads((output_dir / "depth1" / "pruning_metadata.json").read_text(encoding="utf-8"))
 
         self.assertEqual(report.materialized_count, 1)
         self.assertEqual(saved_config["mlp_gate_out_features"], 2)
         self.assertEqual(saved_config["mlp_down_in_features"], 2)
+        self.assertEqual(manifest["pruning"]["width_group_count"], 2)
+        self.assertEqual(manifest["pruning"]["width_selected_group_count"], 2)
+        self.assertEqual(
+            manifest["pruning"]["width_selected_group_ids"],
+            ["layer0.mlp.channel1", "layer0.mlp.channel3"],
+        )
+        self.assertEqual(manifest["pruning"]["width_budget_realized_group_count"], 2)
+        self.assertEqual(manifest["pruning"]["width_budget_realized_affected_channels"], 2)
+        self.assertEqual(manifest["pruning"]["search_width_mask_group_count"], 112)
+        self.assertEqual(manifest["pruning"]["search_width_mask_realized_group_count"], 112)
+        self.assertEqual(pruning_metadata["pruning"]["width_group_count"], 2)
+        self.assertEqual(report.candidates[0].mlflow_params()["width_group_count"], "2")
+        self.assertEqual(report.candidates[0].mlflow_params()["width_selected_group_count"], "2")
+        self.assertEqual(report.candidates[0].mlflow_params()["width_budget_realized_group_count"], "2")
+        self.assertEqual(report.candidates[0].mlflow_params()["width_budget_realized_affected_channels"], "2")
+        self.assertEqual(report.candidates[0].mlflow_params()["search_width_mask_group_count"], "112")
+        self.assertEqual(report.candidates[0].mlflow_params()["search_width_mask_realized_group_count"], "112")
+        self.assertEqual(
+            report.candidates[0].mlflow_params()["search_width_mask_realized_affected_channels"], "112"
+        )
         gate_changes = [
             module
             for group in manifest["pruning"]["width_surgery"]["groups"]
