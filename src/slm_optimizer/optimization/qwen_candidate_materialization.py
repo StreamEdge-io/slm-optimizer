@@ -609,13 +609,17 @@ def _update_attention_head_metadata_from_surgery_manifest(modules: Mapping[str, 
 
 def _load_materialized_candidate_state_dict(model: Any, candidate_dir: Path) -> None:
     state_dict = _read_materialized_candidate_state_dict(candidate_dir)
-    load_result = model.load_state_dict(state_dict, strict=True)
+    load_result = model.load_state_dict(state_dict, strict=False)
     missing = tuple(str(name) for name in getattr(load_result, "missing_keys", ()) or ())
     unexpected = tuple(str(name) for name in getattr(load_result, "unexpected_keys", ()) or ())
-    if missing or unexpected:
+    allowed_missing = {"lm_head.weight"} if hasattr(model, "tie_weights") else set()
+    disallowed_missing = tuple(name for name in missing if name not in allowed_missing)
+    if allowed_missing and missing and not disallowed_missing:
+        model.tie_weights()
+    if disallowed_missing or unexpected:
         raise RuntimeError(
             "materialized_candidate_state_dict_mismatch"
-            f" missing_keys={list(missing)} unexpected_keys={list(unexpected)}"
+            f" missing_keys={list(disallowed_missing)} unexpected_keys={list(unexpected)}"
         )
 
 
