@@ -547,6 +547,77 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
         self.assertEqual(report.skipped_count, 1)
         self.assertIn("global Qwen config", report.skipped_candidates[0]["reason"])
 
+    def test_uniform_query_attention_with_nonuniform_kv_uses_dense_fallback(self):
+        groups = (
+            QwenWidthPruningGroup(
+                group_id="layer0.self_attn.head0",
+                layer_index=0,
+                target="self_attn",
+                kind="attention_head",
+                module_names=(
+                    "model.layers.0.self_attn.q_proj",
+                    "model.layers.0.self_attn.k_proj",
+                    "model.layers.0.self_attn.v_proj",
+                    "model.layers.0.self_attn.o_proj",
+                ),
+                channel_indices=(0, 1),
+                module_channel_indices={
+                    "model.layers.0.self_attn.q_proj": (0, 1),
+                    "model.layers.0.self_attn.k_proj": (0, 1),
+                    "model.layers.0.self_attn.v_proj": (0, 1),
+                    "model.layers.0.self_attn.o_proj": (0, 1),
+                },
+            ),
+            QwenWidthPruningGroup(
+                group_id="layer1.self_attn.head0",
+                layer_index=1,
+                target="self_attn",
+                kind="attention_head",
+                module_names=(
+                    "model.layers.1.self_attn.q_proj",
+                    "model.layers.1.self_attn.o_proj",
+                ),
+                channel_indices=(0, 1),
+                module_channel_indices={
+                    "model.layers.1.self_attn.q_proj": (0, 1),
+                    "model.layers.1.self_attn.o_proj": (0, 1),
+                },
+            ),
+        )
+        group_map = QwenWidthPruningGroupMap(
+            model_id="Qwen/Qwen2-1.5B",
+            discovery_version="qwen-width-pruning-groups-v1",
+            width_targets=("self_attn",),
+            layers=(0, 1),
+            groups=groups,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report_path = Path(directory) / "quality-report.json"
+            output_dir = Path(directory) / "candidates"
+            write_quality_report(
+                report_path,
+                width_keep_ratio=0.95,
+                width_group_ids=["layer0.self_attn.head0", "layer1.self_attn.head0"],
+                width_group_map=group_map,
+                depth_layers=[],
+            )
+
+            report = materialize_qwen_candidates(
+                QwenCandidateMaterializationConfig(
+                    run_id="materialize-nonuniform-kv-fallback",
+                    quality_report_path=report_path,
+                    output_dir=output_dir,
+                    allow_width_dense_fallback=True,
+                ),
+                tokenizer_cls=FakeTokenizer,
+                model_cls=TwoLayerStructuralFakeModel,
+            )
+            manifest = json.loads((output_dir / "depth1" / "manifest.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(report.materialized_count, 1)
+        self.assertEqual(manifest["pruning"]["width_materialization"], "dense_mask_fallback")
+        self.assertEqual(manifest["pruning"]["width_surgery"], {})
+
     def test_width_metadata_is_read_from_quality_search_width_mask_metadata(self):
         group_map = QwenWidthPruningGroupMap(
             model_id="Qwen/Qwen2-1.5B",

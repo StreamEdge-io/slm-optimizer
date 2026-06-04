@@ -250,7 +250,7 @@ def _materialize_one_candidate(
             group_map = _load_width_group_map_for_quality_report(config, quality_report)
             width_group_map_hash = group_map.artifact_hash
             selected_groups = _selected_width_groups(group_map, width_group_ids)
-            if _structural_width_groups_are_config_compatible(model, selected_groups):
+            if _structural_width_groups_are_config_compatible(model, selected_groups, group_map.groups, width_group_ids):
                 width_surgery = _apply_structural_width_surgery(model, group_map, width_group_ids)
                 width_materialization = "structural_tensor_surgery"
             elif config.allow_width_dense_fallback:
@@ -466,6 +466,8 @@ def _selected_width_groups(
 def _structural_width_groups_are_config_compatible(
     model: Any,
     selected_groups: Sequence[QwenWidthPruningGroup],
+    all_groups: Sequence[QwenWidthPruningGroup],
+    selected_group_ids: Sequence[str],
 ) -> bool:
     attention_groups = tuple(group for group in selected_groups if group.kind == "attention_head")
     if not attention_groups:
@@ -478,7 +480,16 @@ def _structural_width_groups_are_config_compatible(
         removed_heads_by_layer[group.layer_index] = removed_heads_by_layer.get(group.layer_index, 0) + 1
     if set(removed_heads_by_layer) != set(range(layer_count)):
         return False
-    return len(set(removed_heads_by_layer.values())) == 1
+    if len(set(removed_heads_by_layer.values())) != 1:
+        return False
+    prunable_kv_keys = _fully_selected_attention_kv_keys(all_groups, selected_group_ids)
+    removed_kv_heads_by_layer: dict[int, set[tuple[tuple[str, tuple[int, ...]], ...]]] = {}
+    for group in attention_groups:
+        kv_key = _attention_kv_share_key(group)
+        if kv_key is not None and kv_key in prunable_kv_keys:
+            removed_kv_heads_by_layer.setdefault(group.layer_index, set()).add(kv_key)
+    removed_kv_counts = [len(removed_kv_heads_by_layer.get(layer_index, set())) for layer_index in range(layer_count)]
+    return len(set(removed_kv_counts)) == 1
 
 
 def _qwen_layer_count(model: Any) -> int:
