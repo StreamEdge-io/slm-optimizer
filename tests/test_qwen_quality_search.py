@@ -250,7 +250,7 @@ class QwenQualitySearchTests(unittest.TestCase):
 
         self.assertTrue(masks.restored)
 
-    def test_group_masks_still_honor_width_keep_ratio(self):
+    def test_group_masks_do_not_apply_broad_width_keep_ratio_masks(self):
         model = TinyQwen(losses=[1.0])
         group_map = discover_qwen_width_pruning_groups(model, model_id="tiny-qwen", max_workers=1)
         spec = QwenPruningMaskSpec(
@@ -261,7 +261,40 @@ class QwenQualitySearchTests(unittest.TestCase):
         )
 
         with apply_qwen_pruning_masks(torch, model, spec, device="cpu", width_group_map=group_map) as masks:
-            self.assertEqual(masks.count, 17)
+            self.assertEqual(masks.count, 3)
+            self.assertEqual(masks.width_mask_metadata["width_keep_ratio_role"], "structured_budget_metadata")
+            self.assertEqual(masks.width_mask_metadata["structured_group_ids"], ["layer0.mlp.channel0"])
+            self.assertEqual(masks.width_mask_metadata["structured_group_count"], 1)
+            self.assertEqual(masks.width_mask_metadata["structured_module_mask_count"], 3)
+            self.assertEqual(masks.width_mask_metadata["broad_ratio_group_count"], 0)
+            self.assertEqual(masks.width_mask_metadata["groups"], [])
+
+        self.assertTrue(masks.restored)
+
+    def test_group_masks_require_group_map(self):
+        spec = QwenPruningMaskSpec(
+            candidate_id="group-mask-without-map",
+            width_keep_ratio=0.5,
+            width_group_ids=("layer0.mlp.channel0",),
+        )
+
+        with self.assertRaisesRegex(ValueError, "width_group_ids require a width_pruning_group_map"):
+            apply_qwen_pruning_masks(torch, TinyQwen(losses=[1.0]), spec, device="cpu")
+
+    def test_legacy_width_keep_ratio_still_applies_broad_masks(self):
+        spec = QwenPruningMaskSpec(
+            candidate_id="ratio-mask",
+            width_keep_ratio=0.5,
+            width_targets=("self_attn", "mlp"),
+        )
+
+        with apply_qwen_pruning_masks(torch, TinyQwen(losses=[1.0]), spec, device="cpu") as masks:
+            self.assertEqual(masks.count, 14)
+            self.assertEqual(masks.width_mask_metadata["width_keep_ratio_role"], "broad_ratio_mask")
+            self.assertEqual(masks.width_mask_metadata["structured_group_count"], 0)
+            self.assertEqual(masks.width_mask_metadata["structured_module_mask_count"], 0)
+            self.assertEqual(masks.width_mask_metadata["broad_ratio_group_count"], 4)
+            self.assertEqual(len(masks.width_mask_metadata["groups"]), 4)
 
         self.assertTrue(masks.restored)
 

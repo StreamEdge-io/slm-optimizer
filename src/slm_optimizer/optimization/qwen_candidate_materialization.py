@@ -1124,6 +1124,7 @@ def _apply_depth_materialization(model: Any, depth_layers: Sequence[int]) -> tup
         raise ValueError(f"depth layer index out of range for {original_count} layers")
     kept_layers = [layer for index, layer in enumerate(layers) if index not in removed]
     _set_qwen_layers(model, kept_layers)
+    _renumber_qwen_layer_indices(kept_layers)
     if hasattr(model, "config"):
         setattr(model.config, "num_hidden_layers", len(kept_layers))
         layer_types = getattr(model.config, "layer_types", None)
@@ -1176,6 +1177,13 @@ def _set_qwen_layers(model: Any, kept_layers: Sequence[Any]) -> None:
     except Exception:
         pass
     model.model.layers = list(kept_layers)
+
+
+def _renumber_qwen_layer_indices(layers: Sequence[Any]) -> None:
+    for index, layer in enumerate(layers):
+        for module in (layer, getattr(layer, "self_attn", None)):
+            if module is not None and hasattr(module, "layer_idx"):
+                setattr(module, "layer_idx", index)
 
 
 def _is_width_target(module_name: str, targets: Sequence[str]) -> bool:

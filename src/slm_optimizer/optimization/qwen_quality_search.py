@@ -367,12 +367,15 @@ def apply_qwen_pruning_masks(
     width_modules: list[tuple[str, Any, int, int | None, str]] = []
 
     selected_groups = {}
-    if spec.width_group_ids and width_group_map is not None:
+    if spec.width_group_ids:
+        if width_group_map is None:
+            raise ValueError("width_group_ids require a width_pruning_group_map")
         selected_groups = {group.group_id: group for group in width_group_map.groups if group.group_id in spec.width_group_ids}
         missing_group_ids = set(spec.width_group_ids) - set(selected_groups)
         if missing_group_ids:
             raise ValueError(f"unknown width_pruning_group_ids: {','.join(sorted(missing_group_ids))}")
 
+    structured_module_mask_count = 0
     for name, module in model.named_modules():
         layer_match = layer_pattern.search(name)
         if layer_match and int(layer_match.group(1)) in depth_layers:
@@ -386,14 +389,21 @@ def apply_qwen_pruning_masks(
                     channel_indices = group.module_channel_indices.get(name, group.channel_indices)
                     mask = _channel_mask_from_indices(torch, out_features, channel_indices, device)
                     handles.append(module.register_forward_hook(_width_mask_hook(mask)))
+                    structured_module_mask_count += 1
 
         target = _width_target_for_module(name, spec.width_targets)
-        if spec.width_keep_ratio < 1.0 and target is not None:
+        if not spec.width_group_ids and spec.width_keep_ratio < 1.0 and target is not None:
             out_features = int(getattr(module, "out_features", 0) or 0)
             if out_features > 0:
                 width_modules.append((name, module, out_features, _layer_index(name), target))
 
-    width_metadata = _build_width_mask_metadata(model, spec, width_modules)
+    width_metadata = _build_width_mask_metadata(
+        model,
+        spec,
+        width_modules,
+        selected_groups=selected_groups,
+        structured_module_mask_count=structured_module_mask_count,
+    )
     for group in width_metadata["groups"]:
         mask = _channel_mask(torch, int(group["out_features"]), tuple(int(index) for index in group["selected_indices"]), device)
         for module_name in group["module_names"]:
@@ -598,6 +608,10 @@ def _width_mask_mlflow_params(width_mask_metadata: Mapping[str, object]) -> dict
         "width_mask_seed": str(width_mask_metadata.get("seed", "")),
         "width_mask_group_count": str(len(groups)),
         "width_mask_total_selected_channels": str(selected_channel_count),
+        "width_mask_broad_ratio_group_count": str(width_mask_metadata.get("broad_ratio_group_count", len(groups))),
+        "width_mask_structured_group_count": str(width_mask_metadata.get("structured_group_count", 0)),
+        "width_mask_structured_module_mask_count": str(width_mask_metadata.get("structured_module_mask_count", 0)),
+        "width_keep_ratio_role": str(width_mask_metadata.get("width_keep_ratio_role", "")),
     }
 
 
@@ -657,7 +671,11 @@ def _build_width_mask_metadata(
     model: Any,
     spec: QwenPruningMaskSpec,
     width_modules: Sequence[tuple[str, Any, int, int | None, str]],
+    *,
+    selected_groups: Mapping[str, Any] | None = None,
+    structured_module_mask_count: int = 0,
 ) -> dict[str, object]:
+    selected_groups = dict(selected_groups or {})
     seed = spec.width_mask_seed if spec.width_mask_seed is not None else _stable_width_seed(spec)
     head_dim = spec.attention_head_dim if spec.attention_head_dim is not None else _model_attention_head_dim(model)
     grouped: dict[tuple[int | None, str, int], list[str]] = {}
@@ -691,7 +709,13 @@ def _build_width_mask_metadata(
         "selection_strategy": spec.width_selection_strategy,
         "seed": seed,
         "width_keep_ratio": spec.width_keep_ratio,
+        "width_keep_ratio_role": "structured_budget_metadata" if spec.width_group_ids else "broad_ratio_mask",
         "attention_head_dim": head_dim,
+        "structured_group_ids": list(spec.width_group_ids),
+        "structured_group_count": len(spec.width_group_ids),
+        "structured_module_mask_count": int(structured_module_mask_count),
+        "structured_groups": [selected_groups[group_id].to_dict() for group_id in spec.width_group_ids if group_id in selected_groups],
+        "broad_ratio_group_count": len(groups),
         "groups": groups,
     }
 
