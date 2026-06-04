@@ -1658,6 +1658,143 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(non_finalists[0].metrics["materialization.skipped_per_trial"], 1.0)
         self.assertEqual(non_finalists[0].metrics["objective.benchmark_score"], 0.97)
 
+    def test_lean_finalist_materialization_failure_records_details_and_report_artifact(self):
+        quality_result = fake_quality_report(0.01)
+        materialization_result = types.SimpleNamespace(
+            materialized_count=0,
+            skipped_candidates=({"reason": "structural loader failed"},),
+            candidates=(),
+        )
+        fake_run = mock.MagicMock()
+        fake_run.info.run_id = "mlflow-finalist-failure"
+        fake_run.__enter__.return_value = fake_run
+        fake_mlflow = types.SimpleNamespace(
+            set_tracking_uri=mock.MagicMock(),
+            set_experiment=mock.MagicMock(),
+            start_run=mock.MagicMock(return_value=fake_run),
+            log_params=mock.MagicMock(),
+            log_metrics=mock.MagicMock(),
+            set_tags=mock.MagicMock(),
+            log_dict=mock.MagicMock(),
+        )
+        resident_evaluator = FakeResidentQualityEvaluator(quality_result)
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.QwenResidentQualityEvaluator.from_config",
+            return_value=resident_evaluator,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            return_value=materialization_result,
+        ), mock.patch.dict(sys.modules, {"mlflow": fake_mlflow}):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="finalist-materialization-failure",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=1,
+                    finalist_top_k=1,
+                    latency_calibration_enabled=False,
+                    use_optuna=False,
+                    mlflow_tracking_uri="http://mlflow.example:5000",
+                    min_free_disk_gb=0.0,
+                ),
+                tinybenchmarks_runner=lambda _config: None,
+            )
+            failure_artifact = json.loads(
+                (Path(directory) / "qwen-finalist-failure-details.json").read_text(encoding="utf-8")
+            )
+            markdown = (Path(directory) / "qwen-finalist-summary.md").read_text(encoding="utf-8")
+
+        failed = report.trials[0]
+        self.assertTrue(failed.finalist_candidate)
+        self.assertEqual(failed.state, "FAIL")
+        self.assertEqual(failed.failure_details["schema_version"], "qwen-finalist-failure-v1")
+        self.assertEqual(failed.failure_details["classification"], "materialization_failure")
+        self.assertEqual(failed.failure_details["category"], "materialization")
+        self.assertEqual(failed.failure_details["stage"], "finalist_materialization")
+        self.assertEqual(failed.failure_details["exception_type"], "RuntimeError")
+        self.assertIn("structural loader failed", failed.failure_details["exception_message"])
+        self.assertIn("Traceback", failed.failure_details["traceback"])
+        self.assertIn("loki_hint", failed.failure_details)
+        self.assertEqual(failure_artifact["failed_finalist_count"], 1)
+        self.assertEqual(failure_artifact["failures"][0]["candidate_id"], failed.candidate_id)
+        self.assertEqual(failure_artifact["failures"][0]["stage"], "finalist_materialization")
+        self.assertIn("finalist_materialization", markdown)
+        self.assertIn("structural loader failed", markdown)
+        failure_log_calls = [
+            call.args[0]
+            for call in fake_mlflow.log_dict.call_args_list
+            if len(call.args) > 1 and call.args[1] == "failure-details.json"
+        ]
+        self.assertTrue(any(payload.get("schema_version") == "qwen-finalist-failure-v1" for payload in failure_log_calls))
+        tag_payloads = [call.args[0] for call in fake_mlflow.set_tags.call_args_list]
+        self.assertTrue(
+            any(
+                tags.get("slm.trial.state") == "FAIL"
+                and tags.get("slm.failure.classification") == "materialization_failure"
+                for tags in tag_payloads
+            )
+        )
+
+    def test_lean_finalist_benchmark_failure_records_details_and_report_artifact(self):
+        quality_result = fake_quality_report(0.01)
+        manifest = types.SimpleNamespace(candidate_dir=Path("/tmp/finalist"), artifact_uri="s3://finalist", pruning={})
+        materialization_result = types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
+        benchmark_result = types.SimpleNamespace(
+            failed_count=1,
+            candidates=(types.SimpleNamespace(failure_modes=("list index out of range",)),),
+        )
+
+        def fake_tinybenchmarks(config):
+            return TinyBenchmarksReport(
+                run_id=config.run_id,
+                model_path=config.model_path,
+                tasks=config.tasks,
+                benchmark_score=0.82,
+                task_scores=(TinyBenchmarksTaskScore(task="tinyMMLU", score=0.82, metrics={"acc,none": 0.82}),),
+                raw_results_path=str(config.output_dir / "raw.json"),
+            )
+
+        resident_evaluator = FakeResidentQualityEvaluator(quality_result)
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.QwenResidentQualityEvaluator.from_config",
+            return_value=resident_evaluator,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            return_value=materialization_result,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+            return_value=benchmark_result,
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="finalist-benchmark-failure",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=1,
+                    finalist_top_k=1,
+                    latency_calibration_enabled=False,
+                    use_optuna=False,
+                    min_free_disk_gb=0.0,
+                ),
+                tinybenchmarks_runner=fake_tinybenchmarks,
+            )
+            failure_artifact = json.loads(
+                (Path(directory) / "qwen-finalist-failure-details.json").read_text(encoding="utf-8")
+            )
+            markdown = (Path(directory) / "qwen-finalist-summary.md").read_text(encoding="utf-8")
+
+        failed = report.trials[0]
+        self.assertEqual(failed.state, "FAIL")
+        self.assertEqual(failed.failure_details["classification"], "benchmark_failure")
+        self.assertEqual(failed.failure_details["category"], "benchmark")
+        self.assertEqual(failed.failure_details["stage"], "finalist_benchmark")
+        self.assertEqual(failed.failure_details["exception_type"], "RuntimeError")
+        self.assertIn("list index out of range", failed.failure_details["exception_message"])
+        self.assertIn("Traceback", failed.failure_details["traceback"])
+        self.assertEqual(failure_artifact["failures"][0]["stage"], "finalist_benchmark")
+        self.assertIn("finalist_benchmark", markdown)
+        self.assertIn("list index out of range", markdown)
+
     def test_lean_finalist_materialization_can_use_width_dense_fallback_for_smoke(self):
         quality_result = fake_quality_report(0.01)
         manifest = types.SimpleNamespace(
