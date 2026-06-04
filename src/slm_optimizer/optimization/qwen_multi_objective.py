@@ -2665,6 +2665,11 @@ def _run_qwen_teacher_student_kd(
         student_logits = student(**student_encoded).logits[:, :-1, :]
         mask = student_encoded.get("attention_mask")
         token_mask = mask[:, 1:].to(student_logits.device).bool() if mask is not None else None
+        teacher_logits, student_logits, token_mask = _align_qwen_kd_logits_and_mask(
+            teacher_logits,
+            student_logits,
+            token_mask,
+        )
         log_student = torch.nn.functional.log_softmax(student_logits / temperature, dim=-1)
         teacher_probs = torch.nn.functional.softmax(teacher_logits / temperature, dim=-1)
         per_token = torch.nn.functional.kl_div(log_student, teacher_probs, reduction="none").sum(dim=-1)
@@ -2794,6 +2799,48 @@ def _run_qwen_teacher_student_kd(
     _release_kd_cuda_memory(torch, teacher_device, student_device)
     _emit_kd_telemetry(config, result, payload)
     return metrics
+
+
+def _align_qwen_kd_logits_and_mask(
+    teacher_logits: object,
+    student_logits: object,
+    token_mask: object | None,
+) -> tuple[object, object, object | None]:
+    """Align teacher/student causal-LM logits by token length before KD loss."""
+
+    if len(teacher_logits.shape) != 3 or len(student_logits.shape) != 3:
+        raise RuntimeError(
+            "qwen_kd_logits_rank_mismatch:"
+            f"teacher={tuple(teacher_logits.shape)} student={tuple(student_logits.shape)}"
+        )
+    if teacher_logits.shape[0] != student_logits.shape[0]:
+        raise RuntimeError(
+            "qwen_kd_batch_size_mismatch:"
+            f"teacher={teacher_logits.shape[0]} student={student_logits.shape[0]}"
+        )
+    if teacher_logits.shape[-1] != student_logits.shape[-1]:
+        raise RuntimeError(
+            "qwen_kd_vocab_size_mismatch:"
+            f"teacher={teacher_logits.shape[-1]} student={student_logits.shape[-1]}"
+        )
+    common_length = min(int(teacher_logits.shape[1]), int(student_logits.shape[1]))
+    if common_length <= 0:
+        raise RuntimeError(
+            "qwen_kd_empty_sequence_after_alignment:"
+            f"teacher={teacher_logits.shape[1]} student={student_logits.shape[1]}"
+        )
+    teacher_logits = teacher_logits[:, :common_length, :]
+    student_logits = student_logits[:, :common_length, :]
+    if token_mask is not None:
+        if len(token_mask.shape) != 2:
+            raise RuntimeError(f"qwen_kd_token_mask_rank_mismatch:mask={tuple(token_mask.shape)}")
+        if token_mask.shape[0] != teacher_logits.shape[0]:
+            raise RuntimeError(
+                "qwen_kd_token_mask_batch_mismatch:"
+                f"mask={token_mask.shape[0]} logits={teacher_logits.shape[0]}"
+            )
+        token_mask = token_mask[:, :common_length]
+    return teacher_logits, student_logits, token_mask
 
 
 def _release_kd_cuda_memory(torch: object, *devices: str) -> None:
