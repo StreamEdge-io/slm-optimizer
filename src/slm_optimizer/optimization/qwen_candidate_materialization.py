@@ -85,6 +85,20 @@ class QwenCandidateArtifactManifest:
             "width_keep_ratio": str(pruning.get("width_keep_ratio", "")),
             "width_targets": ",".join(str(target) for target in pruning.get("width_targets", ())),
             "width_group_ids": ",".join(str(group_id) for group_id in pruning.get("width_group_ids", ())),
+            "width_group_count": str(pruning.get("width_group_count", "")),
+            "width_selected_group_count": str(pruning.get("width_selected_group_count", "")),
+            "width_selected_group_ids": ",".join(str(group_id) for group_id in pruning.get("width_selected_group_ids", ())),
+            "width_budget_realized_group_count": str(pruning.get("width_budget_realized_group_count", "")),
+            "width_budget_realized_affected_channels": str(
+                pruning.get("width_budget_realized_affected_channels", "")
+            ),
+            "search_width_mask_group_count": str(pruning.get("search_width_mask_group_count", "")),
+            "search_width_mask_realized_group_count": str(
+                pruning.get("search_width_mask_realized_group_count", "")
+            ),
+            "search_width_mask_realized_affected_channels": str(
+                pruning.get("search_width_mask_realized_affected_channels", "")
+            ),
             "width_target_family": str(pruning.get("width_target_family", "")),
             "width_layer_index": str(pruning.get("width_layer_index", "")),
             "width_materialization": str(pruning.get("width_materialization", "")),
@@ -288,6 +302,7 @@ def _materialize_one_candidate(
         "width_surgery": dict(width_surgery),
     }
     pruning.update(_candidate_width_pruning_metadata(candidate))
+    pruning = _normalize_structured_width_pruning_metadata(pruning)
     quality = {
         "base_heldout_loss": float(quality_report["base_heldout_loss"]),
         "heldout_loss": float(candidate["heldout_loss"]),
@@ -391,6 +406,60 @@ def _candidate_width_pruning_metadata(candidate: Mapping[str, object]) -> dict[s
         if key in candidate:
             metadata[key] = candidate[key]
     return metadata
+
+
+def _normalize_structured_width_pruning_metadata(pruning: Mapping[str, object]) -> dict[str, object]:
+    normalized = dict(pruning)
+    if normalized.get("width_materialization") != "structural_tensor_surgery":
+        return normalized
+    width_surgery = normalized.get("width_surgery")
+    if not isinstance(width_surgery, Mapping):
+        return normalized
+    groups = tuple(group for group in width_surgery.get("groups", ()) if isinstance(group, Mapping))
+    width_group_ids = tuple(str(group_id) for group_id in normalized.get("width_group_ids", ()) if str(group_id))
+    selected_group_ids = tuple(str(group.get("group_id")) for group in groups if group.get("group_id"))
+    selected_group_count = _metadata_int(width_surgery.get("group_count")) or len(selected_group_ids) or len(width_group_ids)
+    if selected_group_count <= 0:
+        return normalized
+
+    for key, search_key in (
+        ("width_group_count", "search_width_mask_group_count"),
+        ("width_budget_target_group_count", "search_width_mask_target_group_count"),
+        ("width_budget_realized_group_count", "search_width_mask_realized_group_count"),
+        ("width_budget_total_affected_channels", "search_width_mask_total_affected_channels"),
+        ("width_budget_realized_affected_channels", "search_width_mask_realized_affected_channels"),
+        ("width_target_family", "search_width_mask_target_family"),
+        ("width_layer_index", "search_width_mask_layer_index"),
+    ):
+        if key in normalized and search_key not in normalized:
+            normalized[search_key] = normalized[key]
+
+    selected_affected_channels = sum(_metadata_int(group.get("affected_channel_count")) for group in groups)
+    canonical_group_ids = list(selected_group_ids or width_group_ids)
+    targets = tuple(sorted({str(group.get("target")) for group in groups if group.get("target") is not None}))
+    layers = tuple(
+        sorted(
+            {
+                int(group["layer_index"])
+                for group in groups
+                if group.get("layer_index") is not None
+            }
+        )
+    )
+
+    normalized["width_group_count"] = selected_group_count
+    normalized["width_selected_group_count"] = selected_group_count
+    normalized["width_selected_group_ids"] = canonical_group_ids
+    normalized["width_budget_realized_group_count"] = selected_group_count
+    if selected_affected_channels:
+        normalized["width_budget_realized_affected_channels"] = selected_affected_channels
+    if targets:
+        normalized["width_target_family"] = targets[0] if len(targets) == 1 else ",".join(targets)
+        normalized["width_target_families"] = list(targets)
+    if layers:
+        normalized["width_layer_index"] = layers[0] if len(layers) == 1 else ",".join(str(layer) for layer in layers)
+        normalized["width_layer_indices"] = list(layers)
+    return normalized
 
 
 def _width_mask_pruning_metadata(width_mask_metadata: Mapping[str, object]) -> dict[str, object]:
@@ -1055,6 +1124,7 @@ def _apply_depth_materialization(model: Any, depth_layers: Sequence[int]) -> tup
         raise ValueError(f"depth layer index out of range for {original_count} layers")
     kept_layers = [layer for index, layer in enumerate(layers) if index not in removed]
     _set_qwen_layers(model, kept_layers)
+    _renumber_qwen_layer_indices(kept_layers)
     if hasattr(model, "config"):
         setattr(model.config, "num_hidden_layers", len(kept_layers))
         layer_types = getattr(model.config, "layer_types", None)
@@ -1107,6 +1177,13 @@ def _set_qwen_layers(model: Any, kept_layers: Sequence[Any]) -> None:
     except Exception:
         pass
     model.model.layers = list(kept_layers)
+
+
+def _renumber_qwen_layer_indices(layers: Sequence[Any]) -> None:
+    for index, layer in enumerate(layers):
+        for module in (layer, getattr(layer, "self_attn", None)):
+            if module is not None and hasattr(module, "layer_idx"):
+                setattr(module, "layer_idx", index)
 
 
 def _is_width_target(module_name: str, targets: Sequence[str]) -> bool:

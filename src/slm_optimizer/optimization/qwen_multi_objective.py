@@ -1956,6 +1956,52 @@ def _benchmark_worker_log_path(config: QwenMultiObjectiveConfig, gpu_device: str
     return config.output_dir / "benchmark-worker-evidence" / f"worker-gpu-{token}.jsonl"
 
 
+def _finalist_failure_details(
+    config: QwenMultiObjectiveConfig,
+    result: QwenMultiObjectiveTrialResult,
+    *,
+    stage: str,
+    exc: Exception,
+    artifact_uri: str | None,
+    benchmark_gpu_device: str | None,
+    materialization_dir: Path,
+) -> dict[str, object]:
+    created_at = datetime.now(timezone.utc).isoformat()
+    classification, category = _classify_trial_failure(str(exc), stage=_finalist_failure_classification_stage(stage))
+    return {
+        "schema_version": "qwen-finalist-failure-v1",
+        "run_id": config.run_id,
+        "classification": classification,
+        "category": category,
+        "stage": stage,
+        "candidate_id": result.candidate_id,
+        "trial_number": result.trial_number,
+        "state": "FAIL",
+        "artifact_uri": artifact_uri or "",
+        "materialization_path": str(materialization_dir),
+        "search_gpu_device": result.search_gpu_device or "",
+        "search_worker_index": result.search_worker_index,
+        "benchmark_gpu_device": benchmark_gpu_device or result.benchmark_gpu_device or "",
+        "worker_id": f"benchmark-gpu-{benchmark_gpu_device}" if benchmark_gpu_device else "",
+        "exception_type": type(exc).__name__,
+        "exception_message": str(exc),
+        "traceback": traceback.format_exc()[-4000:],
+        "created_at": created_at,
+        "loki_hint": _benchmark_worker_failure_loki_hint(config, result, created_at),
+    }
+
+
+def _finalist_failure_classification_stage(stage: str) -> str:
+    normalized = stage.lower()
+    if "tinybench" in normalized:
+        return "tinybenchmarks"
+    if "benchmark" in normalized:
+        return "benchmark"
+    if "kd" in normalized:
+        return "kd"
+    return "materialization"
+
+
 def _append_benchmark_worker_event(path: Path, payload: Mapping[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     event = {"created_at": datetime.now(timezone.utc).isoformat(), **dict(payload)}
@@ -2291,6 +2337,7 @@ def _materialize_lean_calibration_candidate(
     metrics = dict(result.metrics)
     failure_modes = list(result.failure_modes)
     benchmark_started_at = time.time()
+    failure_stage = f"{stage_name}_materialization"
     try:
         _ensure_min_free_disk(config.output_dir, config.min_free_disk_gb)
         _ensure_quality_report_width_group_map(config, quality_dir)
@@ -2317,6 +2364,7 @@ def _materialize_lean_calibration_candidate(
         candidate_manifest = materialization_report.candidates[0]
         artifact_uri = candidate_manifest.artifact_uri
         if retain_artifact and stage_name == "finalist" and tinybenchmarks_runner is run_tinybenchmarks:
+            failure_stage = f"{stage_name}_kd"
             metrics.update(_run_candidate_kd(config, candidate_manifest.candidate_dir, result))
         metrics.update(_candidate_materialization_metrics(candidate_manifest))
         metrics.update(
@@ -2382,6 +2430,17 @@ def _materialize_lean_calibration_candidate(
                 }
             )
         metrics = _metrics_with_baseline_deltas(metrics, baseline_metrics)
+        failure_details = _finalist_failure_details(
+            config,
+            result,
+            stage=failure_stage,
+            exc=exc,
+            artifact_uri=artifact_uri if retain_artifact else None,
+            benchmark_gpu_device=benchmark_gpu_device,
+            materialization_dir=materialization_dir,
+        )
+        _emit_trial_failure_event(config, failure_details)
+        metrics.update(_trial_failure_metrics(failure_details))
         if not retain_artifact:
             shutil.rmtree(materialization_dir, ignore_errors=True)
         mlflow_run_id = _log_trial_to_mlflow(
@@ -2395,6 +2454,7 @@ def _materialize_lean_calibration_candidate(
             architecture=_architecture_from_result(result),
             trial_number=result.trial_number,
             benchmark_gpu_device=benchmark_gpu_device,
+            failure_details=failure_details,
         )
         return replace(
             result,
@@ -2408,6 +2468,7 @@ def _materialize_lean_calibration_candidate(
             mlflow_run_id=mlflow_run_id or result.mlflow_run_id,
             metrics=metrics,
             failure_modes=tuple(failure_modes),
+            failure_details=failure_details,
         )
 
 
@@ -2434,6 +2495,7 @@ def _benchmark_materialized_lean_calibration_candidate(
     metrics = dict(result.metrics)
     failure_modes = list(result.failure_modes)
     benchmark_started_at = time.time()
+    failure_stage = f"{stage_name}_manifest"
     try:
         candidate_manifest = _candidate_manifest_from_materialization_report(materialization_report_path)
         artifact_uri = artifact_uri or str(candidate_manifest.get("artifact_uri", ""))
@@ -2449,6 +2511,7 @@ def _benchmark_materialized_lean_calibration_candidate(
             metrics["tinybenchmarks.skipped"] = 1.0
             metrics["tinybenchmarks.skipped_structural_manifest_loader"] = 1.0 if structural_manifest_loader_required else 0.0
         else:
+            failure_stage = f"{stage_name}_tinybenchmarks"
             tinybench_report = tinybenchmarks_runner(
                 TinyBenchmarksConfig(
                     run_id=f"{config.run_id}-{result.candidate_id}-{stage_name}",
@@ -2469,6 +2532,7 @@ def _benchmark_materialized_lean_calibration_candidate(
             metrics.update(tinybench_report.mlflow_metrics())
             metrics["tinybenchmarks.skipped_structural_manifest_loader"] = 0.0
 
+        failure_stage = f"{stage_name}_benchmark"
         benchmark_report = benchmark_qwen_candidates(
             QwenCandidateBenchmarkConfig(
                 run_id=f"{config.run_id}-{result.candidate_id}-{stage_name}",
@@ -2568,6 +2632,17 @@ def _benchmark_materialized_lean_calibration_candidate(
                 }
             )
         metrics = _metrics_with_baseline_deltas(metrics, baseline_metrics)
+        failure_details = _finalist_failure_details(
+            config,
+            result,
+            stage=failure_stage,
+            exc=exc,
+            artifact_uri=artifact_uri if retain_artifact else None,
+            benchmark_gpu_device=benchmark_gpu_device,
+            materialization_dir=materialization_dir,
+        )
+        _emit_trial_failure_event(config, failure_details)
+        metrics.update(_trial_failure_metrics(failure_details))
         if not retain_artifact:
             _cleanup_materialized_lean_candidate(config, result, retain_artifact=retain_artifact, stage=stage)
         mlflow_run_id = _log_trial_to_mlflow(
@@ -2581,6 +2656,7 @@ def _benchmark_materialized_lean_calibration_candidate(
             architecture=_architecture_from_result(result),
             trial_number=result.trial_number,
             benchmark_gpu_device=benchmark_gpu_device,
+            failure_details=failure_details,
         )
         return replace(
             result,
@@ -2594,6 +2670,7 @@ def _benchmark_materialized_lean_calibration_candidate(
             mlflow_run_id=mlflow_run_id or result.mlflow_run_id,
             metrics=metrics,
             failure_modes=tuple(failure_modes),
+            failure_details=failure_details,
         )
 
 
@@ -5798,6 +5875,7 @@ def _finalist_failure_summary(report: QwenMultiObjectiveReport) -> list[dict[str
     for trial in report.trials:
         if not trial.finalist_candidate or _successful_finalized_candidate(trial):
             continue
+        failure_details = dict(trial.failure_details)
         rows.append(
             {
                 "trial_number": trial.trial_number,
@@ -5809,14 +5887,51 @@ def _finalist_failure_summary(report: QwenMultiObjectiveReport) -> list[dict[str
                     width_group_channel_counts,
                 ),
                 "failure_modes": list(trial.failure_modes),
-                "failure_classification": str(trial.failure_details.get("classification", "")),
-                "failure_category": str(trial.failure_details.get("category", "")),
+                "failure_classification": str(failure_details.get("classification", "")),
+                "failure_category": str(failure_details.get("category", "")),
+                "failure_stage": str(failure_details.get("stage", "")),
+                "exception_type": str(failure_details.get("exception_type", "")),
+                "exception_message": str(failure_details.get("exception_message", failure_details.get("message", ""))),
+                "created_at": str(failure_details.get("created_at", "")),
+                "benchmark_gpu_device": str(failure_details.get("benchmark_gpu_device", trial.benchmark_gpu_device or "")),
                 "materialized": trial.materialized,
                 "artifact_uri": trial.artifact_uri or "",
                 "architecture_hash": trial.architecture_hash,
             }
         )
     return rows
+
+
+def _finalist_failure_details_artifact(report: QwenMultiObjectiveReport) -> dict[str, object]:
+    failures: list[dict[str, object]] = []
+    for trial in report.trials:
+        if not trial.finalist_candidate or _successful_finalized_candidate(trial):
+            continue
+        details = dict(trial.failure_details)
+        if not details:
+            details = {
+                "schema_version": "qwen-finalist-failure-v1",
+                "run_id": report.run_id,
+                "classification": "",
+                "category": "",
+                "stage": "",
+                "candidate_id": trial.candidate_id,
+                "trial_number": trial.trial_number,
+                "state": trial.state,
+            }
+        details.setdefault("run_id", report.run_id)
+        details.setdefault("candidate_id", trial.candidate_id)
+        details.setdefault("trial_number", trial.trial_number)
+        details.setdefault("state", trial.state)
+        details.setdefault("artifact_uri", trial.artifact_uri or "")
+        details["failure_modes"] = list(trial.failure_modes)
+        failures.append(details)
+    return {
+        "schema_version": "qwen-finalist-failure-details-v1",
+        "run_id": report.run_id,
+        "failed_finalist_count": len(failures),
+        "failures": failures,
+    }
 
 
 def _successful_finalized_candidate(trial: QwenMultiObjectiveTrialResult) -> bool:
@@ -6417,6 +6532,10 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
 
     _write_convergence_artifacts(output_dir, report)
     _write_latency_calibration_artifacts(output_dir, report)
+    (output_dir / "qwen-finalist-failure-details.json").write_text(
+        json.dumps(_finalist_failure_details_artifact(report), indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
     (output_dir / "qwen-finalist-summary.md").write_text(_markdown_report_summary(report), encoding="utf-8")
     (output_dir / "qwen-optimizer-metrics.prom").write_text(_prometheus_metrics(output_dir, report), encoding="utf-8")
 
@@ -6598,6 +6717,7 @@ def _latency_calibration_analysis_summary(
         "delta_ratio_max": max(delta_ratios) if delta_ratios else None,
         "interpretation": _latency_calibration_interpretation(
             len(samples),
+            len(comparable_pairs),
             linear["r_squared"],
             rank_correlation,
             directional_agreement_rate,
@@ -7108,20 +7228,22 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
                 "",
                 "## Failed Finalists",
                 "",
-                "| Trial | Candidate | Set | Intervention | State | Classification | Category |",
-                "| ---: | --- | --- | --- | --- | --- | --- |",
+                "| Trial | Candidate | Set | Intervention | State | Stage | Classification | Category | Exception |",
+                "| ---: | --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
         for row in failed_finalists:
             lines.append(
-                "| {trial_number} | {candidate_id} | {membership} | {pruning_intervention} | {state} | {classification} | {category} |".format(
+                "| {trial_number} | {candidate_id} | {membership} | {pruning_intervention} | {state} | {stage} | {classification} | {category} | {exception} |".format(
                     trial_number=row["trial_number"],
                     candidate_id=row["candidate_id"],
                     membership=row["membership"],
                     pruning_intervention=row["pruning_intervention"],
                     state=row["state"],
+                    stage=row["failure_stage"],
                     classification=row["failure_classification"],
                     category=row["failure_category"],
+                    exception=_format_report_value(row["exception_message"]),
                 )
             )
     lines.extend(
@@ -7709,7 +7831,7 @@ def _pearson_correlation(left: Sequence[float], right: Sequence[float]) -> float
     numerator = sum((x - left_mean) * (y - right_mean) for x, y in zip(left, right))
     left_denominator = sum((x - left_mean) ** 2 for x in left)
     right_denominator = sum((y - right_mean) ** 2 for y in right)
-    if left_denominator == 0.0 or right_denominator == 0.0:
+    if math.isclose(left_denominator, 0.0, abs_tol=1e-18) or math.isclose(right_denominator, 0.0, abs_tol=1e-18):
         return None
     return numerator / (left_denominator * right_denominator) ** 0.5
 
@@ -7720,14 +7842,14 @@ def _linear_fit(left: Sequence[float], right: Sequence[float]) -> dict[str, floa
     left_mean = sum(left) / len(left)
     right_mean = sum(right) / len(right)
     left_variance = sum((value - left_mean) ** 2 for value in left)
-    if left_variance == 0.0:
+    if math.isclose(left_variance, 0.0, abs_tol=1e-18):
         return {"slope": None, "intercept": None, "r_squared": None}
     covariance = sum((x - left_mean) * (y - right_mean) for x, y in zip(left, right))
     slope = covariance / left_variance
     intercept = right_mean - slope * left_mean
     residual_sum = sum((y - (slope * x + intercept)) ** 2 for x, y in zip(left, right))
     total_sum = sum((y - right_mean) ** 2 for y in right)
-    r_squared = None if total_sum == 0.0 else 1.0 - residual_sum / total_sum
+    r_squared = None if math.isclose(total_sum, 0.0, abs_tol=1e-18) else 1.0 - residual_sum / total_sum
     return {"slope": slope, "intercept": intercept, "r_squared": r_squared}
 
 
@@ -7758,6 +7880,7 @@ def _sign(value: float) -> int:
 
 def _latency_calibration_interpretation(
     sample_count: int,
+    direction_comparable_pair_count: int,
     r_squared: float | None,
     rank_correlation: float | None,
     directional_agreement_rate: float | None,
@@ -7766,6 +7889,8 @@ def _latency_calibration_interpretation(
         return "insufficient_samples"
     if sample_count < 3:
         return "direction_only_limited_sample"
+    if direction_comparable_pair_count == 0:
+        return "weak_non_comparable_tracking"
     if directional_agreement_rate is not None and directional_agreement_rate < 0.8:
         return "weak_directional_agreement"
     if rank_correlation is not None and rank_correlation < 0.7:

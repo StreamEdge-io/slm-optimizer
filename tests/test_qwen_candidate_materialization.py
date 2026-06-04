@@ -63,9 +63,11 @@ class FakeModel:
 
 
 class TinyQwenLayer(torch.nn.Module):
-    def __init__(self):
+    def __init__(self, layer_idx: int = 0):
         super().__init__()
+        self.layer_idx = layer_idx
         self.self_attn = torch.nn.Module()
+        self.self_attn.layer_idx = layer_idx
         self.self_attn.num_heads = 2
         self.self_attn.num_key_value_heads = 2
         self.self_attn.q_proj = torch.nn.Linear(4, 4, bias=False)
@@ -92,7 +94,7 @@ class StructuralFakeModel(torch.nn.Module):
             num_key_value_heads=2,
         )
         self.model = torch.nn.Module()
-        self.model.layers = torch.nn.ModuleList([TinyQwenLayer() for _ in range(layer_count)])
+        self.model.layers = torch.nn.ModuleList([TinyQwenLayer(index) for index in range(layer_count)])
 
     @classmethod
     def from_pretrained(cls, model_id, **kwargs):
@@ -109,6 +111,8 @@ class StructuralFakeModel(torch.nn.Module):
                     "intermediate_size": self.config.intermediate_size,
                     "num_attention_heads": self.config.num_attention_heads,
                     "num_key_value_heads": self.config.num_key_value_heads,
+                    "layer_indices": [layer.layer_idx for layer in self.model.layers],
+                    "attention_layer_indices": [layer.self_attn.layer_idx for layer in self.model.layers],
                     "mlp_gate_out_features": layer.mlp.gate_proj.out_features,
                     "mlp_down_in_features": layer.mlp.down_proj.in_features,
                     "attn_q_out_features": layer.self_attn.q_proj.out_features,
@@ -753,6 +757,8 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
         self.assertEqual(saved_config["num_hidden_layers"], 1)
         self.assertEqual(saved_config["mlp_gate_out_features"], 3)
         self.assertEqual(saved_config["mlp_down_in_features"], 3)
+        self.assertEqual(saved_config["layer_indices"], [0])
+        self.assertEqual(saved_config["attention_layer_indices"], [0])
 
     def test_structural_candidate_reload_replays_per_layer_mlp_surgery_before_depth(self):
         group_map = QwenWidthPruningGroupMap(
@@ -804,6 +810,8 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
 
         self.assertEqual(model.config.num_hidden_layers, 1)
         self.assertEqual(len(model.model.layers), 1)
+        self.assertEqual(model.model.layers[0].layer_idx, 0)
+        self.assertEqual(model.model.layers[0].self_attn.layer_idx, 0)
         self.assertEqual(model.model.layers[0].mlp.gate_proj.out_features, 3)
         self.assertEqual(model.model.layers[0].mlp.down_proj.in_features, 3)
 
@@ -1082,6 +1090,13 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
                 width_group_ids=["layer0.mlp.channel1", "layer0.mlp.channel3"],
                 width_group_map=group_map,
                 depth_layers=[],
+                width_metadata={
+                    "width_group_count": 112,
+                    "width_budget_realized_group_count": 112,
+                    "width_budget_realized_affected_channels": 112,
+                    "width_target_family": "mlp",
+                    "width_layer_index": 0,
+                },
             )
 
             report = materialize_qwen_candidates(
@@ -1095,10 +1110,31 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
             )
             saved_config = json.loads((output_dir / "depth1" / "config.json").read_text(encoding="utf-8"))
             manifest = json.loads((output_dir / "depth1" / "manifest.json").read_text(encoding="utf-8"))
+            pruning_metadata = json.loads((output_dir / "depth1" / "pruning_metadata.json").read_text(encoding="utf-8"))
 
         self.assertEqual(report.materialized_count, 1)
         self.assertEqual(saved_config["mlp_gate_out_features"], 2)
         self.assertEqual(saved_config["mlp_down_in_features"], 2)
+        self.assertEqual(manifest["pruning"]["width_group_count"], 2)
+        self.assertEqual(manifest["pruning"]["width_selected_group_count"], 2)
+        self.assertEqual(
+            manifest["pruning"]["width_selected_group_ids"],
+            ["layer0.mlp.channel1", "layer0.mlp.channel3"],
+        )
+        self.assertEqual(manifest["pruning"]["width_budget_realized_group_count"], 2)
+        self.assertEqual(manifest["pruning"]["width_budget_realized_affected_channels"], 2)
+        self.assertEqual(manifest["pruning"]["search_width_mask_group_count"], 112)
+        self.assertEqual(manifest["pruning"]["search_width_mask_realized_group_count"], 112)
+        self.assertEqual(pruning_metadata["pruning"]["width_group_count"], 2)
+        self.assertEqual(report.candidates[0].mlflow_params()["width_group_count"], "2")
+        self.assertEqual(report.candidates[0].mlflow_params()["width_selected_group_count"], "2")
+        self.assertEqual(report.candidates[0].mlflow_params()["width_budget_realized_group_count"], "2")
+        self.assertEqual(report.candidates[0].mlflow_params()["width_budget_realized_affected_channels"], "2")
+        self.assertEqual(report.candidates[0].mlflow_params()["search_width_mask_group_count"], "112")
+        self.assertEqual(report.candidates[0].mlflow_params()["search_width_mask_realized_group_count"], "112")
+        self.assertEqual(
+            report.candidates[0].mlflow_params()["search_width_mask_realized_affected_channels"], "112"
+        )
         gate_changes = [
             module
             for group in manifest["pruning"]["width_surgery"]["groups"]

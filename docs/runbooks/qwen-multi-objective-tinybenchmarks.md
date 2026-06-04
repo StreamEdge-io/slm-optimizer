@@ -216,6 +216,10 @@ Global WKR remains the default and preserves legacy Optuna parameter names and r
 
 `width_keep_ratio` now defines the requested structured width-pruning budget for the selected target/layer bucket. The optimizer computes `1.0 - width_keep_ratio` as the requested prune ratio, converts that into a target affected-channel budget for the bucket, derives a target group count, and then applies `width_group_max_groups_per_trial` as an upper safety cap. For equal-size groups this behaves like a group-count budget. For unequal-size groups, the affected-channel budget is primary and the realized affected channels may differ from the target depending on which dependency-safe groups are selected.
 
+For materialized structural width finalists, manifest and report fields use the actual selected surgery groups as the canonical intervention. `width_group_count`, `width_selected_group_count`, `width_selected_group_ids`, and `width_budget_realized_group_count` describe the groups that were structurally removed. Broad or historical search-mask counts remain available under `search_width_mask_*` fields, such as `search_width_mask_group_count`, so they cannot be mistaken for the deployable candidate intervention.
+
+During timed quality search, selected structured `width_group_ids` are exclusive masks. In this mode `width_keep_ratio` is retained as budget metadata and does not also apply broad dense ratio masks across every matching module. Ratio-only candidates with no `width_group_ids` continue to use the legacy broad ratio mask path. Search artifacts expose `width_keep_ratio_role`, `structured_group_count`, `structured_module_mask_count`, and `broad_ratio_group_count` so operators can confirm which mask path was used.
+
 Candidate params, recipes, MLflow params, and report artifacts record requested versus realized budget fields:
 
 - `width_prune_ratio_requested`
@@ -576,6 +580,7 @@ Interpretation guidance:
 - Strong rank correlation with weak R-squared means the proxy may pick relatively faster candidates but should not be used to estimate deployment latency magnitude.
 - Strong R-squared with a nonzero intercept means the proxy tracks deployment latency proportionally, but deployment has a fixed overhead shift.
 - Poor directional agreement means the proxy is not reliable for latency optimization in that run shape.
+- Zero comparable candidate pairs, such as tied search or deployment p95 values across all calibrated samples, means the run has no ordering evidence and should be treated as weak proxy tracking.
 - Fewer than two calibrated samples cannot support correlation or pairwise analysis. Two samples can show one directional comparison, but three or more samples are needed before treating proportionality as meaningful.
 
 ## Baseline comparison
@@ -691,6 +696,7 @@ Alternatively, set `SLM_QWEN_INSTALL_BENCHMARK_DEPS=1` for the toaster script to
 - `qwen-pareto-front.json`
 - `qwen-ranked-tradeoff-table.json`
 - `qwen-finalist-summary.md`: Markdown finalist report with baseline metrics, finalist quality/latency/throughput, structural materialization validation, failed finalists, quality assessment, operational settings, and stage timing
+- `qwen-finalist-failure-details.json`: compact finalist failure artifact with candidate ID, trial number, stage, classification, exception type/message, traceback tail, artifact URI/path, GPU assignment when available, timestamp, and Loki query hints
 - `qwen-checkpoint-materialization-report.json`: present only when checkpoint materialization is enabled and at least one checkpoint runs
 - `baseline/qwen-baseline-report.json`: original-model quality, tinyBenchmarks, latency, throughput, and memory metrics
 - lean mode: per-trial quality reports and recipe/metric records for every trial, plus finalist-only materialization, tinyBenchmarks, and latency benchmark reports under each finalist trial directory
@@ -705,7 +711,7 @@ Each trial record includes:
 - `finalist_candidate`: true when selected from the Pareto frontier or top-K quality list
 - `materialized`: true only when the trial produced a retained model artifact
 - `artifact_uri`: empty for recipe-only trials
-- `failure_details`: structured failure classification, benchmark worker device, batch context, and evidence paths when a benchmark worker failure is captured
+- `failure_details`: structured failure classification, stage, exception summary, traceback tail, timestamp, Loki hint, and GPU/device assignment when a trial or finalist finalization failure is captured
 - `failure_details.classification`: normalized failure classification such as `quality_gate_rejection`, `model_optimization_runtime_failure`, `pruning_runtime_exception`, `materialization_failure`, `tinybenchmarks_failure`, or `benchmark_failure`
 - `failure_details.category`: normalized category used for summary and Prometheus metrics, such as `quality_gate`, `model_optimization_runtime`, `pruning_runtime`, `materialization`, `tinybenchmarks`, or `benchmark`
 
