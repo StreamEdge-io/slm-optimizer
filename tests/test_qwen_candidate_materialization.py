@@ -16,7 +16,10 @@ from slm_optimizer.optimization import (
     QwenWidthPruningGroupMap,
     materialize_qwen_candidates,
 )
-from slm_optimizer.optimization.qwen_candidate_materialization import prepare_qwen_candidate_model_for_structural_reload
+from slm_optimizer.optimization.qwen_candidate_materialization import (
+    _load_materialized_candidate_state_dict,
+    prepare_qwen_candidate_model_for_structural_reload,
+)
 from slm_optimizer.optimization.qwen_width_pruning import qwen_width_group_map_to_json
 
 
@@ -126,6 +129,27 @@ class TwoLayerStructuralFakeModel(StructuralFakeModel):
     def from_pretrained(cls, model_id, **kwargs):
         cls.load_kwargs = {"model_id": model_id, **kwargs}
         return cls(layer_count=2)
+
+
+class FakeLoadResult:
+    def __init__(self, *, missing_keys=(), unexpected_keys=()):
+        self.missing_keys = list(missing_keys)
+        self.unexpected_keys = list(unexpected_keys)
+
+
+class TiedWeightFakeModel:
+    def __init__(self, load_result, *, tie_word_embeddings=True):
+        self.load_result = load_result
+        self.config = types.SimpleNamespace(tie_word_embeddings=tie_word_embeddings)
+        self.strict_values = []
+        self.tie_weights_called = False
+
+    def load_state_dict(self, state_dict, strict=True):
+        self.strict_values.append(strict)
+        return self.load_result
+
+    def tie_weights(self):
+        self.tie_weights_called = True
 
 
 def write_quality_report(
@@ -717,6 +741,41 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
 
         self.assertEqual(model.model.layers[0].self_attn.num_heads, 2)
         self.assertEqual(model.model.layers[0].self_attn.num_key_value_heads, 2)
+
+    def test_structural_candidate_state_load_allows_tied_lm_head_missing_key(self):
+        model = TiedWeightFakeModel(FakeLoadResult(missing_keys=("lm_head.weight",)))
+        with mock.patch(
+            "slm_optimizer.optimization.qwen_candidate_materialization._read_materialized_candidate_state_dict",
+            return_value={},
+        ):
+            _load_materialized_candidate_state_dict(model, Path("/tmp/candidate"))
+
+        self.assertEqual(model.strict_values, [False])
+        self.assertTrue(model.tie_weights_called)
+
+    def test_structural_candidate_state_load_rejects_unrelated_missing_key(self):
+        model = TiedWeightFakeModel(FakeLoadResult(missing_keys=("model.layers.0.mlp.gate_proj.weight",)))
+        with mock.patch(
+            "slm_optimizer.optimization.qwen_candidate_materialization._read_materialized_candidate_state_dict",
+            return_value={},
+        ):
+            with self.assertRaisesRegex(RuntimeError, "materialized_candidate_state_dict_mismatch"):
+                _load_materialized_candidate_state_dict(model, Path("/tmp/candidate"))
+
+        self.assertEqual(model.strict_values, [False])
+        self.assertFalse(model.tie_weights_called)
+
+    def test_structural_candidate_state_load_rejects_untied_lm_head_missing_key(self):
+        model = TiedWeightFakeModel(FakeLoadResult(missing_keys=("lm_head.weight",)), tie_word_embeddings=False)
+        with mock.patch(
+            "slm_optimizer.optimization.qwen_candidate_materialization._read_materialized_candidate_state_dict",
+            return_value={},
+        ):
+            with self.assertRaisesRegex(RuntimeError, "materialized_candidate_state_dict_mismatch"):
+                _load_materialized_candidate_state_dict(model, Path("/tmp/candidate"))
+
+        self.assertEqual(model.strict_values, [False])
+        self.assertFalse(model.tie_weights_called)
 
     def test_gqa_attention_width_surgery_keeps_shared_kv_until_all_query_heads_removed(self):
         groups = (
