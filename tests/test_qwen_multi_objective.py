@@ -35,6 +35,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     QwenStructuredWidthGroupChoice,
     BENCHMARK_WORKER_THREAD_ENV,
     _benchmark_worker_failure_result,
+    _benchmark_report_failure_modes,
     _benchmark_worker_request_payload,
     _benchmark_worker_results_from_payload,
     _config_from_worker_payload,
@@ -51,6 +52,8 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _log_baseline_to_mlflow,
     _log_trial_to_mlflow,
     _log_report_summary_to_mlflow,
+    _mlflow_param_value,
+    _mlflow_params_without_immutable_conflicts,
     _parse_benchmark_gpu_devices,
     _parse_baseline_gpu_devices,
     _parse_search_gpu_devices,
@@ -4133,6 +4136,11 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         params = fake_mlflow.log_params.call_args.args[0]
         self.assertNotIn("benchmark.gpu_device", params)
 
+    def test_empty_benchmark_report_failure_uses_clear_failure_mode(self):
+        report = types.SimpleNamespace(failed_count=1, candidates=[])
+
+        self.assertEqual(_benchmark_report_failure_modes(report), ("benchmark_report_failed_without_candidate_results",))
+
     def test_benchmark_worker_payload_round_trip(self):
         result = QwenMultiObjectiveTrialResult(
             trial_number=11,
@@ -4582,6 +4590,44 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(tags["slm.trial.state"], "COMPLETE")
         self.assertEqual(tags["slm.trial.failed"], "false")
         fake_mlflow.log_dict.assert_called_once_with(descriptor, "architecture-descriptor.json")
+
+    def test_trial_mlflow_params_use_canonical_values_and_skip_immutable_conflicts(self):
+        tuple_slots = (
+            {"slot": 1, "target_family": "self_attn", "layer_index": 6, "group_id": "layer6.self_attn.head9"},
+            {"slot": 2, "target_family": "self_attn", "layer_index": 26, "group_id": "layer26.self_attn.head8"},
+        )
+        list_slots = [
+            {"group_id": "layer6.self_attn.head9", "layer_index": 6, "slot": 1, "target_family": "self_attn"},
+            {"group_id": "layer26.self_attn.head8", "layer_index": 26, "slot": 2, "target_family": "self_attn"},
+        ]
+        self.assertEqual(_mlflow_param_value(tuple_slots), _mlflow_param_value(list_slots))
+        self.assertEqual(_mlflow_param_value((None, None)), _mlflow_param_value([None, None]))
+
+        existing_run = types.SimpleNamespace(
+            data=types.SimpleNamespace(
+                params={
+                    "trial.width_group_slots": _mlflow_param_value(tuple_slots),
+                    "trial.width_group_scores": _mlflow_param_value((None, None)),
+                    "trial.width_keep_ratio": "0.95",
+                }
+            )
+        )
+        fake_mlflow = types.SimpleNamespace(get_run=mock.MagicMock(return_value=existing_run))
+        filtered = _mlflow_params_without_immutable_conflicts(
+            fake_mlflow,
+            "existing-run",
+            {
+                "trial.width_group_slots": list_slots,
+                "trial.width_group_scores": [None, None],
+                "trial.width_keep_ratio": "0.99",
+                "trial.new_metric_context": ["benchmark"],
+            },
+        )
+
+        self.assertEqual(filtered["trial.width_group_slots"], existing_run.data.params["trial.width_group_slots"])
+        self.assertEqual(filtered["trial.width_group_scores"], existing_run.data.params["trial.width_group_scores"])
+        self.assertNotIn("trial.width_keep_ratio", filtered)
+        self.assertEqual(filtered["trial.new_metric_context"], '["benchmark"]')
 
     def test_trial_mlflow_logs_kd_loss_curve_history_and_artifact(self):
         class FakeMetric:

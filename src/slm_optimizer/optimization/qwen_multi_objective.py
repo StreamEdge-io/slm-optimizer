@@ -1073,7 +1073,7 @@ def run_qwen_multi_objective_trial(
             )
         )
         if benchmark_report.failed_count:
-            raise RuntimeError(";".join(benchmark_report.candidates[0].failure_modes))
+            raise RuntimeError(";".join(_benchmark_report_failure_modes(benchmark_report)))
         benchmark = benchmark_report.candidates[0]
         metrics.update(tinybench_report.mlflow_metrics())
         metrics.update(_deployment_benchmark_metrics(benchmark))
@@ -5280,6 +5280,61 @@ def _parse_width_keep_ratios_by_target(value: str) -> dict[str, tuple[float, ...
     return parsed
 
 
+def _benchmark_report_failure_modes(benchmark_report: object) -> tuple[str, ...]:
+    candidates = tuple(getattr(benchmark_report, "candidates", ()) or ())
+    if not candidates:
+        return ("benchmark_report_failed_without_candidate_results",)
+    failure_modes = tuple(getattr(candidates[0], "failure_modes", ()) or ())
+    return failure_modes or ("benchmark_report_failed_without_failure_modes",)
+
+
+def _mlflow_param_value(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (str, int, float, bool)):
+        return str(value)
+    try:
+        return json.dumps(_json_safe_mlflow_param_value(value), sort_keys=True, separators=(",", ":"))
+    except TypeError:
+        return str(value)
+
+
+def _json_safe_mlflow_param_value(value: object) -> object:
+    if is_dataclass(value):
+        return _json_safe_mlflow_param_value({field.name: getattr(value, field.name) for field in fields(value)})
+    if isinstance(value, Mapping):
+        return {str(key): _json_safe_mlflow_param_value(item) for key, item in sorted(value.items(), key=lambda item: str(item[0]))}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe_mlflow_param_value(item) for item in value]
+    if isinstance(value, set):
+        return [_json_safe_mlflow_param_value(item) for item in sorted(value, key=str)]
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
+def _mlflow_params_without_immutable_conflicts(
+    mlflow: object,
+    mlflow_run_id: str | None,
+    params: Mapping[str, object],
+) -> dict[str, str]:
+    normalized = {key: _mlflow_param_value(value) for key, value in params.items()}
+    if not mlflow_run_id or not hasattr(mlflow, "get_run"):
+        return normalized
+    try:
+        existing_run = mlflow.get_run(mlflow_run_id)
+        existing_params = dict(getattr(getattr(existing_run, "data", None), "params", {}) or {})
+    except Exception:
+        return normalized
+    return {
+        key: value
+        for key, value in normalized.items()
+        if key not in existing_params or str(existing_params[key]) == value
+    }
+
+
 def _log_trial_to_mlflow(
     config: QwenMultiObjectiveConfig,
     candidate_id: str,
@@ -5310,7 +5365,9 @@ def _log_trial_to_mlflow(
     architecture_hash_suffix = str((architecture or {}).get("hash_suffix", ""))
     architecture_descriptor = dict((architecture or {}).get("descriptor", {}))
     with mlflow.start_run(run_id=mlflow_run_id, run_name=candidate_id) as run:
-        mlflow.log_params(
+        params_to_log = _mlflow_params_without_immutable_conflicts(
+            mlflow,
+            mlflow_run_id,
             {
                 "schema.version": "qwen-multi-objective-v1",
                 "optimizer.run_id": config.run_id,
@@ -5336,9 +5393,11 @@ def _log_trial_to_mlflow(
                 "checkpoint_materialization_enabled": str(config.checkpoint_materialization_enabled).lower(),
                 "checkpoint.selection_mode": config.checkpoint_selection_mode,
                 "checkpoint_tinybenchmarks_enabled": str(config.checkpoint_tinybenchmarks_enabled).lower(),
-                **{f"trial.{key}": str(value) for key, value in params.items()},
-            }
+                **{f"trial.{key}": _mlflow_param_value(value) for key, value in params.items()},
+            },
         )
+        if params_to_log:
+            mlflow.log_params(params_to_log)
         mlflow.log_metrics(dict(metrics))
         kd_loss_curve_tracking: Mapping[str, object] = {}
         if kd_loss_curve:
