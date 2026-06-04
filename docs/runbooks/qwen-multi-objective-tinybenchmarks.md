@@ -216,6 +216,8 @@ Global WKR remains the default and preserves legacy Optuna parameter names and r
 
 `width_keep_ratio` now defines the requested structured width-pruning budget for the selected target/layer bucket. The optimizer computes `1.0 - width_keep_ratio` as the requested prune ratio, converts that into a target affected-channel budget for the bucket, derives a target group count, and then applies `width_group_max_groups_per_trial` as an upper safety cap. For equal-size groups this behaves like a group-count budget. For unequal-size groups, the affected-channel budget is primary and the realized affected channels may differ from the target depending on which dependency-safe groups are selected.
 
+During timed quality search, selected structured `width_group_ids` are exclusive masks. In this mode `width_keep_ratio` is retained as budget metadata and does not also apply broad dense ratio masks across every matching module. Ratio-only candidates with no `width_group_ids` continue to use the legacy broad ratio mask path. Search artifacts expose `width_keep_ratio_role`, `structured_group_count`, `structured_module_mask_count`, and `broad_ratio_group_count` so operators can confirm which mask path was used.
+
 Candidate params, recipes, MLflow params, and report artifacts record requested versus realized budget fields:
 
 - `width_prune_ratio_requested`
