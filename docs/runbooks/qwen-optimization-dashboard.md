@@ -28,12 +28,40 @@ The dashboard covers:
 
 - model quality: heldout loss, perplexity, best/current loss regression
 - candidate progress: candidate count, pass/fail signals, pipeline stage progress, and the current optimization stage
+- search metrics: trial volume, unique and duplicate recipes, finalist/materialization/calibration counts, failures, quality-gate rejects, trial latency, run duration, exit health, and disk guardrails
+- adaptive reject learning: learning/pruning flags, quality-gate rejects observed by the learner, biased/pruned region counts, reject-rate risk by depth and width region, and highest-risk region samples/rejects/actions
 - candidate performance: latency p95 and throughput
 - Qwen KD: mode, device strategy, teacher/student placement, loss progress, duration, teacher-logit transfer p95/count/bytes, CUDA peer access, and KD memory peaks
 - resource health: GPU utilization and framebuffer memory
 - cluster health: pod phase, job duration, Kueue admission state
 - failures: failure modes, tracebacks, CUDA/load errors
 - MLflow links and candidate artifact URIs
+
+## Search Prometheus Panels
+
+The Search Metrics section reads gauges emitted by the optimizer Prometheus textfile report, normally written as `qwen-optimizer-metrics.prom` under the configured output directory. The k3s job mounts that output path for collection by the node/textfile collector.
+
+Use these panels to confirm whether the search is making forward progress:
+
+- `Search Volume Counts`: total trials, unique candidates, duplicate candidates, duplicate-pruned candidates, and pruned candidates.
+- `Search Candidate Outcomes`: finalists, materialized finalists, calibrated finalists, failed trials, quality-gate rejects, and benchmark worker failures.
+- `Trial Latency P95`: search-time and deployment-time p95 latency by candidate.
+- `Trial Failure Classifications`: normalized failure counts grouped by `category` and `classification`.
+- `Search Exit Health`: optimizer exit code plus classified and unclassified failures that contributed to the exit decision.
+- `Disk Guardrails`: free disk GB next to the configured minimum free disk GB.
+- `Trial Milestones And Checkpoints`: per-trial finalist/materialized/calibrated/checkpoint flags plus checkpoint attempts and retained checkpoints.
+
+## Adaptive Reject Learning Panels
+
+The Adaptive Reject Learning section uses the metrics introduced by issue #345. Boolean-like fields render as `True` or `False` rather than raw `0` or `1`.
+
+Interpretation:
+
+- `Adaptive Reject Learning Flags` shows whether the learner is enabled and whether high-confidence regions can be hard-pruned.
+- `Adaptive Reject Summary` shows quality-gate rejects observed by the learner and how many regions are currently biased or pruned.
+- `Adaptive Reject Depth Risk` ranks depth-layer and depth-bucket regions by reject rate.
+- `Adaptive Reject Width Risk` ranks width-group id, width-group layer, and width target family regions by reject rate.
+- `Adaptive Reject Highest-Risk Regions` shows samples, rejects, reject-rate confidence, and applied `bias` or `prune` actions for the highest-risk regions. Treat small-sample high rates as leads for inspection; the learner only acts after the configured minimum sample count and confidence threshold are met.
 
 ## Apply
 
@@ -55,6 +83,7 @@ The validation script:
 - queries DCGM GPU utilization and framebuffer memory
 - queries pod phase and Kueue admission metrics
 - queries Loki for Qwen optimization stage logs, including `qwen_optimizer_stage` and `qwen_width_pruning_discovery` JSON events
+- confirms the dashboard JSON includes the Search Metrics and Adaptive Reject Learning Prometheus panels
 
 To capture evidence under `/tmp`:
 

@@ -7,6 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 
 DASHBOARD_PATH = Path(__file__).resolve().parents[1] / "infra/k3s/monitoring/grafana-qwen-optimization-dashboard.yaml"
+RUNBOOK_PATH = Path(__file__).resolve().parents[1] / "docs/runbooks/qwen-optimization-dashboard.md"
 
 
 def load_dashboard() -> dict:
@@ -51,10 +52,29 @@ class QwenOptimizationDashboardTests(unittest.TestCase):
         self.assertIn("KD GPU Memory Peaks", titles)
         self.assertIn("KD GPU Utilization By Pod/GPU", titles)
         self.assertIn("KD Framebuffer Memory By Pod/GPU", titles)
+        self.assertIn("Search Metrics", titles)
+        self.assertIn("Search Volume Counts", titles)
+        self.assertIn("Search Candidate Outcomes", titles)
+        self.assertIn("Optimizer Duration", titles)
+        self.assertIn("Trial Latency P95", titles)
+        self.assertIn("Trial Failure Classifications", titles)
+        self.assertIn("Search Exit Health", titles)
+        self.assertIn("Disk Guardrails", titles)
+        self.assertIn("Trial Milestones And Checkpoints", titles)
+        self.assertIn("Adaptive Reject Learning", titles)
+        self.assertIn("Adaptive Reject Learning Flags", titles)
+        self.assertIn("Adaptive Reject Summary", titles)
+        self.assertIn("Adaptive Reject Depth Risk", titles)
+        self.assertIn("Adaptive Reject Width Risk", titles)
+        self.assertIn("Adaptive Reject Highest-Risk Regions", titles)
 
     def test_dashboard_uses_existing_toaster_datasources(self):
         dashboard = load_dashboard()
-        datasource_uids = {panel["datasource"]["uid"] for panel in dashboard["panels"]}
+        datasource_uids = {
+            panel["datasource"]["uid"]
+            for panel in dashboard["panels"]
+            if "datasource" in panel
+        }
         expressions = "\n".join(
             target["expr"]
             for panel in dashboard["panels"]
@@ -75,6 +95,96 @@ class QwenOptimizationDashboardTests(unittest.TestCase):
         self.assertIn("qwen_kd_telemetry", expressions)
         self.assertIn("teacher_logits_transfer_latency_p95_seconds", expressions)
         self.assertIn("cuda_peer_access_available", expressions)
+
+    def test_dashboard_includes_prometheus_search_metrics(self):
+        dashboard = load_dashboard()
+        expressions = "\n".join(
+            target["expr"]
+            for panel in dashboard["panels"]
+            for target in panel.get("targets", [])
+        )
+        required_metrics = [
+            "slm_qwen_optimizer_trials",
+            "slm_qwen_optimizer_unique_candidates",
+            "slm_qwen_optimizer_duplicate_candidates",
+            "slm_qwen_optimizer_duplicate_pruned",
+            "slm_qwen_optimizer_finalists",
+            "slm_qwen_optimizer_materialized",
+            "slm_qwen_optimizer_calibrated",
+            "slm_qwen_optimizer_failed",
+            "slm_qwen_optimizer_pruned",
+            "slm_qwen_optimizer_benchmark_worker_failed",
+            "slm_qwen_optimizer_quality_gate_rejections",
+            "slm_qwen_optimizer_trial_failure_classifications",
+            "slm_qwen_optimizer_trial_search_latency_p95_seconds",
+            "slm_qwen_optimizer_trial_deployment_latency_p95_seconds",
+            "slm_qwen_optimizer_actual_duration_seconds",
+            "slm_qwen_optimizer_exit_code",
+            "slm_qwen_optimizer_exit_classified_failures",
+            "slm_qwen_optimizer_exit_unclassified_failures",
+            "slm_qwen_optimizer_disk_free_gb",
+            "slm_qwen_optimizer_min_free_disk_gb",
+            "slm_qwen_optimizer_trial_finalist",
+            "slm_qwen_optimizer_trial_materialized",
+            "slm_qwen_optimizer_trial_calibrated",
+            "slm_qwen_optimizer_trial_checkpoint_materialized",
+            "slm_qwen_optimizer_checkpoints",
+            "slm_qwen_optimizer_checkpoints_retained",
+        ]
+
+        for metric in required_metrics:
+            self.assertIn(metric, expressions)
+
+    def test_dashboard_includes_adaptive_reject_metrics(self):
+        dashboard = load_dashboard()
+        expressions = "\n".join(
+            target["expr"]
+            for panel in dashboard["panels"]
+            for target in panel.get("targets", [])
+        )
+        required_metrics = [
+            "slm_qwen_optimizer_adaptive_reject_learning_enabled",
+            "slm_qwen_optimizer_adaptive_reject_pruning_enabled",
+            "slm_qwen_optimizer_adaptive_reject_quality_gate_rejections",
+            "slm_qwen_optimizer_adaptive_reject_biased_regions",
+            "slm_qwen_optimizer_adaptive_reject_pruned_regions",
+            "slm_qwen_optimizer_adaptive_reject_region_samples",
+            "slm_qwen_optimizer_adaptive_reject_region_rejects",
+            "slm_qwen_optimizer_adaptive_reject_region_reject_rate",
+            "slm_qwen_optimizer_adaptive_reject_region_action",
+        ]
+
+        for metric in required_metrics:
+            self.assertIn(metric, expressions)
+
+        self.assertIn('dimension=~"depth_layer|depth_bucket"', expressions)
+        self.assertIn('dimension=~"width_group_id|width_group_layer|width_target_family"', expressions)
+        self.assertIn('action=~"bias|prune"', expressions)
+
+    def test_dashboard_panel_ids_are_unique_and_boolean_mappings_are_named(self):
+        dashboard = load_dashboard()
+        panel_ids = [panel["id"] for panel in dashboard["panels"]]
+        self.assertEqual(len(panel_ids), len(set(panel_ids)))
+
+        flags_panel = next(
+            panel
+            for panel in dashboard["panels"]
+            if panel["title"] == "Adaptive Reject Learning Flags"
+        )
+        mappings = flags_panel["fieldConfig"]["defaults"]["mappings"]
+        value_options = mappings[0]["options"]
+
+        self.assertEqual(value_options["0"]["text"], "False")
+        self.assertEqual(value_options["1"]["text"], "True")
+
+    def test_runbook_documents_search_and_adaptive_panels(self):
+        runbook = RUNBOOK_PATH.read_text(encoding="utf-8")
+
+        self.assertIn("## Search Prometheus Panels", runbook)
+        self.assertIn("qwen-optimizer-metrics.prom", runbook)
+        self.assertIn("## Adaptive Reject Learning Panels", runbook)
+        self.assertIn("Boolean-like fields render as `True` or `False`", runbook)
+        self.assertIn("Adaptive Reject Highest-Risk Regions", runbook)
 
 
 if __name__ == "__main__":

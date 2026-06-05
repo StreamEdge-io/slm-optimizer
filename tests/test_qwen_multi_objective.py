@@ -35,6 +35,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     QwenMultiObjectiveTrialResult,
     QwenStructuredWidthGroupChoice,
     BENCHMARK_WORKER_THREAD_ENV,
+    _AdaptiveRejectDecision,
     _AdaptiveRejectLearningState,
     _adaptive_reject_distribution_rows,
     _adaptive_reject_learning_summary,
@@ -5022,6 +5023,51 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(biased.benchmark_score, 0.4)
         self.assertEqual(biased.metrics["adaptive.reject_learning.pruned"], 0.0)
         self.assertEqual(biased.metrics["adaptive.reject_learning.original_benchmark_score"], 0.8)
+
+    def test_adaptive_reject_bias_is_logged_to_candidate_mlflow(self):
+        params = {
+            "depth_layer": 20,
+            "depth_layers": (20,),
+            "depth_removed_layer_count": 1,
+            "width_keep_ratio": 0.90,
+            "width_targets": ("mlp",),
+            "width_target_family": "mlp",
+            "width_layer_index": 20,
+            "width_group_ids": ("layer20-mlp-channel0",),
+        }
+        decision = _AdaptiveRejectDecision(
+            action="bias",
+            score_multiplier=0.5,
+            highest_risk_dimension="depth_layer",
+            highest_risk_region="20",
+            highest_risk_reject_rate=0.9,
+            highest_risk_sample_count=50,
+            highest_risk_reject_count=45,
+        )
+
+        with mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._log_trial_to_mlflow",
+            return_value="biased-run",
+        ) as log_mock:
+            result = run_qwen_multi_objective_trial(
+                3,
+                params,
+                QwenMultiObjectiveConfig(
+                    run_id="adaptive-mlflow",
+                    device="cpu",
+                    materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                ),
+                resident_quality_evaluator=FakeResidentQualityEvaluator(fake_quality_report(0.01)),
+                adaptive_reject_decision=decision,
+            )
+
+        logged_metrics = log_mock.call_args.args[3]
+        self.assertAlmostEqual(result.benchmark_score, 0.495)
+        self.assertEqual(logged_metrics["objective.benchmark_score"], result.benchmark_score)
+        self.assertEqual(logged_metrics["adaptive.reject_learning.applied"], 1.0)
+        self.assertEqual(logged_metrics["adaptive.reject_learning.score_multiplier"], 0.5)
+        self.assertEqual(logged_metrics["adaptive.reject_learning.pruned"], 0.0)
+        self.assertAlmostEqual(logged_metrics["adaptive.reject_learning.original_benchmark_score"], 0.99)
 
     def test_adaptive_reject_pruned_results_do_not_dilute_reject_learning(self):
         params = {
