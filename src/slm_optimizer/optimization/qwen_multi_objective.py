@@ -168,6 +168,7 @@ class QwenMultiObjectiveConfig:
     pareto_finalist_top_k: int | None = None
     latency_calibration_enabled: bool = True
     latency_calibration_count: int = 3
+    latency_calibration_pct_gap_threshold: float = 2.0
     checkpoint_materialization_enabled: bool = False
     checkpoint_interval_trials: int = 0
     checkpoint_interval_seconds: float = 0.0
@@ -385,6 +386,7 @@ class QwenMultiObjectiveReport:
     extra_quality_finalist_count: int
     latency_calibration_enabled: bool
     latency_calibration_count: int
+    latency_calibration_pct_gap_threshold: float = 2.0
     checkpoint_materialization_enabled: bool = False
     checkpoint_interval_trials: int = 0
     checkpoint_interval_seconds: float = 0.0
@@ -444,6 +446,7 @@ class QwenMultiObjectiveReport:
             "extra_quality_finalist_count": self.extra_quality_finalist_count,
             "latency_calibration_enabled": self.latency_calibration_enabled,
             "latency_calibration_count": self.latency_calibration_count,
+            "latency_calibration_pct_gap_threshold": self.latency_calibration_pct_gap_threshold,
             "checkpoint_materialization_enabled": self.checkpoint_materialization_enabled,
             "checkpoint_interval_trials": self.checkpoint_interval_trials,
             "checkpoint_interval_seconds": self.checkpoint_interval_seconds,
@@ -633,6 +636,7 @@ def run_qwen_multi_objective_optimization(
         extra_quality_finalist_count=sum(1 for result in ranked if result.extra_quality_finalist),
         latency_calibration_enabled=run_config.latency_calibration_enabled,
         latency_calibration_count=run_config.latency_calibration_count,
+        latency_calibration_pct_gap_threshold=run_config.latency_calibration_pct_gap_threshold,
         checkpoint_materialization_enabled=run_config.checkpoint_materialization_enabled,
         checkpoint_interval_trials=run_config.checkpoint_interval_trials,
         checkpoint_interval_seconds=run_config.checkpoint_interval_seconds,
@@ -5074,6 +5078,12 @@ def main(argv: list[str] | None = None) -> int:
         default=int(os.environ.get("SLM_QWEN_LATENCY_CALIBRATION_COUNT", "3")),
     )
     parser.add_argument(
+        "--latency-calibration-pct-gap-threshold",
+        type=float,
+        default=float(os.environ.get("SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD", "2.0")),
+        help="Relative pair-gap tolerance in percentage points for practical latency calibration alignment. Default: 2.0",
+    )
+    parser.add_argument(
         "--enable-checkpoint-materialization",
         action="store_true",
         default=os.environ.get("SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION", "0") == "1",
@@ -5271,6 +5281,7 @@ def main(argv: list[str] | None = None) -> int:
             pareto_finalist_top_k=args.pareto_finalist_top_k,
             latency_calibration_enabled=not args.disable_latency_calibration,
             latency_calibration_count=args.latency_calibration_count,
+            latency_calibration_pct_gap_threshold=args.latency_calibration_pct_gap_threshold,
             checkpoint_materialization_enabled=args.enable_checkpoint_materialization,
             checkpoint_interval_trials=args.checkpoint_interval_trials,
             checkpoint_interval_seconds=args.checkpoint_interval_seconds,
@@ -5736,6 +5747,7 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "materialization_policy": report.materialization_policy,
         "latency_calibration_enabled": str(report.latency_calibration_enabled).lower(),
         "latency_calibration_count": str(report.latency_calibration_count),
+        "latency_calibration_pct_gap_threshold": str(report.latency_calibration_pct_gap_threshold),
         "finalist_top_k": str(report.finalist_top_k),
         "search_gpu_devices": ",".join(report.search_gpu_devices),
         "search_parallelism": str(report.search_parallelism),
@@ -6377,6 +6389,9 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "materialization_policy": config.materialization_policy,
         "finalist_top_k": config.finalist_top_k,
         "pareto_finalist_top_k": config.pareto_finalist_top_k,
+        "latency_calibration_enabled": config.latency_calibration_enabled,
+        "latency_calibration_count": config.latency_calibration_count,
+        "latency_calibration_pct_gap_threshold": config.latency_calibration_pct_gap_threshold,
         "kd_mode": config.kd_mode,
         "kd_epochs": config.kd_epochs,
         "kd_optimizer": config.kd_optimizer,
@@ -6747,10 +6762,14 @@ def _write_latency_calibration_artifacts(output_dir: Path, report: QwenMultiObje
 
 def _latency_calibration_analysis(report: QwenMultiObjectiveReport) -> dict[str, object]:
     samples = _latency_calibration_sample_rows(report)
-    pairs = _latency_calibration_pair_rows(samples)
+    pairs = _latency_calibration_pair_rows(samples, threshold=report.latency_calibration_pct_gap_threshold)
     return {
         "schema_version": "qwen-latency-calibration-analysis-v1",
-        "summary": _latency_calibration_analysis_summary(samples, pairs),
+        "summary": _latency_calibration_analysis_summary(
+            samples,
+            pairs,
+            threshold=report.latency_calibration_pct_gap_threshold,
+        ),
         "samples": samples,
         "pairs": pairs,
     }
@@ -6781,14 +6800,29 @@ def _latency_calibration_sample_rows(report: QwenMultiObjectiveReport) -> list[d
     return rows
 
 
-def _latency_calibration_pair_rows(samples: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+def _latency_calibration_pair_rows(
+    samples: Sequence[Mapping[str, object]],
+    *,
+    threshold: float,
+) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     for left, right in itertools.combinations(samples, 2):
-        search_delta = float(left["search_latency_p95_seconds"]) - float(right["search_latency_p95_seconds"])
-        deployment_delta = float(left["deployment_latency_p95_seconds"]) - float(right["deployment_latency_p95_seconds"])
+        left_search_latency = float(left["search_latency_p95_seconds"])
+        right_search_latency = float(right["search_latency_p95_seconds"])
+        left_deployment_latency = float(left["deployment_latency_p95_seconds"])
+        right_deployment_latency = float(right["deployment_latency_p95_seconds"])
+        search_delta = left_search_latency - right_search_latency
+        deployment_delta = left_deployment_latency - right_deployment_latency
         search_sign = _sign(search_delta)
         deployment_sign = _sign(deployment_delta)
         comparable = search_sign != 0 and deployment_sign != 0
+        search_relative_delta = _relative_delta_percent(left_search_latency, right_search_latency)
+        deployment_relative_delta = _relative_delta_percent(left_deployment_latency, right_deployment_latency)
+        relative_gap = (
+            abs(search_relative_delta - deployment_relative_delta)
+            if search_relative_delta is not None and deployment_relative_delta is not None
+            else None
+        )
         rows.append(
             {
                 "left_trial_number": left["trial_number"],
@@ -6801,8 +6835,12 @@ def _latency_calibration_pair_rows(samples: Sequence[Mapping[str, object]]) -> l
                 "deployment_delta_seconds": deployment_delta,
                 "absolute_delta_error_seconds": deployment_delta - search_delta,
                 "delta_ratio": deployment_delta / search_delta if search_delta else None,
-                "same_direction": int(comparable and search_sign == deployment_sign),
-                "direction_comparable": int(comparable),
+                "same_direction": comparable and search_sign == deployment_sign,
+                "direction_comparable": comparable,
+                "search_relative_delta_percent": search_relative_delta,
+                "deployment_relative_delta_percent": deployment_relative_delta,
+                "relative_delta_gap_percent_points": relative_gap,
+                "relative_gap_within_threshold": relative_gap is not None and relative_gap <= threshold,
             }
         )
     return rows
@@ -6811,6 +6849,8 @@ def _latency_calibration_pair_rows(samples: Sequence[Mapping[str, object]]) -> l
 def _latency_calibration_analysis_summary(
     samples: Sequence[Mapping[str, object]],
     pairs: Sequence[Mapping[str, object]],
+    *,
+    threshold: float,
 ) -> dict[str, object]:
     search_values = [float(row["search_latency_p95_seconds"]) for row in samples]
     deployment_values = [float(row["deployment_latency_p95_seconds"]) for row in samples]
@@ -6819,12 +6859,47 @@ def _latency_calibration_analysis_summary(
     comparable_pairs = [row for row in pairs if int(row.get("direction_comparable", 0)) == 1]
     same_direction_pairs = [row for row in comparable_pairs if int(row.get("same_direction", 0)) == 1]
     delta_ratios = [float(row["delta_ratio"]) for row in pairs if row.get("delta_ratio") is not None]
+    relative_gaps = [
+        float(row["relative_delta_gap_percent_points"])
+        for row in pairs
+        if row.get("relative_delta_gap_percent_points") is not None
+    ]
+    relative_gap_aligned_pairs = [
+        row for row in pairs if int(row.get("relative_gap_within_threshold", 0)) == 1
+    ]
+    near_tie_pairs = [
+        row
+        for row in pairs
+        if row.get("search_relative_delta_percent") is not None
+        and row.get("deployment_relative_delta_percent") is not None
+        and abs(float(row["search_relative_delta_percent"])) < threshold
+        and abs(float(row["deployment_relative_delta_percent"])) < threshold
+    ]
     rank_correlation = _rank_correlation(search_values, deployment_values)
     directional_agreement_rate = (len(same_direction_pairs) / len(comparable_pairs)) if comparable_pairs else None
+    relative_gap_aligned_rate = (len(relative_gap_aligned_pairs) / len(pairs)) if pairs else None
+    near_tie_rate = (len(near_tie_pairs) / len(pairs)) if pairs else None
+    directional_interpretation = _latency_calibration_interpretation(
+        len(samples),
+        len(comparable_pairs),
+        linear["r_squared"],
+        rank_correlation,
+        directional_agreement_rate,
+    )
     return {
         "sample_count": len(samples),
         "pair_count": len(pairs),
         "direction_comparable_pair_count": len(comparable_pairs),
+        "relative_gap_threshold_percent_points": threshold,
+        "relative_gap_aligned_pair_count": len(relative_gap_aligned_pairs),
+        "relative_gap_aligned_rate": relative_gap_aligned_rate,
+        "relative_gap_mean_percent_points": _mean(relative_gaps),
+        "relative_gap_p50_percent_points": _percentile(relative_gaps, 50) if relative_gaps else None,
+        "relative_gap_p95_percent_points": _percentile(relative_gaps, 95) if relative_gaps else None,
+        "relative_gap_min_percent_points": min(relative_gaps) if relative_gaps else None,
+        "relative_gap_max_percent_points": max(relative_gaps) if relative_gaps else None,
+        "near_tie_pair_count": len(near_tie_pairs),
+        "near_tie_pair_rate": near_tie_rate,
         "insufficient_samples": len(samples) < 2,
         "insufficient_proportionality_samples": len(samples) < 3,
         "pearson_correlation": _pearson_correlation(search_values, deployment_values),
@@ -6839,12 +6914,14 @@ def _latency_calibration_analysis_summary(
         "delta_ratio_p50": _percentile(delta_ratios, 50) if delta_ratios else None,
         "delta_ratio_min": min(delta_ratios) if delta_ratios else None,
         "delta_ratio_max": max(delta_ratios) if delta_ratios else None,
-        "interpretation": _latency_calibration_interpretation(
+        "interpretation": directional_interpretation,
+        "directional_interpretation": directional_interpretation,
+        "practical_interpretation": _latency_calibration_practical_interpretation(
             len(samples),
-            len(comparable_pairs),
-            linear["r_squared"],
-            rank_correlation,
-            directional_agreement_rate,
+            len(pairs),
+            directional_interpretation,
+            relative_gap_aligned_rate,
+            len(near_tie_pairs),
         ),
     }
 
@@ -6856,6 +6933,16 @@ def _latency_calibration_summary_metrics(report: QwenMultiObjectiveReport) -> di
         "sample_count",
         "pair_count",
         "direction_comparable_pair_count",
+        "relative_gap_threshold_percent_points",
+        "relative_gap_aligned_pair_count",
+        "relative_gap_aligned_rate",
+        "relative_gap_mean_percent_points",
+        "relative_gap_p50_percent_points",
+        "relative_gap_p95_percent_points",
+        "relative_gap_min_percent_points",
+        "relative_gap_max_percent_points",
+        "near_tie_pair_count",
+        "near_tie_pair_rate",
         "pearson_correlation",
         "rank_correlation",
         "linear_slope",
@@ -7336,6 +7423,16 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             "| --- | ---: |",
             f"| calibrated samples | {_format_report_value(calibration_analysis['sample_count'])} |",
             f"| calibrated pairs | {_format_report_value(calibration_analysis['pair_count'])} |",
+            f"| relative gap threshold percentage points | {_format_report_value(calibration_analysis['relative_gap_threshold_percent_points'])} |",
+            f"| relative-gap aligned pairs | {_format_report_value(calibration_analysis['relative_gap_aligned_pair_count'])} |",
+            f"| relative-gap aligned rate | {_format_report_value(calibration_analysis['relative_gap_aligned_rate'])} |",
+            f"| relative gap mean percentage points | {_format_report_value(calibration_analysis['relative_gap_mean_percent_points'])} |",
+            f"| relative gap p50 percentage points | {_format_report_value(calibration_analysis['relative_gap_p50_percent_points'])} |",
+            f"| relative gap p95 percentage points | {_format_report_value(calibration_analysis['relative_gap_p95_percent_points'])} |",
+            f"| relative gap min percentage points | {_format_report_value(calibration_analysis['relative_gap_min_percent_points'])} |",
+            f"| relative gap max percentage points | {_format_report_value(calibration_analysis['relative_gap_max_percent_points'])} |",
+            f"| near-tie pairs | {_format_report_value(calibration_analysis['near_tie_pair_count'])} |",
+            f"| near-tie pair rate | {_format_report_value(calibration_analysis['near_tie_pair_rate'])} |",
             f"| directional agreement rate | {_format_report_value(calibration_analysis['directional_agreement_rate'])} |",
             f"| rank correlation | {_format_report_value(calibration_analysis['rank_correlation'])} |",
             f"| Pearson correlation | {_format_report_value(calibration_analysis['pearson_correlation'])} |",
@@ -7344,7 +7441,8 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             f"| R-squared | {_format_report_value(calibration_analysis['r_squared'])} |",
             f"| mean absolute error seconds | {_format_report_value(calibration_analysis['mean_absolute_error_seconds'])} |",
             f"| mean absolute percentage error | {_format_report_value(calibration_analysis['mean_absolute_percentage_error'])} |",
-            f"| interpretation | {_format_report_value(calibration_analysis['interpretation'])} |",
+            f"| practical interpretation | {_format_report_value(calibration_analysis['practical_interpretation'])} |",
+            f"| directional interpretation | {_format_report_value(calibration_analysis['directional_interpretation'])} |",
         ]
     )
     if failed_finalists:
@@ -7464,6 +7562,8 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("finalist_top_k cannot be negative")
     if config.latency_calibration_count < 0:
         raise ValueError("latency_calibration_count cannot be negative")
+    if config.latency_calibration_pct_gap_threshold < 0:
+        raise ValueError("latency_calibration_pct_gap_threshold cannot be negative")
     if config.checkpoint_interval_trials < 0:
         raise ValueError("checkpoint_interval_trials cannot be negative")
     if config.checkpoint_interval_seconds < 0:
@@ -8015,6 +8115,13 @@ def _sign(value: float) -> int:
     return 0
 
 
+def _relative_delta_percent(left: float, right: float) -> float | None:
+    denominator = left + right
+    if denominator <= 0.0:
+        return None
+    return (left - right) / denominator * 100.0
+
+
 def _latency_calibration_interpretation(
     sample_count: int,
     direction_comparable_pair_count: int,
@@ -8037,6 +8144,28 @@ def _latency_calibration_interpretation(
     if r_squared is not None and r_squared >= 0.8 and (directional_agreement_rate is None or directional_agreement_rate >= 0.9):
         return "strong_proxy_tracking"
     return "moderate_proxy_tracking"
+
+
+def _latency_calibration_practical_interpretation(
+    sample_count: int,
+    pair_count: int,
+    directional_interpretation: str,
+    relative_gap_aligned_rate: float | None,
+    near_tie_pair_count: int,
+) -> str:
+    if sample_count < 2:
+        return "insufficient_samples"
+    if pair_count == 0 or relative_gap_aligned_rate is None:
+        return "insufficient_relative_gap_pairs"
+    if relative_gap_aligned_rate >= 0.9:
+        if directional_interpretation == "weak_directional_agreement":
+            return "relative_gap_aligned_despite_direction_mismatch"
+        if near_tie_pair_count:
+            return "relative_gap_aligned_with_near_ties"
+        return "relative_gap_aligned"
+    if relative_gap_aligned_rate >= 0.7:
+        return "moderate_relative_gap_alignment"
+    return "weak_relative_gap_alignment"
 
 
 def _average_ranks(values: Sequence[float]) -> list[float]:

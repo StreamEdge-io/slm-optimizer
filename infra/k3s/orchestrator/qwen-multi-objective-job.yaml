@@ -168,6 +168,7 @@ spec:
                 --kd-mlflow-log-interval "$SLM_QWEN_KD_MLFLOW_LOG_INTERVAL" \
                 --finalist-top-k "$SLM_QWEN_FINALIST_TOP_K" \
                 --latency-calibration-count "$SLM_QWEN_LATENCY_CALIBRATION_COUNT" \
+                --latency-calibration-pct-gap-threshold "$SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD" \
                 --min-free-disk-gb "$SLM_QWEN_MIN_FREE_DISK_GB" \
                 --max-deadline-trials "$SLM_QWEN_MAX_DEADLINE_TRIALS" \
                 --mlflow-tracking-uri "$MLFLOW_TRACKING_URI" \
@@ -277,6 +278,8 @@ spec:
               value: "__PARETO_FINALIST_TOP_K__"
             - name: SLM_QWEN_LATENCY_CALIBRATION_COUNT
               value: "__LATENCY_CALIBRATION_COUNT__"
+            - name: SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD
+              value: "__LATENCY_CALIBRATION_PCT_GAP_THRESHOLD__"
             - name: SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION
               value: "__ENABLE_CHECKPOINT_MATERIALIZATION__"
             - name: SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS

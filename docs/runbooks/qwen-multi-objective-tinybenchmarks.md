@@ -42,6 +42,7 @@ PYTHONPATH=src python3 -m slm_optimizer.optimization.qwen_multi_objective \
   --materialization-policy lean \
   --finalist-top-k 3 \
   --latency-calibration-count 3 \
+  --latency-calibration-pct-gap-threshold 2.0 \
   --min-free-disk-gb 50 \
   --mlflow-tracking-uri http://127.0.0.1:15000 \
   --mlflow-experiment-name issue-142-qwen-multi-objective
@@ -108,6 +109,7 @@ SLM_QWEN_KD_MODE=qwen-teacher-student \
 SLM_QWEN_KD_EPOCHS=100 \
 SLM_QWEN_FINALIST_TOP_K=2 \
 SLM_QWEN_LATENCY_CALIBRATION_COUNT=2 \
+SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD=2.0 \
 SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=1 \
 scripts/k3s/run-qwen-multi-objective-job-toaster.sh
 ```
@@ -141,6 +143,7 @@ SLM_QWEN_WIDTH_TARGETS=self_attn,mlp \
 SLM_QWEN_MATERIALIZATION_POLICY=lean \
 SLM_QWEN_FINALIST_TOP_K=3 \
 SLM_QWEN_LATENCY_CALIBRATION_COUNT=3 \
+SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD=2.0 \
 SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION=0 \
 SLM_QWEN_MIN_FREE_DISK_GB=50 \
 scripts/k3s/run-qwen-multi-objective-toaster.sh
@@ -176,6 +179,7 @@ Set `SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=1` only for smoke validation of width-p
 `SLM_QWEN_FINALIST_TOP_K` controls how many additional top-quality candidates are marked as finalists beyond the Pareto set. The default is `3`.
 `SLM_QWEN_PARETO_FINALIST_TOP_K` optionally caps how many Pareto candidates are retained for final materialization and benchmarking. Leave it unset to keep all Pareto candidates, set it to `0` to retain no Pareto candidates, or set a positive value to retain the top Pareto candidates ranked by quality descending, latency ascending, and trial number ascending.
 `SLM_QWEN_LATENCY_CALIBRATION_COUNT` controls the default calibration sample count. The default is `3`.
+`SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD` controls the tolerance-aware calibration pair analysis. The default is `2.0` percentage points. Final reports compare the relative pair gaps from search p95 latency and deployment p95 latency, count pairs whose gap is within the threshold, summarize mean/p50/p95/min/max gap statistics, and report near-tie pairs where both relative deltas are below the threshold. Use this practical interpretation with the existing directional agreement, rank correlation, R-squared, and absolute error fields when deciding whether tiny pair-order flips are meaningful.
 Set `SLM_QWEN_DISABLE_LATENCY_CALIBRATION=1` or pass `--disable-latency-calibration` to disable non-finalist calibration.
 For host-local toaster runs, set `CUDA_VISIBLE_DEVICES=1,2` before launching Python so the local display GPU is not exposed. For k3s Job runs, set search and benchmark worker devices with in-container CUDA ordinals, not host physical GPU IDs. A pod that requests two GPUs normally sees them as `0,1`, even when the host physical devices are `1,2`.
 

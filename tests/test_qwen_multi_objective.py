@@ -3,6 +3,7 @@ import tempfile
 import time
 import types
 import unittest
+import csv
 import json
 import io
 from dataclasses import replace
@@ -41,6 +42,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _config_from_worker_payload,
     _launch_benchmark_worker_subprocess,
     _latency_calibration_analysis,
+    _latency_calibration_pair_rows,
     _baseline_worker_task_batches,
     _CheckpointTrigger,
     _align_qwen_kd_logits_and_mask,
@@ -2198,6 +2200,72 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertAlmostEqual(summary["directional_agreement_rate"], 0.0)
         self.assertEqual(summary["interpretation"], "weak_directional_agreement")
 
+    def test_latency_calibration_pair_relative_gap_examples_align_under_threshold(self):
+        def pair(left_id, right_id, left_search, right_search, left_deployment, right_deployment):
+            rows = _latency_calibration_pair_rows(
+                (
+                    {
+                        "trial_number": int(left_id),
+                        "candidate_id": f"trial-{left_id}",
+                        "intervention_family": "depth-only",
+                        "search_latency_p95_seconds": left_search,
+                        "deployment_latency_p95_seconds": left_deployment,
+                    },
+                    {
+                        "trial_number": int(right_id),
+                        "candidate_id": f"trial-{right_id}",
+                        "intervention_family": "depth-only",
+                        "search_latency_p95_seconds": right_search,
+                        "deployment_latency_p95_seconds": right_deployment,
+                    },
+                ),
+                threshold=2.0,
+            )
+            return rows[0]
+
+        aligned = pair("0310", "0394", 99.0, 101.0, 98.4736, 101.5264)
+        direction_mismatch = pair("0394", "0717", 99.0, 101.0, 100.0712, 99.9288)
+        near_tie_mismatch = pair("1544", "1615", 99.0, 101.0, 100.3836, 99.6164)
+
+        self.assertAlmostEqual(aligned["relative_delta_gap_percent_points"], 0.5264, places=4)
+        self.assertIs(aligned["relative_gap_within_threshold"], True)
+        self.assertIs(aligned["same_direction"], True)
+        self.assertAlmostEqual(direction_mismatch["relative_delta_gap_percent_points"], 1.0712, places=4)
+        self.assertIs(direction_mismatch["relative_gap_within_threshold"], True)
+        self.assertIs(direction_mismatch["same_direction"], False)
+        self.assertAlmostEqual(near_tie_mismatch["relative_delta_gap_percent_points"], 1.3836, places=4)
+        self.assertIs(near_tie_mismatch["relative_gap_within_threshold"], True)
+        self.assertIs(near_tie_mismatch["same_direction"], False)
+
+    def test_latency_calibration_signed_relative_gap_rejects_equal_size_reversal(self):
+        rows = _latency_calibration_pair_rows(
+            (
+                {
+                    "trial_number": 1,
+                    "candidate_id": "left",
+                    "intervention_family": "depth-only",
+                    "search_latency_p95_seconds": 90.0,
+                    "deployment_latency_p95_seconds": 110.0,
+                },
+                {
+                    "trial_number": 2,
+                    "candidate_id": "right",
+                    "intervention_family": "depth-only",
+                    "search_latency_p95_seconds": 110.0,
+                    "deployment_latency_p95_seconds": 90.0,
+                },
+            ),
+            threshold=2.0,
+        )
+
+        row = rows[0]
+
+        self.assertAlmostEqual(row["search_relative_delta_percent"], -10.0)
+        self.assertAlmostEqual(row["deployment_relative_delta_percent"], 10.0)
+        self.assertAlmostEqual(row["relative_delta_gap_percent_points"], 20.0)
+        self.assertIs(row["relative_gap_within_threshold"], False)
+        self.assertIs(row["same_direction"], False)
+
     def test_latency_calibration_analysis_handles_nonzero_intercept(self):
         report = self._latency_calibration_report(((0.1, 1.2), (0.2, 1.4), (0.3, 1.6)))
 
@@ -2243,9 +2311,31 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         self.assertIn("qwen-latency-calibration-analysis.json", final_report["latency_calibration_artifacts"].values())
         self.assertEqual(analysis["summary"]["sample_count"], 3)
+        self.assertEqual(analysis["summary"]["relative_gap_threshold_percent_points"], 2.0)
+        self.assertEqual(analysis["summary"]["relative_gap_aligned_pair_count"], 3)
+        self.assertAlmostEqual(analysis["summary"]["relative_gap_aligned_rate"], 1.0)
+        self.assertEqual(analysis["summary"]["near_tie_pair_count"], 0)
+        self.assertEqual(analysis["summary"]["practical_interpretation"], "relative_gap_aligned")
+        self.assertIn("search_relative_delta_percent", pairs_csv)
+        self.assertIn("deployment_relative_delta_percent", pairs_csv)
+        self.assertIn("relative_delta_gap_percent_points", pairs_csv)
+        self.assertIn("relative_gap_within_threshold", pairs_csv)
         self.assertIn("direction_comparable", pairs_csv)
+        self.assertIn("True", pairs_csv)
+        pair_rows = list(csv.DictReader(io.StringIO(pairs_csv)))
+        self.assertTrue(pair_rows)
+        for row in pair_rows:
+            self.assertIn(row["same_direction"], {"True", "False"})
+            self.assertIn(row["direction_comparable"], {"True", "False"})
+            self.assertIn(row["relative_gap_within_threshold"], {"True", "False"})
         self.assertIn("Latency Calibration Proportionality", summary_md)
+        self.assertIn("relative gap threshold percentage points", summary_md)
+        self.assertIn("practical interpretation", summary_md)
+        self.assertIn("directional interpretation", summary_md)
         self.assertAlmostEqual(metrics["latency.calibration.linear_slope"], 2.0)
+        self.assertAlmostEqual(metrics["latency.calibration.relative_gap_threshold_percent_points"], 2.0)
+        self.assertAlmostEqual(metrics["latency.calibration.relative_gap_aligned_rate"], 1.0)
+        self.assertAlmostEqual(metrics["latency.calibration.relative_gap_p95_percent_points"], 0.0)
 
     def test_checkpoint_materialization_runs_periodically_and_prunes_old_local_artifacts(self):
         quality_results = [fake_quality_report(loss_regression) for loss_regression in (0.01, 0.02, 0.03)]
@@ -3864,8 +3954,36 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         config = run_mock.call_args.args[0]
         self.assertFalse(config.latency_calibration_enabled)
         self.assertEqual(config.latency_calibration_count, 5)
+        self.assertEqual(config.latency_calibration_pct_gap_threshold, 2.0)
         self.assertEqual(config.min_free_disk_gb, 12.5)
         self.assertEqual(config.job_name, "calibration-job")
+
+    def test_cli_latency_calibration_pct_gap_threshold_uses_env_and_arg(self):
+        with mock.patch.dict("os.environ", {"SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD": "3.5"}), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization"
+        ) as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(["--run-id", "calibration-env", "--deterministic-smoke"])
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(run_mock.call_args.args[0].latency_calibration_pct_gap_threshold, 3.5)
+
+        with mock.patch.dict("os.environ", {"SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD": "3.5"}), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization"
+        ) as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(
+                [
+                    "--run-id",
+                    "calibration-arg",
+                    "--deterministic-smoke",
+                    "--latency-calibration-pct-gap-threshold",
+                    "1.25",
+                ]
+            )
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(run_mock.call_args.args[0].latency_calibration_pct_gap_threshold, 1.25)
 
     def test_optimizer_exit_code_allows_expected_quality_gate_rejections(self):
         report = self._report_for_exit_code(

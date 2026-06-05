@@ -65,6 +65,8 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("SLM_QWEN_BENCHMARK_GPU_DEVICES", manifest)
         self.assertIn("--max-deadline-trials", manifest)
         self.assertIn("--fail-hard-on-candidate-failures", manifest)
+        self.assertIn("--latency-calibration-pct-gap-threshold", manifest)
+        self.assertIn("SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD", manifest)
         self.assertIn("--run-until", manifest)
         self.assertIn("--min-duration-seconds", manifest)
         self.assertIn("--pareto-finalist-top-k", manifest)
@@ -168,6 +170,8 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("SLM_QWEN_RUN_UNTIL", script)
         self.assertIn("SLM_QWEN_MIN_DURATION_SECONDS", script)
         self.assertIn("SLM_QWEN_FAIL_HARD_ON_CANDIDATE_FAILURES", script)
+        self.assertIn("SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD", script)
+        self.assertIn("__LATENCY_CALIBRATION_PCT_GAP_THRESHOLD__", script)
         self.assertIn("__FAIL_HARD_ON_CANDIDATE_FAILURES__", script)
         self.assertIn("K3S_QWEN_MULTI_OBJECTIVE_ACTIVE_DEADLINE_SECONDS", script)
         self.assertIn("K3S_QWEN_LIFECYCLE_VALIDATE", script)
@@ -209,6 +213,8 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("SLM_QWEN_BASELINE_GPU_DEVICES=0,1", runbook)
         self.assertIn("SLM_QWEN_BASELINE_MAX_PARALLELISM=2", runbook)
         self.assertIn("SLM_QWEN_BENCHMARK_GPU_DEVICES=0,1", runbook)
+        self.assertIn("SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD", runbook)
+        self.assertIn("relative pair gaps", runbook)
         self.assertIn("CUDA_VISIBLE_DEVICES=1,2", runbook)
 
     def test_runbook_documents_width_group_importance_scoring(self):
