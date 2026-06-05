@@ -6872,8 +6872,8 @@ def _latency_calibration_analysis_summary(
         for row in pairs
         if row.get("search_relative_delta_percent") is not None
         and row.get("deployment_relative_delta_percent") is not None
-        and float(row["search_relative_delta_percent"]) < threshold
-        and float(row["deployment_relative_delta_percent"]) < threshold
+        and abs(float(row["search_relative_delta_percent"])) < threshold
+        and abs(float(row["deployment_relative_delta_percent"])) < threshold
     ]
     rank_correlation = _rank_correlation(search_values, deployment_values)
     directional_agreement_rate = (len(same_direction_pairs) / len(comparable_pairs)) if comparable_pairs else None
@@ -8119,7 +8119,7 @@ def _relative_delta_percent(left: float, right: float) -> float | None:
     denominator = left + right
     if denominator <= 0.0:
         return None
-    return abs(left - right) / denominator * 100.0
+    return (left - right) / denominator * 100.0
 
 
 def _latency_calibration_interpretation(

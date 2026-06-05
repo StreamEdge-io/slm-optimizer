@@ -2230,12 +2230,41 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertAlmostEqual(aligned["relative_delta_gap_percent_points"], 0.5264, places=4)
         self.assertIs(aligned["relative_gap_within_threshold"], True)
         self.assertIs(aligned["same_direction"], True)
-        self.assertAlmostEqual(direction_mismatch["relative_delta_gap_percent_points"], 0.9288, places=4)
+        self.assertAlmostEqual(direction_mismatch["relative_delta_gap_percent_points"], 1.0712, places=4)
         self.assertIs(direction_mismatch["relative_gap_within_threshold"], True)
         self.assertIs(direction_mismatch["same_direction"], False)
-        self.assertAlmostEqual(near_tie_mismatch["relative_delta_gap_percent_points"], 0.6164, places=4)
+        self.assertAlmostEqual(near_tie_mismatch["relative_delta_gap_percent_points"], 1.3836, places=4)
         self.assertIs(near_tie_mismatch["relative_gap_within_threshold"], True)
         self.assertIs(near_tie_mismatch["same_direction"], False)
+
+    def test_latency_calibration_signed_relative_gap_rejects_equal_size_reversal(self):
+        rows = _latency_calibration_pair_rows(
+            (
+                {
+                    "trial_number": 1,
+                    "candidate_id": "left",
+                    "intervention_family": "depth-only",
+                    "search_latency_p95_seconds": 90.0,
+                    "deployment_latency_p95_seconds": 110.0,
+                },
+                {
+                    "trial_number": 2,
+                    "candidate_id": "right",
+                    "intervention_family": "depth-only",
+                    "search_latency_p95_seconds": 110.0,
+                    "deployment_latency_p95_seconds": 90.0,
+                },
+            ),
+            threshold=2.0,
+        )
+
+        row = rows[0]
+
+        self.assertAlmostEqual(row["search_relative_delta_percent"], -10.0)
+        self.assertAlmostEqual(row["deployment_relative_delta_percent"], 10.0)
+        self.assertAlmostEqual(row["relative_delta_gap_percent_points"], 20.0)
+        self.assertIs(row["relative_gap_within_threshold"], False)
+        self.assertIs(row["same_direction"], False)
 
     def test_latency_calibration_analysis_handles_nonzero_intercept(self):
         report = self._latency_calibration_report(((0.1, 1.2), (0.2, 1.4), (0.3, 1.6)))
