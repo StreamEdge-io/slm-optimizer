@@ -580,7 +580,7 @@ Interpretation guidance:
 - Strong rank correlation with weak R-squared means the proxy may pick relatively faster candidates but should not be used to estimate deployment latency magnitude.
 - Strong R-squared with a nonzero intercept means the proxy tracks deployment latency proportionally, but deployment has a fixed overhead shift.
 - Poor directional agreement means the proxy is not reliable for latency optimization in that run shape.
-- Zero comparable candidate pairs, such as tied search or deployment p95 values across all calibrated samples, means the run has no ordering evidence and should be treated as weak proxy tracking.
+- `weak_non_comparable_tracking` means the run had at least three calibrated samples but no comparable candidate pairs. Pairwise calibration compares `search_delta = search_latency_a - search_latency_b` with `deployment_delta = deployment_latency_a - deployment_latency_b`; if either side is zero, that pair provides no directional evidence because the proxy or deployment benchmark did not say which candidate was faster. When all pairs are tied or flat on search p95 or deployment p95, rank correlation, R-squared, and directional agreement can be unavailable, so the run must be treated as weak proxy tracking rather than moderate evidence.
 - Fewer than two calibrated samples cannot support correlation or pairwise analysis. Two samples can show one directional comparison, but three or more samples are needed before treating proportionality as meaningful.
 
 ## Baseline comparison
