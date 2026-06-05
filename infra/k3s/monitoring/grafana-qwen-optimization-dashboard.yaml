@@ -587,6 +587,494 @@ data:
           ],
           "title": "Pruning Runtime Exceptions",
           "type": "timeseries"
+        },
+        {
+          "collapsed": false,
+          "gridPos": {
+            "h": 1,
+            "w": 24,
+            "x": 0,
+            "y": 104
+          },
+          "id": 25,
+          "panels": [],
+          "title": "Search Metrics",
+          "type": "row"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 8,
+            "x": 0,
+            "y": 105
+          },
+          "id": 26,
+          "targets": [
+            {
+              "expr": "slm_qwen_optimizer_trials",
+              "legendFormat": "trials",
+              "refId": "A"
+            },
+            {
+              "expr": "slm_qwen_optimizer_unique_candidates",
+              "legendFormat": "unique",
+              "refId": "B"
+            },
+            {
+              "expr": "slm_qwen_optimizer_duplicate_candidates",
+              "legendFormat": "duplicates",
+              "refId": "C"
+            },
+            {
+              "expr": "slm_qwen_optimizer_duplicate_pruned",
+              "legendFormat": "duplicate pruned",
+              "refId": "D"
+            },
+            {
+              "expr": "slm_qwen_optimizer_pruned",
+              "legendFormat": "pruned",
+              "refId": "E"
+            }
+          ],
+          "title": "Search Volume Counts",
+          "type": "stat"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 8,
+            "x": 8,
+            "y": 105
+          },
+          "id": 27,
+          "targets": [
+            {
+              "expr": "slm_qwen_optimizer_finalists",
+              "legendFormat": "finalists",
+              "refId": "A"
+            },
+            {
+              "expr": "slm_qwen_optimizer_materialized",
+              "legendFormat": "materialized",
+              "refId": "B"
+            },
+            {
+              "expr": "slm_qwen_optimizer_calibrated",
+              "legendFormat": "calibrated",
+              "refId": "C"
+            },
+            {
+              "expr": "slm_qwen_optimizer_failed",
+              "legendFormat": "failed",
+              "refId": "D"
+            },
+            {
+              "expr": "slm_qwen_optimizer_quality_gate_rejections",
+              "legendFormat": "quality gate rejects",
+              "refId": "E"
+            },
+            {
+              "expr": "slm_qwen_optimizer_benchmark_worker_failed",
+              "legendFormat": "benchmark worker failed",
+              "refId": "F"
+            }
+          ],
+          "title": "Search Candidate Outcomes",
+          "type": "stat"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 8,
+            "x": 16,
+            "y": 105
+          },
+          "id": 28,
+          "targets": [
+            {
+              "expr": "slm_qwen_optimizer_actual_duration_seconds",
+              "legendFormat": "duration",
+              "refId": "A"
+            }
+          ],
+          "title": "Optimizer Duration",
+          "type": "stat"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 111
+          },
+          "id": 29,
+          "targets": [
+            {
+              "expr": "slm_qwen_optimizer_trial_search_latency_p95_seconds",
+              "legendFormat": "{{candidate_id}} search",
+              "refId": "A"
+            },
+            {
+              "expr": "slm_qwen_optimizer_trial_deployment_latency_p95_seconds",
+              "legendFormat": "{{candidate_id}} deployment",
+              "refId": "B"
+            }
+          ],
+          "title": "Trial Latency P95",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 111
+          },
+          "id": 30,
+          "targets": [
+            {
+              "expr": "sum by (category, classification) (slm_qwen_optimizer_trial_failure_classifications)",
+              "legendFormat": "{{category}}/{{classification}}",
+              "refId": "A"
+            }
+          ],
+          "title": "Trial Failure Classifications",
+          "type": "bargauge"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 8,
+            "x": 0,
+            "y": 119
+          },
+          "id": 31,
+          "targets": [
+            {
+              "expr": "slm_qwen_optimizer_exit_code",
+              "legendFormat": "exit code",
+              "refId": "A"
+            },
+            {
+              "expr": "slm_qwen_optimizer_exit_classified_failures",
+              "legendFormat": "classified failures",
+              "refId": "B"
+            },
+            {
+              "expr": "slm_qwen_optimizer_exit_unclassified_failures",
+              "legendFormat": "unclassified failures",
+              "refId": "C"
+            }
+          ],
+          "title": "Search Exit Health",
+          "type": "stat"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "decgbytes"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 8,
+            "x": 8,
+            "y": 119
+          },
+          "id": 32,
+          "targets": [
+            {
+              "expr": "slm_qwen_optimizer_disk_free_gb",
+              "legendFormat": "free",
+              "refId": "A"
+            },
+            {
+              "expr": "slm_qwen_optimizer_min_free_disk_gb",
+              "legendFormat": "minimum",
+              "refId": "B"
+            }
+          ],
+          "title": "Disk Guardrails",
+          "type": "stat"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 8,
+            "x": 16,
+            "y": 119
+          },
+          "id": 33,
+          "targets": [
+            {
+              "expr": "sum(slm_qwen_optimizer_trial_finalist)",
+              "legendFormat": "trial finalist flags",
+              "refId": "A"
+            },
+            {
+              "expr": "sum(slm_qwen_optimizer_trial_materialized)",
+              "legendFormat": "trial materialized flags",
+              "refId": "B"
+            },
+            {
+              "expr": "sum(slm_qwen_optimizer_trial_calibrated)",
+              "legendFormat": "trial calibrated flags",
+              "refId": "C"
+            },
+            {
+              "expr": "sum(slm_qwen_optimizer_trial_checkpoint_materialized)",
+              "legendFormat": "trial checkpoint flags",
+              "refId": "D"
+            },
+            {
+              "expr": "slm_qwen_optimizer_checkpoints",
+              "legendFormat": "checkpoint attempts",
+              "refId": "E"
+            },
+            {
+              "expr": "slm_qwen_optimizer_checkpoints_retained",
+              "legendFormat": "checkpoints retained",
+              "refId": "F"
+            }
+          ],
+          "title": "Trial Milestones And Checkpoints",
+          "type": "stat"
+        },
+        {
+          "collapsed": false,
+          "gridPos": {
+            "h": 1,
+            "w": 24,
+            "x": 0,
+            "y": 127
+          },
+          "id": 34,
+          "panels": [],
+          "title": "Adaptive Reject Learning",
+          "type": "row"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "mappings": [
+                {
+                  "options": {
+                    "0": {
+                      "color": "red",
+                      "text": "False"
+                    },
+                    "1": {
+                      "color": "green",
+                      "text": "True"
+                    }
+                  },
+                  "type": "value"
+                }
+              ]
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 6,
+            "x": 0,
+            "y": 128
+          },
+          "id": 35,
+          "targets": [
+            {
+              "expr": "slm_qwen_optimizer_adaptive_reject_learning_enabled",
+              "legendFormat": "learning enabled",
+              "refId": "A"
+            },
+            {
+              "expr": "slm_qwen_optimizer_adaptive_reject_pruning_enabled",
+              "legendFormat": "pruning enabled",
+              "refId": "B"
+            }
+          ],
+          "title": "Adaptive Reject Learning Flags",
+          "type": "stat"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 6,
+            "x": 6,
+            "y": 128
+          },
+          "id": 36,
+          "targets": [
+            {
+              "expr": "slm_qwen_optimizer_adaptive_reject_quality_gate_rejections",
+              "legendFormat": "quality gate rejects",
+              "refId": "A"
+            },
+            {
+              "expr": "slm_qwen_optimizer_adaptive_reject_biased_regions",
+              "legendFormat": "biased regions",
+              "refId": "B"
+            },
+            {
+              "expr": "slm_qwen_optimizer_adaptive_reject_pruned_regions",
+              "legendFormat": "pruned regions",
+              "refId": "C"
+            }
+          ],
+          "title": "Adaptive Reject Summary",
+          "type": "stat"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 6,
+            "x": 12,
+            "y": 128
+          },
+          "id": 37,
+          "targets": [
+            {
+              "expr": "topk(10, slm_qwen_optimizer_adaptive_reject_region_reject_rate{dimension=~\"depth_layer|depth_bucket\"})",
+              "legendFormat": "{{dimension}} {{region}}",
+              "refId": "A"
+            }
+          ],
+          "title": "Adaptive Reject Depth Risk",
+          "type": "bargauge"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 6,
+            "x": 18,
+            "y": 128
+          },
+          "id": 38,
+          "targets": [
+            {
+              "expr": "topk(10, slm_qwen_optimizer_adaptive_reject_region_reject_rate{dimension=~\"width_group_id|width_group_layer|width_target_family\"})",
+              "legendFormat": "{{dimension}} {{region}}",
+              "refId": "A"
+            }
+          ],
+          "title": "Adaptive Reject Width Risk",
+          "type": "bargauge"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 24,
+            "x": 0,
+            "y": 134
+          },
+          "id": 39,
+          "targets": [
+            {
+              "expr": "topk(20, slm_qwen_optimizer_adaptive_reject_region_samples)",
+              "legendFormat": "samples {{dimension}} {{region}}",
+              "refId": "A"
+            },
+            {
+              "expr": "topk(20, slm_qwen_optimizer_adaptive_reject_region_rejects)",
+              "legendFormat": "rejects {{dimension}} {{region}}",
+              "refId": "B"
+            },
+            {
+              "expr": "topk(20, slm_qwen_optimizer_adaptive_reject_region_reject_rate)",
+              "legendFormat": "confidence {{dimension}} {{region}}",
+              "refId": "C"
+            },
+            {
+              "expr": "topk(20, slm_qwen_optimizer_adaptive_reject_region_action{action=~\"bias|prune\"})",
+              "legendFormat": "action {{action}} {{dimension}} {{region}}",
+              "refId": "D"
+            }
+          ],
+          "title": "Adaptive Reject Highest-Risk Regions",
+          "type": "table"
         }
       ],
       "refresh": "30s",
