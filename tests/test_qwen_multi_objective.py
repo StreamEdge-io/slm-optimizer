@@ -3,6 +3,7 @@ import tempfile
 import time
 import types
 import unittest
+import csv
 import json
 import io
 from dataclasses import replace
@@ -2227,14 +2228,14 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         near_tie_mismatch = pair("1544", "1615", 99.0, 101.0, 100.3836, 99.6164)
 
         self.assertAlmostEqual(aligned["relative_delta_gap_percent_points"], 0.5264, places=4)
-        self.assertEqual(aligned["relative_gap_within_threshold"], 1)
-        self.assertEqual(aligned["same_direction"], 1)
+        self.assertIs(aligned["relative_gap_within_threshold"], True)
+        self.assertIs(aligned["same_direction"], True)
         self.assertAlmostEqual(direction_mismatch["relative_delta_gap_percent_points"], 0.9288, places=4)
-        self.assertEqual(direction_mismatch["relative_gap_within_threshold"], 1)
-        self.assertEqual(direction_mismatch["same_direction"], 0)
+        self.assertIs(direction_mismatch["relative_gap_within_threshold"], True)
+        self.assertIs(direction_mismatch["same_direction"], False)
         self.assertAlmostEqual(near_tie_mismatch["relative_delta_gap_percent_points"], 0.6164, places=4)
-        self.assertEqual(near_tie_mismatch["relative_gap_within_threshold"], 1)
-        self.assertEqual(near_tie_mismatch["same_direction"], 0)
+        self.assertIs(near_tie_mismatch["relative_gap_within_threshold"], True)
+        self.assertIs(near_tie_mismatch["same_direction"], False)
 
     def test_latency_calibration_analysis_handles_nonzero_intercept(self):
         report = self._latency_calibration_report(((0.1, 1.2), (0.2, 1.4), (0.3, 1.6)))
@@ -2291,6 +2292,13 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("relative_delta_gap_percent_points", pairs_csv)
         self.assertIn("relative_gap_within_threshold", pairs_csv)
         self.assertIn("direction_comparable", pairs_csv)
+        self.assertIn("True", pairs_csv)
+        pair_rows = list(csv.DictReader(io.StringIO(pairs_csv)))
+        self.assertTrue(pair_rows)
+        for row in pair_rows:
+            self.assertIn(row["same_direction"], {"True", "False"})
+            self.assertIn(row["direction_comparable"], {"True", "False"})
+            self.assertIn(row["relative_gap_within_threshold"], {"True", "False"})
         self.assertIn("Latency Calibration Proportionality", summary_md)
         self.assertIn("relative gap threshold percentage points", summary_md)
         self.assertIn("practical interpretation", summary_md)

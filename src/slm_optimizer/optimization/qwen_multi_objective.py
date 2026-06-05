@@ -6835,12 +6835,12 @@ def _latency_calibration_pair_rows(
                 "deployment_delta_seconds": deployment_delta,
                 "absolute_delta_error_seconds": deployment_delta - search_delta,
                 "delta_ratio": deployment_delta / search_delta if search_delta else None,
-                "same_direction": int(comparable and search_sign == deployment_sign),
-                "direction_comparable": int(comparable),
+                "same_direction": comparable and search_sign == deployment_sign,
+                "direction_comparable": comparable,
                 "search_relative_delta_percent": search_relative_delta,
                 "deployment_relative_delta_percent": deployment_relative_delta,
                 "relative_delta_gap_percent_points": relative_gap,
-                "relative_gap_within_threshold": int(relative_gap is not None and relative_gap <= threshold),
+                "relative_gap_within_threshold": relative_gap is not None and relative_gap <= threshold,
             }
         )
     return rows
