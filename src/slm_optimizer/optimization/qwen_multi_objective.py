@@ -3583,6 +3583,14 @@ def _truthy(value: object) -> bool:
     return False
 
 
+def _is_adaptive_reject_pruned(result: QwenMultiObjectiveTrialResult) -> bool:
+    failure_details = result.failure_details if isinstance(result.failure_details, Mapping) else {}
+    return (
+        failure_details.get("classification") == "adaptive_reject_pruned"
+        or result.metrics.get("adaptive.reject_learning.pruned") == 1.0
+    )
+
+
 def _prefix_metrics(metrics: Mapping[str, float], prefix: str) -> dict[str, float]:
     return {f"{prefix}{key}": float(value) for key, value in metrics.items()}
 
@@ -3612,6 +3620,8 @@ class _AdaptiveRejectLearningState:
 
     def observe(self, result: QwenMultiObjectiveTrialResult) -> None:
         if not self.config.adaptive_reject_learning_enabled:
+            return
+        if _is_adaptive_reject_pruned(result):
             return
         is_reject = _is_quality_gate_rejection(result)
         for key in _adaptive_reject_region_keys(result.params):

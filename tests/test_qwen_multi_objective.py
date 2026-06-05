@@ -5023,6 +5023,59 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(biased.metrics["adaptive.reject_learning.pruned"], 0.0)
         self.assertEqual(biased.metrics["adaptive.reject_learning.original_benchmark_score"], 0.8)
 
+    def test_adaptive_reject_pruned_results_do_not_dilute_reject_learning(self):
+        params = {
+            "depth_layer": 20,
+            "depth_layers": (20,),
+            "depth_removed_layer_count": 1,
+            "width_keep_ratio": 0.90,
+            "width_targets": ("mlp",),
+            "width_target_family": "mlp",
+            "width_layer_index": 20,
+            "width_group_ids": ("layer20-mlp-channel0",),
+        }
+        rejected = QwenMultiObjectiveTrialResult(
+            trial_number=1,
+            candidate_id="reject",
+            params=params,
+            benchmark_score=0.0,
+            latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+            state="FAIL",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            failure_details={"classification": "quality_gate_rejection", "category": "quality_gate"},
+        )
+        pruned = replace(
+            rejected,
+            trial_number=99,
+            candidate_id="adaptive-pruned",
+            state="PRUNED",
+            failure_details={
+                "classification": "adaptive_reject_pruned",
+                "category": "adaptive_reject_learning",
+            },
+            metrics={"adaptive.reject_learning.pruned": 1.0},
+        )
+        state = _AdaptiveRejectLearningState(
+            QwenMultiObjectiveConfig(
+                adaptive_reject_pruning_enabled=True,
+                adaptive_reject_min_samples=50,
+                adaptive_reject_confidence_threshold=0.85,
+            )
+        )
+
+        for _ in range(50):
+            state.observe(rejected)
+        for _ in range(9):
+            state.observe(pruned)
+
+        decision = state.decision(params)
+
+        self.assertEqual(state.sample_counts[("depth_layer", "20")], 50)
+        self.assertEqual(state.reject_counts[("depth_layer", "20")], 50)
+        self.assertEqual(decision.action, "prune")
+        self.assertEqual(decision.highest_risk_reject_rate, 1.0)
+
     def test_adaptive_reject_pruning_is_disabled_by_default(self):
         config = QwenMultiObjectiveConfig()
 

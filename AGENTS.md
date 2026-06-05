@@ -96,6 +96,7 @@ This repository uses GitHub Projects, issues, and draft PRs as the operating sys
 - Confirm branch linkage after creating or checking out an issue branch.
 - Confirm PR linkage after opening a PR or draft PR.
 - Confirm PR linkage after opening a PR or draft PR. For stacked PRs, verify `closingIssuesReferences` after any base-branch change.
+- When addressing actionable issue or PR review comments that need resolution, reply directly to each relevant comment thread with the applied fix and validation evidence before resolving the thread or marking the PR ready for review.
 - After pushing, confirm the remote branch and PR exist.
 - At handoff, report issue number, PR number, branch, validation summary, and current project status.
 
