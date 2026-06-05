@@ -585,8 +585,8 @@ def run_qwen_multi_objective_optimization(
                     tinybenchmarks_runner=tinybenchmarks_runner,
                     resident_quality_evaluator=resident_quality_evaluator,
                     baseline_metrics=baseline_metrics,
+                    adaptive_reject_decision=decision if decision.action == "bias" else None,
                 )
-                result = _result_with_adaptive_reject_decision(result, decision)
             result = _annotate_search_space_metrics(result, deduped)
             trial_results.append(result)
             adaptive_reject_state.observe(result)
@@ -963,6 +963,7 @@ def run_qwen_multi_objective_trial(
     tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport] = run_tinybenchmarks,
     resident_quality_evaluator: QwenResidentQualityEvaluator | _ResidentQualityEvaluatorInitFailure | None = None,
     baseline_metrics: Mapping[str, float] | None = None,
+    adaptive_reject_decision: _AdaptiveRejectDecision | None = None,
 ) -> QwenMultiObjectiveTrialResult:
     """Run one Qwen candidate according to the configured materialization policy."""
 
@@ -1053,6 +1054,12 @@ def run_qwen_multi_objective_trial(
                     "materialization.skipped_per_trial": 1.0,
                     "materialization.retained_artifact": 0.0,
                 }
+            )
+            quality_proxy_score, metrics = _metrics_with_adaptive_reject_decision(
+                metrics,
+                quality_proxy_score,
+                "COMPLETE",
+                adaptive_reject_decision,
             )
             mlflow_run_id = _log_trial_to_mlflow(
                 config,
@@ -1148,12 +1155,13 @@ def run_qwen_multi_objective_trial(
         if benchmark_report.failed_count:
             raise RuntimeError(";".join(_benchmark_report_failure_modes(benchmark_report)))
         benchmark = benchmark_report.candidates[0]
+        benchmark_score = float(tinybench_report.benchmark_score)
         metrics.update(tinybench_report.mlflow_metrics())
         metrics.update(_deployment_benchmark_metrics(benchmark))
         metrics.update(_candidate_materialization_metrics(candidate_manifest))
         metrics.update(
             {
-                "objective.benchmark_score": tinybench_report.benchmark_score,
+                "objective.benchmark_score": benchmark_score,
                 "objective.latency_p95_seconds": benchmark.latency_p95_seconds,
                 "objective.latency_source.search_masked": 0.0,
                 "objective.latency_source.deployment": 1.0,
@@ -1164,6 +1172,12 @@ def run_qwen_multi_objective_trial(
         )
         metrics = _metrics_with_single_latency_calibration(metrics, benchmark.latency_p95_seconds)
         metrics = _metrics_with_baseline_deltas(metrics, baseline_metrics or {})
+        benchmark_score, metrics = _metrics_with_adaptive_reject_decision(
+            metrics,
+            benchmark_score,
+            "COMPLETE",
+            adaptive_reject_decision,
+        )
         mlflow_run_id = _log_trial_to_mlflow(
             config,
             candidate_id,
@@ -1177,12 +1191,12 @@ def run_qwen_multi_objective_trial(
             kd_loss_curve=kd_loss_curve,
         )
         return QwenMultiObjectiveTrialResult(
-            trial_number=trial_number,
-            candidate_id=candidate_id,
-            params=dict(params),
-            benchmark_score=tinybench_report.benchmark_score,
-            latency_p95_seconds=benchmark.latency_p95_seconds,
-            state="COMPLETE",
+                trial_number=trial_number,
+                candidate_id=candidate_id,
+                params=dict(params),
+                benchmark_score=benchmark_score,
+                latency_p95_seconds=benchmark.latency_p95_seconds,
+                state="COMPLETE",
             pareto_candidate=False,
             materialization_policy=config.materialization_policy,
             finalist_candidate=False,
@@ -1214,6 +1228,12 @@ def run_qwen_multi_objective_trial(
                 **_trial_failure_metrics(failure_details),
             }
         )
+        failure_score, metrics = _metrics_with_adaptive_reject_decision(
+            metrics,
+            0.0,
+            "FAIL",
+            adaptive_reject_decision,
+        )
         mlflow_run_id = _log_trial_to_mlflow(
             config,
             candidate_id,
@@ -1229,7 +1249,7 @@ def run_qwen_multi_objective_trial(
             trial_number=trial_number,
             candidate_id=candidate_id,
             params=dict(params),
-            benchmark_score=0.0,
+            benchmark_score=failure_score,
             latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
             state="FAIL",
             pareto_candidate=False,
@@ -3583,6 +3603,14 @@ def _truthy(value: object) -> bool:
     return False
 
 
+def _is_adaptive_reject_pruned(result: QwenMultiObjectiveTrialResult) -> bool:
+    failure_details = result.failure_details if isinstance(result.failure_details, Mapping) else {}
+    return (
+        failure_details.get("classification") == "adaptive_reject_pruned"
+        or result.metrics.get("adaptive.reject_learning.pruned") == 1.0
+    )
+
+
 def _prefix_metrics(metrics: Mapping[str, float], prefix: str) -> dict[str, float]:
     return {f"{prefix}{key}": float(value) for key, value in metrics.items()}
 
@@ -3612,6 +3640,8 @@ class _AdaptiveRejectLearningState:
 
     def observe(self, result: QwenMultiObjectiveTrialResult) -> None:
         if not self.config.adaptive_reject_learning_enabled:
+            return
+        if _is_adaptive_reject_pruned(result):
             return
         is_reject = _is_quality_gate_rejection(result)
         for key in _adaptive_reject_region_keys(result.params):
@@ -4419,19 +4449,36 @@ def _result_with_adaptive_reject_decision(
 ) -> QwenMultiObjectiveTrialResult:
     if decision.action == "observe":
         return result
-    metrics = dict(result.metrics)
-    metrics["adaptive.reject_learning.applied"] = 1.0
-    metrics["adaptive.reject_learning.score_multiplier"] = float(decision.score_multiplier)
-    metrics["adaptive.reject_learning.highest_risk_reject_rate"] = float(decision.highest_risk_reject_rate)
-    metrics["adaptive.reject_learning.highest_risk_sample_count"] = float(decision.highest_risk_sample_count)
-    metrics["adaptive.reject_learning.highest_risk_reject_count"] = float(decision.highest_risk_reject_count)
-    metrics["adaptive.reject_learning.pruned"] = 1.0 if decision.action == "prune" else 0.0
-    benchmark_score = result.benchmark_score
-    if result.state == "COMPLETE" and decision.action == "bias":
-        benchmark_score = result.benchmark_score * decision.score_multiplier
-        metrics["objective.benchmark_score"] = float(benchmark_score)
-        metrics["adaptive.reject_learning.original_benchmark_score"] = float(result.benchmark_score)
+    benchmark_score, metrics = _metrics_with_adaptive_reject_decision(
+        result.metrics,
+        result.benchmark_score,
+        result.state,
+        decision,
+    )
     return replace(result, benchmark_score=benchmark_score, metrics=metrics)
+
+
+def _metrics_with_adaptive_reject_decision(
+    metrics: Mapping[str, float],
+    benchmark_score: float,
+    state: str,
+    decision: _AdaptiveRejectDecision | None,
+) -> tuple[float, dict[str, float]]:
+    if decision is None or decision.action == "observe":
+        return float(benchmark_score), dict(metrics)
+    updated = dict(metrics)
+    updated["adaptive.reject_learning.applied"] = 1.0
+    updated["adaptive.reject_learning.score_multiplier"] = float(decision.score_multiplier)
+    updated["adaptive.reject_learning.highest_risk_reject_rate"] = float(decision.highest_risk_reject_rate)
+    updated["adaptive.reject_learning.highest_risk_sample_count"] = float(decision.highest_risk_sample_count)
+    updated["adaptive.reject_learning.highest_risk_reject_count"] = float(decision.highest_risk_reject_count)
+    updated["adaptive.reject_learning.pruned"] = 1.0 if decision.action == "prune" else 0.0
+    adjusted_score = float(benchmark_score)
+    if state == "COMPLETE" and decision.action == "bias":
+        adjusted_score = float(benchmark_score) * float(decision.score_multiplier)
+        updated["objective.benchmark_score"] = float(adjusted_score)
+        updated["adaptive.reject_learning.original_benchmark_score"] = float(benchmark_score)
+    return adjusted_score, updated
 
 
 def _optional_string(value: object) -> str | None:
@@ -4549,8 +4596,8 @@ def _run_optuna_trials(
             tinybenchmarks_runner=tinybenchmarks_runner,
             resident_quality_evaluator=resident_quality_evaluator,
             baseline_metrics=baseline_metrics,
+            adaptive_reject_decision=decision if decision.action == "bias" else None,
         )
-        result = _result_with_adaptive_reject_decision(result, decision)
         result = _annotate_search_space_metrics(result, deduped)
         trial_results.append(result)
         adaptive_reject_state.observe(result)
@@ -4672,6 +4719,7 @@ def _run_optuna_trials_parallel(
                     "trial_number": trial_number,
                     "params": dict(params),
                     "baseline_metrics": dict(baseline_metrics),
+                    "adaptive_reject_decision": decision if decision.action == "bias" else None,
                     "started_at": started_at,
                 }
             )
@@ -4705,6 +4753,7 @@ def _run_optuna_trials_parallel(
                     trial_number,
                     params,
                     RuntimeError(str(message.get("error", "search_worker_failed"))),
+                    adaptive_reject_decision=decision,
                 )
             result = _annotate_search_worker_metrics(
                 result,
@@ -4713,7 +4762,6 @@ def _run_optuna_trials_parallel(
                 started_at=started_at,
                 finished_at=finished_at,
             )
-            result = _result_with_adaptive_reject_decision(result, decision)
             result = _annotate_search_space_metrics(result, deduped)
             _log_search_worker_assignment_to_mlflow(config, result)
             trial_results.append(result)
@@ -4764,6 +4812,7 @@ def _qwen_search_worker_main(
             trial_number = int(task["trial_number"])
             params = dict(task["params"])
             baseline_metrics = dict(task.get("baseline_metrics", {}))
+            decision = task.get("adaptive_reject_decision")
             try:
                 result = _run_trial_with_resident_quality_evaluator(
                     trial_number,
@@ -4772,6 +4821,9 @@ def _qwen_search_worker_main(
                     tinybenchmarks_runner=run_tinybenchmarks,
                     resident_quality_evaluator=resident_quality_evaluator,
                     baseline_metrics=baseline_metrics,
+                    adaptive_reject_decision=decision
+                    if isinstance(decision, _AdaptiveRejectDecision)
+                    else None,
                 )
             except Exception as exc:
                 result = _search_worker_failure_result(config, trial_number, params, exc)
@@ -4815,6 +4867,7 @@ def _mark_dead_search_workers(
             trial_number,
             params,
             RuntimeError(f"search_worker_exit_code:{getattr(workers[worker_index], 'exitcode', 'unknown')}"),
+            adaptive_reject_decision=decision,
         )
         finished_at = time.time()
         result = _annotate_search_worker_metrics(
@@ -4824,7 +4877,6 @@ def _mark_dead_search_workers(
             started_at=started_at,
             finished_at=finished_at,
         )
-        result = _result_with_adaptive_reject_decision(result, decision)
         result = _annotate_search_space_metrics(result, deduped)
         _log_search_worker_assignment_to_mlflow(config, result)
         trial_results.append(result)
@@ -4845,6 +4897,8 @@ def _search_worker_failure_result(
     trial_number: int,
     params: Mapping[str, object],
     exc: Exception,
+    *,
+    adaptive_reject_decision: _AdaptiveRejectDecision | None = None,
 ) -> QwenMultiObjectiveTrialResult:
     architecture = _trial_architecture_identity(params, config)
     candidate_id = f"trial-{trial_number:04d}-{architecture['hash_suffix']}"
@@ -4869,6 +4923,12 @@ def _search_worker_failure_result(
         "materialization.retained_artifact": 0.0,
         **_trial_failure_metrics(failure_details),
     }
+    benchmark_score, metrics = _metrics_with_adaptive_reject_decision(
+        metrics,
+        0.0,
+        "FAIL",
+        adaptive_reject_decision,
+    )
     mlflow_run_id = _log_trial_to_mlflow(
         config,
         candidate_id,
@@ -4884,7 +4944,7 @@ def _search_worker_failure_result(
         trial_number=trial_number,
         candidate_id=candidate_id,
         params=dict(params),
-        benchmark_score=0.0,
+        benchmark_score=benchmark_score,
         latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
         state="FAIL",
         pareto_candidate=False,
@@ -5145,10 +5205,13 @@ def _run_trial_with_resident_quality_evaluator(
     tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
     resident_quality_evaluator: QwenResidentQualityEvaluator | _ResidentQualityEvaluatorInitFailure | None,
     baseline_metrics: Mapping[str, float],
+    adaptive_reject_decision: _AdaptiveRejectDecision | None = None,
 ) -> QwenMultiObjectiveTrialResult:
     trial_kwargs = {"tinybenchmarks_runner": tinybenchmarks_runner}
     if baseline_metrics:
         trial_kwargs["baseline_metrics"] = baseline_metrics
+    if adaptive_reject_decision is not None:
+        trial_kwargs["adaptive_reject_decision"] = adaptive_reject_decision
     if resident_quality_evaluator is None:
         return run_qwen_multi_objective_trial(
             trial_number,

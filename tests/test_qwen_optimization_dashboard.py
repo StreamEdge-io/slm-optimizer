@@ -181,7 +181,7 @@ class QwenOptimizationDashboardTests(unittest.TestCase):
         runbook = RUNBOOK_PATH.read_text(encoding="utf-8")
 
         self.assertIn("## Search Prometheus Panels", runbook)
-        self.assertIn("qwen-optimizer.prom", runbook)
+        self.assertIn("qwen-optimizer-metrics.prom", runbook)
         self.assertIn("## Adaptive Reject Learning Panels", runbook)
         self.assertIn("Boolean-like fields render as `True` or `False`", runbook)
         self.assertIn("Adaptive Reject Highest-Risk Regions", runbook)

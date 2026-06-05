@@ -39,7 +39,7 @@ The dashboard covers:
 
 ## Search Prometheus Panels
 
-The Search Metrics section reads gauges emitted by the optimizer Prometheus textfile report, normally written as `qwen-optimizer.prom` under the configured output directory. The k3s job mounts that output path for collection by the node/textfile collector.
+The Search Metrics section reads gauges emitted by the optimizer Prometheus textfile report, normally written as `qwen-optimizer-metrics.prom` under the configured output directory. The k3s job mounts that output path for collection by the node/textfile collector.
 
 Use these panels to confirm whether the search is making forward progress:
 
