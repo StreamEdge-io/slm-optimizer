@@ -40,6 +40,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _benchmark_worker_results_from_payload,
     _config_from_worker_payload,
     _launch_benchmark_worker_subprocess,
+    _latency_calibration_analysis,
     _baseline_worker_task_batches,
     _CheckpointTrigger,
     _align_qwen_kd_logits_and_mask,
@@ -63,6 +64,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _materialize_lean_finalists,
     _metrics_with_single_latency_calibration,
     _merge_parallel_baseline_metrics,
+    _mlflow_summary_metrics,
     _optimizer_exit_decision,
     _optimizer_exit_code,
     _resolve_kd_devices,
@@ -2109,6 +2111,141 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         self.assertAlmostEqual(metrics["latency.calibration.search_to_deployment_error_seconds"], 0.05)
         self.assertAlmostEqual(metrics["latency.calibration.search_to_deployment_error_percent"], 20.0)
+
+    def _latency_calibration_report(
+        self,
+        pairs: tuple[tuple[float, float], ...],
+    ) -> QwenMultiObjectiveReport:
+        trials = tuple(
+            QwenMultiObjectiveTrialResult(
+                trial_number=index,
+                candidate_id=f"candidate-{index}",
+                params={"depth_layer": 20, "width_targets": ("mlp",), "width_keep_ratio": 1.0},
+                benchmark_score=1.0,
+                latency_p95_seconds=search,
+                state="COMPLETE",
+                pareto_candidate=index == 0,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                finalist_candidate=index == 0,
+                materialized=index == 0,
+                metrics={
+                    "search.latency_p95_seconds": search,
+                    "deployment.latency_p95_seconds": deployment,
+                    "deployment.tokens_per_second": 10.0,
+                    "deployment.latency_p50_seconds": deployment / 2.0,
+                },
+            )
+            for index, (search, deployment) in enumerate(pairs)
+        )
+        return QwenMultiObjectiveReport(
+            run_id="calibration",
+            study_name="calibration",
+            directions=("maximize", "minimize"),
+            trial_count=len(trials),
+            completed_count=len(trials),
+            failed_count=0,
+            pareto_count=1 if trials else 0,
+            unique_candidate_count=len(trials),
+            duplicate_candidate_count=0,
+            duplicate_pruned_count=0,
+            pruned_count=0,
+            exhausted_search_space=False,
+            requested_duration_seconds=None,
+            effective_duration_gate=None,
+            stop_reason="trial_count_reached",
+            wall_clock_seconds=1.0,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            finalist_top_k=1,
+            search_gpu_devices=(),
+            search_parallelism=1,
+            baseline_gpu_devices=(),
+            baseline_max_parallelism=1,
+            benchmark_gpu_devices=(),
+            benchmark_max_parallelism=1,
+            pareto_finalist_top_k=1,
+            kd_mode=KD_MODE_DISABLED,
+            kd_epochs=0,
+            pareto_retained_count=1 if trials else 0,
+            pareto_skipped_count=0,
+            extra_quality_finalist_count=0,
+            latency_calibration_enabled=True,
+            latency_calibration_count=max(1, len(trials)),
+            trials=trials,
+        )
+
+    def test_latency_calibration_analysis_detects_perfect_proportionality(self):
+        report = self._latency_calibration_report(((0.1, 0.2), (0.2, 0.4), (0.3, 0.6)))
+
+        analysis = _latency_calibration_analysis(report)
+        summary = analysis["summary"]
+
+        self.assertEqual(summary["sample_count"], 3)
+        self.assertEqual(summary["pair_count"], 3)
+        self.assertAlmostEqual(summary["pearson_correlation"], 1.0)
+        self.assertAlmostEqual(summary["rank_correlation"], 1.0)
+        self.assertAlmostEqual(summary["linear_slope"], 2.0)
+        self.assertAlmostEqual(summary["linear_intercept"], 0.0)
+        self.assertAlmostEqual(summary["r_squared"], 1.0)
+        self.assertAlmostEqual(summary["directional_agreement_rate"], 1.0)
+        self.assertEqual(summary["interpretation"], "strong_proxy_tracking")
+
+    def test_latency_calibration_analysis_detects_directional_disagreement(self):
+        report = self._latency_calibration_report(((0.1, 0.3), (0.2, 0.2), (0.3, 0.1)))
+
+        summary = _latency_calibration_analysis(report)["summary"]
+
+        self.assertAlmostEqual(summary["rank_correlation"], -1.0)
+        self.assertAlmostEqual(summary["directional_agreement_rate"], 0.0)
+        self.assertEqual(summary["interpretation"], "weak_directional_agreement")
+
+    def test_latency_calibration_analysis_handles_nonzero_intercept(self):
+        report = self._latency_calibration_report(((0.1, 1.2), (0.2, 1.4), (0.3, 1.6)))
+
+        summary = _latency_calibration_analysis(report)["summary"]
+
+        self.assertAlmostEqual(summary["linear_slope"], 2.0)
+        self.assertAlmostEqual(summary["linear_intercept"], 1.0)
+        self.assertAlmostEqual(summary["r_squared"], 1.0)
+
+    def test_latency_calibration_analysis_treats_non_comparable_ties_as_weak(self):
+        report = self._latency_calibration_report(((0.1, 0.2), (0.1, 0.2), (0.1, 0.2)))
+
+        summary = _latency_calibration_analysis(report)["summary"]
+
+        self.assertEqual(summary["sample_count"], 3)
+        self.assertEqual(summary["direction_comparable_pair_count"], 0)
+        self.assertIsNone(summary["rank_correlation"])
+        self.assertIsNone(summary["r_squared"])
+        self.assertIsNone(summary["directional_agreement_rate"])
+        self.assertEqual(summary["interpretation"], "weak_non_comparable_tracking")
+
+    def test_latency_calibration_analysis_handles_insufficient_samples(self):
+        report = self._latency_calibration_report(((0.1, 0.2),))
+
+        summary = _latency_calibration_analysis(report)["summary"]
+
+        self.assertEqual(summary["sample_count"], 1)
+        self.assertTrue(summary["insufficient_samples"])
+        self.assertIsNone(summary["pearson_correlation"])
+        self.assertEqual(summary["interpretation"], "insufficient_samples")
+
+    def test_latency_calibration_artifacts_metrics_and_markdown_are_written(self):
+        report = self._latency_calibration_report(((0.1, 0.2), (0.2, 0.4), (0.3, 0.6)))
+
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            _write_reports(output_dir, report, ())
+            final_report = json.loads((output_dir / "qwen-multi-objective-report.json").read_text(encoding="utf-8"))
+            analysis = json.loads((output_dir / "qwen-latency-calibration-analysis.json").read_text(encoding="utf-8"))
+            pairs_csv = (output_dir / "qwen-latency-calibration-pairs.csv").read_text(encoding="utf-8")
+            summary_md = (output_dir / "qwen-finalist-summary.md").read_text(encoding="utf-8")
+            metrics = _mlflow_summary_metrics(output_dir, report)
+
+        self.assertIn("qwen-latency-calibration-analysis.json", final_report["latency_calibration_artifacts"].values())
+        self.assertEqual(analysis["summary"]["sample_count"], 3)
+        self.assertIn("direction_comparable", pairs_csv)
+        self.assertIn("Latency Calibration Proportionality", summary_md)
+        self.assertAlmostEqual(metrics["latency.calibration.linear_slope"], 2.0)
 
     def test_checkpoint_materialization_runs_periodically_and_prunes_old_local_artifacts(self):
         quality_results = [fake_quality_report(loss_regression) for loss_regression in (0.01, 0.02, 0.03)]

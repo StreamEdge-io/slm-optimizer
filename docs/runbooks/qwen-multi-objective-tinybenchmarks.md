@@ -564,6 +564,25 @@ The metric semantics are:
 
 Calibration metrics include search-to-deployment error seconds, search-to-deployment error percent, and search-to-deployment rank correlation when at least two calibrated samples are available.
 
+Latency proportionality analysis extends calibration by asking whether differences between masked search proxy latencies track differences between materialized deployment latencies. The optimizer writes `qwen-latency-calibration-analysis.json`, `qwen-latency-calibration-pairs.csv`, and `qwen-latency-calibration-proxy-vs-deployment.png` when reports are generated. These artifacts compare calibrated candidates pairwise and summarize whether the search proxy is directionally and proportionally useful for optimization.
+
+Key proportionality fields:
+
+- `latency.calibration.directional_agreement_rate`: share of calibrated candidate pairs where the search proxy and deployment benchmark agree on which candidate is slower or faster. Higher means search latency is directionally useful.
+- `latency.calibration.pearson_correlation`: linear correlation between search p95 and deployment p95. Higher means absolute latency values move together.
+- `latency.calibration.rank_correlation`: rank correlation between search p95 and deployment p95. Higher means ordering is preserved even if the relationship is not linear.
+- `latency.calibration.linear_slope` and `latency.calibration.linear_intercept`: fitted relationship `deployment ~= slope * search + intercept`. A nonzero intercept can indicate fixed deployment overhead that search does not capture.
+- `latency.calibration.r_squared`: how much deployment-latency variation is explained by the fitted search-latency relationship. Low R-squared means the search proxy is not proportional enough for strong latency claims.
+- `latency.calibration.mean_absolute_error_seconds` and `latency.calibration.mean_absolute_percentage_error`: average absolute gap between search proxy latency and deployment latency.
+
+Interpretation guidance:
+
+- Strong rank correlation with weak R-squared means the proxy may pick relatively faster candidates but should not be used to estimate deployment latency magnitude.
+- Strong R-squared with a nonzero intercept means the proxy tracks deployment latency proportionally, but deployment has a fixed overhead shift.
+- Poor directional agreement means the proxy is not reliable for latency optimization in that run shape.
+- `weak_non_comparable_tracking` means the run had at least three calibrated samples but no comparable candidate pairs. Pairwise calibration compares `search_delta = search_latency_a - search_latency_b` with `deployment_delta = deployment_latency_a - deployment_latency_b`; if either side is zero, that pair provides no directional evidence because the proxy or deployment benchmark did not say which candidate was faster. When all pairs are tied or flat on search p95 or deployment p95, rank correlation, R-squared, and directional agreement can be unavailable, so the run must be treated as weak proxy tracking rather than moderate evidence.
+- Fewer than two calibrated samples cannot support correlation or pairwise analysis. Two samples can show one directional comparison, but three or more samples are needed before treating proportionality as meaningful.
+
 ## Baseline comparison
 
 Each optimizer run first evaluates `baseline-original`, the unmodified `Qwen/Qwen2-1.5B` model. The baseline uses the same model ID, local-files policy, device, tinyBenchmarks task list, benchmark iteration count, and generation token count as the candidate run.

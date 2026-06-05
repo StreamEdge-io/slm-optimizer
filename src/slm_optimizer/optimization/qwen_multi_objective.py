@@ -467,6 +467,8 @@ class QwenMultiObjectiveReport:
             "kd_timing_summary": _kd_timing_summary(self.trials),
             "convergence_artifacts": _convergence_artifact_references(),
             "exit_decision": dict(self.exit_decision),
+            "latency_calibration_analysis_summary": _latency_calibration_analysis(self)["summary"],
+            "latency_calibration_artifacts": _latency_calibration_artifact_references(),
             "trials": [trial.to_dict() for trial in self.trials],
         }
 
@@ -5718,6 +5720,13 @@ def _log_report_summary_to_mlflow(config: QwenMultiObjectiveConfig, report: Qwen
                 elif hasattr(mlflow, "log_artifacts"):
                     mlflow.log_artifacts(str(artifact_path.parent), artifact_path="qwen-convergence")
                     break
+        for artifact_path in _latency_calibration_artifact_paths(config.output_dir):
+            if artifact_path.exists():
+                if hasattr(mlflow, "log_artifact"):
+                    mlflow.log_artifact(str(artifact_path), artifact_path="qwen-calibration")
+                elif hasattr(mlflow, "log_artifacts"):
+                    mlflow.log_artifacts(str(artifact_path.parent), artifact_path="qwen-calibration")
+                    break
 
 
 def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
@@ -5867,6 +5876,7 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
     usage = shutil.disk_usage(output_dir)
     metrics["disk.free_gb"] = usage.free / (1024**3)
     metrics["disk.min_free_gb"] = report.min_free_disk_gb
+    metrics.update(_latency_calibration_summary_metrics(report))
     metrics.update({f"summary.{key}": value for key, value in report.baseline_metrics.items()})
     return metrics
 
@@ -6645,6 +6655,7 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
     )
 
     _write_convergence_artifacts(output_dir, report)
+    _write_latency_calibration_artifacts(output_dir, report)
     (output_dir / "qwen-finalist-failure-details.json").write_text(
         json.dumps(_finalist_failure_details_artifact(report), indent=2, sort_keys=True),
         encoding="utf-8",
@@ -6666,6 +6677,11 @@ CONVERGENCE_ARTIFACT_FILENAMES = (
     "qwen-throughput-quality-scatter.png",
     "qwen-kd-recovery-latency-scatter.png",
 )
+LATENCY_CALIBRATION_ARTIFACT_FILENAMES = (
+    "qwen-latency-calibration-analysis.json",
+    "qwen-latency-calibration-pairs.csv",
+    "qwen-latency-calibration-proxy-vs-deployment.png",
+)
 
 
 def _convergence_artifact_references() -> dict[str, str]:
@@ -6674,6 +6690,14 @@ def _convergence_artifact_references() -> dict[str, str]:
 
 def _convergence_artifact_paths(output_dir: Path) -> tuple[Path, ...]:
     return tuple(output_dir / name for name in CONVERGENCE_ARTIFACT_FILENAMES)
+
+
+def _latency_calibration_artifact_references() -> dict[str, str]:
+    return {Path(name).stem: name for name in LATENCY_CALIBRATION_ARTIFACT_FILENAMES}
+
+
+def _latency_calibration_artifact_paths(output_dir: Path) -> tuple[Path, ...]:
+    return tuple(output_dir / name for name in LATENCY_CALIBRATION_ARTIFACT_FILENAMES)
 
 
 def _write_convergence_artifacts(output_dir: Path, report: QwenMultiObjectiveReport) -> None:
@@ -6706,6 +6730,186 @@ def _write_convergence_artifacts(output_dir: Path, report: QwenMultiObjectiveRep
     _write_csv(output_dir / "qwen-search-duplicate-rate-windows.csv", window_rows)
     _write_csv(output_dir / "qwen-finalist-tradeoff-summary.csv", finalist_rows)
     _write_convergence_plots(output_dir, timeline_rows, window_rows, finalist_rows)
+
+
+def _write_latency_calibration_artifacts(output_dir: Path, report: QwenMultiObjectiveReport) -> None:
+    analysis = _latency_calibration_analysis(report)
+    (output_dir / "qwen-latency-calibration-analysis.json").write_text(
+        json.dumps(analysis, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    _write_csv(output_dir / "qwen-latency-calibration-pairs.csv", analysis["pairs"])
+    _write_latency_calibration_plot(
+        output_dir / "qwen-latency-calibration-proxy-vs-deployment.png",
+        analysis["samples"],
+    )
+
+
+def _latency_calibration_analysis(report: QwenMultiObjectiveReport) -> dict[str, object]:
+    samples = _latency_calibration_sample_rows(report)
+    pairs = _latency_calibration_pair_rows(samples)
+    return {
+        "schema_version": "qwen-latency-calibration-analysis-v1",
+        "summary": _latency_calibration_analysis_summary(samples, pairs),
+        "samples": samples,
+        "pairs": pairs,
+    }
+
+
+def _latency_calibration_sample_rows(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    for trial in sorted(report.trials, key=lambda item: item.trial_number):
+        search_latency = _optional_float(trial.metrics.get("search.latency_p95_seconds", trial.latency_p95_seconds))
+        deployment_latency = _optional_float(trial.metrics.get("deployment.latency_p95_seconds"))
+        if search_latency is None or deployment_latency is None:
+            continue
+        rows.append(
+            {
+                "trial_number": trial.trial_number,
+                "candidate_id": trial.candidate_id,
+                "finalist_candidate": int(trial.finalist_candidate),
+                "pareto_candidate": int(trial.pareto_candidate),
+                "intervention_family": _trial_intervention_family(trial.params),
+                "search_latency_p95_seconds": search_latency,
+                "deployment_latency_p95_seconds": deployment_latency,
+                "calibration_error_seconds": deployment_latency - search_latency,
+                "calibration_error_percent": ((deployment_latency - search_latency) / search_latency * 100.0)
+                if search_latency
+                else None,
+            }
+        )
+    return rows
+
+
+def _latency_calibration_pair_rows(samples: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    for left, right in itertools.combinations(samples, 2):
+        search_delta = float(left["search_latency_p95_seconds"]) - float(right["search_latency_p95_seconds"])
+        deployment_delta = float(left["deployment_latency_p95_seconds"]) - float(right["deployment_latency_p95_seconds"])
+        search_sign = _sign(search_delta)
+        deployment_sign = _sign(deployment_delta)
+        comparable = search_sign != 0 and deployment_sign != 0
+        rows.append(
+            {
+                "left_trial_number": left["trial_number"],
+                "right_trial_number": right["trial_number"],
+                "left_candidate_id": left["candidate_id"],
+                "right_candidate_id": right["candidate_id"],
+                "left_intervention_family": left["intervention_family"],
+                "right_intervention_family": right["intervention_family"],
+                "search_delta_seconds": search_delta,
+                "deployment_delta_seconds": deployment_delta,
+                "absolute_delta_error_seconds": deployment_delta - search_delta,
+                "delta_ratio": deployment_delta / search_delta if search_delta else None,
+                "same_direction": int(comparable and search_sign == deployment_sign),
+                "direction_comparable": int(comparable),
+            }
+        )
+    return rows
+
+
+def _latency_calibration_analysis_summary(
+    samples: Sequence[Mapping[str, object]],
+    pairs: Sequence[Mapping[str, object]],
+) -> dict[str, object]:
+    search_values = [float(row["search_latency_p95_seconds"]) for row in samples]
+    deployment_values = [float(row["deployment_latency_p95_seconds"]) for row in samples]
+    linear = _linear_fit(search_values, deployment_values)
+    errors = [deployment - search for search, deployment in zip(search_values, deployment_values)]
+    comparable_pairs = [row for row in pairs if int(row.get("direction_comparable", 0)) == 1]
+    same_direction_pairs = [row for row in comparable_pairs if int(row.get("same_direction", 0)) == 1]
+    delta_ratios = [float(row["delta_ratio"]) for row in pairs if row.get("delta_ratio") is not None]
+    rank_correlation = _rank_correlation(search_values, deployment_values)
+    directional_agreement_rate = (len(same_direction_pairs) / len(comparable_pairs)) if comparable_pairs else None
+    return {
+        "sample_count": len(samples),
+        "pair_count": len(pairs),
+        "direction_comparable_pair_count": len(comparable_pairs),
+        "insufficient_samples": len(samples) < 2,
+        "insufficient_proportionality_samples": len(samples) < 3,
+        "pearson_correlation": _pearson_correlation(search_values, deployment_values),
+        "rank_correlation": rank_correlation,
+        "linear_slope": linear["slope"],
+        "linear_intercept": linear["intercept"],
+        "r_squared": linear["r_squared"],
+        "mean_absolute_error_seconds": _mean_absolute(errors),
+        "mean_absolute_percentage_error": _mean_absolute_percentage_error(search_values, errors),
+        "directional_agreement_rate": directional_agreement_rate,
+        "delta_ratio_mean": _mean(delta_ratios),
+        "delta_ratio_p50": _percentile(delta_ratios, 50) if delta_ratios else None,
+        "delta_ratio_min": min(delta_ratios) if delta_ratios else None,
+        "delta_ratio_max": max(delta_ratios) if delta_ratios else None,
+        "interpretation": _latency_calibration_interpretation(
+            len(samples),
+            len(comparable_pairs),
+            linear["r_squared"],
+            rank_correlation,
+            directional_agreement_rate,
+        ),
+    }
+
+
+def _latency_calibration_summary_metrics(report: QwenMultiObjectiveReport) -> dict[str, float]:
+    summary = _latency_calibration_analysis(report)["summary"]
+    metrics: dict[str, float] = {}
+    for key in (
+        "sample_count",
+        "pair_count",
+        "direction_comparable_pair_count",
+        "pearson_correlation",
+        "rank_correlation",
+        "linear_slope",
+        "linear_intercept",
+        "r_squared",
+        "mean_absolute_error_seconds",
+        "mean_absolute_percentage_error",
+        "directional_agreement_rate",
+        "delta_ratio_mean",
+        "delta_ratio_p50",
+        "delta_ratio_min",
+        "delta_ratio_max",
+    ):
+        value = summary.get(key)
+        if value is not None:
+            metrics[f"latency.calibration.{key}"] = float(value)
+    return metrics
+
+
+def _write_latency_calibration_plot(path: Path, samples: Sequence[Mapping[str, object]]) -> None:
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except Exception:
+        _write_placeholder_png(path)
+        return
+    figure, axis = plt.subplots(figsize=(8, 5))
+    families = sorted({str(row.get("intervention_family", "unknown")) for row in samples})
+    for family in families:
+        family_rows = [row for row in samples if str(row.get("intervention_family", "unknown")) == family]
+        axis.scatter(
+            [float(row["search_latency_p95_seconds"]) for row in family_rows],
+            [float(row["deployment_latency_p95_seconds"]) for row in family_rows],
+            label=family,
+            s=[60 if int(row.get("finalist_candidate", 0)) == 1 else 25 for row in family_rows],
+        )
+        for row in family_rows:
+            if int(row.get("finalist_candidate", 0)) == 1:
+                axis.annotate(
+                    str(row["trial_number"]),
+                    (float(row["search_latency_p95_seconds"]), float(row["deployment_latency_p95_seconds"])),
+                    fontsize=8,
+                )
+    axis.set_xlabel("search proxy p95 latency seconds")
+    axis.set_ylabel("deployment p95 latency seconds")
+    axis.set_title("Qwen latency calibration: deployment vs search proxy")
+    handles, _ = axis.get_legend_handles_labels()
+    if handles:
+        axis.legend(loc="best")
+    figure.tight_layout()
+    figure.savefig(path)
+    plt.close(figure)
 
 
 def _convergence_timeline_rows(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
@@ -7052,6 +7256,7 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
     baseline = _baseline_performance_summary(report.baseline_metrics)
     finalists = _finalist_performance_summary(report)
     structural_validation = _structural_materialization_validation_summary(report)
+    calibration_analysis = _latency_calibration_analysis(report)["summary"]
     failed_finalists = _finalist_failure_summary(report)
     assessment = _quality_assessment_summary(report)
     operational = _operational_summary(report)
@@ -7122,6 +7327,26 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
         )
     if not structural_validation:
         lines.append("| | | No finalized materialized candidates | | | | | | | | |")
+    lines.extend(
+        [
+            "",
+            "## Latency Calibration Proportionality",
+            "",
+            "| Metric | Value |",
+            "| --- | ---: |",
+            f"| calibrated samples | {_format_report_value(calibration_analysis['sample_count'])} |",
+            f"| calibrated pairs | {_format_report_value(calibration_analysis['pair_count'])} |",
+            f"| directional agreement rate | {_format_report_value(calibration_analysis['directional_agreement_rate'])} |",
+            f"| rank correlation | {_format_report_value(calibration_analysis['rank_correlation'])} |",
+            f"| Pearson correlation | {_format_report_value(calibration_analysis['pearson_correlation'])} |",
+            f"| linear slope | {_format_report_value(calibration_analysis['linear_slope'])} |",
+            f"| linear intercept | {_format_report_value(calibration_analysis['linear_intercept'])} |",
+            f"| R-squared | {_format_report_value(calibration_analysis['r_squared'])} |",
+            f"| mean absolute error seconds | {_format_report_value(calibration_analysis['mean_absolute_error_seconds'])} |",
+            f"| mean absolute percentage error | {_format_report_value(calibration_analysis['mean_absolute_percentage_error'])} |",
+            f"| interpretation | {_format_report_value(calibration_analysis['interpretation'])} |",
+        ]
+    )
     if failed_finalists:
         lines.extend(
             [
@@ -7732,14 +7957,86 @@ def _rank_correlation(left: Sequence[float], right: Sequence[float]) -> float | 
         return None
     left_ranks = _average_ranks(left)
     right_ranks = _average_ranks(right)
-    left_mean = sum(left_ranks) / len(left_ranks)
-    right_mean = sum(right_ranks) / len(right_ranks)
-    numerator = sum((x - left_mean) * (y - right_mean) for x, y in zip(left_ranks, right_ranks))
-    left_denominator = sum((x - left_mean) ** 2 for x in left_ranks)
-    right_denominator = sum((y - right_mean) ** 2 for y in right_ranks)
-    if left_denominator == 0.0 or right_denominator == 0.0:
+    return _pearson_correlation(left_ranks, right_ranks)
+
+
+def _pearson_correlation(left: Sequence[float], right: Sequence[float]) -> float | None:
+    if len(left) < 2 or len(right) < 2 or len(left) != len(right):
+        return None
+    left_mean = sum(left) / len(left)
+    right_mean = sum(right) / len(right)
+    numerator = sum((x - left_mean) * (y - right_mean) for x, y in zip(left, right))
+    left_denominator = sum((x - left_mean) ** 2 for x in left)
+    right_denominator = sum((y - right_mean) ** 2 for y in right)
+    if math.isclose(left_denominator, 0.0, abs_tol=1e-18) or math.isclose(right_denominator, 0.0, abs_tol=1e-18):
         return None
     return numerator / (left_denominator * right_denominator) ** 0.5
+
+
+def _linear_fit(left: Sequence[float], right: Sequence[float]) -> dict[str, float | None]:
+    if len(left) < 2 or len(right) < 2 or len(left) != len(right):
+        return {"slope": None, "intercept": None, "r_squared": None}
+    left_mean = sum(left) / len(left)
+    right_mean = sum(right) / len(right)
+    left_variance = sum((value - left_mean) ** 2 for value in left)
+    if math.isclose(left_variance, 0.0, abs_tol=1e-18):
+        return {"slope": None, "intercept": None, "r_squared": None}
+    covariance = sum((x - left_mean) * (y - right_mean) for x, y in zip(left, right))
+    slope = covariance / left_variance
+    intercept = right_mean - slope * left_mean
+    residual_sum = sum((y - (slope * x + intercept)) ** 2 for x, y in zip(left, right))
+    total_sum = sum((y - right_mean) ** 2 for y in right)
+    r_squared = None if math.isclose(total_sum, 0.0, abs_tol=1e-18) else 1.0 - residual_sum / total_sum
+    return {"slope": slope, "intercept": intercept, "r_squared": r_squared}
+
+
+def _mean(values: Sequence[float]) -> float | None:
+    if not values:
+        return None
+    return sum(values) / len(values)
+
+
+def _mean_absolute(values: Sequence[float]) -> float | None:
+    if not values:
+        return None
+    return sum(abs(value) for value in values) / len(values)
+
+
+def _mean_absolute_percentage_error(denominators: Sequence[float], errors: Sequence[float]) -> float | None:
+    percentages = [abs(error) / abs(denominator) * 100.0 for denominator, error in zip(denominators, errors) if denominator]
+    return _mean(percentages)
+
+
+def _sign(value: float) -> int:
+    if value > 0.0:
+        return 1
+    if value < 0.0:
+        return -1
+    return 0
+
+
+def _latency_calibration_interpretation(
+    sample_count: int,
+    direction_comparable_pair_count: int,
+    r_squared: float | None,
+    rank_correlation: float | None,
+    directional_agreement_rate: float | None,
+) -> str:
+    if sample_count < 2:
+        return "insufficient_samples"
+    if sample_count < 3:
+        return "direction_only_limited_sample"
+    if direction_comparable_pair_count == 0:
+        return "weak_non_comparable_tracking"
+    if directional_agreement_rate is not None and directional_agreement_rate < 0.8:
+        return "weak_directional_agreement"
+    if rank_correlation is not None and rank_correlation < 0.7:
+        return "weak_rank_tracking"
+    if r_squared is not None and r_squared < 0.5:
+        return "weak_proportionality"
+    if r_squared is not None and r_squared >= 0.8 and (directional_agreement_rate is None or directional_agreement_rate >= 0.9):
+        return "strong_proxy_tracking"
+    return "moderate_proxy_tracking"
 
 
 def _average_ranks(values: Sequence[float]) -> list[float]:
