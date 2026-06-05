@@ -181,6 +181,7 @@ Set `SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=1` only for smoke validation of width-p
 `SLM_QWEN_LATENCY_CALIBRATION_COUNT` controls the default calibration sample count. The default is `3`.
 `SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD` controls the tolerance-aware calibration pair analysis. The default is `2.0` percentage points. Final reports compare the relative pair gaps from search p95 latency and deployment p95 latency, count pairs whose gap is within the threshold, summarize mean/p50/p95/min/max gap statistics, and report near-tie pairs where both relative deltas are below the threshold. Use this practical interpretation with the existing directional agreement, rank correlation, R-squared, and absolute error fields when deciding whether tiny pair-order flips are meaningful.
 Set `SLM_QWEN_DISABLE_LATENCY_CALIBRATION=1` or pass `--disable-latency-calibration` to disable non-finalist calibration.
+`SLM_QWEN_ADAPTIVE_REJECT_LEARNING_ENABLED` controls adaptive learning from quality-gate rejects. The default is `1`, which records reject distributions and down-weights future candidates in regions that exceed `SLM_QWEN_ADAPTIVE_REJECT_MIN_SAMPLES` and `SLM_QWEN_ADAPTIVE_REJECT_CONFIDENCE_THRESHOLD`. `SLM_QWEN_ADAPTIVE_REJECT_PRUNING_ENABLED` defaults to `0`; set it to `1` only when high-confidence reject regions should be hard-pruned before evaluation. The defaults are `SLM_QWEN_ADAPTIVE_REJECT_MIN_SAMPLES=50`, `SLM_QWEN_ADAPTIVE_REJECT_CONFIDENCE_THRESHOLD=0.85`, and `SLM_QWEN_ADAPTIVE_REJECT_MAX_BIAS_MULTIPLIER=0.5`.
 For host-local toaster runs, set `CUDA_VISIBLE_DEVICES=1,2` before launching Python so the local display GPU is not exposed. For k3s Job runs, set search and benchmark worker devices with in-container CUDA ordinals, not host physical GPU IDs. A pod that requests two GPUs normally sees them as `0,1`, even when the host physical devices are `1,2`.
 
 Search parallelism, baseline parallelism, and finalist benchmark parallelism are separate controls:
@@ -709,6 +710,8 @@ Alternatively, set `SLM_QWEN_INSTALL_BENCHMARK_DEPS=1` for the toaster script to
 - `qwen-ranked-tradeoff-table.json`
 - `qwen-finalist-summary.md`: Markdown finalist report with baseline metrics, finalist quality/latency/throughput, structural materialization validation, failed finalists, quality assessment, operational settings, exit decision, and stage timing
 - `qwen-finalist-failure-details.json`: compact finalist failure artifact with candidate ID, trial number, stage, classification, exception type/message, traceback tail, artifact URI/path, GPU assignment when available, timestamp, and Loki query hints
+- `qwen-adaptive-reject-learning-summary.json`: quality-gate reject learning summary with enabled/pruning state, thresholds, highest-risk layer/width regions, and the practical interpretation of whether search is observing, biasing, or pruning
+- `qwen-adaptive-reject-distribution.csv`: per-region reject distribution rows for depth layer, depth bucket, removed layer count, width target family, width keep ratio, width group layer, width group ID, and width group slot selections
 - `qwen-checkpoint-materialization-report.json`: present only when checkpoint materialization is enabled and at least one checkpoint runs
 - `baseline/qwen-baseline-report.json`: original-model quality, tinyBenchmarks, latency, throughput, and memory metrics
 - lean mode: per-trial quality reports and recipe/metric records for every trial, plus finalist-only materialization, tinyBenchmarks, and latency benchmark reports under each finalist trial directory
@@ -817,6 +820,12 @@ Summary MLflow runs include `slm.run_status`, `slm.failed_count`, `slm.completed
 - `failure.pruning_runtime_exception`
 - `failure.category.<category>`
 - `failure.classification.<classification>`
+- `adaptive.reject_learning.enabled`
+- `adaptive.reject_learning.pruning_enabled`
+- `adaptive.reject_learning.total_quality_gate_rejections`
+- `adaptive.reject_learning.biased_region_count`
+- `adaptive.reject_learning.pruned_region_count`
+- `adaptive.reject_learning.highest_risk_reject_rate`
 
 Heldout loss/perplexity is diagnostic telemetry only and is not the task-quality objective.
 
@@ -833,6 +842,14 @@ The `qwen-optimizer-metrics.prom` artifact can be copied or mounted into a Prome
 - `slm_qwen_optimizer_failed`
 - `slm_qwen_optimizer_benchmark_worker_failed`
 - `slm_qwen_optimizer_quality_gate_rejections`
+- `slm_qwen_optimizer_adaptive_reject_learning_enabled`
+- `slm_qwen_optimizer_adaptive_reject_pruning_enabled`
+- `slm_qwen_optimizer_adaptive_reject_quality_gate_rejections`
+- `slm_qwen_optimizer_adaptive_reject_biased_regions`
+- `slm_qwen_optimizer_adaptive_reject_pruned_regions`
+- `slm_qwen_optimizer_adaptive_reject_region_samples{dimension="<dimension>",region="<region>"}`
+- `slm_qwen_optimizer_adaptive_reject_region_rejects{dimension="<dimension>",region="<region>"}`
+- `slm_qwen_optimizer_adaptive_reject_region_reject_rate{dimension="<dimension>",region="<region>"}`
 - `slm_qwen_optimizer_pruning_runtime_exceptions`
 - `slm_qwen_optimizer_trial_failure_classifications{classification="<classification>",category="<category>"}`
 - `slm_qwen_optimizer_disk_free_gb`

@@ -203,6 +203,11 @@ class QwenMultiObjectiveConfig:
     width_pruning_group_map_hash: str | None = None
     allow_width_dense_fallback: bool = False
     fail_hard_on_candidate_failures: bool = False
+    adaptive_reject_learning_enabled: bool = True
+    adaptive_reject_pruning_enabled: bool = False
+    adaptive_reject_min_samples: int = 50
+    adaptive_reject_confidence_threshold: float = 0.85
+    adaptive_reject_max_bias_multiplier: float = 0.5
 
 
 @dataclass(frozen=True)
@@ -409,6 +414,11 @@ class QwenMultiObjectiveReport:
     runtime_environment: Mapping[str, str] = field(default_factory=dict)
     exit_decision: Mapping[str, object] = field(default_factory=dict)
     trials: tuple[QwenMultiObjectiveTrialResult, ...] = ()
+    adaptive_reject_learning_enabled: bool = True
+    adaptive_reject_pruning_enabled: bool = False
+    adaptive_reject_min_samples: int = 50
+    adaptive_reject_confidence_threshold: float = 0.85
+    adaptive_reject_max_bias_multiplier: float = 0.5
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -472,6 +482,8 @@ class QwenMultiObjectiveReport:
             "exit_decision": dict(self.exit_decision),
             "latency_calibration_analysis_summary": _latency_calibration_analysis(self)["summary"],
             "latency_calibration_artifacts": _latency_calibration_artifact_references(),
+            "adaptive_reject_learning_summary": _adaptive_reject_learning_summary(self),
+            "adaptive_reject_learning_artifacts": _adaptive_reject_artifact_references(),
             "trials": [trial.to_dict() for trial in self.trials],
         }
 
@@ -535,6 +547,7 @@ def run_qwen_multi_objective_optimization(
     exhausted_search_space = False
     deadline_gate = _deadline_gate(run_config, start)
     checkpoint_state = _CheckpointState(last_monotonic=start)
+    adaptive_reject_state = _AdaptiveRejectLearningState(run_config)
 
     if run_config.use_optuna:
         _emit_optimizer_stage("optuna_search", "start", run_config)
@@ -548,6 +561,7 @@ def run_qwen_multi_objective_optimization(
             resident_quality_evaluator,
             checkpoint_state,
             baseline_metrics,
+            adaptive_reject_state,
         )
         _emit_optimizer_stage("optuna_search", "complete", run_config, trial_count=len(trial_results))
     else:
@@ -560,16 +574,22 @@ def run_qwen_multi_objective_optimization(
             duplicate_candidate_count += int(deduped.duplicate)
             exhausted_search_space = exhausted_search_space or deduped.exhausted_search_space
             seen_recipe_keys.add(_recipe_key_from_params(params))
-            result = _run_trial_with_resident_quality_evaluator(
-                trial_number,
-                params,
-                run_config,
-                tinybenchmarks_runner=tinybenchmarks_runner,
-                resident_quality_evaluator=resident_quality_evaluator,
-                baseline_metrics=baseline_metrics,
-            )
+            decision = adaptive_reject_state.decision(params)
+            if decision.action == "prune":
+                result = _adaptive_reject_pruned_trial_result(trial_number, params, run_config, decision)
+            else:
+                result = _run_trial_with_resident_quality_evaluator(
+                    trial_number,
+                    params,
+                    run_config,
+                    tinybenchmarks_runner=tinybenchmarks_runner,
+                    resident_quality_evaluator=resident_quality_evaluator,
+                    baseline_metrics=baseline_metrics,
+                )
+                result = _result_with_adaptive_reject_decision(result, decision)
             result = _annotate_search_space_metrics(result, deduped)
             trial_results.append(result)
+            adaptive_reject_state.observe(result)
             _maybe_materialize_checkpoint(
                 run_config,
                 trial_results,
@@ -657,6 +677,11 @@ def run_qwen_multi_objective_optimization(
         width_search_parameters=_width_search_parameters(run_config),
         run_parameters=_run_parameters(run_config),
         runtime_environment=_runtime_environment_summary(run_config),
+        adaptive_reject_learning_enabled=run_config.adaptive_reject_learning_enabled,
+        adaptive_reject_pruning_enabled=run_config.adaptive_reject_pruning_enabled,
+        adaptive_reject_min_samples=run_config.adaptive_reject_min_samples,
+        adaptive_reject_confidence_threshold=run_config.adaptive_reject_confidence_threshold,
+        adaptive_reject_max_bias_multiplier=run_config.adaptive_reject_max_bias_multiplier,
         trials=ranked,
     )
     report = replace(report, exit_decision=_optimizer_exit_decision(report).to_dict())
@@ -3568,6 +3593,63 @@ class _RecipeRecord:
     exhausted_search_space: bool
 
 
+@dataclass(frozen=True)
+class _AdaptiveRejectDecision:
+    action: str
+    score_multiplier: float
+    highest_risk_dimension: str = ""
+    highest_risk_region: str = ""
+    highest_risk_reject_rate: float = 0.0
+    highest_risk_sample_count: int = 0
+    highest_risk_reject_count: int = 0
+
+
+@dataclass
+class _AdaptiveRejectLearningState:
+    config: QwenMultiObjectiveConfig
+    sample_counts: dict[tuple[str, str], int] = field(default_factory=dict)
+    reject_counts: dict[tuple[str, str], int] = field(default_factory=dict)
+
+    def observe(self, result: QwenMultiObjectiveTrialResult) -> None:
+        if not self.config.adaptive_reject_learning_enabled:
+            return
+        is_reject = _is_quality_gate_rejection(result)
+        for key in _adaptive_reject_region_keys(result.params):
+            self.sample_counts[key] = self.sample_counts.get(key, 0) + 1
+            if is_reject:
+                self.reject_counts[key] = self.reject_counts.get(key, 0) + 1
+
+    def decision(self, params: Mapping[str, object]) -> _AdaptiveRejectDecision:
+        if not self.config.adaptive_reject_learning_enabled:
+            return _AdaptiveRejectDecision(action="observe", score_multiplier=1.0)
+        risky = []
+        for key in _adaptive_reject_region_keys(params):
+            sample_count = self.sample_counts.get(key, 0)
+            reject_count = self.reject_counts.get(key, 0)
+            if sample_count < self.config.adaptive_reject_min_samples:
+                continue
+            reject_rate = reject_count / sample_count if sample_count else 0.0
+            if reject_rate >= self.config.adaptive_reject_confidence_threshold:
+                risky.append((key, sample_count, reject_count, reject_rate))
+        if not risky:
+            return _AdaptiveRejectDecision(action="observe", score_multiplier=1.0)
+        (dimension, region), sample_count, reject_count, reject_rate = max(
+            risky,
+            key=lambda item: (item[3], item[1], item[0][0], item[0][1]),
+        )
+        action = "prune" if self.config.adaptive_reject_pruning_enabled else "bias"
+        multiplier = 0.0 if action == "prune" else self.config.adaptive_reject_max_bias_multiplier
+        return _AdaptiveRejectDecision(
+            action=action,
+            score_multiplier=multiplier,
+            highest_risk_dimension=dimension,
+            highest_risk_region=region,
+            highest_risk_reject_rate=reject_rate,
+            highest_risk_sample_count=sample_count,
+            highest_risk_reject_count=reject_count,
+        )
+
+
 def _record_qwen_recipe(
     params: Mapping[str, object],
     seen_recipe_keys: set[str],
@@ -4254,6 +4336,104 @@ def _width_group_slots_payload(value: object) -> list[dict[str, object]]:
     return slots
 
 
+def _adaptive_reject_region_keys(params: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
+    keys: list[tuple[str, str]] = []
+    try:
+        depth_layers = _depth_layers_from_params(params)
+    except (KeyError, TypeError, ValueError):
+        depth_layers = ()
+    if depth_layers:
+        for layer in depth_layers:
+            keys.append(("depth_layer", str(layer)))
+        for bucket in sorted({_adaptive_depth_bucket(layer) for layer in depth_layers}):
+            keys.append(("depth_bucket", bucket))
+    else:
+        keys.append(("depth_bucket", "none"))
+    keys.append(("depth_removed_count", str(len(depth_layers))))
+
+    try:
+        width_keep_ratio = float(params.get("width_keep_ratio", 1.0))
+    except (TypeError, ValueError):
+        width_keep_ratio = 1.0
+    keys.append(("width_keep_ratio", _adaptive_ratio_label(width_keep_ratio)))
+    keys.append(("width_target_family", _adaptive_width_target_family(params)))
+
+    slots = _width_group_slots_payload(params.get("width_group_slots", ()))
+    for slot in slots:
+        layer = slot.get("layer_index")
+        target = str(slot.get("target_family", "") or "unknown")
+        group_id = str(slot.get("group_id", "") or "")
+        slot_id = slot.get("slot")
+        if layer is not None:
+            keys.append(("width_group_layer", str(layer)))
+        if group_id:
+            keys.append(("width_group_id", group_id))
+        if slot_id is not None:
+            keys.append(("width_group_slot", f"{slot_id}:{target}:{layer if layer is not None else 'unknown'}"))
+
+    if not slots:
+        layer_index = params.get("width_layer_index")
+        if layer_index is not None:
+            keys.append(("width_group_layer", str(layer_index)))
+        for group_id in params.get("width_group_ids", ()):
+            if str(group_id):
+                keys.append(("width_group_id", str(group_id)))
+    return tuple(dict.fromkeys(keys))
+
+
+def _adaptive_depth_bucket(layer: int) -> str:
+    if int(layer) <= 22:
+        return "early"
+    if int(layer) <= 24:
+        return "mid"
+    return "late"
+
+
+def _adaptive_ratio_label(value: float) -> str:
+    return f"{float(value):.6g}"
+
+
+def _adaptive_width_target_family(params: Mapping[str, object]) -> str:
+    try:
+        width_keep_ratio = float(params.get("width_keep_ratio", 1.0))
+    except (TypeError, ValueError):
+        width_keep_ratio = 1.0
+    if width_keep_ratio >= 1.0:
+        return "none"
+    explicit = params.get("width_target_family") or params.get("width_keep_ratio_target_family")
+    if explicit:
+        return str(explicit)
+    targets = tuple(str(target) for target in params.get("width_targets", ()) if str(target))
+    if not targets:
+        return "none"
+    return targets[0] if len(targets) == 1 else "multiple"
+
+
+def _is_quality_gate_rejection(result: QwenMultiObjectiveTrialResult) -> bool:
+    return str(result.failure_details.get("classification", "")) == "quality_gate_rejection"
+
+
+def _result_with_adaptive_reject_decision(
+    result: QwenMultiObjectiveTrialResult,
+    decision: _AdaptiveRejectDecision,
+) -> QwenMultiObjectiveTrialResult:
+    if decision.action == "observe":
+        return result
+    metrics = dict(result.metrics)
+    metrics["adaptive.reject_learning.applied"] = 1.0
+    metrics["adaptive.reject_learning.score_multiplier"] = float(decision.score_multiplier)
+    metrics["adaptive.reject_learning.highest_risk_reject_rate"] = float(decision.highest_risk_reject_rate)
+    metrics["adaptive.reject_learning.highest_risk_sample_count"] = float(decision.highest_risk_sample_count)
+    metrics["adaptive.reject_learning.highest_risk_reject_count"] = float(decision.highest_risk_reject_count)
+    metrics["adaptive.reject_learning.pruned"] = 1.0 if decision.action == "prune" else 0.0
+    benchmark_score = result.benchmark_score
+    if result.state == "COMPLETE" and decision.action == "bias":
+        benchmark_score = result.benchmark_score * decision.score_multiplier
+        metrics["objective.benchmark_score"] = float(benchmark_score)
+        metrics["adaptive.reject_learning.original_benchmark_score"] = float(result.benchmark_score)
+    return replace(result, benchmark_score=benchmark_score, metrics=metrics)
+
+
 def _optional_string(value: object) -> str | None:
     if value is None:
         return None
@@ -4297,6 +4477,7 @@ def _run_optuna_trials(
     resident_quality_evaluator: QwenResidentQualityEvaluator | _ResidentQualityEvaluatorInitFailure | None,
     checkpoint_state: _CheckpointState,
     baseline_metrics: Mapping[str, float],
+    adaptive_reject_state: _AdaptiveRejectLearningState,
 ) -> tuple[int, bool]:
     try:
         import optuna
@@ -4325,6 +4506,7 @@ def _run_optuna_trials(
             baseline_metrics,
             study,
             optuna,
+            adaptive_reject_state,
         )
 
     def objective(trial: object) -> tuple[float, float]:
@@ -4354,6 +4536,12 @@ def _run_optuna_trials(
             )
             trial_results.append(result)
             raise optuna.TrialPruned(f"duplicate_qwen_recipe:{_recipe_key_from_params(params)}")
+        decision = adaptive_reject_state.decision(params)
+        if decision.action == "prune":
+            result = _adaptive_reject_pruned_trial_result(int(getattr(trial, "number")), params, config, decision)
+            result = _annotate_search_space_metrics(result, deduped)
+            trial_results.append(result)
+            raise optuna.TrialPruned(f"adaptive_reject_pruned:{decision.highest_risk_dimension}:{decision.highest_risk_region}")
         result = _run_trial_with_resident_quality_evaluator(
             int(getattr(trial, "number")),
             params,
@@ -4362,8 +4550,10 @@ def _run_optuna_trials(
             resident_quality_evaluator=resident_quality_evaluator,
             baseline_metrics=baseline_metrics,
         )
+        result = _result_with_adaptive_reject_decision(result, decision)
         result = _annotate_search_space_metrics(result, deduped)
         trial_results.append(result)
+        adaptive_reject_state.observe(result)
         return result.benchmark_score, result.latency_p95_seconds
 
     while _should_start_next_trial(config, start_monotonic, deadline_gate, len(trial_results), exhausted_search_space):
@@ -4389,6 +4579,7 @@ def _run_optuna_trials_parallel(
     baseline_metrics: Mapping[str, float],
     study: object,
     optuna: object,
+    adaptive_reject_state: _AdaptiveRejectLearningState,
 ) -> tuple[int, bool]:
     worker_count = _effective_search_parallelism(config, config.trial_count)
     devices = config.search_gpu_devices[:worker_count]
@@ -4408,7 +4599,7 @@ def _run_optuna_trials_parallel(
     duplicate_candidate_count = 0
     exhausted_search_space = False
     idle_workers = list(range(len(workers)))
-    in_flight: dict[int, tuple[object, _RecipeRecord, int, float, Mapping[str, object]]] = {}
+    in_flight: dict[int, tuple[object, _RecipeRecord, int, float, Mapping[str, object], _AdaptiveRejectDecision]] = {}
 
     def schedule_available() -> None:
         nonlocal duplicate_candidate_count
@@ -4458,8 +4649,24 @@ def _run_optuna_trials_parallel(
                 )
                 idle_workers.insert(0, worker_index)
                 continue
+            decision = adaptive_reject_state.decision(params)
+            if decision.action == "prune":
+                result = _adaptive_reject_pruned_trial_result(trial_number, params, config, decision)
+                result = _annotate_search_space_metrics(result, deduped)
+                trial_results.append(result)
+                study.tell(trial, state=optuna.trial.TrialState.PRUNED)
+                _maybe_materialize_checkpoint(
+                    config,
+                    trial_results,
+                    checkpoint_state,
+                    run_tinybenchmarks,
+                    start_monotonic,
+                    baseline_metrics,
+                )
+                idle_workers.insert(0, worker_index)
+                continue
             started_at = time.time()
-            in_flight[trial_number] = (trial, deduped, worker_index, started_at, params)
+            in_flight[trial_number] = (trial, deduped, worker_index, started_at, params, decision)
             task_queues[worker_index].put(
                 {
                     "trial_number": trial_number,
@@ -4489,7 +4696,7 @@ def _run_optuna_trials_parallel(
                 schedule_available()
                 continue
             trial_number = int(message["trial_number"])
-            trial, deduped, worker_index, started_at, params = in_flight.pop(trial_number)
+            trial, deduped, worker_index, started_at, params, decision = in_flight.pop(trial_number)
             finished_at = float(message.get("finished_at", time.time()))
             result = message.get("result")
             if not isinstance(result, QwenMultiObjectiveTrialResult):
@@ -4506,9 +4713,11 @@ def _run_optuna_trials_parallel(
                 started_at=started_at,
                 finished_at=finished_at,
             )
+            result = _result_with_adaptive_reject_decision(result, decision)
             result = _annotate_search_space_metrics(result, deduped)
             _log_search_worker_assignment_to_mlflow(config, result)
             trial_results.append(result)
+            adaptive_reject_state.observe(result)
             study.tell(trial, values=(result.benchmark_score, result.latency_p95_seconds))
             _maybe_materialize_checkpoint(
                 config,
@@ -4585,7 +4794,7 @@ def _qwen_search_worker_main(
 def _mark_dead_search_workers(
     config: QwenMultiObjectiveConfig,
     workers: Sequence[object],
-    in_flight: dict[int, tuple[object, _RecipeRecord, int, float, Mapping[str, object]]],
+    in_flight: dict[int, tuple[object, _RecipeRecord, int, float, Mapping[str, object], _AdaptiveRejectDecision]],
     trial_results: list[QwenMultiObjectiveTrialResult],
     study: object,
     start_monotonic: float,
@@ -4598,7 +4807,7 @@ def _mark_dead_search_workers(
         for index, worker in enumerate(workers)
         if getattr(worker, "exitcode", None) is not None and index not in idle_workers
     }
-    for trial_number, (trial, deduped, worker_index, started_at, params) in list(in_flight.items()):
+    for trial_number, (trial, deduped, worker_index, started_at, params, decision) in list(in_flight.items()):
         if worker_index not in dead_worker_indexes:
             continue
         result = _search_worker_failure_result(
@@ -4615,6 +4824,7 @@ def _mark_dead_search_workers(
             started_at=started_at,
             finished_at=finished_at,
         )
+        result = _result_with_adaptive_reject_decision(result, decision)
         result = _annotate_search_space_metrics(result, deduped)
         _log_search_worker_assignment_to_mlflow(config, result)
         trial_results.append(result)
@@ -4797,6 +5007,75 @@ def _duplicate_pruned_trial_result(
         mlflow_run_id=mlflow_run_id,
         recipe=recipe,
         metrics=metrics,
+        architecture_hash=str(architecture["hash"]),
+        architecture_hash_suffix=str(architecture["hash_suffix"]),
+        architecture_descriptor=dict(architecture["descriptor"]),
+    )
+
+
+def _adaptive_reject_pruned_trial_result(
+    trial_number: int,
+    params: Mapping[str, object],
+    config: QwenMultiObjectiveConfig,
+    decision: _AdaptiveRejectDecision,
+) -> QwenMultiObjectiveTrialResult:
+    architecture = _trial_architecture_identity(params, config)
+    candidate_id = f"trial-{trial_number:04d}-{architecture['hash_suffix']}"
+    recipe = _candidate_recipe(candidate_id, params, config, architecture=architecture)
+    metrics = {
+        "objective.benchmark_score": 0.0,
+        "objective.latency_p95_seconds": FAILED_TRIAL_LATENCY_P95_SECONDS,
+        "adaptive.reject_learning.applied": 1.0,
+        "adaptive.reject_learning.pruned": 1.0,
+        "adaptive.reject_learning.score_multiplier": 0.0,
+        "adaptive.reject_learning.highest_risk_reject_rate": float(decision.highest_risk_reject_rate),
+        "adaptive.reject_learning.highest_risk_sample_count": float(decision.highest_risk_sample_count),
+        "adaptive.reject_learning.highest_risk_reject_count": float(decision.highest_risk_reject_count),
+        "materialization.skipped_per_trial": 1.0,
+        "materialization.retained_artifact": 0.0,
+    }
+    failure_details = {
+        "schema_version": "qwen-adaptive-reject-pruned-v1",
+        "classification": "adaptive_reject_pruned",
+        "category": "adaptive_reject_learning",
+        "stage": "adaptive_reject_learning",
+        "run_id": config.run_id,
+        "trial_number": trial_number,
+        "candidate_id": candidate_id,
+        "highest_risk_dimension": decision.highest_risk_dimension,
+        "highest_risk_region": decision.highest_risk_region,
+        "highest_risk_reject_rate": decision.highest_risk_reject_rate,
+        "highest_risk_sample_count": decision.highest_risk_sample_count,
+        "highest_risk_reject_count": decision.highest_risk_reject_count,
+    }
+    mlflow_run_id = _log_trial_to_mlflow(
+        config,
+        candidate_id,
+        params,
+        metrics,
+        artifact_uri=None,
+        failure_modes=("adaptive_reject_pruned",),
+        architecture=architecture,
+        trial_number=trial_number,
+        failure_details=failure_details,
+        trial_state="PRUNED",
+    )
+    return QwenMultiObjectiveTrialResult(
+        trial_number=trial_number,
+        candidate_id=candidate_id,
+        params=dict(params),
+        benchmark_score=0.0,
+        latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+        state="PRUNED",
+        pareto_candidate=False,
+        materialization_policy=config.materialization_policy,
+        materialized=False,
+        artifact_uri=None,
+        mlflow_run_id=mlflow_run_id,
+        recipe=recipe,
+        metrics=metrics,
+        failure_modes=("adaptive_reject_pruned",),
+        failure_details=failure_details,
         architecture_hash=str(architecture["hash"]),
         architecture_hash_suffix=str(architecture["hash_suffix"]),
         architecture_descriptor=dict(architecture["descriptor"]),
@@ -5126,6 +5405,36 @@ def main(argv: list[str] | None = None) -> int:
             "success stop condition. Default: disabled."
         ),
     )
+    parser.add_argument(
+        "--disable-adaptive-reject-learning",
+        action="store_true",
+        default=os.environ.get("SLM_QWEN_ADAPTIVE_REJECT_LEARNING_ENABLED", "1") == "0",
+        help="Disable adaptive learning from quality-gate rejects. Default: enabled.",
+    )
+    parser.add_argument(
+        "--enable-adaptive-reject-pruning",
+        action="store_true",
+        default=os.environ.get("SLM_QWEN_ADAPTIVE_REJECT_PRUNING_ENABLED", "0") == "1",
+        help="Enable hard-pruning for high-confidence quality-gate reject regions. Default: disabled.",
+    )
+    parser.add_argument(
+        "--adaptive-reject-min-samples",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_ADAPTIVE_REJECT_MIN_SAMPLES", "50")),
+        help="Minimum region samples before adaptive reject biasing or pruning can apply. Default: 50.",
+    )
+    parser.add_argument(
+        "--adaptive-reject-confidence-threshold",
+        type=float,
+        default=float(os.environ.get("SLM_QWEN_ADAPTIVE_REJECT_CONFIDENCE_THRESHOLD", "0.85")),
+        help="Reject-rate confidence threshold before adaptive action can apply. Default: 0.85.",
+    )
+    parser.add_argument(
+        "--adaptive-reject-max-bias-multiplier",
+        type=float,
+        default=float(os.environ.get("SLM_QWEN_ADAPTIVE_REJECT_MAX_BIAS_MULTIPLIER", "0.5")),
+        help="Objective score multiplier applied to high-risk regions in bias-only mode. Default: 0.5.",
+    )
     parser.add_argument("--mlflow-tracking-uri")
     parser.add_argument("--mlflow-experiment-name", default="qwen-multi-objective")
     parser.add_argument("--disable-width-group-discovery", action="store_true")
@@ -5312,6 +5621,11 @@ def main(argv: list[str] | None = None) -> int:
             width_group_score_strategy=args.width_group_score_strategy,
             width_group_score_top_k_per_bucket=args.width_group_score_top_k_per_bucket,
             allow_width_dense_fallback=args.allow_width_dense_fallback,
+            adaptive_reject_learning_enabled=not args.disable_adaptive_reject_learning,
+            adaptive_reject_pruning_enabled=args.enable_adaptive_reject_pruning,
+            adaptive_reject_min_samples=args.adaptive_reject_min_samples,
+            adaptive_reject_confidence_threshold=args.adaptive_reject_confidence_threshold,
+            adaptive_reject_max_bias_multiplier=args.adaptive_reject_max_bias_multiplier,
         )
     )
     print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
@@ -5738,6 +6052,13 @@ def _log_report_summary_to_mlflow(config: QwenMultiObjectiveConfig, report: Qwen
                 elif hasattr(mlflow, "log_artifacts"):
                     mlflow.log_artifacts(str(artifact_path.parent), artifact_path="qwen-calibration")
                     break
+        for artifact_path in _adaptive_reject_artifact_paths(config.output_dir):
+            if artifact_path.exists():
+                if hasattr(mlflow, "log_artifact"):
+                    mlflow.log_artifact(str(artifact_path), artifact_path="qwen-adaptive-reject-learning")
+                elif hasattr(mlflow, "log_artifacts"):
+                    mlflow.log_artifacts(str(artifact_path.parent), artifact_path="qwen-adaptive-reject-learning")
+                    break
 
 
 def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
@@ -5766,6 +6087,11 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "checkpoint_selection_mode": report.checkpoint_selection_mode,
         "checkpoint_tinybenchmarks_enabled": str(report.checkpoint_tinybenchmarks_enabled).lower(),
         "fail_hard_on_candidate_failures": str(report.fail_hard_on_candidate_failures).lower(),
+        "adaptive_reject_learning_enabled": str(report.adaptive_reject_learning_enabled).lower(),
+        "adaptive_reject_pruning_enabled": str(report.adaptive_reject_pruning_enabled).lower(),
+        "adaptive_reject_min_samples": str(report.adaptive_reject_min_samples),
+        "adaptive_reject_confidence_threshold": str(report.adaptive_reject_confidence_threshold),
+        "adaptive_reject_max_bias_multiplier": str(report.adaptive_reject_max_bias_multiplier),
         "width_pruning_group_map_path": report.width_pruning_group_map_path or "",
         "width_pruning_group_map_hash": report.width_pruning_group_map_hash or "",
         "exhausted_search_space": str(report.exhausted_search_space).lower(),
@@ -5889,6 +6215,7 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
     metrics["disk.free_gb"] = usage.free / (1024**3)
     metrics["disk.min_free_gb"] = report.min_free_disk_gb
     metrics.update(_latency_calibration_summary_metrics(report))
+    metrics.update(_adaptive_reject_summary_metrics(report))
     metrics.update({f"summary.{key}": value for key, value in report.baseline_metrics.items()})
     return metrics
 
@@ -6416,6 +6743,11 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "checkpoint_retention_limit": config.checkpoint_retention_limit,
         "checkpoint_selection_mode": config.checkpoint_selection_mode,
         "fail_hard_on_candidate_failures": config.fail_hard_on_candidate_failures,
+        "adaptive_reject_learning_enabled": config.adaptive_reject_learning_enabled,
+        "adaptive_reject_pruning_enabled": config.adaptive_reject_pruning_enabled,
+        "adaptive_reject_min_samples": config.adaptive_reject_min_samples,
+        "adaptive_reject_confidence_threshold": config.adaptive_reject_confidence_threshold,
+        "adaptive_reject_max_bias_multiplier": config.adaptive_reject_max_bias_multiplier,
     }
 
 
@@ -6671,6 +7003,7 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
 
     _write_convergence_artifacts(output_dir, report)
     _write_latency_calibration_artifacts(output_dir, report)
+    _write_adaptive_reject_artifacts(output_dir, report)
     (output_dir / "qwen-finalist-failure-details.json").write_text(
         json.dumps(_finalist_failure_details_artifact(report), indent=2, sort_keys=True),
         encoding="utf-8",
@@ -6697,6 +7030,10 @@ LATENCY_CALIBRATION_ARTIFACT_FILENAMES = (
     "qwen-latency-calibration-pairs.csv",
     "qwen-latency-calibration-proxy-vs-deployment.png",
 )
+ADAPTIVE_REJECT_ARTIFACT_FILENAMES = (
+    "qwen-adaptive-reject-learning-summary.json",
+    "qwen-adaptive-reject-distribution.csv",
+)
 
 
 def _convergence_artifact_references() -> dict[str, str]:
@@ -6713,6 +7050,14 @@ def _latency_calibration_artifact_references() -> dict[str, str]:
 
 def _latency_calibration_artifact_paths(output_dir: Path) -> tuple[Path, ...]:
     return tuple(output_dir / name for name in LATENCY_CALIBRATION_ARTIFACT_FILENAMES)
+
+
+def _adaptive_reject_artifact_references() -> dict[str, str]:
+    return {Path(name).stem: name for name in ADAPTIVE_REJECT_ARTIFACT_FILENAMES}
+
+
+def _adaptive_reject_artifact_paths(output_dir: Path) -> tuple[Path, ...]:
+    return tuple(output_dir / name for name in ADAPTIVE_REJECT_ARTIFACT_FILENAMES)
 
 
 def _write_convergence_artifacts(output_dir: Path, report: QwenMultiObjectiveReport) -> None:
@@ -6758,6 +7103,150 @@ def _write_latency_calibration_artifacts(output_dir: Path, report: QwenMultiObje
         output_dir / "qwen-latency-calibration-proxy-vs-deployment.png",
         analysis["samples"],
     )
+
+
+def _write_adaptive_reject_artifacts(output_dir: Path, report: QwenMultiObjectiveReport) -> None:
+    summary = _adaptive_reject_learning_summary(report)
+    (output_dir / "qwen-adaptive-reject-learning-summary.json").write_text(
+        json.dumps(summary, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    _write_csv(output_dir / "qwen-adaptive-reject-distribution.csv", summary["distribution"])
+
+
+def _adaptive_reject_learning_summary(report: QwenMultiObjectiveReport) -> dict[str, object]:
+    rows = _adaptive_reject_distribution_rows(report)
+    high_risk_rows = [
+        row for row in rows if str(row["action"]) in {"bias", "prune"}
+    ]
+    depth_rows = [row for row in rows if str(row["dimension"]).startswith("depth_")]
+    width_group_rows = [row for row in rows if str(row["dimension"]).startswith("width_group")]
+    return {
+        "schema_version": "qwen-adaptive-reject-learning-v1",
+        "enabled": bool(report.adaptive_reject_learning_enabled),
+        "pruning_enabled": bool(report.adaptive_reject_pruning_enabled),
+        "min_samples": int(report.adaptive_reject_min_samples),
+        "confidence_threshold": float(report.adaptive_reject_confidence_threshold),
+        "max_bias_multiplier": float(report.adaptive_reject_max_bias_multiplier),
+        "total_quality_gate_rejections": sum(1 for trial in report.trials if _is_quality_gate_rejection(trial)),
+        "observed_region_count": len(rows),
+        "biased_region_count": sum(1 for row in rows if row["action"] == "bias"),
+        "pruned_region_count": sum(1 for row in rows if row["action"] == "prune"),
+        "highest_risk_regions": _adaptive_reject_highest_risk_rows(rows),
+        "highest_risk_depth_regions": _adaptive_reject_highest_risk_rows(depth_rows, limit=5),
+        "highest_risk_width_group_regions": _adaptive_reject_highest_risk_rows(width_group_rows, limit=5),
+        "high_risk_region_count": len(high_risk_rows),
+        "interpretation": _adaptive_reject_interpretation(report, high_risk_rows),
+        "distribution": rows,
+    }
+
+
+def _adaptive_reject_distribution_rows(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
+    sample_counts: dict[tuple[str, str], int] = {}
+    reject_counts: dict[tuple[str, str], int] = {}
+    for trial in report.trials:
+        is_reject = _is_quality_gate_rejection(trial)
+        for key in _adaptive_reject_region_keys(trial.params):
+            sample_counts[key] = sample_counts.get(key, 0) + 1
+            if is_reject:
+                reject_counts[key] = reject_counts.get(key, 0) + 1
+    rows: list[dict[str, object]] = []
+    for (dimension, region), sample_count in sorted(sample_counts.items()):
+        reject_count = reject_counts.get((dimension, region), 0)
+        reject_rate = reject_count / sample_count if sample_count else 0.0
+        action = _adaptive_reject_region_action(
+            report,
+            sample_count=sample_count,
+            reject_rate=reject_rate,
+        )
+        rows.append(
+            {
+                "dimension": dimension,
+                "region": region,
+                "sample_count": sample_count,
+                "reject_count": reject_count,
+                "reject_rate": round(reject_rate, 6),
+                "confidence": round(reject_rate, 6),
+                "action": action,
+            }
+        )
+    return sorted(
+        rows,
+        key=lambda row: (
+            str(row["action"]) not in {"prune", "bias"},
+            -float(row["reject_rate"]),
+            -int(row["sample_count"]),
+            str(row["dimension"]),
+            str(row["region"]),
+        ),
+    )
+
+
+def _adaptive_reject_region_action(
+    report: QwenMultiObjectiveReport,
+    *,
+    sample_count: int,
+    reject_rate: float,
+) -> str:
+    if not report.adaptive_reject_learning_enabled:
+        return "observe"
+    if sample_count < report.adaptive_reject_min_samples:
+        return "observe"
+    if reject_rate < report.adaptive_reject_confidence_threshold:
+        return "observe"
+    return "prune" if report.adaptive_reject_pruning_enabled else "bias"
+
+
+def _adaptive_reject_highest_risk_rows(
+    rows: Sequence[Mapping[str, object]],
+    *,
+    limit: int = 10,
+) -> list[dict[str, object]]:
+    ordered = sorted(
+        rows,
+        key=lambda row: (
+            -float(row.get("reject_rate", 0.0)),
+            -int(row.get("sample_count", 0)),
+            str(row.get("dimension", "")),
+            str(row.get("region", "")),
+        ),
+    )
+    return [dict(row) for row in ordered[:limit]]
+
+
+def _adaptive_reject_interpretation(
+    report: QwenMultiObjectiveReport,
+    high_risk_rows: Sequence[Mapping[str, object]],
+) -> str:
+    if not report.adaptive_reject_learning_enabled:
+        return "Adaptive reject learning is disabled; distributions are reported for observability only."
+    if not high_risk_rows:
+        return "No regions met the minimum sample and reject-confidence threshold; search behavior remains observational."
+    action = "pruned" if report.adaptive_reject_pruning_enabled else "down-weighted"
+    return (
+        f"{len(high_risk_rows)} region(s) met the reject threshold and will be {action} "
+        "for future sampled candidates with matching layer or width selections."
+    )
+
+
+def _adaptive_reject_summary_metrics(report: QwenMultiObjectiveReport) -> dict[str, float]:
+    summary = _adaptive_reject_learning_summary(report)
+    highest = summary["highest_risk_regions"][0] if summary["highest_risk_regions"] else {}
+    depth = summary["highest_risk_depth_regions"][0] if summary["highest_risk_depth_regions"] else {}
+    width_group = summary["highest_risk_width_group_regions"][0] if summary["highest_risk_width_group_regions"] else {}
+    return {
+        "adaptive.reject_learning.enabled": 1.0 if summary["enabled"] else 0.0,
+        "adaptive.reject_learning.pruning_enabled": 1.0 if summary["pruning_enabled"] else 0.0,
+        "adaptive.reject_learning.total_quality_gate_rejections": float(summary["total_quality_gate_rejections"]),
+        "adaptive.reject_learning.observed_region_count": float(summary["observed_region_count"]),
+        "adaptive.reject_learning.biased_region_count": float(summary["biased_region_count"]),
+        "adaptive.reject_learning.pruned_region_count": float(summary["pruned_region_count"]),
+        "adaptive.reject_learning.high_risk_region_count": float(summary["high_risk_region_count"]),
+        "adaptive.reject_learning.highest_risk_reject_rate": float(highest.get("reject_rate", 0.0)),
+        "adaptive.reject_learning.highest_risk_sample_count": float(highest.get("sample_count", 0.0)),
+        "adaptive.reject_learning.depth_highest_risk_reject_rate": float(depth.get("reject_rate", 0.0)),
+        "adaptive.reject_learning.width_group_highest_risk_reject_rate": float(width_group.get("reject_rate", 0.0)),
+    }
 
 
 def _latency_calibration_analysis(report: QwenMultiObjectiveReport) -> dict[str, object]:
@@ -7344,6 +7833,7 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
     finalists = _finalist_performance_summary(report)
     structural_validation = _structural_materialization_validation_summary(report)
     calibration_analysis = _latency_calibration_analysis(report)["summary"]
+    adaptive_reject = _adaptive_reject_learning_summary(report)
     failed_finalists = _finalist_failure_summary(report)
     assessment = _quality_assessment_summary(report)
     operational = _operational_summary(report)
@@ -7445,6 +7935,41 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             f"| directional interpretation | {_format_report_value(calibration_analysis['directional_interpretation'])} |",
         ]
     )
+    lines.extend(
+        [
+            "",
+            "## Adaptive Reject Learning",
+            "",
+            "| Metric | Value |",
+            "| --- | ---: |",
+            f"| learning enabled | {_format_report_value(adaptive_reject['enabled'])} |",
+            f"| pruning enabled | {_format_report_value(adaptive_reject['pruning_enabled'])} |",
+            f"| minimum samples | {_format_report_value(adaptive_reject['min_samples'])} |",
+            f"| confidence threshold | {_format_report_value(adaptive_reject['confidence_threshold'])} |",
+            f"| max bias multiplier | {_format_report_value(adaptive_reject['max_bias_multiplier'])} |",
+            f"| quality-gate rejects | {_format_report_value(adaptive_reject['total_quality_gate_rejections'])} |",
+            f"| observed regions | {_format_report_value(adaptive_reject['observed_region_count'])} |",
+            f"| biased regions | {_format_report_value(adaptive_reject['biased_region_count'])} |",
+            f"| pruned regions | {_format_report_value(adaptive_reject['pruned_region_count'])} |",
+            f"| interpretation | {_format_report_value(adaptive_reject['interpretation'])} |",
+            "",
+            "| Dimension | Region | Samples | Rejects | Reject rate | Action |",
+            "| --- | --- | ---: | ---: | ---: | --- |",
+        ]
+    )
+    for row in adaptive_reject["highest_risk_regions"][:5]:
+        lines.append(
+            "| {dimension} | {region} | {samples} | {rejects} | {rate} | {action} |".format(
+                dimension=row["dimension"],
+                region=row["region"],
+                samples=_format_report_value(row["sample_count"]),
+                rejects=_format_report_value(row["reject_count"]),
+                rate=_format_report_value(row["reject_rate"]),
+                action=row["action"],
+            )
+        )
+    if not adaptive_reject["highest_risk_regions"]:
+        lines.append("| | | 0 | 0 | 0 | observe |")
     if failed_finalists:
         lines.extend(
             [
@@ -7582,6 +8107,12 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("checkpoint materialization requires a trial or seconds interval")
     if config.min_free_disk_gb < 0:
         raise ValueError("min_free_disk_gb cannot be negative")
+    if config.adaptive_reject_min_samples <= 0:
+        raise ValueError("adaptive_reject_min_samples must be positive")
+    if not 0.0 <= config.adaptive_reject_confidence_threshold <= 1.0:
+        raise ValueError("adaptive_reject_confidence_threshold must be in [0.0, 1.0]")
+    if not 0.0 <= config.adaptive_reject_max_bias_multiplier <= 1.0:
+        raise ValueError("adaptive_reject_max_bias_multiplier must be in [0.0, 1.0]")
     if config.min_duration_seconds is not None and config.min_duration_seconds < 0:
         raise ValueError("min_duration_seconds cannot be negative")
     if config.max_deadline_trials <= 0:
@@ -8254,7 +8785,44 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_min_free_disk_gb Configured minimum free disk threshold.",
         "# TYPE slm_qwen_optimizer_min_free_disk_gb gauge",
         f"slm_qwen_optimizer_min_free_disk_gb {summary_metrics['disk.min_free_gb']}",
+        "# HELP slm_qwen_optimizer_adaptive_reject_learning_enabled Adaptive reject learning enabled flag.",
+        "# TYPE slm_qwen_optimizer_adaptive_reject_learning_enabled gauge",
+        f"slm_qwen_optimizer_adaptive_reject_learning_enabled {summary_metrics['adaptive.reject_learning.enabled']}",
+        "# HELP slm_qwen_optimizer_adaptive_reject_pruning_enabled Adaptive reject hard-pruning enabled flag.",
+        "# TYPE slm_qwen_optimizer_adaptive_reject_pruning_enabled gauge",
+        f"slm_qwen_optimizer_adaptive_reject_pruning_enabled {summary_metrics['adaptive.reject_learning.pruning_enabled']}",
+        "# HELP slm_qwen_optimizer_adaptive_reject_quality_gate_rejections Quality-gate rejects observed by adaptive learning.",
+        "# TYPE slm_qwen_optimizer_adaptive_reject_quality_gate_rejections gauge",
+        f"slm_qwen_optimizer_adaptive_reject_quality_gate_rejections {summary_metrics['adaptive.reject_learning.total_quality_gate_rejections']}",
+        "# HELP slm_qwen_optimizer_adaptive_reject_biased_regions Regions down-weighted by adaptive reject learning.",
+        "# TYPE slm_qwen_optimizer_adaptive_reject_biased_regions gauge",
+        f"slm_qwen_optimizer_adaptive_reject_biased_regions {summary_metrics['adaptive.reject_learning.biased_region_count']}",
+        "# HELP slm_qwen_optimizer_adaptive_reject_pruned_regions Regions hard-pruned by adaptive reject learning.",
+        "# TYPE slm_qwen_optimizer_adaptive_reject_pruned_regions gauge",
+        f"slm_qwen_optimizer_adaptive_reject_pruned_regions {summary_metrics['adaptive.reject_learning.pruned_region_count']}",
+        "# HELP slm_qwen_optimizer_adaptive_reject_region_samples Adaptive reject learning samples by region.",
+        "# TYPE slm_qwen_optimizer_adaptive_reject_region_samples gauge",
+        "# HELP slm_qwen_optimizer_adaptive_reject_region_rejects Adaptive reject learning quality-gate rejects by region.",
+        "# TYPE slm_qwen_optimizer_adaptive_reject_region_rejects gauge",
+        "# HELP slm_qwen_optimizer_adaptive_reject_region_reject_rate Adaptive reject learning reject rate by region.",
+        "# TYPE slm_qwen_optimizer_adaptive_reject_region_reject_rate gauge",
+        "# HELP slm_qwen_optimizer_adaptive_reject_region_action Adaptive reject learning action by region and action label.",
+        "# TYPE slm_qwen_optimizer_adaptive_reject_region_action gauge",
     ]
+    for row in _adaptive_reject_distribution_rows(report):
+        labels = (
+            f'dimension="{_prometheus_label_value(str(row["dimension"]))}",'
+            f'region="{_prometheus_label_value(str(row["region"]))}"'
+        )
+        action_labels = f'{labels},action="{_prometheus_label_value(str(row["action"]))}"'
+        lines.extend(
+            [
+                f"slm_qwen_optimizer_adaptive_reject_region_samples{{{labels}}} {float(row['sample_count'])}",
+                f"slm_qwen_optimizer_adaptive_reject_region_rejects{{{labels}}} {float(row['reject_count'])}",
+                f"slm_qwen_optimizer_adaptive_reject_region_reject_rate{{{labels}}} {float(row['reject_rate'])}",
+                f"slm_qwen_optimizer_adaptive_reject_region_action{{{action_labels}}} 1.0",
+            ]
+        )
     classification_counts: dict[tuple[str, str], int] = {}
     for trial in report.trials:
         if not trial.failure_details:

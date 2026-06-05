@@ -74,6 +74,11 @@ benchmark_max_parallelism="${SLM_QWEN_BENCHMARK_MAX_PARALLELISM:-1}"
 min_free_disk_gb="${SLM_QWEN_MIN_FREE_DISK_GB:-50}"
 max_deadline_trials="${SLM_QWEN_MAX_DEADLINE_TRIALS:-100000}"
 fail_hard_on_candidate_failures="${SLM_QWEN_FAIL_HARD_ON_CANDIDATE_FAILURES:-0}"
+adaptive_reject_learning_enabled="${SLM_QWEN_ADAPTIVE_REJECT_LEARNING_ENABLED:-1}"
+adaptive_reject_pruning_enabled="${SLM_QWEN_ADAPTIVE_REJECT_PRUNING_ENABLED:-0}"
+adaptive_reject_min_samples="${SLM_QWEN_ADAPTIVE_REJECT_MIN_SAMPLES:-50}"
+adaptive_reject_confidence_threshold="${SLM_QWEN_ADAPTIVE_REJECT_CONFIDENCE_THRESHOLD:-0.85}"
+adaptive_reject_max_bias_multiplier="${SLM_QWEN_ADAPTIVE_REJECT_MAX_BIAS_MULTIPLIER:-0.5}"
 min_cuda_compute_capability="${SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY:-7.0}"
 gpu_count="${K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT:-2}"
 cpu_request="${K3S_QWEN_MULTI_OBJECTIVE_CPU_REQUEST:-4}"
@@ -158,6 +163,11 @@ Environment:
   SLM_QWEN_MIN_DURATION_SECONDS        Optional minimum runtime for long soak mode.
   SLM_QWEN_MAX_DEADLINE_TRIALS         Safety cap for deadline/min-duration mode. Default: 100000
   SLM_QWEN_FAIL_HARD_ON_CANDIDATE_FAILURES Set to 1 to fail the Job when any candidate fails.
+  SLM_QWEN_ADAPTIVE_REJECT_LEARNING_ENABLED Set to 0 to disable adaptive learning from quality-gate rejects. Default: 1
+  SLM_QWEN_ADAPTIVE_REJECT_PRUNING_ENABLED Set to 1 to hard-prune high-confidence reject regions. Default: 0
+  SLM_QWEN_ADAPTIVE_REJECT_MIN_SAMPLES Minimum region samples before bias/prune action. Default: 50
+  SLM_QWEN_ADAPTIVE_REJECT_CONFIDENCE_THRESHOLD Reject-rate threshold before action. Default: 0.85
+  SLM_QWEN_ADAPTIVE_REJECT_MAX_BIAS_MULTIPLIER Objective multiplier for risky regions in bias-only mode. Default: 0.5
   SLM_QWEN_KD_MODE                     qwen-teacher-student, primitive, or disabled. Default: qwen-teacher-student
   SLM_QWEN_KD_EPOCHS                   KD epochs for materialized finalists. Default: 100
   SLM_QWEN_KD_DEVICE_STRATEGY          auto, single, or split. Default: auto
@@ -363,6 +373,11 @@ sed \
   -e "s|__MIN_DURATION_SECONDS__|$min_duration_seconds|g" \
   -e "s|__MAX_DEADLINE_TRIALS__|$max_deadline_trials|g" \
   -e "s|__FAIL_HARD_ON_CANDIDATE_FAILURES__|$fail_hard_on_candidate_failures|g" \
+  -e "s|__ADAPTIVE_REJECT_LEARNING_ENABLED__|$adaptive_reject_learning_enabled|g" \
+  -e "s|__ADAPTIVE_REJECT_PRUNING_ENABLED__|$adaptive_reject_pruning_enabled|g" \
+  -e "s|__ADAPTIVE_REJECT_MIN_SAMPLES__|$adaptive_reject_min_samples|g" \
+  -e "s|__ADAPTIVE_REJECT_CONFIDENCE_THRESHOLD__|$adaptive_reject_confidence_threshold|g" \
+  -e "s|__ADAPTIVE_REJECT_MAX_BIAS_MULTIPLIER__|$adaptive_reject_max_bias_multiplier|g" \
   -e "s|__MIN_CUDA_COMPUTE_CAPABILITY__|$min_cuda_compute_capability|g" \
   -e "s|__GPU_COUNT__|$gpu_count|g" \
   -e "s|__CPU_REQUEST__|$cpu_request|g" \
