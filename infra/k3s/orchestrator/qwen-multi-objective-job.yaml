@@ -141,6 +141,17 @@ spec:
               if [[ "${SLM_QWEN_FAIL_HARD_ON_CANDIDATE_FAILURES:-0}" == "1" ]]; then
                 fail_hard_args+=(--fail-hard-on-candidate-failures)
               fi
+              adaptive_reject_args=(
+                --adaptive-reject-min-samples "$SLM_QWEN_ADAPTIVE_REJECT_MIN_SAMPLES"
+                --adaptive-reject-confidence-threshold "$SLM_QWEN_ADAPTIVE_REJECT_CONFIDENCE_THRESHOLD"
+                --adaptive-reject-max-bias-multiplier "$SLM_QWEN_ADAPTIVE_REJECT_MAX_BIAS_MULTIPLIER"
+              )
+              if [[ "${SLM_QWEN_ADAPTIVE_REJECT_LEARNING_ENABLED:-1}" == "0" ]]; then
+                adaptive_reject_args+=(--disable-adaptive-reject-learning)
+              fi
+              if [[ "${SLM_QWEN_ADAPTIVE_REJECT_PRUNING_ENABLED:-0}" == "1" ]]; then
+                adaptive_reject_args+=(--enable-adaptive-reject-pruning)
+              fi
 
               PYTHONPATH="${PYTHONPATH:-src}" python3 -m slm_optimizer.optimization.qwen_multi_objective \
                 --run-id "$SLM_QWEN_MULTI_RUN_ID" \
@@ -184,6 +195,7 @@ spec:
                 "${checkpoint_args[@]}" \
                 "${tinybench_args[@]}" \
                 "${fail_hard_args[@]}" \
+                "${adaptive_reject_args[@]}" \
                 "${width_group_args[@]}" \
                 "${depth_args[@]}" \
                 "${deadline_args[@]}"
@@ -324,6 +336,16 @@ spec:
               value: "__MAX_DEADLINE_TRIALS__"
             - name: SLM_QWEN_FAIL_HARD_ON_CANDIDATE_FAILURES
               value: "__FAIL_HARD_ON_CANDIDATE_FAILURES__"
+            - name: SLM_QWEN_ADAPTIVE_REJECT_LEARNING_ENABLED
+              value: "__ADAPTIVE_REJECT_LEARNING_ENABLED__"
+            - name: SLM_QWEN_ADAPTIVE_REJECT_PRUNING_ENABLED
+              value: "__ADAPTIVE_REJECT_PRUNING_ENABLED__"
+            - name: SLM_QWEN_ADAPTIVE_REJECT_MIN_SAMPLES
+              value: "__ADAPTIVE_REJECT_MIN_SAMPLES__"
+            - name: SLM_QWEN_ADAPTIVE_REJECT_CONFIDENCE_THRESHOLD
+              value: "__ADAPTIVE_REJECT_CONFIDENCE_THRESHOLD__"
+            - name: SLM_QWEN_ADAPTIVE_REJECT_MAX_BIAS_MULTIPLIER
+              value: "__ADAPTIVE_REJECT_MAX_BIAS_MULTIPLIER__"
           volumeMounts:
             - name: huggingface-cache
               mountPath: "/home/streamedge/.cache/huggingface"

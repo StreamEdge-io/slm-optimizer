@@ -35,6 +35,9 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     QwenMultiObjectiveTrialResult,
     QwenStructuredWidthGroupChoice,
     BENCHMARK_WORKER_THREAD_ENV,
+    _AdaptiveRejectLearningState,
+    _adaptive_reject_distribution_rows,
+    _adaptive_reject_learning_summary,
     _benchmark_worker_failure_result,
     _benchmark_report_failure_modes,
     _benchmark_worker_request_payload,
@@ -78,6 +81,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _pruning_intervention_summary,
     _rank_trials,
     _record_qwen_recipe,
+    _result_with_adaptive_reject_decision,
     _pruning_intervention_summary_with_channel_counts,
     _structured_width_budget,
     _parse_optional_int_env,
@@ -342,6 +346,47 @@ def fake_rejected_quality_report():
             ),
         ),
     )
+
+
+def qwen_report_with_trials(trials, **overrides):
+    defaults = {
+        "run_id": "adaptive-report",
+        "study_name": "adaptive-report",
+        "directions": ("maximize", "minimize"),
+        "trial_count": len(trials),
+        "completed_count": sum(1 for trial in trials if trial.state == "COMPLETE"),
+        "failed_count": sum(1 for trial in trials if trial.state not in {"COMPLETE", "PRUNED"}),
+        "pareto_count": 0,
+        "unique_candidate_count": len(trials),
+        "duplicate_candidate_count": 0,
+        "duplicate_pruned_count": 0,
+        "pruned_count": sum(1 for trial in trials if trial.state == "PRUNED"),
+        "exhausted_search_space": False,
+        "requested_duration_seconds": None,
+        "effective_duration_gate": None,
+        "stop_reason": "trial_count_reached",
+        "wall_clock_seconds": 1.0,
+        "materialization_policy": MATERIALIZATION_POLICY_LEAN,
+        "finalist_top_k": 3,
+        "search_gpu_devices": (),
+        "search_parallelism": 1,
+        "baseline_gpu_devices": (),
+        "baseline_max_parallelism": 1,
+        "benchmark_gpu_devices": (),
+        "benchmark_max_parallelism": 1,
+        "pareto_finalist_top_k": None,
+        "kd_mode": KD_MODE_QWEN_TEACHER_STUDENT,
+        "kd_epochs": 100,
+        "pareto_retained_count": 0,
+        "pareto_skipped_count": 0,
+        "extra_quality_finalist_count": 0,
+        "latency_calibration_enabled": False,
+        "latency_calibration_count": 0,
+        "min_free_disk_gb": 50.0,
+        "trials": tuple(trials),
+    }
+    defaults.update(overrides)
+    return QwenMultiObjectiveReport(**defaults)
 
 
 class FakeResidentQualityEvaluator:
@@ -4870,6 +4915,269 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(report.failure_details["category"], "quality_gate")
         self.assertEqual(report.metrics["failure.quality_gate_rejection"], 1.0)
         self.assertEqual(report.metrics["failure.pruning_runtime_exception"], 0.0)
+
+    def test_adaptive_reject_distribution_tracks_layer_and_width_group_rejects(self):
+        params = {
+            "depth_layer": 20,
+            "depth_layers": (20,),
+            "depth_removed_layer_count": 1,
+            "width_keep_ratio": 0.90,
+            "width_targets": ("mlp",),
+            "width_target_family": "mlp",
+            "width_layer_index": 20,
+            "width_group_count": 1,
+            "width_group_ids": ("layer20-mlp-channel0",),
+            "width_group_slots_enabled": True,
+            "width_group_slots": (
+                {"slot": 1, "target_family": "mlp", "layer_index": 20, "group_id": "layer20-mlp-channel0"},
+            ),
+        }
+        rejected = QwenMultiObjectiveTrialResult(
+            trial_number=1,
+            candidate_id="reject",
+            params=params,
+            benchmark_score=0.0,
+            latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+            state="FAIL",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            failure_details={"classification": "quality_gate_rejection", "category": "quality_gate"},
+        )
+        accepted = replace(
+            rejected,
+            trial_number=2,
+            candidate_id="accepted",
+            benchmark_score=0.9,
+            latency_p95_seconds=0.2,
+            state="COMPLETE",
+            failure_details={},
+        )
+        report = qwen_report_with_trials(
+            (rejected, accepted),
+            adaptive_reject_min_samples=2,
+            adaptive_reject_confidence_threshold=0.5,
+        )
+
+        summary = _adaptive_reject_learning_summary(report)
+        rows = {
+            (row["dimension"], row["region"]): row
+            for row in _adaptive_reject_distribution_rows(report)
+        }
+
+        self.assertEqual(summary["total_quality_gate_rejections"], 1)
+        self.assertGreater(summary["biased_region_count"], 0)
+        self.assertEqual(rows[("depth_layer", "20")]["sample_count"], 2)
+        self.assertEqual(rows[("depth_layer", "20")]["reject_count"], 1)
+        self.assertEqual(rows[("depth_layer", "20")]["action"], "bias")
+        self.assertEqual(rows[("depth_bucket", "early")]["reject_rate"], 0.5)
+        self.assertEqual(rows[("width_group_id", "layer20-mlp-channel0")]["action"], "bias")
+        self.assertIn(("width_group_slot", "1:mlp:20"), rows)
+
+    def test_adaptive_reject_bias_only_downweights_future_scores_without_pruning(self):
+        params = {
+            "depth_layer": 20,
+            "depth_layers": (20,),
+            "depth_removed_layer_count": 1,
+            "width_keep_ratio": 0.90,
+            "width_targets": ("mlp",),
+            "width_target_family": "mlp",
+            "width_layer_index": 20,
+            "width_group_ids": ("layer20-mlp-channel0",),
+        }
+        rejected = QwenMultiObjectiveTrialResult(
+            trial_number=1,
+            candidate_id="reject",
+            params=params,
+            benchmark_score=0.0,
+            latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+            state="FAIL",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            failure_details={"classification": "quality_gate_rejection", "category": "quality_gate"},
+        )
+        accepted = replace(
+            rejected,
+            trial_number=2,
+            candidate_id="accepted",
+            benchmark_score=0.8,
+            latency_p95_seconds=0.2,
+            state="COMPLETE",
+            failure_details={},
+            metrics={"objective.benchmark_score": 0.8},
+        )
+        state = _AdaptiveRejectLearningState(
+            QwenMultiObjectiveConfig(
+                adaptive_reject_min_samples=1,
+                adaptive_reject_confidence_threshold=1.0,
+                adaptive_reject_max_bias_multiplier=0.5,
+            )
+        )
+        state.observe(rejected)
+
+        decision = state.decision(params)
+        biased = _result_with_adaptive_reject_decision(accepted, decision)
+
+        self.assertEqual(decision.action, "bias")
+        self.assertEqual(decision.score_multiplier, 0.5)
+        self.assertEqual(biased.benchmark_score, 0.4)
+        self.assertEqual(biased.metrics["adaptive.reject_learning.pruned"], 0.0)
+        self.assertEqual(biased.metrics["adaptive.reject_learning.original_benchmark_score"], 0.8)
+
+    def test_adaptive_reject_pruned_results_do_not_dilute_reject_learning(self):
+        params = {
+            "depth_layer": 20,
+            "depth_layers": (20,),
+            "depth_removed_layer_count": 1,
+            "width_keep_ratio": 0.90,
+            "width_targets": ("mlp",),
+            "width_target_family": "mlp",
+            "width_layer_index": 20,
+            "width_group_ids": ("layer20-mlp-channel0",),
+        }
+        rejected = QwenMultiObjectiveTrialResult(
+            trial_number=1,
+            candidate_id="reject",
+            params=params,
+            benchmark_score=0.0,
+            latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+            state="FAIL",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            failure_details={"classification": "quality_gate_rejection", "category": "quality_gate"},
+        )
+        pruned = replace(
+            rejected,
+            trial_number=99,
+            candidate_id="adaptive-pruned",
+            state="PRUNED",
+            failure_details={
+                "classification": "adaptive_reject_pruned",
+                "category": "adaptive_reject_learning",
+            },
+            metrics={"adaptive.reject_learning.pruned": 1.0},
+        )
+        state = _AdaptiveRejectLearningState(
+            QwenMultiObjectiveConfig(
+                adaptive_reject_pruning_enabled=True,
+                adaptive_reject_min_samples=50,
+                adaptive_reject_confidence_threshold=0.85,
+            )
+        )
+
+        for _ in range(50):
+            state.observe(rejected)
+        for _ in range(9):
+            state.observe(pruned)
+
+        decision = state.decision(params)
+
+        self.assertEqual(state.sample_counts[("depth_layer", "20")], 50)
+        self.assertEqual(state.reject_counts[("depth_layer", "20")], 50)
+        self.assertEqual(decision.action, "prune")
+        self.assertEqual(decision.highest_risk_reject_rate, 1.0)
+
+    def test_adaptive_reject_pruning_is_disabled_by_default(self):
+        config = QwenMultiObjectiveConfig()
+
+        self.assertTrue(config.adaptive_reject_learning_enabled)
+        self.assertFalse(config.adaptive_reject_pruning_enabled)
+        self.assertEqual(config.adaptive_reject_min_samples, 50)
+        self.assertEqual(config.adaptive_reject_confidence_threshold, 0.85)
+        self.assertEqual(config.adaptive_reject_max_bias_multiplier, 0.5)
+
+    def test_cli_accepts_adaptive_reject_controls_from_environment_and_args(self):
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "SLM_QWEN_ADAPTIVE_REJECT_LEARNING_ENABLED": "0",
+                "SLM_QWEN_ADAPTIVE_REJECT_PRUNING_ENABLED": "1",
+                "SLM_QWEN_ADAPTIVE_REJECT_MIN_SAMPLES": "7",
+                "SLM_QWEN_ADAPTIVE_REJECT_CONFIDENCE_THRESHOLD": "0.7",
+                "SLM_QWEN_ADAPTIVE_REJECT_MAX_BIAS_MULTIPLIER": "0.4",
+            },
+        ), mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(["--run-id", "adaptive-env", "--deterministic-smoke"])
+
+        self.assertEqual(exit_code, 0)
+        config = run_mock.call_args.args[0]
+        self.assertFalse(config.adaptive_reject_learning_enabled)
+        self.assertTrue(config.adaptive_reject_pruning_enabled)
+        self.assertEqual(config.adaptive_reject_min_samples, 7)
+        self.assertEqual(config.adaptive_reject_confidence_threshold, 0.7)
+        self.assertEqual(config.adaptive_reject_max_bias_multiplier, 0.4)
+
+        with mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(
+                [
+                    "--run-id",
+                    "adaptive-cli",
+                    "--deterministic-smoke",
+                    "--enable-adaptive-reject-pruning",
+                    "--adaptive-reject-min-samples",
+                    "3",
+                    "--adaptive-reject-confidence-threshold",
+                    "0.6",
+                    "--adaptive-reject-max-bias-multiplier",
+                    "0.25",
+                ]
+            )
+
+        self.assertEqual(exit_code, 0)
+        config = run_mock.call_args.args[0]
+        self.assertTrue(config.adaptive_reject_learning_enabled)
+        self.assertTrue(config.adaptive_reject_pruning_enabled)
+        self.assertEqual(config.adaptive_reject_min_samples, 3)
+        self.assertEqual(config.adaptive_reject_confidence_threshold, 0.6)
+        self.assertEqual(config.adaptive_reject_max_bias_multiplier, 0.25)
+
+    def test_adaptive_reject_artifacts_markdown_mlflow_and_prometheus_outputs(self):
+        rejected = QwenMultiObjectiveTrialResult(
+            trial_number=1,
+            candidate_id="reject",
+            params={
+                "depth_layer": 20,
+                "depth_layers": (20,),
+                "depth_removed_layer_count": 1,
+                "width_keep_ratio": 0.90,
+                "width_targets": ("mlp",),
+                "width_target_family": "mlp",
+                "width_layer_index": 20,
+                "width_group_ids": ("layer20-mlp-channel0",),
+            },
+            benchmark_score=0.0,
+            latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+            state="FAIL",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            failure_details={"classification": "quality_gate_rejection", "category": "quality_gate"},
+        )
+        report = qwen_report_with_trials(
+            (rejected,),
+            adaptive_reject_min_samples=1,
+            adaptive_reject_confidence_threshold=1.0,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            _write_reports(output_dir, report, ())
+            summary = json.loads((output_dir / "qwen-adaptive-reject-learning-summary.json").read_text(encoding="utf-8"))
+            with (output_dir / "qwen-adaptive-reject-distribution.csv").open(encoding="utf-8") as handle:
+                csv_rows = list(csv.DictReader(handle))
+            markdown = (output_dir / "qwen-finalist-summary.md").read_text(encoding="utf-8")
+            metrics = _mlflow_summary_metrics(output_dir, report)
+            prometheus = _prometheus_metrics(output_dir, report)
+
+        self.assertEqual(summary["schema_version"], "qwen-adaptive-reject-learning-v1")
+        self.assertEqual(summary["biased_region_count"], len(summary["distribution"]))
+        self.assertTrue(any(row["dimension"] == "width_group_id" for row in csv_rows))
+        self.assertIn("## Adaptive Reject Learning", markdown)
+        self.assertEqual(metrics["adaptive.reject_learning.enabled"], 1.0)
+        self.assertEqual(metrics["adaptive.reject_learning.total_quality_gate_rejections"], 1.0)
+        self.assertIn("slm_qwen_optimizer_adaptive_reject_learning_enabled 1.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_adaptive_reject_biased_regions", prometheus)
+        self.assertIn('slm_qwen_optimizer_adaptive_reject_region_reject_rate{dimension="width_group_id"', prometheus)
 
     def test_masked_quality_runtime_error_is_classified_and_logged_as_pruning_exception(self):
         params = {
