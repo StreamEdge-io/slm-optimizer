@@ -38,6 +38,7 @@ min_free_disk_gb="${SLM_QWEN_MIN_FREE_DISK_GB:-50}"
 run_until="${SLM_QWEN_RUN_UNTIL:-}"
 min_duration_seconds="${SLM_QWEN_MIN_DURATION_SECONDS:-}"
 max_deadline_trials="${SLM_QWEN_MAX_DEADLINE_TRIALS:-100000}"
+fail_hard_on_candidate_failures="${SLM_QWEN_FAIL_HARD_ON_CANDIDATE_FAILURES:-0}"
 min_cuda_compute_capability="${SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY:-7.0}"
 tinybench_limit="${SLM_QWEN_TINYBENCH_LIMIT:-}"
 tinybench_generation_max_tokens="${SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS:-}"
@@ -114,6 +115,7 @@ Environment:
   SLM_QWEN_RUN_UNTIL                 Optional ISO-8601 or epoch deadline for soak mode.
   SLM_QWEN_MIN_DURATION_SECONDS      Optional minimum runtime for soak mode.
   SLM_QWEN_MAX_DEADLINE_TRIALS       Safety cap for deadline/min-duration mode. Default: 100000
+  SLM_QWEN_FAIL_HARD_ON_CANDIDATE_FAILURES Set to 1 to fail when any candidate fails.
   SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY Minimum visible GPU SM capability. Default: 7.0
   SLM_QWEN_INSTALL_BENCHMARK_DEPS    Set to 1 to install optional deps with pip if missing.
 USAGE
@@ -354,6 +356,10 @@ fi
 
 if [[ -n "$min_duration_seconds" ]]; then
   args+=(--min-duration-seconds "$min_duration_seconds")
+fi
+
+if [[ "$fail_hard_on_candidate_failures" == "1" ]]; then
+  args+=(--fail-hard-on-candidate-failures)
 fi
 
 if [[ -n "$optuna_storage_url" ]]; then

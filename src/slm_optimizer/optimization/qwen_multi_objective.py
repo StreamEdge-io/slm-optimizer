@@ -89,6 +89,15 @@ BENCHMARK_WORKER_REQUEST_SCHEMA_VERSION = "qwen-benchmark-worker-request-v1"
 BENCHMARK_WORKER_RESULT_SCHEMA_VERSION = "qwen-benchmark-worker-result-v1"
 BASELINE_WORKER_REQUEST_SCHEMA_VERSION = "qwen-baseline-worker-request-v1"
 BASELINE_WORKER_RESULT_SCHEMA_VERSION = "qwen-baseline-worker-result-v1"
+SUCCESSFUL_OPTIMIZER_STOP_REASONS = frozenset(
+    {
+        "trial_count_reached",
+        "deadline_reached",
+        "min_duration_satisfied",
+        "search_space_exhausted",
+        "max_deadline_trials_reached",
+    }
+)
 BENCHMARK_WORKER_THREAD_ENV = {
     "OMP_NUM_THREADS": "1",
     "MKL_NUM_THREADS": "1",
@@ -192,12 +201,39 @@ class QwenMultiObjectiveConfig:
     width_pruning_group_map_path: str | None = None
     width_pruning_group_map_hash: str | None = None
     allow_width_dense_fallback: bool = False
+    fail_hard_on_candidate_failures: bool = False
 
 
 @dataclass(frozen=True)
 class _DeadlineGate:
     monotonic: float
     source: str
+
+
+@dataclass(frozen=True)
+class QwenOptimizerExitDecision:
+    exit_code: int
+    reason: str
+    stop_reason: str
+    success_stop_reason: bool
+    completed_count: int
+    failed_count: int
+    classified_failure_count: int
+    unclassified_failure_count: int
+    fail_hard_on_candidate_failures: bool
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "exit_code": self.exit_code,
+            "reason": self.reason,
+            "stop_reason": self.stop_reason,
+            "success_stop_reason": self.success_stop_reason,
+            "completed_count": self.completed_count,
+            "failed_count": self.failed_count,
+            "classified_failure_count": self.classified_failure_count,
+            "unclassified_failure_count": self.unclassified_failure_count,
+            "fail_hard_on_candidate_failures": self.fail_hard_on_candidate_failures,
+        }
 
 
 @dataclass(frozen=True)
@@ -357,6 +393,7 @@ class QwenMultiObjectiveReport:
     checkpoint_selection_mode: str = CHECKPOINT_SELECTION_BEST_SO_FAR
     checkpoint_tinybenchmarks_enabled: bool = True
     min_free_disk_gb: float = 50.0
+    fail_hard_on_candidate_failures: bool = False
     width_pruning_group_map_path: str | None = None
     width_pruning_group_map_hash: str | None = None
     checkpoint_materializations: tuple[QwenCheckpointMaterializationRecord, ...] = ()
@@ -368,6 +405,7 @@ class QwenMultiObjectiveReport:
     width_search_parameters: Mapping[str, object] = field(default_factory=dict)
     run_parameters: Mapping[str, object] = field(default_factory=dict)
     runtime_environment: Mapping[str, str] = field(default_factory=dict)
+    exit_decision: Mapping[str, object] = field(default_factory=dict)
     trials: tuple[QwenMultiObjectiveTrialResult, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
@@ -414,6 +452,7 @@ class QwenMultiObjectiveReport:
             "checkpoint_selection_mode": self.checkpoint_selection_mode,
             "checkpoint_tinybenchmarks_enabled": self.checkpoint_tinybenchmarks_enabled,
             "min_free_disk_gb": self.min_free_disk_gb,
+            "fail_hard_on_candidate_failures": self.fail_hard_on_candidate_failures,
             "width_pruning_group_map_path": self.width_pruning_group_map_path,
             "width_pruning_group_map_hash": self.width_pruning_group_map_hash,
             "checkpoint_materializations": [checkpoint.to_dict() for checkpoint in self.checkpoint_materializations],
@@ -427,6 +466,7 @@ class QwenMultiObjectiveReport:
             "stage_timing_summary": _stage_timing_summary(self),
             "kd_timing_summary": _kd_timing_summary(self.trials),
             "convergence_artifacts": _convergence_artifact_references(),
+            "exit_decision": dict(self.exit_decision),
             "latency_calibration_analysis_summary": _latency_calibration_analysis(self)["summary"],
             "latency_calibration_artifacts": _latency_calibration_artifact_references(),
             "trials": [trial.to_dict() for trial in self.trials],
@@ -601,6 +641,7 @@ def run_qwen_multi_objective_optimization(
         checkpoint_selection_mode=run_config.checkpoint_selection_mode,
         checkpoint_tinybenchmarks_enabled=run_config.checkpoint_tinybenchmarks_enabled,
         min_free_disk_gb=run_config.min_free_disk_gb,
+        fail_hard_on_candidate_failures=run_config.fail_hard_on_candidate_failures,
         width_pruning_group_map_path=run_config.width_pruning_group_map_path,
         width_pruning_group_map_hash=run_config.width_pruning_group_map_hash,
         checkpoint_materializations=tuple(checkpoint_state.records),
@@ -614,6 +655,7 @@ def run_qwen_multi_objective_optimization(
         runtime_environment=_runtime_environment_summary(run_config),
         trials=ranked,
     )
+    report = replace(report, exit_decision=_optimizer_exit_decision(report).to_dict())
     _write_reports(run_config.output_dir, report, pareto_front)
     _log_report_summary_to_mlflow(run_config, report)
     _emit_optimizer_stage("reporting", "complete", run_config, completed_count=report.completed_count, failed_count=report.failed_count)
@@ -5065,6 +5107,15 @@ def main(argv: list[str] | None = None) -> int:
         help="Skip tinyBenchmarks for periodic checkpoint materializations only.",
     )
     parser.add_argument("--min-free-disk-gb", type=float, default=float(os.environ.get("SLM_QWEN_MIN_FREE_DISK_GB", "50")))
+    parser.add_argument(
+        "--fail-hard-on-candidate-failures",
+        action="store_true",
+        default=os.environ.get("SLM_QWEN_FAIL_HARD_ON_CANDIDATE_FAILURES", "0") == "1",
+        help=(
+            "Exit non-zero when any trial/finalist candidate fails, even if the optimizer reached a normal "
+            "success stop condition. Default: disabled."
+        ),
+    )
     parser.add_argument("--mlflow-tracking-uri")
     parser.add_argument("--mlflow-experiment-name", default="qwen-multi-objective")
     parser.add_argument("--disable-width-group-discovery", action="store_true")
@@ -5228,6 +5279,7 @@ def main(argv: list[str] | None = None) -> int:
             checkpoint_selection_mode=args.checkpoint_selection_mode,
             checkpoint_tinybenchmarks_enabled=not args.disable_checkpoint_tinybenchmarks,
             min_free_disk_gb=args.min_free_disk_gb,
+            fail_hard_on_candidate_failures=args.fail_hard_on_candidate_failures,
             run_until=args.run_until,
             min_duration_seconds=args.min_duration_seconds,
             max_deadline_trials=args.max_deadline_trials,
@@ -5252,23 +5304,75 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
     print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
-    return _optimizer_exit_code(report)
+    decision = _optimizer_exit_decision(report)
+    print(
+        "qwen optimizer exit decision: "
+        f"code={decision.exit_code} reason={decision.reason} "
+        f"stop_reason={decision.stop_reason} completed={decision.completed_count} failed={decision.failed_count} "
+        f"classified_failures={decision.classified_failure_count} "
+        f"unclassified_failures={decision.unclassified_failure_count} "
+        f"fail_hard={str(decision.fail_hard_on_candidate_failures).lower()}",
+        file=sys.stderr,
+    )
+    return decision.exit_code
 
 
 def _optimizer_exit_code(report: QwenMultiObjectiveReport) -> int:
-    if report.failed_count == 0:
-        return 0
-    if report.completed_count <= 0:
-        return 1
+    return _optimizer_exit_decision(report).exit_code
 
-    failed_trials = [trial for trial in report.trials if trial.state.upper() == "FAIL"]
-    if failed_trials and all(
-        trial.failure_details and trial.failure_details.get("classification") == "quality_gate_rejection"
-        for trial in failed_trials
-    ):
-        return 0
 
-    return 1
+def _optimizer_exit_decision(report: QwenMultiObjectiveReport) -> QwenOptimizerExitDecision:
+    failed_count = int(getattr(report, "failed_count", 0))
+    completed_count = int(getattr(report, "completed_count", 1 if failed_count == 0 else 0))
+    stop_reason = str(getattr(report, "stop_reason", "trial_count_reached"))
+    fail_hard = bool(getattr(report, "fail_hard_on_candidate_failures", False))
+    failed_trials = tuple(
+        trial for trial in getattr(report, "trials", ()) if str(getattr(trial, "state", "")).upper() == "FAIL"
+    )
+    classified_failures = tuple(trial for trial in failed_trials if _trial_failure_is_classified(trial))
+    missing_failure_records = max(0, failed_count - len(failed_trials))
+    unclassified_failure_count = len(failed_trials) - len(classified_failures) + missing_failure_records
+    success_stop_reason = stop_reason in SUCCESSFUL_OPTIMIZER_STOP_REASONS
+
+    exit_code = 0
+    reason = "completed_without_candidate_failures"
+    if completed_count <= 0:
+        exit_code = 1
+        reason = "no_completed_candidates"
+    elif not success_stop_reason:
+        exit_code = 1
+        reason = "non_success_stop_reason"
+    elif failed_count > 0 and fail_hard:
+        exit_code = 1
+        reason = "fail_hard_candidate_failures"
+    elif unclassified_failure_count > 0:
+        exit_code = 1
+        reason = "unclassified_candidate_failures"
+    elif failed_count > 0:
+        reason = "completed_with_classified_candidate_failures"
+
+    return QwenOptimizerExitDecision(
+        exit_code=exit_code,
+        reason=reason,
+        stop_reason=stop_reason,
+        success_stop_reason=success_stop_reason,
+        completed_count=completed_count,
+        failed_count=failed_count,
+        classified_failure_count=len(classified_failures),
+        unclassified_failure_count=unclassified_failure_count,
+        fail_hard_on_candidate_failures=fail_hard,
+    )
+
+
+def _trial_failure_is_classified(trial: QwenMultiObjectiveTrialResult) -> bool:
+    details = dict(trial.failure_details)
+    if str(details.get("classification", "")).strip():
+        return True
+    failure_modes = tuple(getattr(trial, "failure_modes", ()) or ())
+    if not failure_modes:
+        return False
+    classification, _category = _classify_trial_failure(str(failure_modes[0]), stage=str(details.get("stage", "unknown")))
+    return bool(classification)
 
 
 def _parse_csv_values(value: str, *, field_name: str) -> tuple[str, ...]:
@@ -5581,6 +5685,8 @@ def _log_baseline_to_mlflow(config: QwenMultiObjectiveConfig, metrics: Mapping[s
 def _log_report_summary_to_mlflow(config: QwenMultiObjectiveConfig, report: QwenMultiObjectiveReport) -> None:
     if not config.mlflow_tracking_uri:
         return
+    if not report.exit_decision:
+        report = replace(report, exit_decision=_optimizer_exit_decision(report).to_dict())
     try:
         import mlflow
     except ImportError as exc:  # pragma: no cover - optional dependency surface
@@ -5603,6 +5709,8 @@ def _log_report_summary_to_mlflow(config: QwenMultiObjectiveConfig, report: Qwen
                 "slm.failed_count": str(report.failed_count),
                 "slm.pruned_count": str(report.pruned_count),
                 "slm.completed_count": str(report.completed_count),
+                "slm.exit.code": str(dict(report.exit_decision).get("exit_code", _optimizer_exit_code(report))),
+                "slm.exit.reason": str(dict(report.exit_decision).get("reason", "")),
             }
         )
         for artifact_path in _convergence_artifact_paths(config.output_dir):
@@ -5645,11 +5753,16 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "checkpoint_retention_limit": str(report.checkpoint_retention_limit),
         "checkpoint_selection_mode": report.checkpoint_selection_mode,
         "checkpoint_tinybenchmarks_enabled": str(report.checkpoint_tinybenchmarks_enabled).lower(),
+        "fail_hard_on_candidate_failures": str(report.fail_hard_on_candidate_failures).lower(),
         "width_pruning_group_map_path": report.width_pruning_group_map_path or "",
         "width_pruning_group_map_hash": report.width_pruning_group_map_hash or "",
         "exhausted_search_space": str(report.exhausted_search_space).lower(),
         "stop_reason": report.stop_reason,
     }
+    exit_decision = dict(report.exit_decision) or _optimizer_exit_decision(report).to_dict()
+    params["exit.reason"] = str(exit_decision.get("reason", ""))
+    params["exit.stop_reason"] = str(exit_decision.get("stop_reason", ""))
+    params["exit.success_stop_reason"] = str(exit_decision.get("success_stop_reason", "")).lower()
     if report.effective_duration_gate is not None:
         params["effective_duration_gate"] = report.effective_duration_gate
     if report.requested_duration_seconds is not None:
@@ -5675,10 +5788,15 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
 
 def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> dict[str, float]:
     kd_timing = _kd_timing_summary(report.trials)
+    exit_decision = dict(report.exit_decision) or _optimizer_exit_decision(report).to_dict()
     metrics = {
         "summary.trial_count": float(report.trial_count),
         "summary.completed_count": float(report.completed_count),
         "summary.failed_count": float(report.failed_count),
+        "summary.exit_code": float(exit_decision.get("exit_code", _optimizer_exit_code(report))),
+        "summary.exit_classified_failure_count": float(exit_decision.get("classified_failure_count", 0.0)),
+        "summary.exit_unclassified_failure_count": float(exit_decision.get("unclassified_failure_count", 0.0)),
+        "summary.fail_hard_on_candidate_failures": float(report.fail_hard_on_candidate_failures),
         "summary.pruned_count": float(report.pruned_count),
         "summary.unique_candidate_count": float(report.unique_candidate_count),
         "summary.duplicate_candidate_count": float(report.duplicate_candidate_count),
@@ -5985,6 +6103,7 @@ def _quality_assessment_summary(report: QwenMultiObjectiveReport) -> dict[str, o
 
 
 def _operational_summary(report: QwenMultiObjectiveReport) -> dict[str, object]:
+    exit_decision = dict(report.exit_decision) or _optimizer_exit_decision(report).to_dict()
     return {
         "image_reference": report.image_reference,
         "model_id": report.model_id,
@@ -6008,6 +6127,8 @@ def _operational_summary(report: QwenMultiObjectiveReport) -> dict[str, object]:
         "run_parameters": dict(report.run_parameters),
         "resource_requests": dict(report.resource_requests),
         "runtime_environment": dict(report.runtime_environment),
+        "fail_hard_on_candidate_failures": report.fail_hard_on_candidate_failures,
+        "exit_decision": exit_decision,
     }
 
 
@@ -6279,6 +6400,7 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "checkpoint_top_k": config.checkpoint_top_k,
         "checkpoint_retention_limit": config.checkpoint_retention_limit,
         "checkpoint_selection_mode": config.checkpoint_selection_mode,
+        "fail_hard_on_candidate_failures": config.fail_hard_on_candidate_failures,
     }
 
 
@@ -6310,6 +6432,8 @@ def _kd_timing_summary(trials: Sequence[QwenMultiObjectiveTrialResult]) -> dict[
 
 def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_front: Sequence[object]) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
+    if not report.exit_decision:
+        report = replace(report, exit_decision=_optimizer_exit_decision(report).to_dict())
     payload = report.to_dict()
     (output_dir / "qwen-multi-objective-report.json").write_text(
         json.dumps(payload, indent=2, sort_keys=True),
@@ -7137,6 +7261,7 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
     assessment = _quality_assessment_summary(report)
     operational = _operational_summary(report)
     timing = _stage_timing_summary(report)
+    exit_decision = dict(report.exit_decision) or _optimizer_exit_decision(report).to_dict()
     lines = [
         "# Qwen Optimization Summary",
         "",
@@ -7276,6 +7401,18 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             f"| search GPUs / parallelism | {','.join(report.search_gpu_devices)}/{report.search_parallelism} |",
             f"| baseline GPUs / parallelism | {','.join(report.baseline_gpu_devices)}/{report.baseline_max_parallelism} |",
             f"| benchmark GPUs / parallelism | {','.join(report.benchmark_gpu_devices)}/{report.benchmark_max_parallelism} |",
+            "",
+            "## Exit Decision",
+            "",
+            "| Field | Value |",
+            "| --- | --- |",
+            f"| exit code | {_format_report_value(exit_decision.get('exit_code'))} |",
+            f"| reason | {_format_report_value(exit_decision.get('reason'))} |",
+            f"| stop reason | {_format_report_value(exit_decision.get('stop_reason', report.stop_reason))} |",
+            f"| success stop reason | {_format_report_value(exit_decision.get('success_stop_reason'))} |",
+            f"| classified failures | {_format_report_value(exit_decision.get('classified_failure_count'))} |",
+            f"| unclassified failures | {_format_report_value(exit_decision.get('unclassified_failure_count'))} |",
+            f"| fail hard on candidate failures | {_format_report_value(report.fail_hard_on_candidate_failures)} |",
             "",
             "## Stage Timing",
             "",
@@ -7941,6 +8078,15 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_failed Qwen optimizer failed trials.",
         "# TYPE slm_qwen_optimizer_failed gauge",
         f"slm_qwen_optimizer_failed {summary_metrics['summary.failed_count']}",
+        "# HELP slm_qwen_optimizer_exit_code Qwen optimizer process exit code selected by the report contract.",
+        "# TYPE slm_qwen_optimizer_exit_code gauge",
+        f"slm_qwen_optimizer_exit_code {summary_metrics['summary.exit_code']}",
+        "# HELP slm_qwen_optimizer_exit_classified_failures Classified failed candidates considered by the exit decision.",
+        "# TYPE slm_qwen_optimizer_exit_classified_failures gauge",
+        f"slm_qwen_optimizer_exit_classified_failures {summary_metrics['summary.exit_classified_failure_count']}",
+        "# HELP slm_qwen_optimizer_exit_unclassified_failures Unclassified failed candidates considered by the exit decision.",
+        "# TYPE slm_qwen_optimizer_exit_unclassified_failures gauge",
+        f"slm_qwen_optimizer_exit_unclassified_failures {summary_metrics['summary.exit_unclassified_failure_count']}",
         "# HELP slm_qwen_optimizer_pruned Qwen optimizer pruned trials.",
         "# TYPE slm_qwen_optimizer_pruned gauge",
         f"slm_qwen_optimizer_pruned {summary_metrics['summary.pruned_count']}",

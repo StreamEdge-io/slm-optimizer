@@ -72,6 +72,7 @@ benchmark_gpu_devices="${SLM_QWEN_BENCHMARK_GPU_DEVICES:-}"
 benchmark_max_parallelism="${SLM_QWEN_BENCHMARK_MAX_PARALLELISM:-1}"
 min_free_disk_gb="${SLM_QWEN_MIN_FREE_DISK_GB:-50}"
 max_deadline_trials="${SLM_QWEN_MAX_DEADLINE_TRIALS:-100000}"
+fail_hard_on_candidate_failures="${SLM_QWEN_FAIL_HARD_ON_CANDIDATE_FAILURES:-0}"
 min_cuda_compute_capability="${SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY:-7.0}"
 gpu_count="${K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT:-2}"
 cpu_request="${K3S_QWEN_MULTI_OBJECTIVE_CPU_REQUEST:-4}"
@@ -155,6 +156,7 @@ Environment:
   SLM_QWEN_RUN_UNTIL                   Optional ISO-8601 or epoch deadline for long soak mode.
   SLM_QWEN_MIN_DURATION_SECONDS        Optional minimum runtime for long soak mode.
   SLM_QWEN_MAX_DEADLINE_TRIALS         Safety cap for deadline/min-duration mode. Default: 100000
+  SLM_QWEN_FAIL_HARD_ON_CANDIDATE_FAILURES Set to 1 to fail the Job when any candidate fails.
   SLM_QWEN_KD_MODE                     qwen-teacher-student, primitive, or disabled. Default: qwen-teacher-student
   SLM_QWEN_KD_EPOCHS                   KD epochs for materialized finalists. Default: 100
   SLM_QWEN_KD_DEVICE_STRATEGY          auto, single, or split. Default: auto
@@ -357,6 +359,7 @@ sed \
   -e "s|__RUN_UNTIL__|$run_until|g" \
   -e "s|__MIN_DURATION_SECONDS__|$min_duration_seconds|g" \
   -e "s|__MAX_DEADLINE_TRIALS__|$max_deadline_trials|g" \
+  -e "s|__FAIL_HARD_ON_CANDIDATE_FAILURES__|$fail_hard_on_candidate_failures|g" \
   -e "s|__MIN_CUDA_COMPUTE_CAPABILITY__|$min_cuda_compute_capability|g" \
   -e "s|__GPU_COUNT__|$gpu_count|g" \
   -e "s|__CPU_REQUEST__|$cpu_request|g" \

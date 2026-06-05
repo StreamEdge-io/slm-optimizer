@@ -65,6 +65,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _metrics_with_single_latency_calibration,
     _merge_parallel_baseline_metrics,
     _mlflow_summary_metrics,
+    _optimizer_exit_decision,
     _optimizer_exit_code,
     _resolve_kd_devices,
     _release_kd_cuda_memory,
@@ -374,6 +375,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         *,
         completed_count: int,
         failed_trials: tuple[QwenMultiObjectiveTrialResult, ...],
+        stop_reason: str = "trial_count_reached",
+        fail_hard_on_candidate_failures: bool = False,
     ) -> QwenMultiObjectiveReport:
         complete_trials = tuple(
             QwenMultiObjectiveTrialResult(
@@ -404,7 +407,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             exhausted_search_space=False,
             requested_duration_seconds=None,
             effective_duration_gate=None,
-            stop_reason="trial_count_reached",
+            stop_reason=stop_reason,
             wall_clock_seconds=1.0,
             materialization_policy=MATERIALIZATION_POLICY_LEAN,
             finalist_top_k=1,
@@ -422,6 +425,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             extra_quality_finalist_count=0,
             latency_calibration_enabled=True,
             latency_calibration_count=1,
+            fail_hard_on_candidate_failures=fail_hard_on_candidate_failures,
             trials=trials,
         )
 
@@ -3542,6 +3546,17 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         config = run_mock.call_args.args[0]
         self.assertEqual(config.materialization_policy, MATERIALIZATION_POLICY_PER_TRIAL)
 
+    def test_cli_fail_hard_on_candidate_failures_defaults_from_environment(self):
+        with mock.patch.dict("os.environ", {"SLM_QWEN_FAIL_HARD_ON_CANDIDATE_FAILURES": "1"}), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization"
+        ) as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(["--run-id", "fail-hard-env", "--deterministic-smoke"])
+
+        self.assertEqual(exit_code, 0)
+        config = run_mock.call_args.args[0]
+        self.assertTrue(config.fail_hard_on_candidate_failures)
+
     def test_parse_optional_int_env_returns_default_when_empty(self):
         with mock.patch.dict("os.environ", {"SLM_QWEN_DEPTH_LAYER_MIN": "", "SLM_QWEN_DEPTH_LAYER_MAX": "   "}):
             self.assertEqual(_parse_optional_int_env("SLM_QWEN_DEPTH_LAYER_MIN", default=20), 20)
@@ -3870,9 +3885,14 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             ),
         )
 
+        decision = _optimizer_exit_decision(report)
+        self.assertEqual(decision.exit_code, 0)
+        self.assertEqual(decision.reason, "completed_with_classified_candidate_failures")
+        self.assertEqual(decision.classified_failure_count, 1)
+        self.assertEqual(decision.unclassified_failure_count, 0)
         self.assertEqual(_optimizer_exit_code(report), 0)
 
-    def test_optimizer_exit_code_fails_without_completed_candidates_or_for_runtime_failures(self):
+    def test_optimizer_exit_code_contract_for_completed_and_strict_failure_modes(self):
         quality_gate_only = self._report_for_exit_code(
             completed_count=0,
             failed_trials=(
@@ -3889,7 +3909,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 ),
             ),
         )
-        runtime_failure = self._report_for_exit_code(
+        classified_runtime_failure = self._report_for_exit_code(
             completed_count=1,
             failed_trials=(
                 QwenMultiObjectiveTrialResult(
@@ -3905,9 +3925,80 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 ),
             ),
         )
+        strict_runtime_failure = self._report_for_exit_code(
+            completed_count=1,
+            fail_hard_on_candidate_failures=True,
+            failed_trials=(
+                QwenMultiObjectiveTrialResult(
+                    trial_number=2,
+                    candidate_id="runtime",
+                    params={},
+                    benchmark_score=0.0,
+                    latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+                    state="FAIL",
+                    pareto_candidate=False,
+                    materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                    failure_details={"classification": "pruning_runtime_exception", "category": "pruning_runtime"},
+                ),
+            ),
+        )
+        unclassified_failure = self._report_for_exit_code(
+            completed_count=1,
+            failed_trials=(
+                QwenMultiObjectiveTrialResult(
+                    trial_number=3,
+                    candidate_id="unknown",
+                    params={},
+                    benchmark_score=0.0,
+                    latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+                    state="FAIL",
+                    pareto_candidate=False,
+                    materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                    failure_details={},
+                ),
+            ),
+        )
+        failure_modes_only = self._report_for_exit_code(
+            completed_count=1,
+            failed_trials=(
+                QwenMultiObjectiveTrialResult(
+                    trial_number=4,
+                    candidate_id="failure-mode-only",
+                    params={},
+                    benchmark_score=0.0,
+                    latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+                    state="FAIL",
+                    pareto_candidate=False,
+                    materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                    failure_modes=("benchmark_failed",),
+                    failure_details={},
+                ),
+            ),
+        )
+        non_success_stop = self._report_for_exit_code(
+            completed_count=1,
+            stop_reason="fatal_runtime_error",
+            failed_trials=(),
+        )
 
         self.assertEqual(_optimizer_exit_code(quality_gate_only), 1)
-        self.assertEqual(_optimizer_exit_code(runtime_failure), 1)
+        self.assertEqual(_optimizer_exit_decision(quality_gate_only).reason, "no_completed_candidates")
+        self.assertEqual(_optimizer_exit_code(classified_runtime_failure), 0)
+        self.assertEqual(
+            _optimizer_exit_decision(classified_runtime_failure).reason,
+            "completed_with_classified_candidate_failures",
+        )
+        self.assertEqual(_optimizer_exit_code(strict_runtime_failure), 1)
+        self.assertEqual(_optimizer_exit_decision(strict_runtime_failure).reason, "fail_hard_candidate_failures")
+        self.assertEqual(_optimizer_exit_code(unclassified_failure), 1)
+        self.assertEqual(_optimizer_exit_decision(unclassified_failure).reason, "unclassified_candidate_failures")
+        self.assertEqual(_optimizer_exit_code(failure_modes_only), 0)
+        self.assertEqual(
+            _optimizer_exit_decision(failure_modes_only).reason,
+            "completed_with_classified_candidate_failures",
+        )
+        self.assertEqual(_optimizer_exit_code(non_success_stop), 1)
+        self.assertEqual(_optimizer_exit_decision(non_success_stop).reason, "non_success_stop_reason")
 
     def test_benchmark_gpu_devices_parse_and_parallelism(self):
         self.assertEqual(_parse_benchmark_gpu_devices("1, 2,GPU-abc:def"), ("1", "2", "GPU-abc:def"))
@@ -5208,7 +5299,12 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(params["benchmark_gpu_devices"], "1,2")
         self.assertEqual(params["benchmark_max_parallelism"], "2")
         self.assertEqual(params["pareto_finalist_top_k"], "1")
+        self.assertEqual(params["exit.reason"], "completed_without_candidate_failures")
+        self.assertEqual(params["exit.success_stop_reason"], "true")
         self.assertEqual(metrics["summary.finalist_count"], 1.0)
+        self.assertEqual(metrics["summary.exit_code"], 0.0)
+        self.assertEqual(metrics["summary.exit_classified_failure_count"], 0.0)
+        self.assertEqual(metrics["summary.exit_unclassified_failure_count"], 0.0)
         self.assertEqual(metrics["summary.search_parallelism"], 1.0)
         self.assertEqual(metrics["summary.baseline_parallelism"], 2.0)
         self.assertEqual(metrics["summary.benchmark_parallelism"], 1.0)
@@ -5223,10 +5319,15 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(tags["slm.run_id"], "summary")
         self.assertEqual(tags["slm.job_name"], "summary-job")
         self.assertEqual(tags["slm.failed_count"], "0")
+        self.assertEqual(tags["slm.exit.code"], "0")
+        self.assertEqual(tags["slm.exit.reason"], "completed_without_candidate_failures")
         self.assertEqual(metrics["summary.pruning_runtime_exception_count"], 1.0)
         self.assertEqual(metrics["summary.quality_gate_rejection_count"], 0.0)
         self.assertIn("slm_qwen_optimizer_trial_deployment_latency_p95_seconds", prometheus)
         self.assertIn("slm_qwen_optimizer_benchmark_worker_failed 1.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_exit_code 0.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_exit_classified_failures 0.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_exit_unclassified_failures 0.0", prometheus)
         self.assertIn("slm_qwen_optimizer_kd_wall_clock_total_seconds 12.5", prometheus)
         self.assertIn("slm_qwen_optimizer_pruning_runtime_exceptions 1.0", prometheus)
         self.assertIn(
@@ -5427,6 +5528,14 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("attn", row["pruning_intervention"])
         self.assertIn("group_ids [layer20-self_attn-head0]", row["pruning_intervention"])
         self.assertNotIn("groups 1", row["pruning_intervention"])
+        self.assertEqual(payload["exit_decision"]["exit_code"], 0)
+        self.assertEqual(payload["exit_decision"]["reason"], "completed_with_classified_candidate_failures")
+        self.assertEqual(payload["exit_decision"]["classified_failure_count"], 1)
+        self.assertEqual(payload["exit_decision"]["unclassified_failure_count"], 0)
+        self.assertEqual(
+            payload["operational_summary"]["exit_decision"]["reason"],
+            "completed_with_classified_candidate_failures",
+        )
         self.assertEqual(payload["operational_summary"]["run_parameters"]["benchmark_iterations"], 10)
         self.assertEqual(payload["stage_timing_summary"]["kd_seconds"]["total_seconds"], 22.0)
         self.assertTrue(
@@ -5437,6 +5546,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("Structural Materialization Validation", markdown)
         self.assertIn("structural_tensor_surgery", markdown)
         self.assertIn("Failed Finalists", markdown)
+        self.assertIn("Exit Decision", markdown)
+        self.assertIn("completed_with_classified_candidate_failures", markdown)
         self.assertIn("failed-finalist", markdown)
 
     def test_pruning_intervention_summary_uses_group_number_and_channel_count(self):

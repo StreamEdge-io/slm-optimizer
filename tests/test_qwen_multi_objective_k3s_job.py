@@ -64,12 +64,14 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("SLM_QWEN_BASELINE_MAX_PARALLELISM", manifest)
         self.assertIn("SLM_QWEN_BENCHMARK_GPU_DEVICES", manifest)
         self.assertIn("--max-deadline-trials", manifest)
+        self.assertIn("--fail-hard-on-candidate-failures", manifest)
         self.assertIn("--run-until", manifest)
         self.assertIn("--min-duration-seconds", manifest)
         self.assertIn("--pareto-finalist-top-k", manifest)
         self.assertIn("SLM_QWEN_PARETO_FINALIST_TOP_K", manifest)
         self.assertIn("--disable-checkpoint-tinybenchmarks", manifest)
         self.assertIn("SLM_QWEN_CHECKPOINT_TINYBENCHMARKS", manifest)
+        self.assertIn("SLM_QWEN_FAIL_HARD_ON_CANDIDATE_FAILURES", manifest)
 
     def test_job_template_uses_in_cluster_tracking_and_secrets(self):
         manifest = JOB_TEMPLATE.read_text(encoding="utf-8")
@@ -165,6 +167,8 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn('study="${SLM_QWEN_MULTI_STUDY:-$run_id}"', script)
         self.assertIn("SLM_QWEN_RUN_UNTIL", script)
         self.assertIn("SLM_QWEN_MIN_DURATION_SECONDS", script)
+        self.assertIn("SLM_QWEN_FAIL_HARD_ON_CANDIDATE_FAILURES", script)
+        self.assertIn("__FAIL_HARD_ON_CANDIDATE_FAILURES__", script)
         self.assertIn("K3S_QWEN_MULTI_OBJECTIVE_ACTIVE_DEADLINE_SECONDS", script)
         self.assertIn("K3S_QWEN_LIFECYCLE_VALIDATE", script)
         self.assertIn("validate-qwen-multi-objective-soak-lifecycle-toaster.sh", script)
