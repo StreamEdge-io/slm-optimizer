@@ -155,6 +155,11 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("__WIDTH_KEEP_RATIOS_BY_TARGET__", script)
         self.assertIn("SLM_QWEN_WIDTH_GROUP_TARGETS", script)
         self.assertIn("SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL", script)
+        self.assertIn("SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET", script)
+        self.assertIn("SLM_QWEN_WIDTH_MATERIALIZATION_POLICY", script)
+        self.assertIn("__WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET__", script)
+        self.assertIn("__WIDTH_MATERIALIZATION_POLICY__", script)
+        self.assertIn('allow_width_dense_fallback="${SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK:-0}"', script)
         self.assertIn("SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED", script)
         self.assertIn("__WIDTH_GROUP_SLOTS_ENABLED__", script)
         self.assertIn("SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY", script)
@@ -215,6 +220,16 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
             script.index('kubectl delete job -n "$namespace" "$job_name" --ignore-not-found --wait=true'),
             script.index('kubectl apply --dry-run=server -f "$rendered"'),
         )
+
+    def test_job_template_passes_width_materialization_policy_and_target_caps(self):
+        manifest = JOB_TEMPLATE.read_text(encoding="utf-8")
+
+        self.assertIn("--width-materialization-policy", manifest)
+        self.assertIn("SLM_QWEN_WIDTH_MATERIALIZATION_POLICY", manifest)
+        self.assertIn("__WIDTH_MATERIALIZATION_POLICY__", manifest)
+        self.assertIn("--width-group-max-groups-per-trial-by-target", manifest)
+        self.assertIn("SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET", manifest)
+        self.assertIn("__WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET__", manifest)
 
     def test_lifecycle_validation_script_collects_short_soak_evidence(self):
         script = LIFECYCLE_VALIDATION_SCRIPT.read_text(encoding="utf-8")

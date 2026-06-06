@@ -173,9 +173,11 @@ Use `nvidia-smi topo -m` as validation evidence when evaluating whether NVLink i
 `SLM_QWEN_WIDTH_KEEP_RATIOS` accepts comma-separated global width keep ratios. Any value below `1.0` enables width-pruning group discovery before search.
 `SLM_QWEN_WIDTH_KEEP_RATIOS_BY_TARGET` optionally overrides those global ratios for specific target families using semicolon-separated entries, for example `self_attn=0.95,0.99;mlp=0.90,0.95`. Targets not listed in this map fall back to `SLM_QWEN_WIDTH_KEEP_RATIOS`.
 `SLM_QWEN_WIDTH_TARGETS` accepts comma-separated width targets. The default is `self_attn,mlp`.
+`SLM_QWEN_WIDTH_MATERIALIZATION_POLICY` accepts `hf_structural` or `search_safe`. The default is `hf_structural`, which exposes only width groups that can materialize as real Hugging Face structural artifacts without dense fallback. Today that keeps discovered `mlp_intermediate_channel` groups and filters sparse per-layer `attention_head` groups until uniform all-layer attention pruning is implemented separately. Use `search_safe` only for exploratory search runs where dense fallback is explicitly acceptable and the resulting artifacts are not deployment-latency claim evidence.
+`SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET` optionally overrides the global group cap per target using semicolon-separated entries, for example `mlp=2;self_attn=0`. A target cap of `0` disables that target family in structured width sampling while preserving the global fallback for unlisted targets. This is useful for allowing multi-layer MLP structural pruning while excluding sparse attention-head width choices under the default `hf_structural` policy.
 `SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED=1` enables multi-slot structured width-group selection. In this mode, the WKR-derived group budget becomes the total number of slots for the trial, capped by `SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL`. Each slot samples an explicit target family, layer bucket, and dependency-safe group ID, so one trial can prune groups across `self_attn` and `mlp` or across multiple layers when the configured `SLM_QWEN_WIDTH_GROUP_TARGETS`, `SLM_QWEN_WIDTH_GROUP_LAYER_MIN`, and `SLM_QWEN_WIDTH_GROUP_LAYER_MAX` allow it.
 Slot mode preserves canonical recipe identity by sorting the final `width_group_ids` set before creating `recipe_id`; selecting the same groups in a different slot order is treated as a duplicate recipe. The original slot choices are still retained in `width_group_slots` for auditability. Duplicate slot selections, missing groups, or incompatible buckets fail with actionable errors instead of being silently repaired.
-Set `SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=1` only for smoke validation of width-pruned finalist materialization before structural width compaction lands. Dense fallback artifacts are marked as `dense_mask_fallback` and are not deployment-latency claim evidence.
+Set `SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=1` only for smoke validation of width-pruned finalist materialization or `search_safe` exploratory runs. Dense fallback defaults to off in the k3s launcher; fallback artifacts are marked as `dense_mask_fallback` and are not deployment-latency claim evidence.
 `SLM_QWEN_FINALIST_TOP_K` controls how many additional top-quality candidates are marked as finalists beyond the Pareto set. The default is `3`.
 `SLM_QWEN_PARETO_FINALIST_TOP_K` optionally caps how many Pareto candidates are retained for final materialization and benchmarking. Leave it unset to keep all Pareto candidates, set it to `0` to retain no Pareto candidates, or set a positive value to retain the top Pareto candidates ranked by quality descending, latency ascending, and trial number ascending.
 `SLM_QWEN_LATENCY_CALIBRATION_COUNT` controls the default calibration sample count. The default is `3`.
@@ -253,6 +255,8 @@ The CLI and toaster runners expose the same structured constraints:
 - `--width-group-layer-max` / `SLM_QWEN_WIDTH_GROUP_LAYER_MAX`
 - `--width-group-targets` / `SLM_QWEN_WIDTH_GROUP_TARGETS`
 - `--width-group-max-groups-per-trial` / `SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL`
+- `--width-group-max-groups-per-trial-by-target` / `SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET`
+- `--width-materialization-policy` / `SLM_QWEN_WIDTH_MATERIALIZATION_POLICY`
 
 By default, the k3s Job launcher uses the Kubernetes Job name as the MLflow experiment name and `SLM_QWEN_MULTI_RUN_ID` as the Optuna study name. This keeps each Job in its own MLflow experiment while preserving the optimizer run id for lineage. Candidate MLflow runs are named by candidate id, for example `trial-0688-660774e`; the baseline and summary runs are named `baseline-original` and `lean-summary`.
 
@@ -748,6 +752,8 @@ Finalist reports include structural width validation evidence:
 
 - `structural_materialization_validation_summary` in `qwen-multi-objective-report.json`
 - `Structural Materialization Validation` in `qwen-finalist-summary.md`
+- `width_search_parameters.width_materialization_policy`, `width_materialization_filter_summary`, and per-target group caps in `qwen-multi-objective-report.json`
+- `Width Search Materialization Policy` in `qwen-finalist-summary.md`
 - `width_materialization`: `structural_tensor_surgery` for deployment-latency-ready width-pruned artifacts, `dense_mask_fallback` for smoke-only dense masked artifacts, or empty when no width materialization mode applies
 - `latency_claim_ready`: true only when the artifact represents a deployable structural change that can support deployment latency claims
 - `search_latency_p95_seconds`, `deployment_latency_p50_seconds`, `deployment_latency_p95_seconds`, `deployment_tokens_per_second`, `deployment_gpu_memory_peak_mb`, and `deployment_load_time_seconds`

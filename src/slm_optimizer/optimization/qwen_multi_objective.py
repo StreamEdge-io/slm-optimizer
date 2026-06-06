@@ -69,6 +69,12 @@ FAILED_TRIAL_LATENCY_P95_SECONDS = 999999.0
 MATERIALIZATION_POLICY_LEAN = "lean"
 MATERIALIZATION_POLICY_PER_TRIAL = "per-trial"
 MATERIALIZATION_POLICIES = (MATERIALIZATION_POLICY_LEAN, MATERIALIZATION_POLICY_PER_TRIAL)
+WIDTH_MATERIALIZATION_POLICY_HF_STRUCTURAL = "hf_structural"
+WIDTH_MATERIALIZATION_POLICY_SEARCH_SAFE = "search_safe"
+WIDTH_MATERIALIZATION_POLICIES = (
+    WIDTH_MATERIALIZATION_POLICY_HF_STRUCTURAL,
+    WIDTH_MATERIALIZATION_POLICY_SEARCH_SAFE,
+)
 CHECKPOINT_SELECTION_BEST_SO_FAR = "best_so_far"
 CHECKPOINT_SELECTION_INTERVAL_ALIGNED = "interval_aligned"
 CHECKPOINT_SELECTION_MODES = (CHECKPOINT_SELECTION_BEST_SO_FAR, CHECKPOINT_SELECTION_INTERVAL_ALIGNED)
@@ -143,6 +149,7 @@ class QwenMultiObjectiveSearchSpace:
     width_group_layer_max: int | None = None
     width_group_targets: tuple[str, ...] = ()
     width_group_max_groups_per_trial: int = 1
+    width_group_max_groups_per_trial_by_target: Mapping[str, int] = field(default_factory=dict)
     width_group_slots_enabled: bool = False
 
 
@@ -207,6 +214,8 @@ class QwenMultiObjectiveConfig:
     width_group_include_weight_magnitude: bool = False
     width_group_score_strategy: str = "none"
     width_group_score_top_k_per_bucket: int | None = None
+    width_materialization_policy: str = WIDTH_MATERIALIZATION_POLICY_HF_STRUCTURAL
+    width_materialization_filter_summary: Mapping[str, object] = field(default_factory=dict)
     width_pruning_group_map_path: str | None = None
     width_pruning_group_map_hash: str | None = None
     allow_width_dense_fallback: bool = False
@@ -501,6 +510,10 @@ class QwenMultiObjectiveReport:
             "fail_hard_on_candidate_failures": self.fail_hard_on_candidate_failures,
             "width_pruning_group_map_path": self.width_pruning_group_map_path,
             "width_pruning_group_map_hash": self.width_pruning_group_map_hash,
+            "width_search_parameters": dict(self.width_search_parameters),
+            "run_parameters": dict(self.run_parameters),
+            "resource_requests": dict(self.resource_requests),
+            "runtime_environment": dict(self.runtime_environment),
             "checkpoint_materializations": [checkpoint.to_dict() for checkpoint in self.checkpoint_materializations],
             "baseline_metrics": dict(self.baseline_metrics),
             "baseline_performance_summary": _baseline_performance_summary(self.baseline_metrics),
@@ -804,7 +817,7 @@ def _with_structured_width_group_choices(
     *,
     width_pruning_group_map_path: str | None = None,
 ) -> QwenMultiObjectiveConfig:
-    choices = _structured_width_group_choices_from_map(config, group_map)
+    choices, filter_summary = _materialization_filtered_width_group_choices(config, group_map)
     return replace(
         config,
         search_space=replace(
@@ -812,6 +825,7 @@ def _with_structured_width_group_choices(
             width_group_ids=tuple(choice.group_id for choice in choices),
             width_group_choices=choices,
         ),
+        width_materialization_filter_summary=filter_summary,
         width_pruning_group_map_path=width_pruning_group_map_path or config.width_pruning_group_map_path,
         width_pruning_group_map_hash=group_map.artifact_hash,
     )
@@ -851,6 +865,76 @@ def _structured_width_group_choices_from_map(
         raw_choices,
         top_k_per_bucket=config.width_group_score_top_k_per_bucket,
     )
+
+
+def _materialization_filtered_width_group_choices(
+    config: QwenMultiObjectiveConfig,
+    group_map: QwenWidthPruningGroupMap,
+) -> tuple[tuple[QwenStructuredWidthGroupChoice, ...], dict[str, object]]:
+    raw_choices = _structured_width_group_choices_from_map(config, group_map)
+    raw_by_id = {choice.group_id: choice for choice in raw_choices}
+    raw_counts = _width_group_choice_counts(raw_choices)
+    summary: dict[str, object] = {
+        "policy": config.width_materialization_policy,
+        "raw_choice_count": len(raw_choices),
+        "raw_counts_by_target": raw_counts,
+        "filtered_choice_count": len(raw_choices),
+        "filtered_counts_by_target": raw_counts,
+        "excluded_choice_count": 0,
+        "excluded_counts_by_target": {},
+        "excluded_reasons": {},
+    }
+    if config.width_materialization_policy == WIDTH_MATERIALIZATION_POLICY_SEARCH_SAFE:
+        return raw_choices, summary
+
+    materializable_group_ids, excluded = _hf_structural_materializable_group_ids(group_map)
+    filtered = tuple(choice for choice in raw_choices if choice.group_id in materializable_group_ids)
+    filtered_counts = _width_group_choice_counts(filtered)
+    excluded_choices = tuple(choice for choice in raw_choices if choice.group_id not in materializable_group_ids)
+    excluded_counts = _width_group_choice_counts(excluded_choices)
+    summary.update(
+        {
+            "filtered_choice_count": len(filtered),
+            "filtered_counts_by_target": filtered_counts,
+            "excluded_choice_count": len(excluded_choices),
+            "excluded_counts_by_target": excluded_counts,
+            "excluded_reasons": excluded,
+        }
+    )
+    if _width_pruning_requested(config.search_space) and raw_choices and not filtered:
+        raise ValueError(
+            "width_materialization_policy=hf_structural filtered all discovered width groups; "
+            "use MLP-compatible width targets, implement uniform attention pruning, or explicitly set "
+            "width_materialization_policy=search_safe for exploratory dense-fallback runs"
+        )
+    # Preserve raw ordering/ranking metadata. Re-rank only after filtering-by-score has already happened.
+    return tuple(raw_by_id[choice.group_id] for choice in filtered), summary
+
+
+def _hf_structural_materializable_group_ids(
+    group_map: QwenWidthPruningGroupMap,
+) -> tuple[set[str], dict[str, int]]:
+    allowed: set[str] = set()
+    excluded: dict[str, int] = {}
+    for group in group_map.groups:
+        if group.kind == "mlp_intermediate_channel":
+            allowed.add(group.group_id)
+        elif group.kind == "attention_head":
+            _increment_count(excluded, "sparse_attention_requires_uniform_all_layer_primitive")
+        else:
+            _increment_count(excluded, f"unsupported_group_kind:{group.kind}")
+    return allowed, excluded
+
+
+def _width_group_choice_counts(choices: Sequence[QwenStructuredWidthGroupChoice]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for choice in choices:
+        _increment_count(counts, choice.target)
+    return counts
+
+
+def _increment_count(counts: dict[str, int], key: str) -> None:
+    counts[str(key)] = int(counts.get(str(key), 0)) + 1
 
 
 def _rank_and_filter_width_group_choices(
@@ -4125,7 +4209,8 @@ def _sample_width_group_variables(
     bucket = _structured_width_bucket(search_space, target, layer_index)
     if not bucket:
         raise ValueError(f"structured width sampling has no groups for target={target!r} layer={layer_index}")
-    budget = _structured_width_budget(width_keep_ratio, bucket, search_space.width_group_max_groups_per_trial)
+    max_groups = _width_group_max_groups_for_target(search_space, target)
+    budget = _structured_width_budget(width_keep_ratio, bucket, max_groups)
     group_count = int(budget["realized_group_count"])
     max_group_count = int(budget["group_count_cap"])
     if group_count <= 0 or group_count > max_group_count:
@@ -4175,7 +4260,8 @@ def _sample_width_group_slots(
     available_choices = _structured_width_available_choices(search_space, target_choices)
     if not available_choices:
         raise ValueError("structured width slot sampling has no eligible groups")
-    budget = _structured_width_budget(width_keep_ratio, available_choices, search_space.width_group_max_groups_per_trial)
+    max_groups = _width_group_max_groups_for_targets(search_space, target_choices)
+    budget = _structured_width_budget(width_keep_ratio, available_choices, max_groups)
     group_count = int(budget["realized_group_count"])
     max_group_count = int(budget["group_count_cap"])
     if group_count <= 0 or group_count > max_group_count:
@@ -4267,20 +4353,21 @@ def _duplicate_slot_pruned_params(
     duplicate_group_id: str,
 ) -> dict[str, object]:
     pruned = dict(params)
+    max_groups = _width_group_max_groups_for_targets(search_space, _structured_width_target_choices(search_space))
     pruned.update(
         {
             "width_structured": True,
             "width_group_slots_enabled": True,
             "width_group_ids": (),
             "width_group_count": 0,
-            "width_group_slot_count": int(search_space.width_group_max_groups_per_trial),
+            "width_group_slot_count": int(max_groups),
             "width_group_slots": (),
             "width_target_family": "duplicate_slot_sample",
             "width_layer_index": None,
             "width_duplicate_slot_group_id": str(duplicate_group_id),
             "width_budget_realized_group_count": 0,
             "width_budget_realized_affected_channels": 0,
-            "width_budget_group_count_cap": int(search_space.width_group_max_groups_per_trial),
+            "width_budget_group_count_cap": int(max_groups),
             "width_budget_cap_applied": False,
         }
     )
@@ -4295,7 +4382,7 @@ def _structured_width_available_choices(
     search_space: QwenMultiObjectiveSearchSpace,
     target_choices: Sequence[str],
 ) -> tuple[QwenStructuredWidthGroupChoice, ...]:
-    target_set = set(target_choices)
+    target_set = {target for target in target_choices if _width_group_max_groups_for_target(search_space, target) > 0}
     lower = search_space.width_group_layer_min
     upper = search_space.width_group_layer_max
     return tuple(
@@ -4353,10 +4440,30 @@ def _structured_width_choice_channel_count(choice: QwenStructuredWidthGroupChoic
     return max(1, int(getattr(choice, "affected_channel_count", 1) or 1))
 
 
+def _width_group_max_groups_for_target(search_space: QwenMultiObjectiveSearchSpace, target: str) -> int:
+    return int(
+        search_space.width_group_max_groups_per_trial_by_target.get(
+            str(target),
+            search_space.width_group_max_groups_per_trial,
+        )
+    )
+
+
+def _width_group_max_groups_for_targets(search_space: QwenMultiObjectiveSearchSpace, targets: Sequence[str]) -> int:
+    caps = [_width_group_max_groups_for_target(search_space, str(target)) for target in targets]
+    return max(caps, default=int(search_space.width_group_max_groups_per_trial))
+
+
 def _structured_width_target_choices(search_space: QwenMultiObjectiveSearchSpace) -> tuple[str, ...]:
     allowed = set(search_space.width_group_targets or search_space.width_targets)
     discovered = {choice.target for choice in search_space.width_group_choices}
-    return tuple(sorted(allowed & discovered))
+    return tuple(
+        sorted(
+            target
+            for target in allowed & discovered
+            if _width_group_max_groups_for_target(search_space, target) > 0
+        )
+    )
 
 
 def _width_keep_ratio_choices_for_target(search_space: QwenMultiObjectiveSearchSpace, target: str) -> tuple[float, ...]:
@@ -4367,6 +4474,8 @@ def _width_keep_ratio_choices_for_target(search_space: QwenMultiObjectiveSearchS
 
 
 def _structured_width_layer_choices(search_space: QwenMultiObjectiveSearchSpace, target: str) -> tuple[int, ...]:
+    if _width_group_max_groups_for_target(search_space, target) <= 0:
+        return ()
     lower = search_space.width_group_layer_min
     upper = search_space.width_group_layer_max
     layers = {
@@ -4384,6 +4493,8 @@ def _structured_width_bucket(
     target: str,
     layer_index: int,
 ) -> tuple[QwenStructuredWidthGroupChoice, ...]:
+    if _width_group_max_groups_for_target(search_space, target) <= 0:
+        return ()
     return tuple(
         sorted(
             (
@@ -4405,7 +4516,7 @@ def _width_keep_ratio_param_name(target: str) -> str:
 
 
 def _padded_structured_width_slot(search_space: QwenMultiObjectiveSearchSpace, slot_index: int) -> str:
-    width = max(1, len(str(max(1, int(search_space.width_group_max_groups_per_trial)))))
+    width = _structured_width_group_count_pad_width(search_space)
     return f"{slot_index:0{width}d}"
 
 
@@ -4456,8 +4567,14 @@ def _structured_width_layer_pad_width(search_space: QwenMultiObjectiveSearchSpac
 
 
 def _padded_structured_width_group_count(search_space: QwenMultiObjectiveSearchSpace, group_count: int) -> str:
-    width = max(1, len(str(max(1, int(search_space.width_group_max_groups_per_trial)))))
+    width = _structured_width_group_count_pad_width(search_space)
     return f"{group_count:0{width}d}"
+
+
+def _structured_width_group_count_pad_width(search_space: QwenMultiObjectiveSearchSpace) -> int:
+    caps = [int(search_space.width_group_max_groups_per_trial)]
+    caps.extend(int(value) for value in search_space.width_group_max_groups_per_trial_by_target.values())
+    return max(1, len(str(max(1, max(caps)))))
 
 
 def _structured_width_group_combination(
@@ -4501,12 +4618,20 @@ def _search_space_size(search_space: QwenMultiObjectiveSearchSpace) -> int:
                     continue
                 if search_space.width_group_slots_enabled:
                     choices = _structured_width_available_choices(search_space, (target,))
-                    budget = _structured_width_budget(float(ratio), choices, search_space.width_group_max_groups_per_trial)
+                    budget = _structured_width_budget(
+                        float(ratio),
+                        choices,
+                        _width_group_max_groups_for_target(search_space, target),
+                    )
                     width_choice_count += _combination_count(len(choices), int(budget["realized_group_count"]))
                     continue
                 for layer_index in _structured_width_layer_choices(search_space, target):
                     bucket = _structured_width_bucket(search_space, target, layer_index)
-                    budget = _structured_width_budget(float(ratio), bucket, search_space.width_group_max_groups_per_trial)
+                    budget = _structured_width_budget(
+                        float(ratio),
+                        bucket,
+                        _width_group_max_groups_for_target(search_space, target),
+                    )
                     width_choice_count += _combination_count(len(bucket), int(budget["realized_group_count"]))
         return depth_choice_count * width_choice_count
     for ratio in search_space.width_keep_ratios:
@@ -4514,14 +4639,23 @@ def _search_space_size(search_space: QwenMultiObjectiveSearchSpace) -> int:
             width_choice_count += 1
             continue
         if search_space.width_group_slots_enabled:
-            choices = _structured_width_available_choices(search_space, _structured_width_target_choices(search_space))
-            budget = _structured_width_budget(float(ratio), choices, search_space.width_group_max_groups_per_trial)
+            targets = _structured_width_target_choices(search_space)
+            choices = _structured_width_available_choices(search_space, targets)
+            budget = _structured_width_budget(
+                float(ratio),
+                choices,
+                _width_group_max_groups_for_targets(search_space, targets),
+            )
             width_choice_count += _combination_count(len(choices), int(budget["realized_group_count"]))
             continue
         for target in _structured_width_target_choices(search_space):
             for layer_index in _structured_width_layer_choices(search_space, target):
                 bucket = _structured_width_bucket(search_space, target, layer_index)
-                budget = _structured_width_budget(float(ratio), bucket, search_space.width_group_max_groups_per_trial)
+                budget = _structured_width_budget(
+                    float(ratio),
+                    bucket,
+                    _width_group_max_groups_for_target(search_space, target),
+                )
                 width_choice_count += _combination_count(len(bucket), int(budget["realized_group_count"]))
     return depth_choice_count * width_choice_count
 
@@ -5951,6 +6085,20 @@ def main(argv: list[str] | None = None) -> int:
         default=int(os.environ.get("SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL", "1")),
     )
     parser.add_argument(
+        "--width-group-max-groups-per-trial-by-target",
+        default=os.environ.get("SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET", ""),
+        help=(
+            "Optional semicolon-separated target-specific max group caps, "
+            "for example mlp=2;self_attn=0. Targets not listed fall back to --width-group-max-groups-per-trial."
+        ),
+    )
+    parser.add_argument(
+        "--width-materialization-policy",
+        choices=WIDTH_MATERIALIZATION_POLICIES,
+        default=os.environ.get("SLM_QWEN_WIDTH_MATERIALIZATION_POLICY", WIDTH_MATERIALIZATION_POLICY_HF_STRUCTURAL),
+        help="Width search materialization compatibility policy. Default: hf_structural.",
+    )
+    parser.add_argument(
         "--enable-width-group-slots",
         action="store_true",
         default=os.environ.get("SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED", "0") == "1",
@@ -6061,6 +6209,9 @@ def main(argv: list[str] | None = None) -> int:
                 width_group_layer_max=args.width_group_layer_max,
                 width_group_targets=_parse_optional_csv_values(args.width_group_targets),
                 width_group_max_groups_per_trial=args.width_group_max_groups_per_trial,
+                width_group_max_groups_per_trial_by_target=_parse_width_group_caps_by_target(
+                    args.width_group_max_groups_per_trial_by_target
+                ),
                 width_group_slots_enabled=args.enable_width_group_slots,
             ),
             tinybenchmarks_tasks=tuple(task.strip() for task in args.tinybenchmarks_tasks.split(",") if task.strip()),
@@ -6108,6 +6259,7 @@ def main(argv: list[str] | None = None) -> int:
             width_group_include_weight_magnitude=args.width_group_include_weight_magnitude,
             width_group_score_strategy=args.width_group_score_strategy,
             width_group_score_top_k_per_bucket=args.width_group_score_top_k_per_bucket,
+            width_materialization_policy=args.width_materialization_policy,
             allow_width_dense_fallback=args.allow_width_dense_fallback,
             adaptive_reject_learning_enabled=not args.disable_adaptive_reject_learning,
             adaptive_reject_pruning_enabled=args.enable_adaptive_reject_pruning,
@@ -6288,6 +6440,33 @@ def _parse_width_keep_ratios_by_target(value: str) -> dict[str, tuple[float, ...
         if not target:
             raise ValueError("width_keep_ratios_by_target target cannot be empty")
         parsed[target] = _parse_width_keep_ratios(ratios)
+    return parsed
+
+
+def _parse_width_group_caps_by_target(value: str) -> dict[str, int]:
+    if not value.strip():
+        return {}
+    parsed: dict[str, int] = {}
+    for raw_entry in value.split(";"):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        if "=" in entry:
+            target, raw_count = entry.split("=", 1)
+        elif ":" in entry:
+            target, raw_count = entry.split(":", 1)
+        else:
+            raise ValueError("width_group_max_groups_per_trial_by_target entries must use target=count syntax")
+        target = target.strip()
+        if not target:
+            raise ValueError("width_group_max_groups_per_trial_by_target target cannot be empty")
+        try:
+            count = int(raw_count.strip())
+        except ValueError as exc:
+            raise ValueError("width_group_max_groups_per_trial_by_target counts must be integers") from exc
+        if count < 0:
+            raise ValueError("width_group_max_groups_per_trial_by_target counts cannot be negative")
+        parsed[target] = count
     return parsed
 
 
@@ -6620,6 +6799,14 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         ),
         "width_pruning_group_map_path": report.width_pruning_group_map_path or "",
         "width_pruning_group_map_hash": report.width_pruning_group_map_hash or "",
+        "width_materialization_policy": str(report.width_search_parameters.get("width_materialization_policy", "")),
+        "allow_width_dense_fallback": str(report.run_parameters.get("allow_width_dense_fallback", "")).lower(),
+        "width_group_max_groups_per_trial_by_target": _mlflow_param_value(
+            report.width_search_parameters.get("width_group_max_groups_per_trial_by_target", {})
+        ),
+        "width_materialization_filter_summary": _mlflow_param_value(
+            report.width_search_parameters.get("width_materialization_filter_summary", {})
+        ),
         "exhausted_search_space": str(report.exhausted_search_space).lower(),
         "stop_reason": report.stop_reason,
     }
@@ -6668,6 +6855,27 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
         "summary.exhausted_search_space": float(report.exhausted_search_space),
         "summary.actual_duration_seconds": float(report.wall_clock_seconds),
         "summary.finalist_count": float(sum(1 for trial in report.trials if trial.finalist_candidate)),
+        "summary.width_group_choice_count": float(
+            report.width_search_parameters.get("width_group_choice_count", 0) or 0
+        ),
+        "summary.width_group_choice_count_raw": float(
+            dict(report.width_search_parameters.get("width_materialization_filter_summary", {}) or {}).get(
+                "raw_choice_count", 0
+            )
+            or 0
+        ),
+        "summary.width_group_choice_count_filtered": float(
+            dict(report.width_search_parameters.get("width_materialization_filter_summary", {}) or {}).get(
+                "filtered_choice_count", 0
+            )
+            or 0
+        ),
+        "summary.width_group_choice_count_excluded": float(
+            dict(report.width_search_parameters.get("width_materialization_filter_summary", {}) or {}).get(
+                "excluded_choice_count", 0
+            )
+            or 0
+        ),
         "summary.search_parallelism": float(
             _effective_search_parallelism(
                 QwenMultiObjectiveConfig(
@@ -7236,10 +7444,16 @@ def _width_search_parameters(config: QwenMultiObjectiveConfig) -> dict[str, obje
         "width_group_layer_min": space.width_group_layer_min,
         "width_group_layer_max": space.width_group_layer_max,
         "width_group_max_groups_per_trial": space.width_group_max_groups_per_trial,
+        "width_group_max_groups_per_trial_by_target": {
+            str(target): int(count)
+            for target, count in sorted(space.width_group_max_groups_per_trial_by_target.items())
+        },
         "width_group_slots_enabled": space.width_group_slots_enabled,
         "width_group_choice_count": len(space.width_group_choices),
         "width_group_score_strategy": config.width_group_score_strategy,
         "width_group_score_top_k_per_bucket": config.width_group_score_top_k_per_bucket,
+        "width_materialization_policy": config.width_materialization_policy,
+        "width_materialization_filter_summary": dict(config.width_materialization_filter_summary),
     }
 
 
@@ -7284,7 +7498,12 @@ def _adaptive_search_scope_payload(config: QwenMultiObjectiveConfig) -> dict[str
         "width_group_layer_max": space.width_group_layer_max,
         "width_group_targets": list(space.width_group_targets),
         "width_group_max_groups_per_trial": int(space.width_group_max_groups_per_trial),
+        "width_group_max_groups_per_trial_by_target": {
+            str(target): int(count)
+            for target, count in sorted(space.width_group_max_groups_per_trial_by_target.items())
+        },
         "width_group_slots_enabled": bool(space.width_group_slots_enabled),
+        "width_materialization_policy": config.width_materialization_policy,
         "adaptive_search_weight_dimensions": list(config.adaptive_search_weight_dimensions),
     }
 
@@ -7301,6 +7520,8 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "latency_calibration_enabled": config.latency_calibration_enabled,
         "latency_calibration_count": config.latency_calibration_count,
         "latency_calibration_pct_gap_threshold": config.latency_calibration_pct_gap_threshold,
+        "width_materialization_policy": config.width_materialization_policy,
+        "allow_width_dense_fallback": config.allow_width_dense_fallback,
         "kd_mode": config.kd_mode,
         "kd_epochs": config.kd_epochs,
         "kd_optimizer": config.kd_optimizer,
@@ -8904,6 +9125,20 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             f"| baseline GPUs / parallelism | {','.join(report.baseline_gpu_devices)}/{report.baseline_max_parallelism} |",
             f"| benchmark GPUs / parallelism | {','.join(report.benchmark_gpu_devices)}/{report.benchmark_max_parallelism} |",
             "",
+            "## Width Search Materialization Policy",
+            "",
+            "| Field | Value |",
+            "| --- | --- |",
+            f"| policy | {_format_report_value(report.width_search_parameters.get('width_materialization_policy'))} |",
+            f"| dense fallback allowed | {_format_report_value(report.run_parameters.get('allow_width_dense_fallback'))} |",
+            f"| max groups per trial | {_format_report_value(report.width_search_parameters.get('width_group_max_groups_per_trial'))} |",
+            f"| max groups per trial by target | {_format_report_value(report.width_search_parameters.get('width_group_max_groups_per_trial_by_target'))} |",
+            f"| raw group choices | {_format_report_value(dict(report.width_search_parameters.get('width_materialization_filter_summary', {}) or {}).get('raw_choice_count'))} |",
+            f"| filtered group choices | {_format_report_value(dict(report.width_search_parameters.get('width_materialization_filter_summary', {}) or {}).get('filtered_choice_count'))} |",
+            f"| excluded group choices | {_format_report_value(dict(report.width_search_parameters.get('width_materialization_filter_summary', {}) or {}).get('excluded_choice_count'))} |",
+            f"| counts by target | {_format_report_value(dict(report.width_search_parameters.get('width_materialization_filter_summary', {}) or {}).get('filtered_counts_by_target'))} |",
+            f"| excluded reasons | {_format_report_value(dict(report.width_search_parameters.get('width_materialization_filter_summary', {}) or {}).get('excluded_reasons'))} |",
+            "",
             "## Exit Decision",
             "",
             "| Field | Value |",
@@ -8968,6 +9203,8 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("latency_calibration_count cannot be negative")
     if config.latency_calibration_pct_gap_threshold < 0:
         raise ValueError("latency_calibration_pct_gap_threshold cannot be negative")
+    if config.width_materialization_policy not in WIDTH_MATERIALIZATION_POLICIES:
+        raise ValueError(f"width_materialization_policy must be one of {', '.join(WIDTH_MATERIALIZATION_POLICIES)}")
     if config.checkpoint_interval_trials < 0:
         raise ValueError("checkpoint_interval_trials cannot be negative")
     if config.checkpoint_interval_seconds < 0:
@@ -9032,6 +9269,13 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError(f"width_keep_ratios_by_target contains unknown width targets: {unknown_ratio_targets}")
     if config.search_space.width_group_max_groups_per_trial <= 0:
         raise ValueError("width_group_max_groups_per_trial must be positive")
+    unknown_cap_targets = sorted(
+        set(config.search_space.width_group_max_groups_per_trial_by_target) - set(config.search_space.width_targets)
+    )
+    if unknown_cap_targets:
+        raise ValueError(f"width_group_max_groups_per_trial_by_target contains unknown width targets: {unknown_cap_targets}")
+    if any(count < 0 for count in config.search_space.width_group_max_groups_per_trial_by_target.values()):
+        raise ValueError("width_group_max_groups_per_trial_by_target counts cannot be negative")
     if config.width_group_score_strategy not in ("none", "weight_magnitude"):
         raise ValueError("width_group_score_strategy must be one of none, weight_magnitude")
     if config.width_group_score_top_k_per_bucket is not None and config.width_group_score_top_k_per_bucket <= 0:
