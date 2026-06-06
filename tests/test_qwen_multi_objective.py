@@ -6069,8 +6069,14 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             artifact_uri="s3://candidate",
             recipe={"candidate_id": "trial-0"},
             metrics={
+                "search.latency_p50_seconds": 0.08,
                 "search.latency_p95_seconds": 0.1,
+                "search.tokens_per_second": 100.0,
+                "search.benchmark_iterations": 10.0,
+                "search.generated_tokens": 640.0,
+                "deployment.latency_p50_seconds": 0.2,
                 "deployment.latency_p95_seconds": 0.25,
+                "deployment.tokens_per_second": 80.0,
                 "materialization.retained_artifact": 1.0,
                 "benchmark.worker_failed": 1.0,
                 "kd.started_at": 100.0,
@@ -6117,6 +6123,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             latency_calibration_enabled=True,
             latency_calibration_count=3,
             min_free_disk_gb=50.0,
+            run_parameters={"benchmark_iterations": 10, "benchmark_max_new_tokens": 64},
             trials=(trial,),
         )
         fake_run = mock.MagicMock()
@@ -6180,6 +6187,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(metrics["summary.kd.wall_clock_total_seconds"], 12.5)
         self.assertEqual(payload["kd_timing_summary"]["wall_clock_total_seconds"], 12.5)
         self.assertEqual(payload["trials"][0]["kd_timing"]["kd.wall_clock_seconds"], 12.5)
+        self.assertEqual(payload["generation_latency_summary"][0]["latency_semantics"], "generation_complete")
+        self.assertEqual(payload["generation_latency_summary"][0]["max_tokens"], 64)
+        self.assertEqual(payload["generation_latency_summary"][0]["benchmark_iterations"], 10)
+        self.assertEqual(payload["generation_latency_summary"][0]["generated_tokens"], 640)
         self.assertEqual(tags["slm.run_status"], "completed")
         self.assertEqual(tags["slm.run_id"], "summary")
         self.assertEqual(tags["slm.job_name"], "summary-job")
@@ -6188,7 +6199,13 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(tags["slm.exit.reason"], "completed_without_candidate_failures")
         self.assertEqual(metrics["summary.pruning_runtime_exception_count"], 1.0)
         self.assertEqual(metrics["summary.quality_gate_rejection_count"], 0.0)
-        self.assertIn("slm_qwen_optimizer_trial_deployment_latency_p95_seconds", prometheus)
+        self.assertIn("slm_qwen_optimizer_generation_latency_seconds", prometheus)
+        self.assertIn('latency_source="search",quantile="0.95",max_tokens="64",benchmark_iterations="10"', prometheus)
+        self.assertIn('latency_source="deployment",quantile="0.95",max_tokens="64",benchmark_iterations="10"', prometheus)
+        self.assertIn("slm_qwen_optimizer_generation_throughput_tokens_per_second", prometheus)
+        self.assertIn("slm_qwen_optimizer_generation_latency_context", prometheus)
+        self.assertNotIn("slm_qwen_optimizer_trial_search_latency_p95_seconds", prometheus)
+        self.assertNotIn("slm_qwen_optimizer_trial_deployment_latency_p95_seconds", prometheus)
         self.assertIn("slm_qwen_optimizer_benchmark_worker_failed 1.0", prometheus)
         self.assertIn("slm_qwen_optimizer_exit_code 0.0", prometheus)
         self.assertIn("slm_qwen_optimizer_exit_classified_failures 0.0", prometheus)
@@ -6364,16 +6381,22 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             _write_reports(Path(directory), report, ())
             payload = json.loads((Path(directory) / "qwen-multi-objective-report.json").read_text(encoding="utf-8"))
             tradeoff = json.loads((Path(directory) / "qwen-ranked-tradeoff-table.json").read_text(encoding="utf-8"))
+            with (Path(directory) / "qwen-multi-objective-trials.csv").open(encoding="utf-8") as handle:
+                csv_rows = list(csv.DictReader(handle))
             markdown = (Path(directory) / "qwen-finalist-summary.md").read_text(encoding="utf-8")
 
         row = payload["finalist_performance_summary"][0]
         validation_row = payload["structural_materialization_validation_summary"][0]
+        generation_rows = payload["generation_latency_summary"]
         finalist_ids = {row["candidate_id"] for row in payload["finalist_performance_summary"]}
         self.assertEqual(payload["baseline_performance_summary"]["tinybenchmarks_composite_score"], 1.0)
         self.assertNotIn("failed-finalist", finalist_ids)
         self.assertEqual(payload["finalist_failure_summary"][0]["candidate_id"], "failed-finalist")
         self.assertEqual(row["accuracy_proportion_of_baseline"], 0.9)
         self.assertEqual(row["latency_proportion_of_baseline"], 0.5)
+        self.assertEqual(row["latency_semantics"], "generation_complete")
+        self.assertEqual(row["generation_max_tokens"], 64)
+        self.assertEqual(row["generation_benchmark_iterations"], 10)
         self.assertEqual(row["throughput_proportion_of_baseline"], 0.8)
         self.assertEqual(row["kd_knowledge_recovery_proportion"], 0.9)
         self.assertEqual(row["width_materialization"], "structural_tensor_surgery")
@@ -6384,12 +6407,29 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(row["latency_calibration_error_percent"], -19.354839)
         self.assertEqual(validation_row["width_materialization"], "structural_tensor_surgery")
         self.assertTrue(validation_row["latency_claim_ready"])
+        self.assertEqual(validation_row["latency_semantics"], "generation_complete")
+        self.assertEqual(validation_row["generation_max_tokens"], 64)
+        self.assertEqual(validation_row["generation_benchmark_iterations"], 10)
         self.assertEqual(validation_row["search_latency_p95_seconds"], 0.31)
         self.assertEqual(validation_row["deployment_latency_p95_seconds"], 0.25)
         self.assertEqual(validation_row["width_surgery_group_count"], 1.0)
+        self.assertEqual(csv_rows[0]["latency_semantics"], "generation_complete")
+        self.assertEqual(csv_rows[0]["generation_max_tokens"], "64")
+        self.assertEqual(csv_rows[0]["generation_benchmark_iterations"], "10")
         self.assertEqual(tradeoff[0]["width_materialization"], "structural_tensor_surgery")
         self.assertTrue(tradeoff[0]["latency_claim_ready"])
+        self.assertEqual(tradeoff[0]["latency_semantics"], "generation_complete")
+        self.assertEqual(tradeoff[0]["generation_max_tokens"], 64)
         self.assertEqual(tradeoff[0]["latency_calibration_error_percent"], -19.354839)
+        self.assertTrue(
+            any(
+                item["latency_source"] == "deployment"
+                and item["quantile"] == "0.95"
+                and item["max_tokens"] == 64
+                and item["benchmark_iterations"] == 10
+                for item in generation_rows
+            )
+        )
         self.assertIn("attn", row["pruning_intervention"])
         self.assertIn("group_ids [layer20-self_attn-head0]", row["pruning_intervention"])
         self.assertNotIn("groups 1", row["pruning_intervention"])
@@ -6409,6 +6449,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("attn", markdown)
         self.assertIn("topk-mlp", markdown)
         self.assertIn("Structural Materialization Validation", markdown)
+        self.assertIn("generation_complete", markdown)
+        self.assertIn("Max tokens", markdown)
         self.assertIn("structural_tensor_surgery", markdown)
         self.assertIn("Failed Finalists", markdown)
         self.assertIn("Exit Decision", markdown)
