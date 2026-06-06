@@ -3927,7 +3927,10 @@ def _suggest_adaptive_depth_layer(
 ) -> int:
     if layer_max < layer_min:
         raise ValueError("depth layer max cannot be less than min")
-    if state is None or not state.config.adaptive_search_weights_enabled or not hasattr(trial, "suggest_float"):
+    depth_weighting_enabled = state is not None and (
+        state.enabled_for("depth_layer") or state.enabled_for("depth_bucket")
+    )
+    if not depth_weighting_enabled or not hasattr(trial, "suggest_float"):
         return int(trial.suggest_int("depth_layer", layer_min, layer_max))
     choices = tuple(range(int(layer_min), int(layer_max) + 1))
     if not choices:

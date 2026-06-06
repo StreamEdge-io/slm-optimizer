@@ -5318,6 +5318,60 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("depth_removed_layer_count__adaptive_weighted_unit", trial.params)
         self.assertIn("depth_layer__adaptive_weighted_unit", trial.params)
 
+    def test_adaptive_search_weight_dimensions_can_disable_depth_layer_weighting(self):
+        state = _AdaptiveSearchWeightState(
+            QwenMultiObjectiveConfig(
+                adaptive_search_weight_min_samples=1,
+                adaptive_search_weight_dimensions=("width_keep_ratio", "width_target_family", "width_group_layer"),
+            )
+        )
+        state.observe(
+            QwenMultiObjectiveTrialResult(
+                trial_number=1,
+                candidate_id="observed-depth",
+                params={
+                    "depth_layer": 20,
+                    "depth_layers": (20,),
+                    "depth_removed_layer_count": 1,
+                    "width_keep_ratio": 0.9,
+                    "width_targets": ("self_attn",),
+                    "width_target_family": "self_attn",
+                    "width_layer_index": 20,
+                    "width_group_ids": ("layer20-self_attn-head0",),
+                },
+                benchmark_score=0.95,
+                latency_p95_seconds=0.2,
+                state="COMPLETE",
+                pareto_candidate=True,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            )
+        )
+
+        trial = ScriptedTrial(
+            int_choices={"depth_layer": 22},
+            float_choices={"depth_layer__adaptive_weighted_unit": 0.0},
+        )
+        params = sample_qwen_multi_objective_params(
+            trial,
+            QwenMultiObjectiveSearchSpace(
+                depth_layer_min=20,
+                depth_layer_max=22,
+                depth_layer_counts=(1,),
+                width_keep_ratios=(0.90,),
+                width_targets=("self_attn",),
+                width_group_choices=(
+                    QwenStructuredWidthGroupChoice("layer20-self_attn-head0", 20, "self_attn", 0),
+                    QwenStructuredWidthGroupChoice("layer21-self_attn-head0", 21, "self_attn", 0),
+                    QwenStructuredWidthGroupChoice("layer22-self_attn-head0", 22, "self_attn", 0),
+                ),
+            ),
+            adaptive_search_state=state,
+        )
+
+        self.assertEqual(params["depth_layer"], 22)
+        self.assertIn("depth_layer", trial.params)
+        self.assertNotIn("depth_layer__adaptive_weighted_unit", trial.params)
+
     def test_cli_accepts_adaptive_reject_controls_from_environment_and_args(self):
         with mock.patch.dict(
             "os.environ",
