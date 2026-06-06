@@ -152,6 +152,24 @@ spec:
               if [[ "${SLM_QWEN_ADAPTIVE_REJECT_PRUNING_ENABLED:-0}" == "1" ]]; then
                 adaptive_reject_args+=(--enable-adaptive-reject-pruning)
               fi
+              adaptive_search_weight_args=(
+                --adaptive-search-weight-min-samples "$SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_MIN_SAMPLES"
+                --adaptive-search-weight-reward-weight "$SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_REWARD_WEIGHT"
+                --adaptive-search-weight-reject-weight "$SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_REJECT_WEIGHT"
+                --adaptive-search-weight-exploration-weight "$SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_EXPLORATION_WEIGHT"
+                --adaptive-search-weight-coverage-weight "$SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_COVERAGE_WEIGHT"
+                --adaptive-search-weight-min-weight "$SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_MIN_WEIGHT"
+                --adaptive-search-weight-max-weight "$SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_MAX_WEIGHT"
+                --adaptive-search-weight-hard-prune-min-samples "$SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNE_MIN_SAMPLES"
+                --adaptive-search-weight-hard-prune-reject-rate "$SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNE_REJECT_RATE"
+                --adaptive-search-weight-dimensions "$SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_DIMENSIONS"
+              )
+              if [[ "${SLM_QWEN_ADAPTIVE_SEARCH_WEIGHTS_ENABLED:-1}" == "0" ]]; then
+                adaptive_search_weight_args+=(--disable-adaptive-search-weights)
+              fi
+              if [[ "${SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNING_ENABLED:-0}" == "1" ]]; then
+                adaptive_search_weight_args+=(--enable-adaptive-search-weight-hard-pruning)
+              fi
 
               PYTHONPATH="${PYTHONPATH:-src}" python3 -m slm_optimizer.optimization.qwen_multi_objective \
                 --run-id "$SLM_QWEN_MULTI_RUN_ID" \
@@ -196,6 +214,7 @@ spec:
                 "${tinybench_args[@]}" \
                 "${fail_hard_args[@]}" \
                 "${adaptive_reject_args[@]}" \
+                "${adaptive_search_weight_args[@]}" \
                 "${width_group_args[@]}" \
                 "${depth_args[@]}" \
                 "${deadline_args[@]}"
@@ -346,6 +365,30 @@ spec:
               value: "__ADAPTIVE_REJECT_CONFIDENCE_THRESHOLD__"
             - name: SLM_QWEN_ADAPTIVE_REJECT_MAX_BIAS_MULTIPLIER
               value: "__ADAPTIVE_REJECT_MAX_BIAS_MULTIPLIER__"
+            - name: SLM_QWEN_ADAPTIVE_SEARCH_WEIGHTS_ENABLED
+              value: "__ADAPTIVE_SEARCH_WEIGHTS_ENABLED__"
+            - name: SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_MIN_SAMPLES
+              value: "__ADAPTIVE_SEARCH_WEIGHT_MIN_SAMPLES__"
+            - name: SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_REWARD_WEIGHT
+              value: "__ADAPTIVE_SEARCH_WEIGHT_REWARD_WEIGHT__"
+            - name: SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_REJECT_WEIGHT
+              value: "__ADAPTIVE_SEARCH_WEIGHT_REJECT_WEIGHT__"
+            - name: SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_EXPLORATION_WEIGHT
+              value: "__ADAPTIVE_SEARCH_WEIGHT_EXPLORATION_WEIGHT__"
+            - name: SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_COVERAGE_WEIGHT
+              value: "__ADAPTIVE_SEARCH_WEIGHT_COVERAGE_WEIGHT__"
+            - name: SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_MIN_WEIGHT
+              value: "__ADAPTIVE_SEARCH_WEIGHT_MIN_WEIGHT__"
+            - name: SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_MAX_WEIGHT
+              value: "__ADAPTIVE_SEARCH_WEIGHT_MAX_WEIGHT__"
+            - name: SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNING_ENABLED
+              value: "__ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNING_ENABLED__"
+            - name: SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNE_MIN_SAMPLES
+              value: "__ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNE_MIN_SAMPLES__"
+            - name: SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNE_REJECT_RATE
+              value: "__ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNE_REJECT_RATE__"
+            - name: SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_DIMENSIONS
+              value: "__ADAPTIVE_SEARCH_WEIGHT_DIMENSIONS__"
           volumeMounts:
             - name: huggingface-cache
               mountPath: "/home/streamedge/.cache/huggingface"

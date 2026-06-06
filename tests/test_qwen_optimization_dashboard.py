@@ -67,6 +67,9 @@ class QwenOptimizationDashboardTests(unittest.TestCase):
         self.assertIn("Adaptive Reject Depth Risk", titles)
         self.assertIn("Adaptive Reject Width Risk", titles)
         self.assertIn("Adaptive Reject Highest-Risk Regions", titles)
+        self.assertIn("Adaptive Search Weight Summary", titles)
+        self.assertIn("Adaptive Search Depth Weights", titles)
+        self.assertIn("Adaptive Search Width Weights", titles)
 
     def test_dashboard_uses_existing_toaster_datasources(self):
         dashboard = load_dashboard()
@@ -161,6 +164,27 @@ class QwenOptimizationDashboardTests(unittest.TestCase):
         self.assertIn('dimension=~"width_group_id|width_group_layer|width_target_family"', expressions)
         self.assertIn('action=~"bias|prune"', expressions)
 
+    def test_dashboard_includes_adaptive_search_weight_metrics(self):
+        dashboard = load_dashboard()
+        expressions = "\n".join(
+            target["expr"]
+            for panel in dashboard["panels"]
+            for target in panel.get("targets", [])
+        )
+        required_metrics = [
+            "slm_qwen_optimizer_adaptive_search_weights_enabled",
+            "slm_qwen_optimizer_adaptive_search_weight_regions",
+            "slm_qwen_optimizer_adaptive_search_weight_damped_regions",
+            "slm_qwen_optimizer_adaptive_search_weight_boosted_regions",
+            "slm_qwen_optimizer_adaptive_search_region_current_weight",
+        ]
+
+        for metric in required_metrics:
+            self.assertIn(metric, expressions)
+
+        self.assertIn('dimension=~"depth_removed_count|depth_bucket|depth_layer"', expressions)
+        self.assertIn('dimension=~"width_keep_ratio|width_target_family|width_group_layer"', expressions)
+
     def test_dashboard_panel_ids_are_unique_and_boolean_mappings_are_named(self):
         dashboard = load_dashboard()
         panel_ids = [panel["id"] for panel in dashboard["panels"]]
@@ -185,6 +209,8 @@ class QwenOptimizationDashboardTests(unittest.TestCase):
         self.assertIn("## Adaptive Reject Learning Panels", runbook)
         self.assertIn("Boolean-like fields render as `True` or `False`", runbook)
         self.assertIn("Adaptive Reject Highest-Risk Regions", runbook)
+        self.assertIn("## Adaptive Search Weight Panels", runbook)
+        self.assertIn("Adaptive Search Depth Weights", runbook)
 
 
 if __name__ == "__main__":
