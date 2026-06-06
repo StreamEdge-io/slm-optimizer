@@ -551,6 +551,8 @@ def _structural_width_groups_are_config_compatible(
         return False
     if len(set(removed_heads_by_layer.values())) != 1:
         return False
+    if not _selected_attention_groups_are_complete_kv_share_units(all_groups, selected_group_ids):
+        return False
     prunable_kv_keys = _fully_selected_attention_kv_keys(all_groups, selected_group_ids)
     removed_kv_heads_by_layer: dict[int, set[tuple[tuple[str, tuple[int, ...]], ...]]] = {}
     for group in attention_groups:
@@ -558,7 +560,15 @@ def _structural_width_groups_are_config_compatible(
         if kv_key is not None and kv_key in prunable_kv_keys:
             removed_kv_heads_by_layer.setdefault(group.layer_index, set()).add(kv_key)
     removed_kv_counts = [len(removed_kv_heads_by_layer.get(layer_index, set())) for layer_index in range(layer_count)]
-    return len(set(removed_kv_counts)) == 1
+    if len(set(removed_kv_counts)) != 1:
+        return False
+    return _remaining_attention_metadata_is_compatible(
+        model,
+        all_groups,
+        selected_group_ids,
+        layer_count,
+        removed_heads_by_layer,
+    )
 
 
 def _qwen_layer_count(model: Any) -> int:
@@ -859,6 +869,68 @@ def _fully_selected_attention_kv_keys(
             continue
         grouped.setdefault(key, set()).add(group.group_id)
     return {key for key, group_ids in grouped.items() if group_ids <= selected}
+
+
+def _selected_attention_groups_are_complete_kv_share_units(
+    groups: Sequence[QwenWidthPruningGroup],
+    selected_group_ids: Sequence[str],
+) -> bool:
+    selected = set(str(group_id) for group_id in selected_group_ids)
+    grouped: dict[tuple[int, tuple[tuple[str, tuple[int, ...]], ...]], set[str]] = {}
+    for group in groups:
+        if group.kind != "attention_head":
+            continue
+        kv_key = _attention_kv_share_key(group)
+        if kv_key is None:
+            continue
+        grouped.setdefault((int(group.layer_index), kv_key), set()).add(str(group.group_id))
+    for group_ids in grouped.values():
+        selected_in_unit = group_ids & selected
+        if selected_in_unit and selected_in_unit != group_ids:
+            return False
+    return True
+
+
+def _remaining_attention_metadata_is_compatible(
+    model: Any,
+    groups: Sequence[QwenWidthPruningGroup],
+    selected_group_ids: Sequence[str],
+    layer_count: int,
+    removed_heads_by_layer: Mapping[int, int],
+) -> bool:
+    selected = set(str(group_id) for group_id in selected_group_ids)
+    groups_by_layer: dict[int, list[QwenWidthPruningGroup]] = {}
+    for group in groups:
+        if group.kind == "attention_head":
+            groups_by_layer.setdefault(int(group.layer_index), []).append(group)
+    for layer_index in range(layer_count):
+        layer_groups = groups_by_layer.get(layer_index, [])
+        kv_keys = {_attention_kv_share_key(group) for group in layer_groups}
+        kv_keys.discard(None)
+        if not kv_keys:
+            continue
+        pruned_kv_keys = _fully_selected_attention_kv_keys(layer_groups, selected)
+        total_query_heads = _configured_attention_head_count(model, fallback=len(layer_groups))
+        total_kv_heads = _configured_kv_head_count(model, fallback=len(kv_keys))
+        remaining_query_heads = total_query_heads - int(removed_heads_by_layer.get(layer_index, 0))
+        remaining_kv_heads = total_kv_heads - len(pruned_kv_keys)
+        if remaining_query_heads <= 0 or remaining_kv_heads <= 0:
+            return False
+        if remaining_query_heads % remaining_kv_heads != 0:
+            return False
+    return True
+
+
+def _configured_attention_head_count(model: Any, *, fallback: int) -> int:
+    config = getattr(model, "config", None)
+    configured = getattr(config, "num_attention_heads", None)
+    return int(configured) if configured is not None else int(fallback)
+
+
+def _configured_kv_head_count(model: Any, *, fallback: int) -> int:
+    config = getattr(model, "config", None)
+    configured = getattr(config, "num_key_value_heads", None)
+    return int(configured) if configured is not None else int(fallback)
 
 
 def _update_attention_head_metadata(
