@@ -3636,12 +3636,14 @@ def _deployment_benchmark_metrics(benchmark: object) -> dict[str, float]:
         "deployment.latency_p50_seconds": float(getattr(benchmark, "latency_p50_seconds", 0.0)),
         "deployment.latency_p95_seconds": float(getattr(benchmark, "latency_p95_seconds")),
         "deployment.tokens_per_second": float(getattr(benchmark, "tokens_per_second", 0.0)),
+        "deployment.generated_tokens": float(getattr(benchmark, "generated_tokens", 0.0)),
         "deployment.gpu_memory_allocated_mb": float(getattr(benchmark, "gpu_memory_allocated_mb", 0.0)),
         "deployment.gpu_memory_peak_mb": float(getattr(benchmark, "gpu_memory_peak_mb", 0.0)),
         "deployment.load_time_seconds": float(getattr(benchmark, "load_time_seconds", 0.0)),
         "benchmark.latency_p50_seconds": float(getattr(benchmark, "latency_p50_seconds", 0.0)),
         "benchmark.latency_p95_seconds": float(getattr(benchmark, "latency_p95_seconds")),
         "benchmark.tokens_per_second": float(getattr(benchmark, "tokens_per_second", 0.0)),
+        "benchmark.generated_tokens": float(getattr(benchmark, "generated_tokens", 0.0)),
         "benchmark.gpu_memory_allocated_mb": float(getattr(benchmark, "gpu_memory_allocated_mb", 0.0)),
         "benchmark.gpu_memory_peak_mb": float(getattr(benchmark, "gpu_memory_peak_mb", 0.0)),
         "benchmark.load_time_seconds": float(getattr(benchmark, "load_time_seconds", 0.0)),
@@ -7401,7 +7403,9 @@ def _generation_latency_rows(report: QwenMultiObjectiveReport) -> list[dict[str,
                         latency_seconds=latency,
                         max_tokens=max_tokens,
                         benchmark_iterations=deployment_iterations,
-                        generated_tokens=_optional_int(trial.metrics.get("benchmark.generated_tokens")),
+                        generated_tokens=_optional_int(
+                            trial.metrics.get("deployment.generated_tokens", trial.metrics.get("benchmark.generated_tokens"))
+                        ),
                         tokens_per_second=_optional_float(
                             trial.metrics.get("deployment.tokens_per_second", trial.metrics.get("benchmark.tokens_per_second"))
                         ),
@@ -9801,7 +9805,8 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
                 f"slm_qwen_optimizer_generation_throughput_tokens_per_second{{{labels}}} "
                 f"{float(row['tokens_per_second'])}"
             )
-        lines.append(f"slm_qwen_optimizer_generation_latency_context{{{context_labels}}} 1.0")
+        context_value = float(row["max_tokens"]) if row["max_tokens"] is not None else 0.0
+        lines.append(f"slm_qwen_optimizer_generation_latency_context{{{context_labels}}} {context_value}")
     for trial in report.trials:
         failure_classification = str(trial.failure_details.get("classification", ""))
         failure_category = str(trial.failure_details.get("category", ""))

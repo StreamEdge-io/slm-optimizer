@@ -6077,6 +6077,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "deployment.latency_p50_seconds": 0.2,
                 "deployment.latency_p95_seconds": 0.25,
                 "deployment.tokens_per_second": 80.0,
+                "deployment.generated_tokens": 512.0,
                 "materialization.retained_artifact": 1.0,
                 "benchmark.worker_failed": 1.0,
                 "kd.started_at": 100.0,
@@ -6191,6 +6192,14 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(payload["generation_latency_summary"][0]["max_tokens"], 64)
         self.assertEqual(payload["generation_latency_summary"][0]["benchmark_iterations"], 10)
         self.assertEqual(payload["generation_latency_summary"][0]["generated_tokens"], 640)
+        self.assertTrue(
+            any(
+                item["latency_source"] == "deployment"
+                and item["quantile"] == "0.95"
+                and item["generated_tokens"] == 512
+                for item in payload["generation_latency_summary"]
+            )
+        )
         self.assertEqual(tags["slm.run_status"], "completed")
         self.assertEqual(tags["slm.run_id"], "summary")
         self.assertEqual(tags["slm.job_name"], "summary-job")
@@ -6202,8 +6211,11 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("slm_qwen_optimizer_generation_latency_seconds", prometheus)
         self.assertIn('latency_source="search",quantile="0.95",max_tokens="64",benchmark_iterations="10"', prometheus)
         self.assertIn('latency_source="deployment",quantile="0.95",max_tokens="64",benchmark_iterations="10"', prometheus)
+        self.assertIn('generated_tokens="512"', prometheus)
         self.assertIn("slm_qwen_optimizer_generation_throughput_tokens_per_second", prometheus)
         self.assertIn("slm_qwen_optimizer_generation_latency_context", prometheus)
+        self.assertIn("slm_qwen_optimizer_generation_latency_context{", prometheus)
+        self.assertIn("} 64.0", prometheus)
         self.assertNotIn("slm_qwen_optimizer_trial_search_latency_p95_seconds", prometheus)
         self.assertNotIn("slm_qwen_optimizer_trial_deployment_latency_p95_seconds", prometheus)
         self.assertIn("slm_qwen_optimizer_benchmark_worker_failed 1.0", prometheus)
