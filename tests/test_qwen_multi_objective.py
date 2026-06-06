@@ -703,9 +703,16 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertTrue(record.duplicate)
 
     def test_structured_width_group_slots_reject_duplicate_group_selection(self):
+        class DuplicateSlotTrial(ScriptedTrial):
+            def suggest_categorical(self, name, choices):
+                if name == "width_group_slot_2_group_id__target_mlp__layer_20":
+                    self.params[name] = "layer20-mlp-channel0"
+                    return "layer20-mlp-channel0"
+                return super().suggest_categorical(name, choices)
+
         with self.assertRaisesRegex(DuplicateStructuredWidthSlotSelection, "duplicate structured width group"):
             sample_qwen_multi_objective_params(
-                ScriptedTrial(
+                DuplicateSlotTrial(
                     categorical_choices={
                         "width_group_slot_1_target_family": "mlp",
                         "width_group_slot_1_layer_index__target_mlp": 20,
@@ -1192,6 +1199,43 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(params["width_target_family"], "mlp")
         self.assertEqual(params["width_group_ids"], ("layer20-mlp-channel0",))
         self.assertEqual(params["width_budget_group_count_cap"], 1)
+
+    def test_width_group_slot_sampling_enforces_per_target_caps(self):
+        class RecordingTrial(ScriptedTrial):
+            def __init__(self):
+                super().__init__(
+                    categorical_choices={
+                        "width_group_slot_1_target_family": "self_attn",
+                    }
+                )
+                self.choice_history = {}
+
+            def suggest_categorical(self, name, choices):
+                self.choice_history[name] = tuple(choices)
+                return super().suggest_categorical(name, choices)
+
+        search_space = QwenMultiObjectiveSearchSpace(
+            depth_layer_min=20,
+            depth_layer_max=20,
+            depth_layer_counts=(1,),
+            width_keep_ratios=(0.5,),
+            width_group_choices=(
+                QwenStructuredWidthGroupChoice("layer20-attn-head0", 20, "self_attn", 0),
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel0", 20, "mlp", 1),
+                QwenStructuredWidthGroupChoice("layer21-mlp-channel0", 21, "mlp", 2),
+            ),
+            width_group_max_groups_per_trial=2,
+            width_group_max_groups_per_trial_by_target={"self_attn": 1, "mlp": 2},
+            width_group_slots_enabled=True,
+        )
+        trial = RecordingTrial()
+
+        params = sample_qwen_multi_objective_params(trial, search_space)
+
+        self.assertEqual(trial.choice_history["width_group_slot_1_target_family"], ("mlp", "self_attn"))
+        self.assertEqual(trial.choice_history["width_group_slot_2_target_family"], ("mlp",))
+        self.assertEqual(params["width_group_ids"], ("layer20-attn-head0", "layer20-mlp-channel0"))
+        self.assertEqual(params["width_group_count"], 2)
 
     def test_structured_width_group_sampling_preserves_score_metadata(self):
         search_space = QwenMultiObjectiveSearchSpace(

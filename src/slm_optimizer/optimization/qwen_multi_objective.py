@@ -4268,9 +4268,18 @@ def _sample_width_group_slots(
         raise ValueError("structured width slot budget produced an invalid group count")
 
     selected_by_id: dict[str, QwenStructuredWidthGroupChoice] = {}
+    selected_count_by_target: dict[str, int] = {}
     slot_details: list[dict[str, object]] = []
     for slot_index in range(group_count):
         slot = _padded_structured_width_slot(search_space, slot_index + 1)
+        remaining_target_choices = _structured_width_remaining_target_choices(
+            search_space,
+            target_choices,
+            selected_count_by_target,
+            selected_by_id,
+        )
+        if not remaining_target_choices:
+            raise ValueError(f"structured width slot {slot} has no target family with remaining capacity")
         if target_family:
             target = str(target_family)
         else:
@@ -4280,12 +4289,12 @@ def _sample_width_group_slots(
                     adaptive_search_state,
                     "width_target_family",
                     _structured_width_slot_target_param_name(slot),
-                    target_choices,
+                    remaining_target_choices,
                 )
             )
-        layer_choices = _structured_width_layer_choices(search_space, target)
+        layer_choices = _structured_width_remaining_layer_choices(search_space, target, selected_by_id)
         if not layer_choices:
-            raise ValueError(f"structured width slot {slot} has no layers for target family {target!r}")
+            raise ValueError(f"structured width slot {slot} has no remaining layers for target family {target!r}")
         layer_index = int(
             _suggest_adaptive_categorical(
                 trial,
@@ -4295,9 +4304,9 @@ def _sample_width_group_slots(
                 layer_choices,
             )
         )
-        bucket = _structured_width_bucket(search_space, target, layer_index)
+        bucket = _structured_width_remaining_bucket(search_space, target, layer_index, selected_by_id)
         if not bucket:
-            raise ValueError(f"structured width slot {slot} has no groups for target={target!r} layer={layer_index}")
+            raise ValueError(f"structured width slot {slot} has no remaining groups for target={target!r} layer={layer_index}")
         group_id = str(
             trial.suggest_categorical(
                 _structured_width_slot_group_param_name(search_space, slot, target, layer_index),
@@ -4310,6 +4319,7 @@ def _sample_width_group_slots(
         if selected is None:
             raise ValueError(f"structured width slot {slot} selected unknown group: {group_id}")
         selected_by_id[group_id] = selected
+        selected_count_by_target[target] = selected_count_by_target.get(target, 0) + 1
         slot_details.append(
             {
                 "slot": int(slot_index + 1),
@@ -4438,6 +4448,43 @@ def _ceil_width_budget_channels(value: float) -> int:
 
 def _structured_width_choice_channel_count(choice: QwenStructuredWidthGroupChoice) -> int:
     return max(1, int(getattr(choice, "affected_channel_count", 1) or 1))
+
+
+def _structured_width_remaining_target_choices(
+    search_space: QwenMultiObjectiveSearchSpace,
+    target_choices: Sequence[str],
+    selected_count_by_target: Mapping[str, int],
+    selected_by_id: Mapping[str, QwenStructuredWidthGroupChoice],
+) -> tuple[str, ...]:
+    return tuple(
+        target
+        for target in target_choices
+        if int(selected_count_by_target.get(str(target), 0)) < _width_group_max_groups_for_target(search_space, str(target))
+        and bool(_structured_width_remaining_layer_choices(search_space, str(target), selected_by_id))
+    )
+
+
+def _structured_width_remaining_layer_choices(
+    search_space: QwenMultiObjectiveSearchSpace,
+    target: str,
+    selected_by_id: Mapping[str, QwenStructuredWidthGroupChoice],
+) -> tuple[int, ...]:
+    selected = set(selected_by_id)
+    return tuple(
+        layer
+        for layer in _structured_width_layer_choices(search_space, target)
+        if any(choice.group_id not in selected for choice in _structured_width_bucket(search_space, target, layer))
+    )
+
+
+def _structured_width_remaining_bucket(
+    search_space: QwenMultiObjectiveSearchSpace,
+    target: str,
+    layer_index: int,
+    selected_by_id: Mapping[str, QwenStructuredWidthGroupChoice],
+) -> tuple[QwenStructuredWidthGroupChoice, ...]:
+    selected = set(selected_by_id)
+    return tuple(choice for choice in _structured_width_bucket(search_space, target, layer_index) if choice.group_id not in selected)
 
 
 def _width_group_max_groups_for_target(search_space: QwenMultiObjectiveSearchSpace, target: str) -> int:
