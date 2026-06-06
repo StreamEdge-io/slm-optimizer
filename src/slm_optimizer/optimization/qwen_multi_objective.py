@@ -877,6 +877,7 @@ def _materialization_filtered_width_group_choices(
     group_map: QwenWidthPruningGroupMap,
 ) -> tuple[tuple[QwenStructuredWidthGroupChoice, ...], dict[str, object]]:
     raw_choices = _structured_width_group_choices_from_map(config, group_map)
+    raw_by_id = {choice.group_id: choice for choice in raw_choices}
     raw_counts = _width_group_choice_counts(raw_choices)
     summary: dict[str, object] = {
         "policy": config.width_materialization_policy,
@@ -916,7 +917,7 @@ def _materialization_filtered_width_group_choices(
             "width_materialization_policy=search_safe for exploratory dense-fallback runs"
         )
     # Preserve raw ordering/ranking metadata. Re-rank only after filtering-by-score has already happened.
-    return filtered, summary
+    return tuple(raw_by_id.get(choice.group_id, choice) for choice in filtered), summary
 
 
 def _hf_structural_materializable_group_ids(
@@ -932,7 +933,6 @@ def _hf_structural_materializable_group_ids(
         else:
             _increment_count(excluded, f"unsupported_group_kind:{group.kind}")
     return allowed, excluded
-
 
 def _uniform_attention_width_group_choices(
     config: QwenMultiObjectiveConfig,
