@@ -30,6 +30,7 @@ The dashboard covers:
 - candidate progress: candidate count, pass/fail signals, pipeline stage progress, and the current optimization stage
 - search metrics: trial volume, unique and duplicate recipes, finalist/materialization/calibration counts, failures, quality-gate rejects, trial latency, run duration, exit health, and disk guardrails
 - adaptive reject learning: learning/pruning flags, quality-gate rejects observed by the learner, biased/pruned region counts, reject-rate risk by depth and width region, and highest-risk region samples/rejects/actions
+- adaptive search weights: model-local depth/width sampling weights learned from reward, reject, coverage, and uncertainty evidence
 - candidate performance: latency p95 and throughput
 - Qwen KD: mode, device strategy, teacher/student placement, loss progress, duration, teacher-logit transfer p95/count/bytes, CUDA peer access, and KD memory peaks
 - resource health: GPU utilization and framebuffer memory
@@ -62,6 +63,17 @@ Interpretation:
 - `Adaptive Reject Depth Risk` ranks depth-layer and depth-bucket regions by reject rate.
 - `Adaptive Reject Width Risk` ranks width-group id, width-group layer, and width target family regions by reject rate.
 - `Adaptive Reject Highest-Risk Regions` shows samples, rejects, reject-rate confidence, and applied `bias` or `prune` actions for the highest-risk regions. Treat small-sample high rates as leads for inspection; the learner only acts after the configured minimum sample count and confidence threshold are met.
+
+## Adaptive Search Weight Panels
+
+The Adaptive Search Weight panels use the model-general weighting metrics from issue #351. These panels show what the optimizer learned during the current run; they do not encode Qwen-specific layer or target-family rules.
+
+Interpretation:
+
+- `Adaptive Search Weight Summary` shows whether soft weighting is enabled and how many regions are currently observed, damped, or boosted.
+- `Adaptive Search Depth Weights` shows learned weights for `depth_removed_count`, `depth_bucket`, and `depth_layer` regions. A lower weight means current run evidence reduced sampling pressure; it does not mean the layer is globally invalid for other models.
+- `Adaptive Search Width Weights` shows learned weights for `width_keep_ratio`, `width_target_family`, and `width_group_layer` regions.
+- Compare these panels with adaptive reject risk and finalist quality. High-reject but high-reward regions should remain explorable; low-reward, high-reject regions should gradually damp after enough samples.
 
 ## Apply
 

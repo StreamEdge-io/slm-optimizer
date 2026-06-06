@@ -104,6 +104,14 @@ BENCHMARK_WORKER_THREAD_ENV = {
     "OPENBLAS_NUM_THREADS": "1",
     "NUMEXPR_NUM_THREADS": "1",
 }
+ADAPTIVE_SEARCH_WEIGHT_DEFAULT_DIMENSIONS = (
+    "depth_removed_count",
+    "depth_bucket",
+    "depth_layer",
+    "width_keep_ratio",
+    "width_target_family",
+    "width_group_layer",
+)
 
 
 @dataclass(frozen=True)
@@ -208,6 +216,18 @@ class QwenMultiObjectiveConfig:
     adaptive_reject_min_samples: int = 50
     adaptive_reject_confidence_threshold: float = 0.85
     adaptive_reject_max_bias_multiplier: float = 0.5
+    adaptive_search_weights_enabled: bool = True
+    adaptive_search_weight_min_samples: int = 50
+    adaptive_search_weight_reward_weight: float = 1.0
+    adaptive_search_weight_reject_weight: float = 0.75
+    adaptive_search_weight_exploration_weight: float = 0.5
+    adaptive_search_weight_coverage_weight: float = 0.75
+    adaptive_search_weight_min_weight: float = 0.20
+    adaptive_search_weight_max_weight: float = 2.50
+    adaptive_search_weight_hard_pruning_enabled: bool = False
+    adaptive_search_weight_hard_prune_min_samples: int = 200
+    adaptive_search_weight_hard_prune_reject_rate: float = 0.95
+    adaptive_search_weight_dimensions: tuple[str, ...] = ADAPTIVE_SEARCH_WEIGHT_DEFAULT_DIMENSIONS
 
 
 @dataclass(frozen=True)
@@ -412,6 +432,7 @@ class QwenMultiObjectiveReport:
     width_search_parameters: Mapping[str, object] = field(default_factory=dict)
     run_parameters: Mapping[str, object] = field(default_factory=dict)
     runtime_environment: Mapping[str, str] = field(default_factory=dict)
+    adaptive_search_scope_identity: Mapping[str, object] = field(default_factory=dict)
     exit_decision: Mapping[str, object] = field(default_factory=dict)
     trials: tuple[QwenMultiObjectiveTrialResult, ...] = ()
     adaptive_reject_learning_enabled: bool = True
@@ -419,6 +440,18 @@ class QwenMultiObjectiveReport:
     adaptive_reject_min_samples: int = 50
     adaptive_reject_confidence_threshold: float = 0.85
     adaptive_reject_max_bias_multiplier: float = 0.5
+    adaptive_search_weights_enabled: bool = True
+    adaptive_search_weight_min_samples: int = 50
+    adaptive_search_weight_reward_weight: float = 1.0
+    adaptive_search_weight_reject_weight: float = 0.75
+    adaptive_search_weight_exploration_weight: float = 0.5
+    adaptive_search_weight_coverage_weight: float = 0.75
+    adaptive_search_weight_min_weight: float = 0.20
+    adaptive_search_weight_max_weight: float = 2.50
+    adaptive_search_weight_hard_pruning_enabled: bool = False
+    adaptive_search_weight_hard_prune_min_samples: int = 200
+    adaptive_search_weight_hard_prune_reject_rate: float = 0.95
+    adaptive_search_weight_dimensions: tuple[str, ...] = ADAPTIVE_SEARCH_WEIGHT_DEFAULT_DIMENSIONS
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -476,6 +509,7 @@ class QwenMultiObjectiveReport:
             "finalist_failure_summary": _finalist_failure_summary(self),
             "quality_assessment_summary": _quality_assessment_summary(self),
             "operational_summary": _operational_summary(self),
+            "adaptive_search_scope_identity": dict(self.adaptive_search_scope_identity),
             "stage_timing_summary": _stage_timing_summary(self),
             "kd_timing_summary": _kd_timing_summary(self.trials),
             "convergence_artifacts": _convergence_artifact_references(),
@@ -484,6 +518,8 @@ class QwenMultiObjectiveReport:
             "latency_calibration_artifacts": _latency_calibration_artifact_references(),
             "adaptive_reject_learning_summary": _adaptive_reject_learning_summary(self),
             "adaptive_reject_learning_artifacts": _adaptive_reject_artifact_references(),
+            "adaptive_search_weights_summary": _adaptive_search_weights_summary(self),
+            "adaptive_search_weights_artifacts": _adaptive_search_weight_artifact_references(),
             "trials": [trial.to_dict() for trial in self.trials],
         }
 
@@ -548,6 +584,7 @@ def run_qwen_multi_objective_optimization(
     deadline_gate = _deadline_gate(run_config, start)
     checkpoint_state = _CheckpointState(last_monotonic=start)
     adaptive_reject_state = _AdaptiveRejectLearningState(run_config)
+    adaptive_search_state = _AdaptiveSearchWeightState(run_config)
 
     if run_config.use_optuna:
         _emit_optimizer_stage("optuna_search", "start", run_config)
@@ -562,6 +599,7 @@ def run_qwen_multi_objective_optimization(
             checkpoint_state,
             baseline_metrics,
             adaptive_reject_state,
+            adaptive_search_state,
         )
         _emit_optimizer_stage("optuna_search", "complete", run_config, trial_count=len(trial_results))
     else:
@@ -569,7 +607,11 @@ def run_qwen_multi_objective_optimization(
         trial_number = 0
         while _should_start_next_trial(run_config, start, deadline_gate, trial_number, exhausted_search_space):
             trial = DeterministicTrial(trial_number)
-            params = sample_qwen_multi_objective_params(trial, run_config.search_space)
+            params = sample_qwen_multi_objective_params(
+                trial,
+                run_config.search_space,
+                adaptive_search_state=adaptive_search_state,
+            )
             deduped = _record_qwen_recipe(params, seen_recipe_keys, run_config.search_space)
             duplicate_candidate_count += int(deduped.duplicate)
             exhausted_search_space = exhausted_search_space or deduped.exhausted_search_space
@@ -590,6 +632,7 @@ def run_qwen_multi_objective_optimization(
             result = _annotate_search_space_metrics(result, deduped)
             trial_results.append(result)
             adaptive_reject_state.observe(result)
+            adaptive_search_state.observe(result)
             _maybe_materialize_checkpoint(
                 run_config,
                 trial_results,
@@ -677,11 +720,24 @@ def run_qwen_multi_objective_optimization(
         width_search_parameters=_width_search_parameters(run_config),
         run_parameters=_run_parameters(run_config),
         runtime_environment=_runtime_environment_summary(run_config),
+        adaptive_search_scope_identity=_adaptive_search_scope_identity(run_config),
         adaptive_reject_learning_enabled=run_config.adaptive_reject_learning_enabled,
         adaptive_reject_pruning_enabled=run_config.adaptive_reject_pruning_enabled,
         adaptive_reject_min_samples=run_config.adaptive_reject_min_samples,
         adaptive_reject_confidence_threshold=run_config.adaptive_reject_confidence_threshold,
         adaptive_reject_max_bias_multiplier=run_config.adaptive_reject_max_bias_multiplier,
+        adaptive_search_weights_enabled=run_config.adaptive_search_weights_enabled,
+        adaptive_search_weight_min_samples=run_config.adaptive_search_weight_min_samples,
+        adaptive_search_weight_reward_weight=run_config.adaptive_search_weight_reward_weight,
+        adaptive_search_weight_reject_weight=run_config.adaptive_search_weight_reject_weight,
+        adaptive_search_weight_exploration_weight=run_config.adaptive_search_weight_exploration_weight,
+        adaptive_search_weight_coverage_weight=run_config.adaptive_search_weight_coverage_weight,
+        adaptive_search_weight_min_weight=run_config.adaptive_search_weight_min_weight,
+        adaptive_search_weight_max_weight=run_config.adaptive_search_weight_max_weight,
+        adaptive_search_weight_hard_pruning_enabled=run_config.adaptive_search_weight_hard_pruning_enabled,
+        adaptive_search_weight_hard_prune_min_samples=run_config.adaptive_search_weight_hard_prune_min_samples,
+        adaptive_search_weight_hard_prune_reject_rate=run_config.adaptive_search_weight_hard_prune_reject_rate,
+        adaptive_search_weight_dimensions=run_config.adaptive_search_weight_dimensions,
         trials=ranked,
     )
     report = replace(report, exit_decision=_optimizer_exit_decision(report).to_dict())
@@ -3241,12 +3297,17 @@ def _emit_kd_telemetry(
     print(json.dumps(event, sort_keys=True), file=sys.stderr, flush=True)
 
 
-def sample_qwen_multi_objective_params(trial: object, search_space: QwenMultiObjectiveSearchSpace | None = None) -> dict[str, object]:
+def sample_qwen_multi_objective_params(
+    trial: object,
+    search_space: QwenMultiObjectiveSearchSpace | None = None,
+    *,
+    adaptive_search_state: _AdaptiveSearchWeightState | None = None,
+) -> dict[str, object]:
     """Sample one Qwen candidate from the constrained Epic 8 search space."""
 
     space = search_space or QwenMultiObjectiveSearchSpace()
     if _structured_width_sampling_enabled(space):
-        return _sample_structured_width_params(trial, space)
+        return _sample_structured_width_params(trial, space, adaptive_search_state=adaptive_search_state)
     candidates = _candidate_param_space(space)
     recipe_id = str(trial.suggest_categorical("recipe_id", tuple(candidate["recipe_id"] for candidate in candidates)))
     return dict(_candidate_by_recipe_id(candidates)[recipe_id])
@@ -3680,6 +3741,145 @@ class _AdaptiveRejectLearningState:
         )
 
 
+@dataclass
+class _AdaptiveSearchRegionStats:
+    sample_count: int = 0
+    reject_count: int = 0
+    pass_count: int = 0
+    reward_sum: float = 0.0
+    best_reward: float = 0.0
+    pareto_count: int = 0
+    finalist_count: int = 0
+
+
+@dataclass
+class _AdaptiveSearchWeightState:
+    config: QwenMultiObjectiveConfig
+    stats: dict[tuple[str, str], _AdaptiveSearchRegionStats] = field(default_factory=dict)
+    dimension_counts: dict[str, int] = field(default_factory=dict)
+
+    def enabled_for(self, dimension: str) -> bool:
+        return bool(self.config.adaptive_search_weights_enabled and dimension in self.config.adaptive_search_weight_dimensions)
+
+    def observe(self, result: QwenMultiObjectiveTrialResult) -> None:
+        if not self.config.adaptive_search_weights_enabled:
+            return
+        if _is_adaptive_reject_pruned(result):
+            return
+        is_reject = _is_quality_gate_rejection(result)
+        reward = _adaptive_search_reward(result)
+        for dimension, region in _adaptive_search_region_keys(result.params):
+            key = (dimension, region)
+            item = self.stats.setdefault(key, _AdaptiveSearchRegionStats())
+            item.sample_count += 1
+            self.dimension_counts[dimension] = self.dimension_counts.get(dimension, 0) + 1
+            if is_reject:
+                item.reject_count += 1
+            else:
+                item.pass_count += 1
+            if reward is not None:
+                item.reward_sum += reward
+                item.best_reward = max(item.best_reward, reward)
+            if result.pareto_candidate:
+                item.pareto_count += 1
+            if result.finalist_candidate:
+                item.finalist_count += 1
+
+    def weight(self, dimension: str, region: str, *, choice_count: int) -> float:
+        if not self.enabled_for(dimension):
+            return 1.0
+        row = self._weight_row(dimension, region, choice_count=choice_count)
+        return float(row["current_weight"])
+
+    def _weight_row(self, dimension: str, region: str, *, choice_count: int) -> dict[str, object]:
+        stats = self.stats.get((dimension, region), _AdaptiveSearchRegionStats())
+        sample_count = stats.sample_count
+        total = self.dimension_counts.get(dimension, 0)
+        expected_share = 1.0 / max(int(choice_count), 1)
+        observed_share = (sample_count / total) if total else 0.0
+        reject_rate = (stats.reject_count / sample_count) if sample_count else 0.0
+        pass_rate = (stats.pass_count / sample_count) if sample_count else 0.0
+        mean_reward = (stats.reward_sum / max(stats.pass_count, 1)) if stats.pass_count else 0.0
+        best_reward = stats.best_reward
+        reward_signal = max(best_reward, mean_reward)
+        uncertainty_signal = 1.0 / math.sqrt(sample_count + 1.0)
+
+        if sample_count and observed_share > 0:
+            coverage_term = (expected_share / observed_share) ** self.config.adaptive_search_weight_coverage_weight
+        else:
+            coverage_term = 1.0 + self.config.adaptive_search_weight_coverage_weight
+
+        if sample_count < self.config.adaptive_search_weight_min_samples:
+            reject_signal = 0.0
+            action = "explore"
+        else:
+            reject_signal = reject_rate
+            action = "observe"
+
+        if (
+            self.config.adaptive_search_weight_hard_pruning_enabled
+            and sample_count >= self.config.adaptive_search_weight_hard_prune_min_samples
+            and reject_rate >= self.config.adaptive_search_weight_hard_prune_reject_rate
+            and reward_signal <= 0.0
+        ):
+            weight = 0.0
+            action = "prune"
+        else:
+            raw_weight = (
+                coverage_term
+                * (
+                    1.0
+                    + self.config.adaptive_search_weight_reward_weight * reward_signal
+                    + self.config.adaptive_search_weight_exploration_weight * uncertainty_signal
+                )
+                * (1.0 - self.config.adaptive_search_weight_reject_weight * reject_signal)
+            )
+            weight = _clamp(
+                raw_weight,
+                self.config.adaptive_search_weight_min_weight,
+                self.config.adaptive_search_weight_max_weight,
+            )
+            if sample_count >= self.config.adaptive_search_weight_min_samples:
+                if weight < 0.95:
+                    action = "damp"
+                elif weight > 1.05:
+                    action = "boost"
+                else:
+                    action = "observe"
+
+        return {
+            "dimension": dimension,
+            "region": region,
+            "sample_count": sample_count,
+            "reject_count": stats.reject_count,
+            "pass_count": stats.pass_count,
+            "reject_rate": round(reject_rate, 6),
+            "pass_rate": round(pass_rate, 6),
+            "best_reward": round(best_reward, 6),
+            "mean_reward": round(mean_reward, 6),
+            "pareto_count": stats.pareto_count,
+            "finalist_count": stats.finalist_count,
+            "expected_share": round(expected_share, 6),
+            "observed_share": round(observed_share, 6),
+            "uncertainty_score": round(uncertainty_signal, 6),
+            "current_weight": round(weight, 6),
+            "action": action,
+        }
+
+
+def _adaptive_search_reward(result: QwenMultiObjectiveTrialResult) -> float | None:
+    if result.state != "COMPLETE":
+        return None
+    score = _optional_float(result.benchmark_score)
+    if score is None or not math.isfinite(score) or score <= 0.0:
+        return None
+    return score
+
+
+def _clamp(value: float, lower: float, upper: float) -> float:
+    return max(float(lower), min(float(upper), float(value)))
+
+
 def _record_qwen_recipe(
     params: Mapping[str, object],
     seen_recipe_keys: set[str],
@@ -3695,9 +3895,86 @@ def _structured_width_sampling_enabled(search_space: QwenMultiObjectiveSearchSpa
     return _width_pruning_requested(search_space) and bool(search_space.width_group_choices)
 
 
-def _sample_structured_width_params(trial: object, search_space: QwenMultiObjectiveSearchSpace) -> dict[str, object]:
+def _suggest_adaptive_categorical(
+    trial: object,
+    state: _AdaptiveSearchWeightState | None,
+    dimension: str,
+    name: str,
+    choices: Sequence[object],
+) -> object:
+    normalized = tuple(choices)
+    if not normalized:
+        raise ValueError(f"{name} choices cannot be empty")
+    if state is None or not state.enabled_for(dimension) or not hasattr(trial, "suggest_float"):
+        return trial.suggest_categorical(name, normalized)
+    weights = [
+        state.weight(dimension, _adaptive_search_region_label(dimension, choice), choice_count=len(normalized))
+        for choice in normalized
+    ]
+    if sum(weights) <= 0.0:
+        return trial.suggest_categorical(name, normalized)
+    unit = float(trial.suggest_float(f"{name}__adaptive_weighted_unit", 0.0, 1.0))
+    selected = _weighted_choice(normalized, weights, unit)
+    _record_trial_adaptive_choice(trial, name, selected)
+    return selected
+
+
+def _suggest_adaptive_depth_layer(
+    trial: object,
+    state: _AdaptiveSearchWeightState | None,
+    layer_min: int,
+    layer_max: int,
+) -> int:
+    if layer_max < layer_min:
+        raise ValueError("depth layer max cannot be less than min")
+    if state is None or not state.config.adaptive_search_weights_enabled or not hasattr(trial, "suggest_float"):
+        return int(trial.suggest_int("depth_layer", layer_min, layer_max))
+    choices = tuple(range(int(layer_min), int(layer_max) + 1))
+    if not choices:
+        raise ValueError("depth layer choices cannot be empty")
+    weights: list[float] = []
+    for layer in choices:
+        layer_weight = state.weight("depth_layer", str(layer), choice_count=len(choices))
+        bucket_weight = state.weight("depth_bucket", _adaptive_depth_bucket(layer), choice_count=3)
+        weights.append(layer_weight * bucket_weight)
+    if sum(weights) <= 0.0:
+        return int(trial.suggest_int("depth_layer", layer_min, layer_max))
+    unit = float(trial.suggest_float("depth_layer__adaptive_weighted_unit", 0.0, 1.0))
+    selected = int(_weighted_choice(choices, weights, unit))
+    _record_trial_adaptive_choice(trial, "depth_layer", selected)
+    return selected
+
+
+def _weighted_choice(choices: Sequence[object], weights: Sequence[float], unit: float) -> object:
+    total = sum(max(0.0, float(weight)) for weight in weights)
+    if total <= 0.0:
+        return choices[0]
+    threshold = _clamp(unit, 0.0, 1.0) * total
+    cumulative = 0.0
+    for choice, weight in zip(choices, weights):
+        cumulative += max(0.0, float(weight))
+        if threshold <= cumulative:
+            return choice
+    return choices[-1]
+
+
+def _record_trial_adaptive_choice(trial: object, name: str, value: object) -> None:
+    params = getattr(trial, "params", None)
+    if isinstance(params, dict):
+        params[name] = value
+
+
+def _sample_structured_width_params(
+    trial: object,
+    search_space: QwenMultiObjectiveSearchSpace,
+    *,
+    adaptive_search_state: _AdaptiveSearchWeightState | None = None,
+) -> dict[str, object]:
     depth_count = int(
-        trial.suggest_categorical(
+        _suggest_adaptive_categorical(
+            trial,
+            adaptive_search_state,
+            "depth_removed_count",
             "depth_removed_layer_count",
             tuple(sorted(set(int(count) for count in search_space.depth_layer_counts))),
         )
@@ -3705,7 +3982,14 @@ def _sample_structured_width_params(trial: object, search_space: QwenMultiObject
     depth_layer_max = search_space.depth_layer_max - depth_count + 1
     if depth_layer_max < search_space.depth_layer_min:
         raise ValueError("depth_removed_layer_count exceeds available depth layer range")
-    depth_layer = int(trial.suggest_int("depth_layer", search_space.depth_layer_min, depth_layer_max))
+    depth_layer = int(
+        _suggest_adaptive_depth_layer(
+            trial,
+            adaptive_search_state,
+            search_space.depth_layer_min,
+            depth_layer_max,
+        )
+    )
     depth_layers = tuple(range(depth_layer, depth_layer + depth_count))
     target_ratio_mode = bool(search_space.width_keep_ratios_by_target)
     sampled_width_target_family: str | None = None
@@ -3713,17 +3997,36 @@ def _sample_structured_width_params(trial: object, search_space: QwenMultiObject
         target_choices = _structured_width_target_choices(search_space)
         if not target_choices:
             raise ValueError("target-specific width keep ratio sampling has no enabled target families")
-        sampled_width_target_family = str(trial.suggest_categorical("width_target_family", target_choices))
+        sampled_width_target_family = str(
+            _suggest_adaptive_categorical(
+                trial,
+                adaptive_search_state,
+                "width_target_family",
+                "width_target_family",
+                target_choices,
+            )
+        )
         ratio_choices = _width_keep_ratio_choices_for_target(search_space, sampled_width_target_family)
         width_keep_ratio = float(
-            trial.suggest_categorical(
+            _suggest_adaptive_categorical(
+                trial,
+                adaptive_search_state,
+                "width_keep_ratio",
                 _width_keep_ratio_param_name(sampled_width_target_family),
                 ratio_choices,
             )
         )
         width_keep_ratio_source = "target"
     else:
-        width_keep_ratio = float(trial.suggest_categorical("width_keep_ratio", tuple(search_space.width_keep_ratios)))
+        width_keep_ratio = float(
+            _suggest_adaptive_categorical(
+                trial,
+                adaptive_search_state,
+                "width_keep_ratio",
+                "width_keep_ratio",
+                tuple(search_space.width_keep_ratios),
+            )
+        )
         width_keep_ratio_source = "global"
     active_width_targets = (sampled_width_target_family,) if sampled_width_target_family else tuple(search_space.width_targets)
     params: dict[str, object] = {
@@ -3745,6 +4048,7 @@ def _sample_structured_width_params(trial: object, search_space: QwenMultiObject
                 search_space,
                 width_keep_ratio,
                 target_family=sampled_width_target_family,
+                adaptive_search_state=adaptive_search_state,
             )
         except DuplicateStructuredWidthSlotSelection as exc:
             exc.partial_params = _duplicate_slot_pruned_params(params, search_space, exc.group_id)
@@ -3774,6 +4078,7 @@ def _sample_width_group_variables(
     width_keep_ratio: float,
     *,
     target_family: str | None = None,
+    adaptive_search_state: _AdaptiveSearchWeightState | None = None,
 ) -> dict[str, object]:
     if search_space.width_group_slots_enabled:
         return _sample_width_group_slots(
@@ -3781,19 +4086,31 @@ def _sample_width_group_variables(
             search_space,
             width_keep_ratio,
             target_family=target_family,
+            adaptive_search_state=adaptive_search_state,
         )
     if target_family is None:
         target_choices = _structured_width_target_choices(search_space)
         if not target_choices:
             raise ValueError("structured width sampling has no enabled target families")
-        target = str(trial.suggest_categorical("width_target_family", target_choices))
+        target = str(
+            _suggest_adaptive_categorical(
+                trial,
+                adaptive_search_state,
+                "width_target_family",
+                "width_target_family",
+                target_choices,
+            )
+        )
     else:
         target = str(target_family)
     target_layer_choices = _structured_width_layer_choices(search_space, target)
     if not target_layer_choices:
         raise ValueError(f"structured width sampling has no groups for target family {target!r}")
     layer_index = int(
-        trial.suggest_categorical(
+        _suggest_adaptive_categorical(
+            trial,
+            adaptive_search_state,
+            "width_group_layer",
             _structured_width_layer_param_name(target),
             target_layer_choices,
         )
@@ -3843,6 +4160,7 @@ def _sample_width_group_slots(
     width_keep_ratio: float,
     *,
     target_family: str | None = None,
+    adaptive_search_state: _AdaptiveSearchWeightState | None = None,
 ) -> dict[str, object]:
     target_choices = (str(target_family),) if target_family else _structured_width_target_choices(search_space)
     if not target_choices:
@@ -3864,7 +4182,10 @@ def _sample_width_group_slots(
             target = str(target_family)
         else:
             target = str(
-                trial.suggest_categorical(
+                _suggest_adaptive_categorical(
+                    trial,
+                    adaptive_search_state,
+                    "width_target_family",
                     _structured_width_slot_target_param_name(slot),
                     target_choices,
                 )
@@ -3873,7 +4194,10 @@ def _sample_width_group_slots(
         if not layer_choices:
             raise ValueError(f"structured width slot {slot} has no layers for target family {target!r}")
         layer_index = int(
-            trial.suggest_categorical(
+            _suggest_adaptive_categorical(
+                trial,
+                adaptive_search_state,
+                "width_group_layer",
                 _structured_width_slot_layer_param_name(slot, target),
                 layer_choices,
             )
@@ -4411,6 +4735,23 @@ def _adaptive_reject_region_keys(params: Mapping[str, object]) -> tuple[tuple[st
     return tuple(dict.fromkeys(keys))
 
 
+def _adaptive_search_region_keys(params: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (dimension, region)
+        for dimension, region in _adaptive_reject_region_keys(params)
+        if dimension in ADAPTIVE_SEARCH_WEIGHT_DEFAULT_DIMENSIONS
+    )
+
+
+def _adaptive_search_region_label(dimension: str, value: object) -> str:
+    if dimension == "width_keep_ratio":
+        try:
+            return _adaptive_ratio_label(float(value))
+        except (TypeError, ValueError):
+            return str(value)
+    return str(value)
+
+
 def _adaptive_depth_bucket(layer: int) -> str:
     if int(layer) <= 22:
         return "early"
@@ -4525,6 +4866,7 @@ def _run_optuna_trials(
     checkpoint_state: _CheckpointState,
     baseline_metrics: Mapping[str, float],
     adaptive_reject_state: _AdaptiveRejectLearningState,
+    adaptive_search_state: "_AdaptiveSearchWeightState",
 ) -> tuple[int, bool]:
     try:
         import optuna
@@ -4554,13 +4896,18 @@ def _run_optuna_trials(
             study,
             optuna,
             adaptive_reject_state,
+            adaptive_search_state,
         )
 
     def objective(trial: object) -> tuple[float, float]:
         nonlocal duplicate_candidate_count
         nonlocal exhausted_search_space
         try:
-            params = sample_qwen_multi_objective_params(trial, config.search_space)
+            params = sample_qwen_multi_objective_params(
+                trial,
+                config.search_space,
+                adaptive_search_state=adaptive_search_state,
+            )
         except DuplicateStructuredWidthSlotSelection as exc:
             result = _duplicate_slot_pruned_trial_result(
                 int(getattr(trial, "number")),
@@ -4601,6 +4948,7 @@ def _run_optuna_trials(
         result = _annotate_search_space_metrics(result, deduped)
         trial_results.append(result)
         adaptive_reject_state.observe(result)
+        adaptive_search_state.observe(result)
         return result.benchmark_score, result.latency_p95_seconds
 
     while _should_start_next_trial(config, start_monotonic, deadline_gate, len(trial_results), exhausted_search_space):
@@ -4627,6 +4975,7 @@ def _run_optuna_trials_parallel(
     study: object,
     optuna: object,
     adaptive_reject_state: _AdaptiveRejectLearningState,
+    adaptive_search_state: "_AdaptiveSearchWeightState",
 ) -> tuple[int, bool]:
     worker_count = _effective_search_parallelism(config, config.trial_count)
     devices = config.search_gpu_devices[:worker_count]
@@ -4661,7 +5010,11 @@ def _run_optuna_trials_parallel(
             worker_index = idle_workers.pop(0)
             trial = study.ask()
             try:
-                params = sample_qwen_multi_objective_params(trial, config.search_space)
+                params = sample_qwen_multi_objective_params(
+                    trial,
+                    config.search_space,
+                    adaptive_search_state=adaptive_search_state,
+                )
             except DuplicateStructuredWidthSlotSelection as exc:
                 trial_number = int(getattr(trial, "number"))
                 result = _duplicate_slot_pruned_trial_result(trial_number, exc.partial_params, config, exc)
@@ -4766,6 +5119,7 @@ def _run_optuna_trials_parallel(
             _log_search_worker_assignment_to_mlflow(config, result)
             trial_results.append(result)
             adaptive_reject_state.observe(result)
+            adaptive_search_state.observe(result)
             study.tell(trial, values=(result.benchmark_score, result.latency_p95_seconds))
             _maybe_materialize_checkpoint(
                 config,
@@ -5498,6 +5852,70 @@ def main(argv: list[str] | None = None) -> int:
         default=float(os.environ.get("SLM_QWEN_ADAPTIVE_REJECT_MAX_BIAS_MULTIPLIER", "0.5")),
         help="Objective score multiplier applied to high-risk regions in bias-only mode. Default: 0.5.",
     )
+    parser.add_argument(
+        "--disable-adaptive-search-weights",
+        action="store_true",
+        default=os.environ.get("SLM_QWEN_ADAPTIVE_SEARCH_WEIGHTS_ENABLED", "1") == "0",
+        help="Disable adaptive depth/width search weights. Default: enabled.",
+    )
+    parser.add_argument(
+        "--adaptive-search-weight-min-samples",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_MIN_SAMPLES", "50")),
+    )
+    parser.add_argument(
+        "--adaptive-search-weight-reward-weight",
+        type=float,
+        default=float(os.environ.get("SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_REWARD_WEIGHT", "1.0")),
+    )
+    parser.add_argument(
+        "--adaptive-search-weight-reject-weight",
+        type=float,
+        default=float(os.environ.get("SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_REJECT_WEIGHT", "0.75")),
+    )
+    parser.add_argument(
+        "--adaptive-search-weight-exploration-weight",
+        type=float,
+        default=float(os.environ.get("SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_EXPLORATION_WEIGHT", "0.5")),
+    )
+    parser.add_argument(
+        "--adaptive-search-weight-coverage-weight",
+        type=float,
+        default=float(os.environ.get("SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_COVERAGE_WEIGHT", "0.75")),
+    )
+    parser.add_argument(
+        "--adaptive-search-weight-min-weight",
+        type=float,
+        default=float(os.environ.get("SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_MIN_WEIGHT", "0.20")),
+    )
+    parser.add_argument(
+        "--adaptive-search-weight-max-weight",
+        type=float,
+        default=float(os.environ.get("SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_MAX_WEIGHT", "2.50")),
+    )
+    parser.add_argument(
+        "--enable-adaptive-search-weight-hard-pruning",
+        action="store_true",
+        default=os.environ.get("SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNING_ENABLED", "0") == "1",
+        help="Enable hard-pruning for adaptive search weight regions. Default: disabled.",
+    )
+    parser.add_argument(
+        "--adaptive-search-weight-hard-prune-min-samples",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNE_MIN_SAMPLES", "200")),
+    )
+    parser.add_argument(
+        "--adaptive-search-weight-hard-prune-reject-rate",
+        type=float,
+        default=float(os.environ.get("SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNE_REJECT_RATE", "0.95")),
+    )
+    parser.add_argument(
+        "--adaptive-search-weight-dimensions",
+        default=os.environ.get(
+            "SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_DIMENSIONS",
+            ",".join(ADAPTIVE_SEARCH_WEIGHT_DEFAULT_DIMENSIONS),
+        ),
+    )
     parser.add_argument("--mlflow-tracking-uri")
     parser.add_argument("--mlflow-experiment-name", default="qwen-multi-objective")
     parser.add_argument("--disable-width-group-discovery", action="store_true")
@@ -5689,6 +6107,21 @@ def main(argv: list[str] | None = None) -> int:
             adaptive_reject_min_samples=args.adaptive_reject_min_samples,
             adaptive_reject_confidence_threshold=args.adaptive_reject_confidence_threshold,
             adaptive_reject_max_bias_multiplier=args.adaptive_reject_max_bias_multiplier,
+            adaptive_search_weights_enabled=not args.disable_adaptive_search_weights,
+            adaptive_search_weight_min_samples=args.adaptive_search_weight_min_samples,
+            adaptive_search_weight_reward_weight=args.adaptive_search_weight_reward_weight,
+            adaptive_search_weight_reject_weight=args.adaptive_search_weight_reject_weight,
+            adaptive_search_weight_exploration_weight=args.adaptive_search_weight_exploration_weight,
+            adaptive_search_weight_coverage_weight=args.adaptive_search_weight_coverage_weight,
+            adaptive_search_weight_min_weight=args.adaptive_search_weight_min_weight,
+            adaptive_search_weight_max_weight=args.adaptive_search_weight_max_weight,
+            adaptive_search_weight_hard_pruning_enabled=args.enable_adaptive_search_weight_hard_pruning,
+            adaptive_search_weight_hard_prune_min_samples=args.adaptive_search_weight_hard_prune_min_samples,
+            adaptive_search_weight_hard_prune_reject_rate=args.adaptive_search_weight_hard_prune_reject_rate,
+            adaptive_search_weight_dimensions=_parse_csv_values(
+                args.adaptive_search_weight_dimensions,
+                field_name="adaptive_search_weight_dimensions",
+            ),
         )
     )
     print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
@@ -6122,6 +6555,13 @@ def _log_report_summary_to_mlflow(config: QwenMultiObjectiveConfig, report: Qwen
                 elif hasattr(mlflow, "log_artifacts"):
                     mlflow.log_artifacts(str(artifact_path.parent), artifact_path="qwen-adaptive-reject-learning")
                     break
+        for artifact_path in _adaptive_search_weight_artifact_paths(config.output_dir):
+            if artifact_path.exists():
+                if hasattr(mlflow, "log_artifact"):
+                    mlflow.log_artifact(str(artifact_path), artifact_path="qwen-adaptive-search-weights")
+                elif hasattr(mlflow, "log_artifacts"):
+                    mlflow.log_artifacts(str(artifact_path.parent), artifact_path="qwen-adaptive-search-weights")
+                    break
 
 
 def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
@@ -6155,6 +6595,22 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "adaptive_reject_min_samples": str(report.adaptive_reject_min_samples),
         "adaptive_reject_confidence_threshold": str(report.adaptive_reject_confidence_threshold),
         "adaptive_reject_max_bias_multiplier": str(report.adaptive_reject_max_bias_multiplier),
+        "adaptive_search_weights_enabled": str(report.adaptive_search_weights_enabled).lower(),
+        "adaptive_search_weight_min_samples": str(report.adaptive_search_weight_min_samples),
+        "adaptive_search_weight_reward_weight": str(report.adaptive_search_weight_reward_weight),
+        "adaptive_search_weight_reject_weight": str(report.adaptive_search_weight_reject_weight),
+        "adaptive_search_weight_exploration_weight": str(report.adaptive_search_weight_exploration_weight),
+        "adaptive_search_weight_coverage_weight": str(report.adaptive_search_weight_coverage_weight),
+        "adaptive_search_weight_min_weight": str(report.adaptive_search_weight_min_weight),
+        "adaptive_search_weight_max_weight": str(report.adaptive_search_weight_max_weight),
+        "adaptive_search_weight_hard_pruning_enabled": str(report.adaptive_search_weight_hard_pruning_enabled).lower(),
+        "adaptive_search_weight_hard_prune_min_samples": str(report.adaptive_search_weight_hard_prune_min_samples),
+        "adaptive_search_weight_hard_prune_reject_rate": str(report.adaptive_search_weight_hard_prune_reject_rate),
+        "adaptive_search_weight_dimensions": ",".join(report.adaptive_search_weight_dimensions),
+        "adaptive_search_scope_model_id": str(report.adaptive_search_scope_identity.get("model_id", report.model_id)),
+        "adaptive_search_scope_search_space_hash": str(
+            report.adaptive_search_scope_identity.get("search_space_hash", "")
+        ),
         "width_pruning_group_map_path": report.width_pruning_group_map_path or "",
         "width_pruning_group_map_hash": report.width_pruning_group_map_hash or "",
         "exhausted_search_space": str(report.exhausted_search_space).lower(),
@@ -6279,6 +6735,7 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
     metrics["disk.min_free_gb"] = report.min_free_disk_gb
     metrics.update(_latency_calibration_summary_metrics(report))
     metrics.update(_adaptive_reject_summary_metrics(report))
+    metrics.update(_adaptive_search_weight_summary_metrics(report))
     metrics.update({f"summary.{key}": value for key, value in report.baseline_metrics.items()})
     return metrics
 
@@ -6770,6 +7227,52 @@ def _width_search_parameters(config: QwenMultiObjectiveConfig) -> dict[str, obje
     }
 
 
+def _adaptive_search_scope_identity(config: QwenMultiObjectiveConfig) -> dict[str, object]:
+    payload = _adaptive_search_scope_payload(config)
+    search_space_hash = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+    return {
+        "model_id": config.model_id,
+        "search_space_hash": search_space_hash,
+        "search_space_hash_prefix": search_space_hash[:12],
+        "adaptive_dimensions": list(config.adaptive_search_weight_dimensions),
+    }
+
+
+def _adaptive_search_scope_payload(config: QwenMultiObjectiveConfig) -> dict[str, object]:
+    space = config.search_space
+    return {
+        "model_id": config.model_id,
+        "depth_layer_min": space.depth_layer_min,
+        "depth_layer_max": space.depth_layer_max,
+        "depth_layer_counts": [int(count) for count in space.depth_layer_counts],
+        "width_keep_ratios": [float(ratio) for ratio in space.width_keep_ratios],
+        "width_keep_ratios_by_target": {
+            str(target): [float(ratio) for ratio in ratios]
+            for target, ratios in sorted(space.width_keep_ratios_by_target.items())
+        },
+        "width_targets": list(space.width_targets),
+        "width_group_ids": list(space.width_group_ids),
+        "width_group_choices": [
+            {
+                "group_id": choice.group_id,
+                "layer_index": int(choice.layer_index),
+                "target": choice.target,
+                "ordinal": int(choice.ordinal),
+                "affected_channel_count": int(choice.affected_channel_count),
+                "score": choice.score,
+                "score_rank": choice.score_rank,
+            }
+            for choice in space.width_group_choices
+        ],
+        "width_group_layer_min": space.width_group_layer_min,
+        "width_group_layer_max": space.width_group_layer_max,
+        "width_group_targets": list(space.width_group_targets),
+        "width_group_max_groups_per_trial": int(space.width_group_max_groups_per_trial),
+        "width_group_slots_enabled": bool(space.width_group_slots_enabled),
+        "adaptive_search_weight_dimensions": list(config.adaptive_search_weight_dimensions),
+    }
+
+
 def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
     return {
         "trial_count": config.trial_count,
@@ -6811,6 +7314,18 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "adaptive_reject_min_samples": config.adaptive_reject_min_samples,
         "adaptive_reject_confidence_threshold": config.adaptive_reject_confidence_threshold,
         "adaptive_reject_max_bias_multiplier": config.adaptive_reject_max_bias_multiplier,
+        "adaptive_search_weights_enabled": config.adaptive_search_weights_enabled,
+        "adaptive_search_weight_min_samples": config.adaptive_search_weight_min_samples,
+        "adaptive_search_weight_reward_weight": config.adaptive_search_weight_reward_weight,
+        "adaptive_search_weight_reject_weight": config.adaptive_search_weight_reject_weight,
+        "adaptive_search_weight_exploration_weight": config.adaptive_search_weight_exploration_weight,
+        "adaptive_search_weight_coverage_weight": config.adaptive_search_weight_coverage_weight,
+        "adaptive_search_weight_min_weight": config.adaptive_search_weight_min_weight,
+        "adaptive_search_weight_max_weight": config.adaptive_search_weight_max_weight,
+        "adaptive_search_weight_hard_pruning_enabled": config.adaptive_search_weight_hard_pruning_enabled,
+        "adaptive_search_weight_hard_prune_min_samples": config.adaptive_search_weight_hard_prune_min_samples,
+        "adaptive_search_weight_hard_prune_reject_rate": config.adaptive_search_weight_hard_prune_reject_rate,
+        "adaptive_search_weight_dimensions": list(config.adaptive_search_weight_dimensions),
     }
 
 
@@ -7067,6 +7582,7 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
     _write_convergence_artifacts(output_dir, report)
     _write_latency_calibration_artifacts(output_dir, report)
     _write_adaptive_reject_artifacts(output_dir, report)
+    _write_adaptive_search_weight_artifacts(output_dir, report)
     (output_dir / "qwen-finalist-failure-details.json").write_text(
         json.dumps(_finalist_failure_details_artifact(report), indent=2, sort_keys=True),
         encoding="utf-8",
@@ -7097,6 +7613,10 @@ ADAPTIVE_REJECT_ARTIFACT_FILENAMES = (
     "qwen-adaptive-reject-learning-summary.json",
     "qwen-adaptive-reject-distribution.csv",
 )
+ADAPTIVE_SEARCH_WEIGHT_ARTIFACT_FILENAMES = (
+    "qwen-adaptive-search-weights-summary.json",
+    "qwen-adaptive-search-weights.csv",
+)
 
 
 def _convergence_artifact_references() -> dict[str, str]:
@@ -7121,6 +7641,14 @@ def _adaptive_reject_artifact_references() -> dict[str, str]:
 
 def _adaptive_reject_artifact_paths(output_dir: Path) -> tuple[Path, ...]:
     return tuple(output_dir / name for name in ADAPTIVE_REJECT_ARTIFACT_FILENAMES)
+
+
+def _adaptive_search_weight_artifact_references() -> dict[str, str]:
+    return {Path(name).stem: name for name in ADAPTIVE_SEARCH_WEIGHT_ARTIFACT_FILENAMES}
+
+
+def _adaptive_search_weight_artifact_paths(output_dir: Path) -> tuple[Path, ...]:
+    return tuple(output_dir / name for name in ADAPTIVE_SEARCH_WEIGHT_ARTIFACT_FILENAMES)
 
 
 def _write_convergence_artifacts(output_dir: Path, report: QwenMultiObjectiveReport) -> None:
@@ -7175,6 +7703,100 @@ def _write_adaptive_reject_artifacts(output_dir: Path, report: QwenMultiObjectiv
         encoding="utf-8",
     )
     _write_csv(output_dir / "qwen-adaptive-reject-distribution.csv", summary["distribution"])
+
+
+def _write_adaptive_search_weight_artifacts(output_dir: Path, report: QwenMultiObjectiveReport) -> None:
+    summary = _adaptive_search_weights_summary(report)
+    (output_dir / "qwen-adaptive-search-weights-summary.json").write_text(
+        json.dumps(summary, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    _write_csv(output_dir / "qwen-adaptive-search-weights.csv", summary["distribution"])
+
+
+def _adaptive_search_weights_summary(report: QwenMultiObjectiveReport) -> dict[str, object]:
+    rows = _adaptive_search_weight_rows(report)
+    action_counts: dict[str, int] = {}
+    for row in rows:
+        action = str(row["action"])
+        action_counts[action] = action_counts.get(action, 0) + 1
+    weights = [float(row["current_weight"]) for row in rows]
+    return {
+        "schema_version": "qwen-adaptive-search-weights-v1",
+        "enabled": bool(report.adaptive_search_weights_enabled),
+        "min_samples": int(report.adaptive_search_weight_min_samples),
+        "reward_weight": float(report.adaptive_search_weight_reward_weight),
+        "reject_weight": float(report.adaptive_search_weight_reject_weight),
+        "exploration_weight": float(report.adaptive_search_weight_exploration_weight),
+        "coverage_weight": float(report.adaptive_search_weight_coverage_weight),
+        "min_weight": float(report.adaptive_search_weight_min_weight),
+        "max_weight": float(report.adaptive_search_weight_max_weight),
+        "hard_pruning_enabled": bool(report.adaptive_search_weight_hard_pruning_enabled),
+        "hard_prune_min_samples": int(report.adaptive_search_weight_hard_prune_min_samples),
+        "hard_prune_reject_rate": float(report.adaptive_search_weight_hard_prune_reject_rate),
+        "dimensions": list(report.adaptive_search_weight_dimensions),
+        "scope_identity": dict(report.adaptive_search_scope_identity),
+        "observed_region_count": len(rows),
+        "damped_region_count": action_counts.get("damp", 0),
+        "boosted_region_count": action_counts.get("boost", 0),
+        "exploration_region_count": action_counts.get("explore", 0),
+        "pruned_region_count": action_counts.get("prune", 0),
+        "min_observed_weight": min(weights) if weights else 0.0,
+        "mean_observed_weight": round(sum(weights) / len(weights), 6) if weights else 0.0,
+        "max_observed_weight": max(weights) if weights else 0.0,
+        "interpretation": _adaptive_search_weight_interpretation(report, action_counts),
+        "distribution": rows,
+    }
+
+
+def _adaptive_search_weight_rows(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
+    state = _AdaptiveSearchWeightState(
+        QwenMultiObjectiveConfig(
+            adaptive_search_weights_enabled=report.adaptive_search_weights_enabled,
+            adaptive_search_weight_min_samples=report.adaptive_search_weight_min_samples,
+            adaptive_search_weight_reward_weight=report.adaptive_search_weight_reward_weight,
+            adaptive_search_weight_reject_weight=report.adaptive_search_weight_reject_weight,
+            adaptive_search_weight_exploration_weight=report.adaptive_search_weight_exploration_weight,
+            adaptive_search_weight_coverage_weight=report.adaptive_search_weight_coverage_weight,
+            adaptive_search_weight_min_weight=report.adaptive_search_weight_min_weight,
+            adaptive_search_weight_max_weight=report.adaptive_search_weight_max_weight,
+            adaptive_search_weight_hard_pruning_enabled=report.adaptive_search_weight_hard_pruning_enabled,
+            adaptive_search_weight_hard_prune_min_samples=report.adaptive_search_weight_hard_prune_min_samples,
+            adaptive_search_weight_hard_prune_reject_rate=report.adaptive_search_weight_hard_prune_reject_rate,
+            adaptive_search_weight_dimensions=report.adaptive_search_weight_dimensions,
+        )
+    )
+    for trial in report.trials:
+        state.observe(trial)
+    regions_by_dimension: dict[str, set[str]] = {}
+    for dimension, region in state.stats:
+        regions_by_dimension.setdefault(dimension, set()).add(region)
+    rows: list[dict[str, object]] = []
+    for dimension in sorted(regions_by_dimension):
+        regions = sorted(regions_by_dimension[dimension])
+        for region in regions:
+            rows.append(state._weight_row(dimension, region, choice_count=len(regions)))
+    return sorted(
+        rows,
+        key=lambda row: (
+            str(row["action"]) not in {"prune", "damp", "boost"},
+            -abs(float(row["current_weight"]) - 1.0),
+            str(row["dimension"]),
+            str(row["region"]),
+        ),
+    )
+
+
+def _adaptive_search_weight_interpretation(report: QwenMultiObjectiveReport, action_counts: Mapping[str, int]) -> str:
+    if not report.adaptive_search_weights_enabled:
+        return "Adaptive search weights are disabled; distributions are reported for observability only."
+    damped = int(action_counts.get("damp", 0))
+    boosted = int(action_counts.get("boost", 0))
+    exploring = int(action_counts.get("explore", 0))
+    return (
+        "Adaptive search weights use run-local reward, reject, coverage, and uncertainty evidence; "
+        f"{damped} region(s) are damped, {boosted} region(s) are boosted, and {exploring} region(s) remain in exploration."
+    )
 
 
 def _adaptive_reject_learning_summary(report: QwenMultiObjectiveReport) -> dict[str, object]:
@@ -7309,6 +7931,26 @@ def _adaptive_reject_summary_metrics(report: QwenMultiObjectiveReport) -> dict[s
         "adaptive.reject_learning.highest_risk_sample_count": float(highest.get("sample_count", 0.0)),
         "adaptive.reject_learning.depth_highest_risk_reject_rate": float(depth.get("reject_rate", 0.0)),
         "adaptive.reject_learning.width_group_highest_risk_reject_rate": float(width_group.get("reject_rate", 0.0)),
+    }
+
+
+def _adaptive_search_weight_summary_metrics(report: QwenMultiObjectiveReport) -> dict[str, float]:
+    summary = _adaptive_search_weights_summary(report)
+    rows = list(summary["distribution"])
+    largest = max(rows, key=lambda row: float(row.get("current_weight", 0.0)), default={})
+    smallest = min(rows, key=lambda row: float(row.get("current_weight", 0.0)), default={})
+    return {
+        "adaptive.search_weights.enabled": 1.0 if summary["enabled"] else 0.0,
+        "adaptive.search_weights.observed_region_count": float(summary["observed_region_count"]),
+        "adaptive.search_weights.damped_region_count": float(summary["damped_region_count"]),
+        "adaptive.search_weights.boosted_region_count": float(summary["boosted_region_count"]),
+        "adaptive.search_weights.exploration_region_count": float(summary["exploration_region_count"]),
+        "adaptive.search_weights.pruned_region_count": float(summary["pruned_region_count"]),
+        "adaptive.search_weights.min_observed_weight": float(summary["min_observed_weight"]),
+        "adaptive.search_weights.mean_observed_weight": float(summary["mean_observed_weight"]),
+        "adaptive.search_weights.max_observed_weight": float(summary["max_observed_weight"]),
+        "adaptive.search_weights.largest_weight": float(largest.get("current_weight", 0.0)),
+        "adaptive.search_weights.smallest_weight": float(smallest.get("current_weight", 0.0)),
     }
 
 
@@ -7897,6 +8539,7 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
     structural_validation = _structural_materialization_validation_summary(report)
     calibration_analysis = _latency_calibration_analysis(report)["summary"]
     adaptive_reject = _adaptive_reject_learning_summary(report)
+    adaptive_search = _adaptive_search_weights_summary(report)
     failed_finalists = _finalist_failure_summary(report)
     assessment = _quality_assessment_summary(report)
     operational = _operational_summary(report)
@@ -8033,6 +8676,43 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
         )
     if not adaptive_reject["highest_risk_regions"]:
         lines.append("| | | 0 | 0 | 0 | observe |")
+    lines.extend(
+        [
+            "",
+            "## Adaptive Search Weights",
+            "",
+            "| Metric | Value |",
+            "| --- | ---: |",
+            f"| enabled | {_format_report_value(adaptive_search['enabled'])} |",
+            f"| minimum samples | {_format_report_value(adaptive_search['min_samples'])} |",
+            f"| reward weight | {_format_report_value(adaptive_search['reward_weight'])} |",
+            f"| reject weight | {_format_report_value(adaptive_search['reject_weight'])} |",
+            f"| exploration weight | {_format_report_value(adaptive_search['exploration_weight'])} |",
+            f"| coverage weight | {_format_report_value(adaptive_search['coverage_weight'])} |",
+            f"| observed regions | {_format_report_value(adaptive_search['observed_region_count'])} |",
+            f"| damped regions | {_format_report_value(adaptive_search['damped_region_count'])} |",
+            f"| boosted regions | {_format_report_value(adaptive_search['boosted_region_count'])} |",
+            f"| interpretation | {_format_report_value(adaptive_search['interpretation'])} |",
+            "",
+            "| Dimension | Region | Samples | Pass rate | Reject rate | Best reward | Weight | Action |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
+        ]
+    )
+    for row in adaptive_search["distribution"][:8]:
+        lines.append(
+            "| {dimension} | {region} | {samples} | {pass_rate} | {reject_rate} | {best_reward} | {weight} | {action} |".format(
+                dimension=row["dimension"],
+                region=row["region"],
+                samples=_format_report_value(row["sample_count"]),
+                pass_rate=_format_report_value(row["pass_rate"]),
+                reject_rate=_format_report_value(row["reject_rate"]),
+                best_reward=_format_report_value(row["best_reward"]),
+                weight=_format_report_value(row["current_weight"]),
+                action=row["action"],
+            )
+        )
+    if not adaptive_search["distribution"]:
+        lines.append("| | | 0 | 0 | 0 | 0 | 1 | observe |")
     if failed_finalists:
         lines.extend(
             [
@@ -8176,6 +8856,21 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("adaptive_reject_confidence_threshold must be in [0.0, 1.0]")
     if not 0.0 <= config.adaptive_reject_max_bias_multiplier <= 1.0:
         raise ValueError("adaptive_reject_max_bias_multiplier must be in [0.0, 1.0]")
+    if config.adaptive_search_weight_min_samples <= 0:
+        raise ValueError("adaptive_search_weight_min_samples must be positive")
+    if config.adaptive_search_weight_hard_prune_min_samples <= 0:
+        raise ValueError("adaptive_search_weight_hard_prune_min_samples must be positive")
+    if not 0.0 <= config.adaptive_search_weight_hard_prune_reject_rate <= 1.0:
+        raise ValueError("adaptive_search_weight_hard_prune_reject_rate must be in [0.0, 1.0]")
+    if config.adaptive_search_weight_min_weight < 0.0:
+        raise ValueError("adaptive_search_weight_min_weight cannot be negative")
+    if config.adaptive_search_weight_max_weight < config.adaptive_search_weight_min_weight:
+        raise ValueError("adaptive_search_weight_max_weight cannot be less than min weight")
+    unknown_adaptive_dimensions = sorted(
+        set(config.adaptive_search_weight_dimensions) - set(ADAPTIVE_SEARCH_WEIGHT_DEFAULT_DIMENSIONS)
+    )
+    if unknown_adaptive_dimensions:
+        raise ValueError(f"unknown adaptive_search_weight_dimensions: {','.join(unknown_adaptive_dimensions)}")
     if config.min_duration_seconds is not None and config.min_duration_seconds < 0:
         raise ValueError("min_duration_seconds cannot be negative")
     if config.max_deadline_trials <= 0:
@@ -8871,6 +9566,28 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# TYPE slm_qwen_optimizer_adaptive_reject_region_reject_rate gauge",
         "# HELP slm_qwen_optimizer_adaptive_reject_region_action Adaptive reject learning action by region and action label.",
         "# TYPE slm_qwen_optimizer_adaptive_reject_region_action gauge",
+        "# HELP slm_qwen_optimizer_adaptive_search_weights_enabled Adaptive search weights enabled flag.",
+        "# TYPE slm_qwen_optimizer_adaptive_search_weights_enabled gauge",
+        f"slm_qwen_optimizer_adaptive_search_weights_enabled {summary_metrics['adaptive.search_weights.enabled']}",
+        "# HELP slm_qwen_optimizer_adaptive_search_weight_regions Adaptive search weight observed region count.",
+        "# TYPE slm_qwen_optimizer_adaptive_search_weight_regions gauge",
+        f"slm_qwen_optimizer_adaptive_search_weight_regions {summary_metrics['adaptive.search_weights.observed_region_count']}",
+        "# HELP slm_qwen_optimizer_adaptive_search_weight_damped_regions Adaptive search weight damped region count.",
+        "# TYPE slm_qwen_optimizer_adaptive_search_weight_damped_regions gauge",
+        f"slm_qwen_optimizer_adaptive_search_weight_damped_regions {summary_metrics['adaptive.search_weights.damped_region_count']}",
+        "# HELP slm_qwen_optimizer_adaptive_search_weight_boosted_regions Adaptive search weight boosted region count.",
+        "# TYPE slm_qwen_optimizer_adaptive_search_weight_boosted_regions gauge",
+        f"slm_qwen_optimizer_adaptive_search_weight_boosted_regions {summary_metrics['adaptive.search_weights.boosted_region_count']}",
+        "# HELP slm_qwen_optimizer_adaptive_search_region_current_weight Adaptive search current sampling weight by region.",
+        "# TYPE slm_qwen_optimizer_adaptive_search_region_current_weight gauge",
+        "# HELP slm_qwen_optimizer_adaptive_search_region_reject_rate Adaptive search reject rate by region.",
+        "# TYPE slm_qwen_optimizer_adaptive_search_region_reject_rate gauge",
+        "# HELP slm_qwen_optimizer_adaptive_search_region_pass_rate Adaptive search pass rate by region.",
+        "# TYPE slm_qwen_optimizer_adaptive_search_region_pass_rate gauge",
+        "# HELP slm_qwen_optimizer_adaptive_search_region_best_reward Adaptive search best observed reward by region.",
+        "# TYPE slm_qwen_optimizer_adaptive_search_region_best_reward gauge",
+        "# HELP slm_qwen_optimizer_adaptive_search_region_action Adaptive search action by region and action label.",
+        "# TYPE slm_qwen_optimizer_adaptive_search_region_action gauge",
     ]
     for row in _adaptive_reject_distribution_rows(report):
         labels = (
@@ -8884,6 +9601,21 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
                 f"slm_qwen_optimizer_adaptive_reject_region_rejects{{{labels}}} {float(row['reject_count'])}",
                 f"slm_qwen_optimizer_adaptive_reject_region_reject_rate{{{labels}}} {float(row['reject_rate'])}",
                 f"slm_qwen_optimizer_adaptive_reject_region_action{{{action_labels}}} 1.0",
+            ]
+        )
+    for row in _adaptive_search_weight_rows(report):
+        labels = (
+            f'dimension="{_prometheus_label_value(str(row["dimension"]))}",'
+            f'region="{_prometheus_label_value(str(row["region"]))}"'
+        )
+        action_labels = f'{labels},action="{_prometheus_label_value(str(row["action"]))}"'
+        lines.extend(
+            [
+                f"slm_qwen_optimizer_adaptive_search_region_current_weight{{{labels}}} {float(row['current_weight'])}",
+                f"slm_qwen_optimizer_adaptive_search_region_reject_rate{{{labels}}} {float(row['reject_rate'])}",
+                f"slm_qwen_optimizer_adaptive_search_region_pass_rate{{{labels}}} {float(row['pass_rate'])}",
+                f"slm_qwen_optimizer_adaptive_search_region_best_reward{{{labels}}} {float(row['best_reward'])}",
+                f"slm_qwen_optimizer_adaptive_search_region_action{{{action_labels}}} 1.0",
             ]
         )
     classification_counts: dict[tuple[str, str], int] = {}

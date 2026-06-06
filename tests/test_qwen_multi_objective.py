@@ -37,8 +37,11 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     BENCHMARK_WORKER_THREAD_ENV,
     _AdaptiveRejectDecision,
     _AdaptiveRejectLearningState,
+    _AdaptiveSearchWeightState,
     _adaptive_reject_distribution_rows,
     _adaptive_reject_learning_summary,
+    _adaptive_search_weight_rows,
+    _adaptive_search_weights_summary,
     _benchmark_worker_failure_result,
     _benchmark_report_failure_modes,
     _benchmark_worker_request_payload,
@@ -61,6 +64,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _log_report_summary_to_mlflow,
     _mlflow_param_value,
     _mlflow_params_without_immutable_conflicts,
+    _mlflow_summary_params,
     _parse_benchmark_gpu_devices,
     _parse_baseline_gpu_devices,
     _parse_search_gpu_devices,
@@ -123,12 +127,17 @@ class FakeTrial:
         self.params[name] = choices[0]
         return self.params[name]
 
+    def suggest_float(self, name, low, high):
+        self.params[name] = low
+        return self.params[name]
+
 
 class ScriptedTrial(FakeTrial):
-    def __init__(self, categorical_choices=None, int_choices=None):
+    def __init__(self, categorical_choices=None, int_choices=None, float_choices=None):
         super().__init__()
         self._categorical_choices = dict(categorical_choices or {})
         self._int_choices = dict(int_choices or {})
+        self._float_choices = dict(float_choices or {})
 
     def suggest_int(self, name, low, high):
         choice = self._int_choices.get(name, high)
@@ -141,6 +150,13 @@ class ScriptedTrial(FakeTrial):
         choice = self._categorical_choices.get(name, choices[0])
         if choice not in choices:
             raise AssertionError(f"{choice!r} is not available for {name}: {choices!r}")
+        self.params[name] = choice
+        return choice
+
+    def suggest_float(self, name, low, high):
+        choice = self._float_choices.get(name, low)
+        if choice < low or choice > high:
+            raise AssertionError(f"{choice!r} is outside {name}: {low!r}..{high!r}")
         self.params[name] = choice
         return choice
 
@@ -5131,6 +5147,177 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.adaptive_reject_confidence_threshold, 0.85)
         self.assertEqual(config.adaptive_reject_max_bias_multiplier, 0.5)
 
+    def test_adaptive_search_weight_defaults_are_enabled_and_soft(self):
+        config = QwenMultiObjectiveConfig()
+
+        self.assertTrue(config.adaptive_search_weights_enabled)
+        self.assertEqual(config.adaptive_search_weight_min_samples, 50)
+        self.assertEqual(config.adaptive_search_weight_reward_weight, 1.0)
+        self.assertEqual(config.adaptive_search_weight_reject_weight, 0.75)
+        self.assertEqual(config.adaptive_search_weight_exploration_weight, 0.5)
+        self.assertEqual(config.adaptive_search_weight_coverage_weight, 0.75)
+        self.assertEqual(config.adaptive_search_weight_min_weight, 0.20)
+        self.assertEqual(config.adaptive_search_weight_max_weight, 2.50)
+        self.assertFalse(config.adaptive_search_weight_hard_pruning_enabled)
+        self.assertEqual(config.adaptive_search_weight_hard_prune_min_samples, 200)
+        self.assertEqual(config.adaptive_search_weight_hard_prune_reject_rate, 0.95)
+        self.assertEqual(
+            config.adaptive_search_weight_dimensions,
+            (
+                "depth_removed_count",
+                "depth_bucket",
+                "depth_layer",
+                "width_keep_ratio",
+                "width_target_family",
+                "width_group_layer",
+            ),
+        )
+
+    def test_adaptive_search_weight_preserves_high_reward_regions_despite_rejects(self):
+        high_reward_params = {
+            "depth_layer": 20,
+            "depth_layers": (20,),
+            "depth_removed_layer_count": 1,
+            "width_keep_ratio": 0.90,
+            "width_targets": ("self_attn",),
+            "width_target_family": "self_attn",
+            "width_layer_index": 20,
+            "width_group_ids": ("layer20-self_attn-head0",),
+        }
+        low_reward_params = {
+            **high_reward_params,
+            "depth_layer": 24,
+            "depth_layers": (24,),
+            "width_targets": ("mlp",),
+            "width_target_family": "mlp",
+            "width_layer_index": 24,
+            "width_group_ids": ("layer24-mlp-channel0",),
+        }
+        rejected = QwenMultiObjectiveTrialResult(
+            trial_number=1,
+            candidate_id="reject",
+            params=high_reward_params,
+            benchmark_score=0.0,
+            latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+            state="FAIL",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            failure_details={"classification": "quality_gate_rejection", "category": "quality_gate"},
+        )
+        high_reward = replace(
+            rejected,
+            trial_number=2,
+            candidate_id="high-reward",
+            benchmark_score=0.95,
+            latency_p95_seconds=0.2,
+            state="COMPLETE",
+            pareto_candidate=True,
+            finalist_candidate=True,
+            failure_details={},
+        )
+        low_reward_reject = replace(rejected, trial_number=3, candidate_id="low-reward-reject", params=low_reward_params)
+        low_reward_pass = replace(
+            high_reward,
+            trial_number=4,
+            candidate_id="low-reward-pass",
+            params=low_reward_params,
+            benchmark_score=0.05,
+            pareto_candidate=False,
+            finalist_candidate=False,
+        )
+        report = qwen_report_with_trials(
+            (rejected, high_reward, low_reward_reject, low_reward_pass),
+            adaptive_search_weight_min_samples=1,
+            adaptive_search_weight_hard_pruning_enabled=True,
+            adaptive_search_weight_hard_prune_min_samples=1,
+            adaptive_search_weight_hard_prune_reject_rate=0.5,
+        )
+        rows = {
+            (row["dimension"], row["region"]): row
+            for row in _adaptive_search_weight_rows(report)
+        }
+
+        self.assertGreater(
+            rows[("width_target_family", "self_attn")]["current_weight"],
+            rows[("width_target_family", "mlp")]["current_weight"],
+        )
+        self.assertNotEqual(rows[("width_target_family", "self_attn")]["action"], "prune")
+        self.assertEqual(rows[("width_target_family", "self_attn")]["best_reward"], 0.95)
+
+    def test_adaptive_search_weights_can_select_depth_count_and_layer(self):
+        state = _AdaptiveSearchWeightState(
+            QwenMultiObjectiveConfig(
+                adaptive_search_weight_min_samples=1,
+                adaptive_search_weight_reward_weight=2.0,
+                adaptive_search_weight_reject_weight=0.75,
+                adaptive_search_weight_coverage_weight=0.0,
+                adaptive_search_weight_dimensions=("depth_removed_count", "depth_layer", "depth_bucket"),
+            )
+        )
+        preferred = QwenMultiObjectiveTrialResult(
+            trial_number=1,
+            candidate_id="preferred",
+            params={
+                "depth_layer": 20,
+                "depth_layers": (20,),
+                "depth_removed_layer_count": 1,
+                "width_keep_ratio": 1.0,
+                "width_targets": ("self_attn", "mlp"),
+            },
+            benchmark_score=0.95,
+            latency_p95_seconds=0.2,
+            state="COMPLETE",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+        )
+        rejected = replace(
+            preferred,
+            trial_number=2,
+            candidate_id="rejected",
+            params={
+                "depth_layer": 21,
+                "depth_layers": (21, 22),
+                "depth_removed_layer_count": 2,
+                "width_keep_ratio": 1.0,
+                "width_targets": ("self_attn", "mlp"),
+            },
+            benchmark_score=0.0,
+            latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+            state="FAIL",
+            pareto_candidate=False,
+            failure_details={"classification": "quality_gate_rejection", "category": "quality_gate"},
+        )
+        state.observe(preferred)
+        state.observe(rejected)
+
+        trial = ScriptedTrial(
+            float_choices={
+                "depth_removed_layer_count__adaptive_weighted_unit": 0.5,
+                "depth_layer__adaptive_weighted_unit": 0.5,
+            }
+        )
+        params = sample_qwen_multi_objective_params(
+            trial,
+            QwenMultiObjectiveSearchSpace(
+                depth_layer_min=20,
+                depth_layer_max=22,
+                depth_layer_counts=(1, 2),
+                width_keep_ratios=(0.90,),
+                width_targets=("self_attn",),
+                width_group_choices=(
+                    QwenStructuredWidthGroupChoice("layer20-self_attn-head0", 20, "self_attn", 0),
+                    QwenStructuredWidthGroupChoice("layer21-self_attn-head0", 21, "self_attn", 0),
+                    QwenStructuredWidthGroupChoice("layer22-self_attn-head0", 22, "self_attn", 0),
+                ),
+            ),
+            adaptive_search_state=state,
+        )
+
+        self.assertEqual(params["depth_removed_layer_count"], 1)
+        self.assertEqual(params["depth_layer"], 20)
+        self.assertIn("depth_removed_layer_count__adaptive_weighted_unit", trial.params)
+        self.assertIn("depth_layer__adaptive_weighted_unit", trial.params)
+
     def test_cli_accepts_adaptive_reject_controls_from_environment_and_args(self):
         with mock.patch.dict(
             "os.environ",
@@ -5178,6 +5365,88 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.adaptive_reject_confidence_threshold, 0.6)
         self.assertEqual(config.adaptive_reject_max_bias_multiplier, 0.25)
 
+    def test_cli_accepts_adaptive_search_weight_controls_from_environment_and_args(self):
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "SLM_QWEN_ADAPTIVE_SEARCH_WEIGHTS_ENABLED": "0",
+                "SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_MIN_SAMPLES": "7",
+                "SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_REWARD_WEIGHT": "1.25",
+                "SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_REJECT_WEIGHT": "0.55",
+                "SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_EXPLORATION_WEIGHT": "0.45",
+                "SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_COVERAGE_WEIGHT": "0.35",
+                "SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_MIN_WEIGHT": "0.10",
+                "SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_MAX_WEIGHT": "3.0",
+                "SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNING_ENABLED": "1",
+                "SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNE_MIN_SAMPLES": "11",
+                "SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNE_REJECT_RATE": "0.9",
+                "SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_DIMENSIONS": "depth_removed_count,width_keep_ratio",
+            },
+        ), mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(["--run-id", "adaptive-search-env", "--deterministic-smoke"])
+
+        self.assertEqual(exit_code, 0)
+        config = run_mock.call_args.args[0]
+        self.assertFalse(config.adaptive_search_weights_enabled)
+        self.assertEqual(config.adaptive_search_weight_min_samples, 7)
+        self.assertEqual(config.adaptive_search_weight_reward_weight, 1.25)
+        self.assertEqual(config.adaptive_search_weight_reject_weight, 0.55)
+        self.assertEqual(config.adaptive_search_weight_exploration_weight, 0.45)
+        self.assertEqual(config.adaptive_search_weight_coverage_weight, 0.35)
+        self.assertEqual(config.adaptive_search_weight_min_weight, 0.10)
+        self.assertEqual(config.adaptive_search_weight_max_weight, 3.0)
+        self.assertTrue(config.adaptive_search_weight_hard_pruning_enabled)
+        self.assertEqual(config.adaptive_search_weight_hard_prune_min_samples, 11)
+        self.assertEqual(config.adaptive_search_weight_hard_prune_reject_rate, 0.9)
+        self.assertEqual(config.adaptive_search_weight_dimensions, ("depth_removed_count", "width_keep_ratio"))
+
+        with mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(
+                [
+                    "--run-id",
+                    "adaptive-search-cli",
+                    "--deterministic-smoke",
+                    "--adaptive-search-weight-min-samples",
+                    "3",
+                    "--adaptive-search-weight-reward-weight",
+                    "1.5",
+                    "--adaptive-search-weight-reject-weight",
+                    "0.6",
+                    "--adaptive-search-weight-exploration-weight",
+                    "0.4",
+                    "--adaptive-search-weight-coverage-weight",
+                    "0.3",
+                    "--adaptive-search-weight-min-weight",
+                    "0.15",
+                    "--adaptive-search-weight-max-weight",
+                    "2.75",
+                    "--enable-adaptive-search-weight-hard-pruning",
+                    "--adaptive-search-weight-hard-prune-min-samples",
+                    "9",
+                    "--adaptive-search-weight-hard-prune-reject-rate",
+                    "0.88",
+                    "--adaptive-search-weight-dimensions",
+                    "depth_layer,width_group_layer",
+                ]
+            )
+
+        self.assertEqual(exit_code, 0)
+        config = run_mock.call_args.args[0]
+        self.assertTrue(config.adaptive_search_weights_enabled)
+        self.assertEqual(config.adaptive_search_weight_min_samples, 3)
+        self.assertEqual(config.adaptive_search_weight_reward_weight, 1.5)
+        self.assertEqual(config.adaptive_search_weight_reject_weight, 0.6)
+        self.assertEqual(config.adaptive_search_weight_exploration_weight, 0.4)
+        self.assertEqual(config.adaptive_search_weight_coverage_weight, 0.3)
+        self.assertEqual(config.adaptive_search_weight_min_weight, 0.15)
+        self.assertEqual(config.adaptive_search_weight_max_weight, 2.75)
+        self.assertTrue(config.adaptive_search_weight_hard_pruning_enabled)
+        self.assertEqual(config.adaptive_search_weight_hard_prune_min_samples, 9)
+        self.assertEqual(config.adaptive_search_weight_hard_prune_reject_rate, 0.88)
+        self.assertEqual(config.adaptive_search_weight_dimensions, ("depth_layer", "width_group_layer"))
+
     def test_adaptive_reject_artifacts_markdown_mlflow_and_prometheus_outputs(self):
         rejected = QwenMultiObjectiveTrialResult(
             trial_number=1,
@@ -5224,6 +5493,76 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("slm_qwen_optimizer_adaptive_reject_learning_enabled 1.0", prometheus)
         self.assertIn("slm_qwen_optimizer_adaptive_reject_biased_regions", prometheus)
         self.assertIn('slm_qwen_optimizer_adaptive_reject_region_reject_rate{dimension="width_group_id"', prometheus)
+
+    def test_adaptive_search_weight_artifacts_markdown_mlflow_and_prometheus_outputs(self):
+        rejected = QwenMultiObjectiveTrialResult(
+            trial_number=1,
+            candidate_id="reject",
+            params={
+                "depth_layer": 20,
+                "depth_layers": (20,),
+                "depth_removed_layer_count": 1,
+                "width_keep_ratio": 0.90,
+                "width_targets": ("mlp",),
+                "width_target_family": "mlp",
+                "width_layer_index": 20,
+                "width_group_ids": ("layer20-mlp-channel0",),
+            },
+            benchmark_score=0.0,
+            latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+            state="FAIL",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            failure_details={"classification": "quality_gate_rejection", "category": "quality_gate"},
+        )
+        accepted = replace(
+            rejected,
+            trial_number=2,
+            candidate_id="accepted",
+            benchmark_score=0.8,
+            latency_p95_seconds=0.2,
+            state="COMPLETE",
+            pareto_candidate=True,
+            finalist_candidate=True,
+            failure_details={},
+        )
+        report = qwen_report_with_trials(
+            (rejected, accepted),
+            adaptive_search_weight_min_samples=1,
+            adaptive_search_scope_identity={
+                "model_id": "Qwen/Qwen2-1.5B",
+                "search_space_hash": "abc123",
+                "search_space_hash_prefix": "abc123",
+                "adaptive_dimensions": ["depth_layer", "width_target_family"],
+            },
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            _write_reports(output_dir, report, ())
+            summary = json.loads((output_dir / "qwen-adaptive-search-weights-summary.json").read_text(encoding="utf-8"))
+            with (output_dir / "qwen-adaptive-search-weights.csv").open(encoding="utf-8") as handle:
+                csv_rows = list(csv.DictReader(handle))
+            markdown = (output_dir / "qwen-finalist-summary.md").read_text(encoding="utf-8")
+            metrics = _mlflow_summary_metrics(output_dir, report)
+            params = _mlflow_summary_params(report)
+            prometheus = _prometheus_metrics(output_dir, report)
+            payload = json.loads((output_dir / "qwen-multi-objective-report.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(summary["schema_version"], "qwen-adaptive-search-weights-v1")
+        self.assertEqual(summary["scope_identity"]["model_id"], "Qwen/Qwen2-1.5B")
+        self.assertEqual(summary["scope_identity"]["search_space_hash"], "abc123")
+        self.assertEqual(payload["adaptive_search_scope_identity"]["search_space_hash"], "abc123")
+        self.assertEqual(summary["observed_region_count"], len(summary["distribution"]))
+        self.assertTrue(any(row["dimension"] == "width_target_family" for row in csv_rows))
+        self.assertIn("## Adaptive Search Weights", markdown)
+        self.assertEqual(metrics["adaptive.search_weights.enabled"], 1.0)
+        self.assertGreater(metrics["adaptive.search_weights.observed_region_count"], 0.0)
+        self.assertEqual(params["adaptive_search_scope_model_id"], "Qwen/Qwen2-1.5B")
+        self.assertEqual(params["adaptive_search_scope_search_space_hash"], "abc123")
+        self.assertIn("slm_qwen_optimizer_adaptive_search_weights_enabled 1.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_adaptive_search_weight_damped_regions", prometheus)
+        self.assertIn('slm_qwen_optimizer_adaptive_search_region_current_weight{dimension="width_target_family"', prometheus)
 
     def test_masked_quality_runtime_error_is_classified_and_logged_as_pruning_exception(self):
         params = {

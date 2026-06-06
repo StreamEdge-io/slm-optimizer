@@ -1075,6 +1075,105 @@ data:
           ],
           "title": "Adaptive Reject Highest-Risk Regions",
           "type": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 8,
+            "x": 0,
+            "y": 142
+          },
+          "id": 40,
+          "targets": [
+            {
+              "expr": "slm_qwen_optimizer_adaptive_search_weights_enabled",
+              "legendFormat": "enabled",
+              "refId": "A"
+            },
+            {
+              "expr": "slm_qwen_optimizer_adaptive_search_weight_regions",
+              "legendFormat": "regions",
+              "refId": "B"
+            },
+            {
+              "expr": "slm_qwen_optimizer_adaptive_search_weight_damped_regions",
+              "legendFormat": "damped",
+              "refId": "C"
+            },
+            {
+              "expr": "slm_qwen_optimizer_adaptive_search_weight_boosted_regions",
+              "legendFormat": "boosted",
+              "refId": "D"
+            }
+          ],
+          "title": "Adaptive Search Weight Summary",
+          "type": "stat"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 8,
+            "x": 8,
+            "y": 142
+          },
+          "id": 41,
+          "targets": [
+            {
+              "expr": "topk(12, slm_qwen_optimizer_adaptive_search_region_current_weight{dimension=~\"depth_removed_count|depth_bucket|depth_layer\"})",
+              "legendFormat": "{{dimension}} {{region}}",
+              "refId": "A"
+            }
+          ],
+          "title": "Adaptive Search Depth Weights",
+          "type": "bargauge"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 8,
+            "x": 16,
+            "y": 142
+          },
+          "id": 42,
+          "targets": [
+            {
+              "expr": "topk(12, slm_qwen_optimizer_adaptive_search_region_current_weight{dimension=~\"width_keep_ratio|width_target_family|width_group_layer\"})",
+              "legendFormat": "{{dimension}} {{region}}",
+              "refId": "A"
+            }
+          ],
+          "title": "Adaptive Search Width Weights",
+          "type": "bargauge"
         }
       ],
       "refresh": "30s",

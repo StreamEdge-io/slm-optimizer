@@ -79,6 +79,18 @@ adaptive_reject_pruning_enabled="${SLM_QWEN_ADAPTIVE_REJECT_PRUNING_ENABLED:-0}"
 adaptive_reject_min_samples="${SLM_QWEN_ADAPTIVE_REJECT_MIN_SAMPLES:-50}"
 adaptive_reject_confidence_threshold="${SLM_QWEN_ADAPTIVE_REJECT_CONFIDENCE_THRESHOLD:-0.85}"
 adaptive_reject_max_bias_multiplier="${SLM_QWEN_ADAPTIVE_REJECT_MAX_BIAS_MULTIPLIER:-0.5}"
+adaptive_search_weights_enabled="${SLM_QWEN_ADAPTIVE_SEARCH_WEIGHTS_ENABLED:-1}"
+adaptive_search_weight_min_samples="${SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_MIN_SAMPLES:-50}"
+adaptive_search_weight_reward_weight="${SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_REWARD_WEIGHT:-1.0}"
+adaptive_search_weight_reject_weight="${SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_REJECT_WEIGHT:-0.75}"
+adaptive_search_weight_exploration_weight="${SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_EXPLORATION_WEIGHT:-0.5}"
+adaptive_search_weight_coverage_weight="${SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_COVERAGE_WEIGHT:-0.75}"
+adaptive_search_weight_min_weight="${SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_MIN_WEIGHT:-0.20}"
+adaptive_search_weight_max_weight="${SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_MAX_WEIGHT:-2.50}"
+adaptive_search_weight_hard_pruning_enabled="${SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNING_ENABLED:-0}"
+adaptive_search_weight_hard_prune_min_samples="${SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNE_MIN_SAMPLES:-200}"
+adaptive_search_weight_hard_prune_reject_rate="${SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNE_REJECT_RATE:-0.95}"
+adaptive_search_weight_dimensions="${SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_DIMENSIONS:-depth_removed_count,depth_bucket,depth_layer,width_keep_ratio,width_target_family,width_group_layer}"
 min_cuda_compute_capability="${SLM_QWEN_MIN_CUDA_COMPUTE_CAPABILITY:-7.0}"
 gpu_count="${K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT:-2}"
 cpu_request="${K3S_QWEN_MULTI_OBJECTIVE_CPU_REQUEST:-4}"
@@ -168,6 +180,18 @@ Environment:
   SLM_QWEN_ADAPTIVE_REJECT_MIN_SAMPLES Minimum region samples before bias/prune action. Default: 50
   SLM_QWEN_ADAPTIVE_REJECT_CONFIDENCE_THRESHOLD Reject-rate threshold before action. Default: 0.85
   SLM_QWEN_ADAPTIVE_REJECT_MAX_BIAS_MULTIPLIER Objective multiplier for risky regions in bias-only mode. Default: 0.5
+  SLM_QWEN_ADAPTIVE_SEARCH_WEIGHTS_ENABLED Set to 0 to disable adaptive depth/width search weights. Default: 1
+  SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_MIN_SAMPLES Minimum region samples before reject damping applies. Default: 50
+  SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_REWARD_WEIGHT Reward contribution to region weights. Default: 1.0
+  SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_REJECT_WEIGHT Reject-rate contribution to region weights. Default: 0.75
+  SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_EXPLORATION_WEIGHT Low-sample exploration contribution. Default: 0.5
+  SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_COVERAGE_WEIGHT Underrepresented bucket recovery pressure. Default: 0.75
+  SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_MIN_WEIGHT Minimum soft sampling weight. Default: 0.20
+  SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_MAX_WEIGHT Maximum soft sampling weight. Default: 2.50
+  SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNING_ENABLED Set to 1 to allow hard pruning. Default: 0
+  SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNE_MIN_SAMPLES Samples required before hard pruning. Default: 200
+  SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNE_REJECT_RATE Reject rate required before hard pruning. Default: 0.95
+  SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_DIMENSIONS Comma-separated adaptive dimensions. Default: depth_removed_count,depth_bucket,depth_layer,width_keep_ratio,width_target_family,width_group_layer
   SLM_QWEN_KD_MODE                     qwen-teacher-student, primitive, or disabled. Default: qwen-teacher-student
   SLM_QWEN_KD_EPOCHS                   KD epochs for materialized finalists. Default: 100
   SLM_QWEN_KD_DEVICE_STRATEGY          auto, single, or split. Default: auto
@@ -378,6 +402,18 @@ sed \
   -e "s|__ADAPTIVE_REJECT_MIN_SAMPLES__|$adaptive_reject_min_samples|g" \
   -e "s|__ADAPTIVE_REJECT_CONFIDENCE_THRESHOLD__|$adaptive_reject_confidence_threshold|g" \
   -e "s|__ADAPTIVE_REJECT_MAX_BIAS_MULTIPLIER__|$adaptive_reject_max_bias_multiplier|g" \
+  -e "s|__ADAPTIVE_SEARCH_WEIGHTS_ENABLED__|$adaptive_search_weights_enabled|g" \
+  -e "s|__ADAPTIVE_SEARCH_WEIGHT_MIN_SAMPLES__|$adaptive_search_weight_min_samples|g" \
+  -e "s|__ADAPTIVE_SEARCH_WEIGHT_REWARD_WEIGHT__|$adaptive_search_weight_reward_weight|g" \
+  -e "s|__ADAPTIVE_SEARCH_WEIGHT_REJECT_WEIGHT__|$adaptive_search_weight_reject_weight|g" \
+  -e "s|__ADAPTIVE_SEARCH_WEIGHT_EXPLORATION_WEIGHT__|$adaptive_search_weight_exploration_weight|g" \
+  -e "s|__ADAPTIVE_SEARCH_WEIGHT_COVERAGE_WEIGHT__|$adaptive_search_weight_coverage_weight|g" \
+  -e "s|__ADAPTIVE_SEARCH_WEIGHT_MIN_WEIGHT__|$adaptive_search_weight_min_weight|g" \
+  -e "s|__ADAPTIVE_SEARCH_WEIGHT_MAX_WEIGHT__|$adaptive_search_weight_max_weight|g" \
+  -e "s|__ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNING_ENABLED__|$adaptive_search_weight_hard_pruning_enabled|g" \
+  -e "s|__ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNE_MIN_SAMPLES__|$adaptive_search_weight_hard_prune_min_samples|g" \
+  -e "s|__ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNE_REJECT_RATE__|$adaptive_search_weight_hard_prune_reject_rate|g" \
+  -e "s|__ADAPTIVE_SEARCH_WEIGHT_DIMENSIONS__|$adaptive_search_weight_dimensions|g" \
   -e "s|__MIN_CUDA_COMPUTE_CAPABILITY__|$min_cuda_compute_capability|g" \
   -e "s|__GPU_COUNT__|$gpu_count|g" \
   -e "s|__CPU_REQUEST__|$cpu_request|g" \
