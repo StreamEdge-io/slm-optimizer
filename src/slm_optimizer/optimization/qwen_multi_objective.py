@@ -58,6 +58,7 @@ from .qwen_tinybenchmarks import (
     run_tinybenchmarks,
 )
 from .qwen_width_pruning import (
+    QwenWidthPruningGroup,
     QwenWidthPruningGroupMap,
     discover_qwen_width_pruning_groups,
     load_qwen_width_group_map,
@@ -131,6 +132,8 @@ class QwenStructuredWidthGroupChoice:
     affected_channel_count: int = 1
     score: float | None = None
     score_rank: int | None = None
+    expanded_group_ids: tuple[str, ...] = ()
+    metadata: Mapping[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -216,6 +219,8 @@ class QwenMultiObjectiveConfig:
     width_group_score_top_k_per_bucket: int | None = None
     width_materialization_policy: str = WIDTH_MATERIALIZATION_POLICY_HF_STRUCTURAL
     width_materialization_filter_summary: Mapping[str, object] = field(default_factory=dict)
+    uniform_attention_width_pruning_enabled: bool = False
+    uniform_attention_heads_removed_per_layer: tuple[int, ...] = (1,)
     width_pruning_group_map_path: str | None = None
     width_pruning_group_map_hash: str | None = None
     allow_width_dense_fallback: bool = False
@@ -888,7 +893,8 @@ def _materialization_filtered_width_group_choices(
         return raw_choices, summary
 
     materializable_group_ids, excluded = _hf_structural_materializable_group_ids(group_map)
-    filtered = tuple(choice for choice in raw_choices if choice.group_id in materializable_group_ids)
+    uniform_attention_choices, uniform_summary = _uniform_attention_width_group_choices(config, group_map, len(raw_choices))
+    filtered = tuple(choice for choice in raw_choices if choice.group_id in materializable_group_ids) + uniform_attention_choices
     filtered_counts = _width_group_choice_counts(filtered)
     excluded_choices = tuple(choice for choice in raw_choices if choice.group_id not in materializable_group_ids)
     excluded_counts = _width_group_choice_counts(excluded_choices)
@@ -899,6 +905,9 @@ def _materialization_filtered_width_group_choices(
             "excluded_choice_count": len(excluded_choices),
             "excluded_counts_by_target": excluded_counts,
             "excluded_reasons": excluded,
+            "uniform_attention_enabled": config.uniform_attention_width_pruning_enabled,
+            "uniform_attention_generated_choice_count": len(uniform_attention_choices),
+            "uniform_attention_summary": uniform_summary,
         }
     )
     if _width_pruning_requested(config.search_space) and raw_choices and not filtered:
@@ -908,7 +917,7 @@ def _materialization_filtered_width_group_choices(
             "width_materialization_policy=search_safe for exploratory dense-fallback runs"
         )
     # Preserve raw ordering/ranking metadata. Re-rank only after filtering-by-score has already happened.
-    return tuple(raw_by_id[choice.group_id] for choice in filtered), summary
+    return tuple(raw_by_id.get(choice.group_id, choice) for choice in filtered), summary
 
 
 def _hf_structural_materializable_group_ids(
@@ -924,6 +933,216 @@ def _hf_structural_materializable_group_ids(
         else:
             _increment_count(excluded, f"unsupported_group_kind:{group.kind}")
     return allowed, excluded
+
+def _uniform_attention_width_group_choices(
+    config: QwenMultiObjectiveConfig,
+    group_map: QwenWidthPruningGroupMap,
+    ordinal_offset: int,
+) -> tuple[tuple[QwenStructuredWidthGroupChoice, ...], dict[str, object]]:
+    summary: dict[str, object] = {
+        "enabled": config.uniform_attention_width_pruning_enabled,
+        "heads_removed_per_layer": list(config.uniform_attention_heads_removed_per_layer),
+        "generated_choice_count": 0,
+        "skipped": {},
+    }
+    if not config.uniform_attention_width_pruning_enabled:
+        return (), summary
+    attention_groups = tuple(group for group in group_map.groups if group.kind == "attention_head")
+    if not attention_groups:
+        _increment_count(summary["skipped"], "no_attention_head_groups")
+        return (), summary
+    expected_layers = tuple(int(layer) for layer in group_map.layers)
+    if not expected_layers:
+        expected_layers = tuple(sorted({int(group.layer_index) for group in attention_groups}))
+    by_layer: dict[int, list[QwenWidthPruningGroup]] = {int(layer): [] for layer in expected_layers}
+    for group in attention_groups:
+        if int(group.layer_index) in by_layer:
+            by_layer[int(group.layer_index)].append(group)
+    materializable_units_by_layer = {
+        layer: _attention_materializable_units(groups) for layer, groups in by_layer.items()
+    }
+    unit_sizes = [
+        int(unit["head_count"])
+        for units in materializable_units_by_layer.values()
+        for unit in units
+        if int(unit["head_count"]) > 0
+    ]
+    attention_mode = _attention_width_mode(materializable_units_by_layer)
+    query_heads_per_kv = max(unit_sizes) if attention_mode == "gqa" and unit_sizes else 1 if attention_mode == "mha" else None
+    summary.update(
+        {
+            "attention_width_mode": attention_mode,
+            "attention_query_heads_per_kv": query_heads_per_kv,
+            "attention_materializable_unit_count": sum(len(units) for units in materializable_units_by_layer.values()),
+            "attention_materializable_unit_count_per_layer": {
+                str(layer): len(units) for layer, units in materializable_units_by_layer.items()
+            },
+        }
+    )
+    if attention_mode == "mqa_unsupported":
+        _increment_count(summary["skipped"], "mqa_attention_width_pruning_unsupported")
+        return (), summary
+    choices: list[QwenStructuredWidthGroupChoice] = []
+    for raw_count in config.uniform_attention_heads_removed_per_layer:
+        count = int(raw_count)
+        if count <= 0:
+            _increment_count(summary["skipped"], "non_positive_head_count")
+            continue
+        if any(sum(int(unit["head_count"]) for unit in units) < count for units in materializable_units_by_layer.values()):
+            _increment_count(summary["skipped"], f"insufficient_groups_for_{count}_heads_per_layer")
+            continue
+        selected_units: list[dict[str, object]] = []
+        incomplete = False
+        for layer in expected_layers:
+            layer_units = _rank_attention_materializable_units(materializable_units_by_layer[layer])
+            selected_for_layer, exact = _select_attention_units_for_head_count(layer_units, count)
+            if not exact:
+                incomplete = True
+                break
+            selected_units.extend(selected_for_layer)
+        if incomplete:
+            _increment_count(summary["skipped"], f"incomplete_kv_share_group_for_{count}_heads_per_layer")
+            continue
+        selected = tuple(
+            group
+            for unit in selected_units
+            for group in tuple(unit["groups"])  # type: ignore[arg-type]
+            if isinstance(group, QwenWidthPruningGroup)
+        )
+        if not selected:
+            continue
+        expanded_group_ids = tuple(str(group.group_id) for group in selected)
+        affected_channels = sum(max(1, len(tuple(getattr(group, "channel_indices", ()) or ()))) for group in selected)
+        scores = [float(group.score) for group in selected if getattr(group, "score", None) is not None]
+        choices.append(
+            QwenStructuredWidthGroupChoice(
+                group_id=f"uniform-attn-heads-per-layer-{count}",
+                layer_index=-1,
+                target="self_attn",
+                ordinal=ordinal_offset + len(choices),
+                affected_channel_count=max(1, affected_channels),
+                score=(sum(scores) / len(scores)) if scores else None,
+                score_rank=1 if scores else None,
+                expanded_group_ids=expanded_group_ids,
+                metadata={
+                    "uniform_attention": True,
+                    "heads_removed_per_layer": count,
+                    "layer_count": len(expected_layers),
+                    "selection_strategy": "weight_magnitude" if scores else "discovery_order",
+                    "kv_handling": "complete_kv_share_groups_only",
+                    "attention_width_mode": attention_mode,
+                    "attention_query_heads_per_kv": query_heads_per_kv,
+                    "materializable_unit_count": len(selected_units),
+                },
+            )
+        )
+    summary["generated_choice_count"] = len(choices)
+    print(
+        json.dumps(
+            {
+                "event": "qwen_uniform_attention_width_generation",
+                "attention_width_mode": summary.get("attention_width_mode"),
+                "attention_query_heads_per_kv": summary.get("attention_query_heads_per_kv"),
+                "generated_choice_count": summary.get("generated_choice_count"),
+                "heads_removed_per_layer": summary.get("heads_removed_per_layer"),
+                "skipped": summary.get("skipped"),
+            },
+            sort_keys=True,
+        ),
+        file=sys.stderr,
+        flush=True,
+    )
+    return tuple(choices), summary
+
+
+def _attention_materializable_units(groups: Sequence[QwenWidthPruningGroup]) -> tuple[dict[str, object], ...]:
+    keyed: dict[tuple[tuple[str, tuple[int, ...]], ...], list[QwenWidthPruningGroup]] = {}
+    unkeyed: list[QwenWidthPruningGroup] = []
+    for group in groups:
+        kv_key = _attention_kv_share_key(group)
+        if kv_key is None:
+            unkeyed.append(group)
+        else:
+            keyed.setdefault(kv_key, []).append(group)
+    units: list[dict[str, object]] = [
+        _attention_materializable_unit((group,), None) for group in unkeyed
+    ]
+    units.extend(_attention_materializable_unit(tuple(grouped), kv_key) for kv_key, grouped in keyed.items())
+    return tuple(units)
+
+
+def _attention_materializable_unit(
+    groups: Sequence[QwenWidthPruningGroup],
+    kv_key: tuple[tuple[str, tuple[int, ...]], ...] | None,
+) -> dict[str, object]:
+    scores = [float(group.score) for group in groups if group.score is not None]
+    return {
+        "groups": tuple(groups),
+        "head_count": len(groups),
+        "kv_key": kv_key,
+        "score": (sum(scores) / len(scores)) if scores else None,
+        "first_group_id": min((str(group.group_id) for group in groups), default=""),
+    }
+
+
+def _attention_kv_share_key(group: QwenWidthPruningGroup) -> tuple[tuple[str, tuple[int, ...]], ...] | None:
+    if group.kind != "attention_head":
+        return None
+    module_indices = dict(getattr(group, "module_channel_indices", {}) or {})
+    if not module_indices:
+        module_indices = {str(module_name): tuple(group.channel_indices) for module_name in group.module_names}
+    kv_items = tuple(
+        sorted(
+            (str(module_name), tuple(int(index) for index in indices))
+            for module_name, indices in module_indices.items()
+            if str(module_name).endswith(("k_proj", "v_proj"))
+        )
+    )
+    return kv_items or None
+
+
+def _attention_width_mode(units_by_layer: Mapping[int, Sequence[dict[str, object]]]) -> str:
+    unit_sizes_by_layer = {
+        int(layer): tuple(int(unit["head_count"]) for unit in units)
+        for layer, units in units_by_layer.items()
+    }
+    if not unit_sizes_by_layer or any(not sizes for sizes in unit_sizes_by_layer.values()):
+        return "unknown"
+    max_unit_size = max(max(sizes) for sizes in unit_sizes_by_layer.values())
+    if max_unit_size <= 1:
+        return "mha"
+    if any(len(sizes) == 1 and sizes[0] > 1 for sizes in unit_sizes_by_layer.values()):
+        return "mqa_unsupported"
+    return "gqa"
+
+
+def _rank_attention_materializable_units(units: Sequence[dict[str, object]]) -> tuple[dict[str, object], ...]:
+    return tuple(
+        sorted(
+            units,
+            key=lambda unit: (
+                -float(unit.get("score", 0.0) if unit.get("score") is not None else 0.0),
+                str(unit.get("first_group_id", "")),
+            ),
+        )
+    )
+
+
+def _select_attention_units_for_head_count(
+    units: Sequence[dict[str, object]],
+    head_count: int,
+) -> tuple[tuple[dict[str, object], ...], bool]:
+    selected: list[dict[str, object]] = []
+    remaining = int(head_count)
+    for unit in units:
+        unit_heads = int(unit["head_count"])
+        if unit_heads > remaining:
+            continue
+        selected.append(unit)
+        remaining -= unit_heads
+        if remaining == 0:
+            return tuple(selected), True
+    return tuple(selected), False
 
 
 def _width_group_choice_counts(choices: Sequence[QwenStructuredWidthGroupChoice]) -> dict[str, int]:
@@ -4224,25 +4443,29 @@ def _sample_width_group_variables(
         )
     )
     selected = _structured_width_group_combination(bucket, group_count, combination_index)
-    canonical_selected = tuple(choice.group_id for choice in selected)
+    canonical_selected = _expanded_structured_width_group_ids(selected)
     realized_affected_channels = sum(_structured_width_choice_channel_count(choice) for choice in selected)
+    uniform_attention = _uniform_attention_selection_metadata(selected)
     return {
         "width_structured": True,
         "width_target_family": target,
         "width_layer_index": layer_index,
-        "width_group_count": group_count,
+        "width_group_count": len(canonical_selected),
         "width_group_ids": canonical_selected,
+        "width_uniform_attention_pruning": bool(uniform_attention),
+        "width_uniform_attention": uniform_attention,
         "width_prune_ratio_requested": budget["prune_ratio_requested"],
         "width_budget_total_affected_channels": budget["total_affected_channels"],
         "width_budget_target_affected_channels": budget["target_affected_channels"],
         "width_budget_target_group_count": budget["target_group_count"],
-        "width_budget_realized_group_count": group_count,
+        "width_budget_realized_group_count": len(canonical_selected),
         "width_budget_realized_affected_channels": realized_affected_channels,
         "width_budget_group_count_cap": budget["group_count_cap"],
         "width_budget_cap_applied": bool(budget["cap_applied"]),
         "width_budget_average_group_channels": budget["average_group_channels"],
         "width_group_scores": tuple(choice.score for choice in selected),
         "width_group_score_ranks": tuple(choice.score_rank for choice in selected),
+        "width_group_choice_ids": tuple(choice.group_id for choice in selected),
     }
 
 
@@ -4330,10 +4553,11 @@ def _sample_width_group_slots(
         )
 
     selected_groups = tuple(sorted(selected_by_id.values(), key=lambda choice: choice.ordinal))
-    canonical_selected = tuple(choice.group_id for choice in selected_groups)
+    canonical_selected = _expanded_structured_width_group_ids(selected_groups)
     realized_affected_channels = sum(_structured_width_choice_channel_count(choice) for choice in selected_groups)
     selected_targets = tuple(sorted({choice.target for choice in selected_groups}))
     selected_layers = tuple(sorted({choice.layer_index for choice in selected_groups}))
+    uniform_attention = _uniform_attention_selection_metadata(selected_groups)
     return {
         "width_structured": True,
         "width_group_slots_enabled": True,
@@ -4341,19 +4565,22 @@ def _sample_width_group_slots(
         "width_group_slots": tuple(slot_details),
         "width_target_family": selected_targets[0] if len(selected_targets) == 1 else "multiple",
         "width_layer_index": selected_layers[0] if len(selected_layers) == 1 else None,
-        "width_group_count": group_count,
+        "width_group_count": len(canonical_selected),
         "width_group_ids": canonical_selected,
+        "width_uniform_attention_pruning": bool(uniform_attention),
+        "width_uniform_attention": uniform_attention,
         "width_prune_ratio_requested": budget["prune_ratio_requested"],
         "width_budget_total_affected_channels": budget["total_affected_channels"],
         "width_budget_target_affected_channels": budget["target_affected_channels"],
         "width_budget_target_group_count": budget["target_group_count"],
-        "width_budget_realized_group_count": group_count,
+        "width_budget_realized_group_count": len(canonical_selected),
         "width_budget_realized_affected_channels": realized_affected_channels,
         "width_budget_group_count_cap": budget["group_count_cap"],
         "width_budget_cap_applied": bool(budget["cap_applied"]),
         "width_budget_average_group_channels": budget["average_group_channels"],
         "width_group_scores": tuple(choice.score for choice in selected_groups),
         "width_group_score_ranks": tuple(choice.score_rank for choice in selected_groups),
+        "width_group_choice_ids": tuple(choice.group_id for choice in selected_groups),
     }
 
 
@@ -4401,8 +4628,10 @@ def _structured_width_available_choices(
                 choice
                 for choice in search_space.width_group_choices
                 if choice.target in target_set
-                and (lower is None or choice.layer_index >= lower)
-                and (upper is None or choice.layer_index <= upper)
+                and (
+                    choice.layer_index < 0
+                    or ((lower is None or choice.layer_index >= lower) and (upper is None or choice.layer_index <= upper))
+                )
             ),
             key=lambda item: item.ordinal,
         )
@@ -4448,6 +4677,43 @@ def _ceil_width_budget_channels(value: float) -> int:
 
 def _structured_width_choice_channel_count(choice: QwenStructuredWidthGroupChoice) -> int:
     return max(1, int(getattr(choice, "affected_channel_count", 1) or 1))
+
+
+def _structured_width_choice_group_ids(choice: QwenStructuredWidthGroupChoice) -> tuple[str, ...]:
+    expanded = tuple(str(group_id) for group_id in getattr(choice, "expanded_group_ids", ()) or () if str(group_id))
+    return expanded or (str(choice.group_id),)
+
+
+def _expanded_structured_width_group_ids(choices: Sequence[QwenStructuredWidthGroupChoice]) -> tuple[str, ...]:
+    expanded: list[str] = []
+    for choice in sorted(choices, key=lambda item: item.ordinal):
+        expanded.extend(_structured_width_choice_group_ids(choice))
+    return tuple(dict.fromkeys(expanded))
+
+
+def _uniform_attention_selection_metadata(choices: Sequence[QwenStructuredWidthGroupChoice]) -> dict[str, object]:
+    uniform_choices = [choice for choice in choices if bool(dict(choice.metadata).get("uniform_attention"))]
+    if not uniform_choices:
+        return {}
+    heads_removed = sorted(
+        {
+            int(dict(choice.metadata).get("heads_removed_per_layer", 0))
+            for choice in uniform_choices
+            if int(dict(choice.metadata).get("heads_removed_per_layer", 0)) > 0
+        }
+    )
+    expanded_ids = _expanded_structured_width_group_ids(uniform_choices)
+    return {
+        "mode": "uniform_all_layer_attention_heads",
+        "heads_removed_per_layer": heads_removed[0] if len(heads_removed) == 1 else heads_removed,
+        "pattern_ids": tuple(choice.group_id for choice in uniform_choices),
+        "expanded_group_count": len(expanded_ids),
+        "expanded_group_ids": expanded_ids,
+        "selection_strategy": ",".join(
+            sorted({str(dict(choice.metadata).get("selection_strategy", "")) for choice in uniform_choices})
+        ),
+        "kv_handling": ",".join(sorted({str(dict(choice.metadata).get("kv_handling", "")) for choice in uniform_choices})),
+    }
 
 
 def _structured_width_remaining_target_choices(
@@ -4529,8 +4795,10 @@ def _structured_width_layer_choices(search_space: QwenMultiObjectiveSearchSpace,
         choice.layer_index
         for choice in search_space.width_group_choices
         if choice.target == target
-        and (lower is None or choice.layer_index >= lower)
-        and (upper is None or choice.layer_index <= upper)
+        and (
+            choice.layer_index < 0
+            or ((lower is None or choice.layer_index >= lower) and (upper is None or choice.layer_index <= upper))
+        )
     }
     return tuple(sorted(layers))
 
@@ -6146,6 +6414,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Width search materialization compatibility policy. Default: hf_structural.",
     )
     parser.add_argument(
+        "--enable-uniform-attention-width-pruning",
+        action="store_true",
+        default=os.environ.get("SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED", "0") == "1",
+        help="Enable uniform all-layer attention-head width pruning choices under hf_structural.",
+    )
+    parser.add_argument(
+        "--uniform-attention-heads-removed-per-layer",
+        default=os.environ.get("SLM_QWEN_UNIFORM_ATTENTION_HEADS_REMOVED_PER_LAYER", "1"),
+        help="Comma-separated uniform attention head removal counts per layer to expose when uniform attention pruning is enabled.",
+    )
+    parser.add_argument(
         "--enable-width-group-slots",
         action="store_true",
         default=os.environ.get("SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED", "0") == "1",
@@ -6307,6 +6586,11 @@ def main(argv: list[str] | None = None) -> int:
             width_group_score_strategy=args.width_group_score_strategy,
             width_group_score_top_k_per_bucket=args.width_group_score_top_k_per_bucket,
             width_materialization_policy=args.width_materialization_policy,
+            uniform_attention_width_pruning_enabled=args.enable_uniform_attention_width_pruning,
+            uniform_attention_heads_removed_per_layer=_parse_positive_int_tuple(
+                args.uniform_attention_heads_removed_per_layer,
+                field_name="uniform_attention_heads_removed_per_layer",
+            ),
             allow_width_dense_fallback=args.allow_width_dense_fallback,
             adaptive_reject_learning_enabled=not args.disable_adaptive_reject_learning,
             adaptive_reject_pruning_enabled=args.enable_adaptive_reject_pruning,
@@ -6417,6 +6701,13 @@ def _parse_int_csv_values(value: str, *, field_name: str) -> tuple[int, ...]:
     values = tuple(int(item.strip()) for item in value.split(",") if item.strip())
     if not values:
         raise ValueError(f"{field_name} cannot be empty")
+    return values
+
+
+def _parse_positive_int_tuple(value: str, *, field_name: str) -> tuple[int, ...]:
+    values = _parse_int_csv_values(value, field_name=field_name)
+    if any(item <= 0 for item in values):
+        raise ValueError(f"{field_name} must contain positive integers")
     return values
 
 
@@ -6798,6 +7089,8 @@ def _log_report_summary_to_mlflow(config: QwenMultiObjectiveConfig, report: Qwen
 
 
 def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
+    width_filter_summary = dict(report.width_search_parameters.get("width_materialization_filter_summary", {}) or {})
+    uniform_summary = dict(width_filter_summary.get("uniform_attention_summary", {}) or {})
     params = {
         "schema.version": "qwen-multi-objective-summary-v1",
         "optimizer.run_id": report.run_id,
@@ -6852,7 +7145,18 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
             report.width_search_parameters.get("width_group_max_groups_per_trial_by_target", {})
         ),
         "width_materialization_filter_summary": _mlflow_param_value(
-            report.width_search_parameters.get("width_materialization_filter_summary", {})
+            width_filter_summary
+        ),
+        "uniform_attention_width_pruning_enabled": str(
+            report.width_search_parameters.get("uniform_attention_width_pruning_enabled", "")
+        ).lower(),
+        "uniform_attention_heads_removed_per_layer": _mlflow_param_value(
+            report.width_search_parameters.get("uniform_attention_heads_removed_per_layer", ())
+        ),
+        "uniform_attention_width_mode": str(uniform_summary.get("attention_width_mode", "")),
+        "uniform_attention_query_heads_per_kv": str(uniform_summary.get("attention_query_heads_per_kv", "")),
+        "uniform_attention_materializable_unit_count": str(
+            uniform_summary.get("attention_materializable_unit_count", "")
         ),
         "exhausted_search_space": str(report.exhausted_search_space).lower(),
         "stop_reason": report.stop_reason,
@@ -6887,6 +7191,8 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
 def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> dict[str, float]:
     kd_timing = _kd_timing_summary(report.trials)
     exit_decision = dict(report.exit_decision) or _optimizer_exit_decision(report).to_dict()
+    width_filter_summary = dict(report.width_search_parameters.get("width_materialization_filter_summary", {}) or {})
+    uniform_summary = dict(width_filter_summary.get("uniform_attention_summary", {}) or {})
     metrics = {
         "summary.trial_count": float(report.trial_count),
         "summary.completed_count": float(report.completed_count),
@@ -6922,6 +7228,19 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
                 "excluded_choice_count", 0
             )
             or 0
+        ),
+        "summary.uniform_attention_width_pruning_enabled": float(
+            bool(report.width_search_parameters.get("uniform_attention_width_pruning_enabled", False))
+        ),
+        "summary.uniform_attention_generated_choice_count": float(
+            width_filter_summary.get("uniform_attention_generated_choice_count", 0)
+            or 0
+        ),
+        "summary.uniform_attention_query_heads_per_kv": float(
+            uniform_summary.get("attention_query_heads_per_kv", 0) or 0
+        ),
+        "summary.uniform_attention_materializable_unit_count": float(
+            uniform_summary.get("attention_materializable_unit_count", 0) or 0
         ),
         "summary.search_parallelism": float(
             _effective_search_parallelism(
@@ -7501,6 +7820,8 @@ def _width_search_parameters(config: QwenMultiObjectiveConfig) -> dict[str, obje
         "width_group_score_top_k_per_bucket": config.width_group_score_top_k_per_bucket,
         "width_materialization_policy": config.width_materialization_policy,
         "width_materialization_filter_summary": dict(config.width_materialization_filter_summary),
+        "uniform_attention_width_pruning_enabled": config.uniform_attention_width_pruning_enabled,
+        "uniform_attention_heads_removed_per_layer": list(config.uniform_attention_heads_removed_per_layer),
     }
 
 
@@ -7551,6 +7872,8 @@ def _adaptive_search_scope_payload(config: QwenMultiObjectiveConfig) -> dict[str
         },
         "width_group_slots_enabled": bool(space.width_group_slots_enabled),
         "width_materialization_policy": config.width_materialization_policy,
+        "uniform_attention_width_pruning_enabled": bool(config.uniform_attention_width_pruning_enabled),
+        "uniform_attention_heads_removed_per_layer": [int(count) for count in config.uniform_attention_heads_removed_per_layer],
         "adaptive_search_weight_dimensions": list(config.adaptive_search_weight_dimensions),
     }
 
@@ -7569,6 +7892,8 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "latency_calibration_pct_gap_threshold": config.latency_calibration_pct_gap_threshold,
         "width_materialization_policy": config.width_materialization_policy,
         "allow_width_dense_fallback": config.allow_width_dense_fallback,
+        "uniform_attention_width_pruning_enabled": config.uniform_attention_width_pruning_enabled,
+        "uniform_attention_heads_removed_per_layer": list(config.uniform_attention_heads_removed_per_layer),
         "kd_mode": config.kd_mode,
         "kd_epochs": config.kd_epochs,
         "kd_optimizer": config.kd_optimizer,
@@ -8942,6 +9267,8 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
     operational = _operational_summary(report)
     timing = _stage_timing_summary(report)
     exit_decision = dict(report.exit_decision) or _optimizer_exit_decision(report).to_dict()
+    width_filter_summary = dict(report.width_search_parameters.get("width_materialization_filter_summary", {}) or {})
+    uniform_attention_summary = dict(width_filter_summary.get("uniform_attention_summary", {}) or {})
     lines = [
         "# Qwen Optimization Summary",
         "",
@@ -9178,13 +9505,19 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             "| --- | --- |",
             f"| policy | {_format_report_value(report.width_search_parameters.get('width_materialization_policy'))} |",
             f"| dense fallback allowed | {_format_report_value(report.run_parameters.get('allow_width_dense_fallback'))} |",
+            f"| uniform attention enabled | {_format_report_value(report.width_search_parameters.get('uniform_attention_width_pruning_enabled'))} |",
+            f"| uniform attention heads removed per layer | {_format_report_value(report.width_search_parameters.get('uniform_attention_heads_removed_per_layer'))} |",
+            f"| uniform attention mode | {_format_report_value(uniform_attention_summary.get('attention_width_mode'))} |",
+            f"| uniform attention query heads per KV | {_format_report_value(uniform_attention_summary.get('attention_query_heads_per_kv'))} |",
+            f"| uniform attention materializable units | {_format_report_value(uniform_attention_summary.get('attention_materializable_unit_count'))} |",
+            f"| uniform attention skipped reasons | {_format_report_value(uniform_attention_summary.get('skipped'))} |",
             f"| max groups per trial | {_format_report_value(report.width_search_parameters.get('width_group_max_groups_per_trial'))} |",
             f"| max groups per trial by target | {_format_report_value(report.width_search_parameters.get('width_group_max_groups_per_trial_by_target'))} |",
-            f"| raw group choices | {_format_report_value(dict(report.width_search_parameters.get('width_materialization_filter_summary', {}) or {}).get('raw_choice_count'))} |",
-            f"| filtered group choices | {_format_report_value(dict(report.width_search_parameters.get('width_materialization_filter_summary', {}) or {}).get('filtered_choice_count'))} |",
-            f"| excluded group choices | {_format_report_value(dict(report.width_search_parameters.get('width_materialization_filter_summary', {}) or {}).get('excluded_choice_count'))} |",
-            f"| counts by target | {_format_report_value(dict(report.width_search_parameters.get('width_materialization_filter_summary', {}) or {}).get('filtered_counts_by_target'))} |",
-            f"| excluded reasons | {_format_report_value(dict(report.width_search_parameters.get('width_materialization_filter_summary', {}) or {}).get('excluded_reasons'))} |",
+            f"| raw group choices | {_format_report_value(width_filter_summary.get('raw_choice_count'))} |",
+            f"| filtered group choices | {_format_report_value(width_filter_summary.get('filtered_choice_count'))} |",
+            f"| excluded group choices | {_format_report_value(width_filter_summary.get('excluded_choice_count'))} |",
+            f"| counts by target | {_format_report_value(width_filter_summary.get('filtered_counts_by_target'))} |",
+            f"| excluded reasons | {_format_report_value(width_filter_summary.get('excluded_reasons'))} |",
             "",
             "## Exit Decision",
             "",
@@ -9252,6 +9585,8 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("latency_calibration_pct_gap_threshold cannot be negative")
     if config.width_materialization_policy not in WIDTH_MATERIALIZATION_POLICIES:
         raise ValueError(f"width_materialization_policy must be one of {', '.join(WIDTH_MATERIALIZATION_POLICIES)}")
+    if any(count <= 0 for count in config.uniform_attention_heads_removed_per_layer):
+        raise ValueError("uniform_attention_heads_removed_per_layer must be positive")
     if config.checkpoint_interval_trials < 0:
         raise ValueError("checkpoint_interval_trials cannot be negative")
     if config.checkpoint_interval_seconds < 0:
@@ -9901,6 +10236,9 @@ def _average_ranks(values: Sequence[float]) -> list[float]:
 
 def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> str:
     summary_metrics = _mlflow_summary_metrics(output_dir, report)
+    width_filter_summary = dict(report.width_search_parameters.get("width_materialization_filter_summary", {}) or {})
+    uniform_attention_summary = dict(width_filter_summary.get("uniform_attention_summary", {}) or {})
+    uniform_attention_mode = str(uniform_attention_summary.get("attention_width_mode", "") or "unknown")
     lines = [
         "# HELP slm_qwen_optimizer_trials Total Qwen optimizer trials in the run.",
         "# TYPE slm_qwen_optimizer_trials gauge",
@@ -9941,6 +10279,20 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_quality_gate_rejections Qwen optimizer quality-gate rejections.",
         "# TYPE slm_qwen_optimizer_quality_gate_rejections gauge",
         f"slm_qwen_optimizer_quality_gate_rejections {summary_metrics['summary.quality_gate_rejection_count']}",
+        "# HELP slm_qwen_optimizer_uniform_attention_generated_choices Uniform all-layer attention width choices generated.",
+        "# TYPE slm_qwen_optimizer_uniform_attention_generated_choices gauge",
+        f"slm_qwen_optimizer_uniform_attention_generated_choices {summary_metrics['summary.uniform_attention_generated_choice_count']}",
+        "# HELP slm_qwen_optimizer_uniform_attention_query_heads_per_kv Query heads per KV unit used by uniform attention width pruning.",
+        "# TYPE slm_qwen_optimizer_uniform_attention_query_heads_per_kv gauge",
+        f"slm_qwen_optimizer_uniform_attention_query_heads_per_kv {summary_metrics['summary.uniform_attention_query_heads_per_kv']}",
+        "# HELP slm_qwen_optimizer_uniform_attention_materializable_units Materializable attention units available for uniform attention width pruning.",
+        "# TYPE slm_qwen_optimizer_uniform_attention_materializable_units gauge",
+        f"slm_qwen_optimizer_uniform_attention_materializable_units {summary_metrics['summary.uniform_attention_materializable_unit_count']}",
+        "# HELP slm_qwen_optimizer_uniform_attention_width_mode Uniform attention width pruning mode selected from discovered groups.",
+        "# TYPE slm_qwen_optimizer_uniform_attention_width_mode gauge",
+        f'slm_qwen_optimizer_uniform_attention_width_mode{{mode="{_prometheus_label_value(uniform_attention_mode)}"}} 1.0',
+        "# HELP slm_qwen_optimizer_uniform_attention_skipped_reasons Uniform attention width choices skipped by reason.",
+        "# TYPE slm_qwen_optimizer_uniform_attention_skipped_reasons gauge",
         "# HELP slm_qwen_optimizer_pruning_runtime_exceptions Qwen optimizer pruning runtime exceptions.",
         "# TYPE slm_qwen_optimizer_pruning_runtime_exceptions gauge",
         f"slm_qwen_optimizer_pruning_runtime_exceptions {summary_metrics['summary.pruning_runtime_exception_count']}",
@@ -10022,6 +10374,10 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_generation_latency_context Generation latency context marker with max-token and iteration labels.",
         "# TYPE slm_qwen_optimizer_generation_latency_context gauge",
     ]
+    uniform_skipped_reasons = dict(uniform_attention_summary.get("skipped", {}) or {})
+    for reason, count in sorted(uniform_skipped_reasons.items()):
+        labels = f'reason="{_prometheus_label_value(str(reason))}"'
+        lines.append(f"slm_qwen_optimizer_uniform_attention_skipped_reasons{{{labels}}} {float(count or 0)}")
     for row in _adaptive_reject_distribution_rows(report):
         labels = (
             f'dimension="{_prometheus_label_value(str(row["dimension"]))}",'
