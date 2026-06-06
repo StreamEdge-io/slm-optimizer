@@ -150,9 +150,12 @@ class QwenCandidateBenchmarkTests(unittest.TestCase):
         self.assertEqual(report.candidates[0].candidate_id, "fast")
         self.assertEqual(report.candidates[0].rank, 1)
         self.assertGreater(report.candidates[0].tokens_per_second, 0.0)
+        self.assertEqual(report.candidates[0].generated_tokens, 24)
         self.assertEqual(report.candidates[0].gpu_memory_peak_mb, 128.0)
         self.assertEqual(payload["candidates"][0]["artifact_uri"], "s3://mlflow/artifacts/fast")
+        self.assertEqual(payload["candidates"][0]["generated_tokens"], 24)
         self.assertIn("candidate_id", table)
+        self.assertIn("generated_tokens", table)
         self.assertIn("fast", table)
         self.assertEqual(FakeModel.load_calls[-1], "/tmp/fast")
         self.assertEqual(FakeTokenizer.instances[-1].padding_side, "left")
@@ -204,6 +207,7 @@ class QwenCandidateBenchmarkTests(unittest.TestCase):
         logged_metrics = mlflow.log_metrics.call_args.args[0]
         self.assertIn("benchmark.latency_p95_seconds", logged_metrics)
         self.assertIn("benchmark.tokens_per_second", logged_metrics)
+        self.assertEqual(logged_metrics["benchmark.generated_tokens"], 36.0)
 
     def test_caller_owned_mlflow_mode_returns_metrics_without_stage_run(self):
         mlflow = mock.MagicMock()

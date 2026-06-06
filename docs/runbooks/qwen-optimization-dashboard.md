@@ -28,7 +28,7 @@ The dashboard covers:
 
 - model quality: heldout loss, perplexity, best/current loss regression
 - candidate progress: candidate count, pass/fail signals, pipeline stage progress, and the current optimization stage
-- search metrics: trial volume, unique and duplicate recipes, finalist/materialization/calibration counts, failures, quality-gate rejects, trial latency, run duration, exit health, and disk guardrails
+- search metrics: trial volume, unique and duplicate recipes, finalist/materialization/calibration counts, failures, quality-gate rejects, generation-complete latency, token-budget context, run duration, exit health, and disk guardrails
 - adaptive reject learning: learning/pruning flags, quality-gate rejects observed by the learner, biased/pruned region counts, reject-rate risk by depth and width region, and highest-risk region samples/rejects/actions
 - adaptive search weights: model-local depth/width sampling weights learned from reward, reject, coverage, and uncertainty evidence
 - candidate performance: latency p95 and throughput
@@ -46,7 +46,10 @@ Use these panels to confirm whether the search is making forward progress:
 
 - `Search Volume Counts`: total trials, unique candidates, duplicate candidates, duplicate-pruned candidates, and pruned candidates.
 - `Search Candidate Outcomes`: finalists, materialized finalists, calibrated finalists, failed trials, quality-gate rejects, and benchmark worker failures.
-- `Trial Latency P95`: search-time and deployment-time p95 latency by candidate.
+- `Generation-Complete Latency P95`: p95 full-generation latency by source and candidate, with legends such as `search p95 @ 64 max tokens`.
+- `Generation Max Tokens Context`: effective generated-output `max_tokens`, benchmark iteration count, and source context for latency samples.
+- `Generation Throughput`: tokens/sec by latency source and token budget.
+- `Generation Latency By Token Budget`: all generation-complete latency quantiles with `latency_source`, `quantile`, and `max_tokens` labels.
 - `Trial Failure Classifications`: normalized failure counts grouped by `category` and `classification`.
 - `Search Exit Health`: optimizer exit code plus classified and unclassified failures that contributed to the exit decision.
 - `Disk Guardrails`: free disk GB next to the configured minimum free disk GB.

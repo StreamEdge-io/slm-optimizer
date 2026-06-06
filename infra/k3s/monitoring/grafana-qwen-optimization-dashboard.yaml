@@ -738,17 +738,12 @@ data:
           "id": 29,
           "targets": [
             {
-              "expr": "slm_qwen_optimizer_trial_search_latency_p95_seconds",
-              "legendFormat": "{{candidate_id}} search",
+              "expr": "slm_qwen_optimizer_generation_latency_seconds{quantile=\"0.95\"}",
+              "legendFormat": "{{latency_source}} p95 @ {{max_tokens}} max tokens {{candidate_id}}",
               "refId": "A"
-            },
-            {
-              "expr": "slm_qwen_optimizer_trial_deployment_latency_p95_seconds",
-              "legendFormat": "{{candidate_id}} deployment",
-              "refId": "B"
             }
           ],
-          "title": "Trial Latency P95",
+          "title": "Generation-Complete Latency P95",
           "type": "timeseries"
         },
         {
@@ -1174,6 +1169,90 @@ data:
           ],
           "title": "Adaptive Search Width Weights",
           "type": "bargauge"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "tokens"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 8,
+            "x": 0,
+            "y": 148
+          },
+          "id": 43,
+          "targets": [
+            {
+              "expr": "slm_qwen_optimizer_generation_latency_context",
+              "legendFormat": "{{latency_source}} {{quantile}} @ {{max_tokens}} max tokens",
+              "refId": "A"
+            }
+          ],
+          "title": "Generation Max Tokens Context",
+          "type": "stat"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "tokens/s"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 8,
+            "x": 8,
+            "y": 148
+          },
+          "id": 44,
+          "targets": [
+            {
+              "expr": "slm_qwen_optimizer_generation_throughput_tokens_per_second",
+              "legendFormat": "{{latency_source}} @ {{max_tokens}} max tokens {{candidate_id}}",
+              "refId": "A"
+            }
+          ],
+          "title": "Generation Throughput",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 8,
+            "x": 16,
+            "y": 148
+          },
+          "id": 45,
+          "targets": [
+            {
+              "expr": "slm_qwen_optimizer_generation_latency_seconds",
+              "legendFormat": "{{latency_source}} {{quantile}} @ {{max_tokens}} max tokens {{candidate_id}}",
+              "refId": "A"
+            }
+          ],
+          "title": "Generation Latency By Token Budget",
+          "type": "timeseries"
         }
       ],
       "refresh": "30s",

@@ -46,6 +46,7 @@ class QwenCandidateBenchmarkResult:
     latency_p50_seconds: float
     latency_p95_seconds: float
     tokens_per_second: float
+    generated_tokens: int
     gpu_memory_allocated_mb: float
     gpu_memory_peak_mb: float
     load_time_seconds: float
@@ -64,6 +65,7 @@ class QwenCandidateBenchmarkResult:
             "latency_p50_seconds": self.latency_p50_seconds,
             "latency_p95_seconds": self.latency_p95_seconds,
             "tokens_per_second": self.tokens_per_second,
+            "generated_tokens": self.generated_tokens,
             "gpu_memory_allocated_mb": self.gpu_memory_allocated_mb,
             "gpu_memory_peak_mb": self.gpu_memory_peak_mb,
             "load_time_seconds": self.load_time_seconds,
@@ -213,6 +215,7 @@ def _benchmark_one_candidate(
             latency_p50_seconds=round(_percentile(latencies, 50), 6),
             latency_p95_seconds=round(_percentile(latencies, 95), 6),
             tokens_per_second=round(generated_tokens / sum(latencies), 6) if sum(latencies) else 0.0,
+            generated_tokens=int(generated_tokens),
             gpu_memory_allocated_mb=round(memory_allocated, 6),
             gpu_memory_peak_mb=round(memory_peak, 6),
             load_time_seconds=round(load_time, 6),
@@ -228,6 +231,7 @@ def _benchmark_one_candidate(
             latency_p50_seconds=0.0,
             latency_p95_seconds=0.0,
             tokens_per_second=0.0,
+            generated_tokens=0,
             gpu_memory_allocated_mb=0.0,
             gpu_memory_peak_mb=0.0,
             load_time_seconds=round(time.monotonic() - load_start, 6),
@@ -245,6 +249,7 @@ def _benchmark_one_candidate(
             latency_p50_seconds=result.latency_p50_seconds,
             latency_p95_seconds=result.latency_p95_seconds,
             tokens_per_second=result.tokens_per_second,
+            generated_tokens=result.generated_tokens,
             gpu_memory_allocated_mb=result.gpu_memory_allocated_mb,
             gpu_memory_peak_mb=result.gpu_memory_peak_mb,
             load_time_seconds=result.load_time_seconds,
@@ -340,6 +345,7 @@ def _rank_candidates(results: Sequence[QwenCandidateBenchmarkResult]) -> list[Qw
                 latency_p50_seconds=result.latency_p50_seconds,
                 latency_p95_seconds=result.latency_p95_seconds,
                 tokens_per_second=result.tokens_per_second,
+                generated_tokens=result.generated_tokens,
                 gpu_memory_allocated_mb=result.gpu_memory_allocated_mb,
                 gpu_memory_peak_mb=result.gpu_memory_peak_mb,
                 load_time_seconds=result.load_time_seconds,
@@ -361,7 +367,7 @@ def _write_reports(output_dir: Path, report: QwenCandidateBenchmarkReport) -> No
     )
     rows = [
         "rank,candidate_id,heldout_loss,loss_regression,latency_p50_seconds,latency_p95_seconds,"
-        "tokens_per_second,gpu_memory_peak_mb,load_time_seconds,artifact_uri,benchmark_passed,failure_modes"
+        "tokens_per_second,generated_tokens,gpu_memory_peak_mb,load_time_seconds,artifact_uri,benchmark_passed,failure_modes"
     ]
     for candidate in report.candidates:
         quality = dict(candidate.quality)
@@ -375,6 +381,7 @@ def _write_reports(output_dir: Path, report: QwenCandidateBenchmarkReport) -> No
                     str(candidate.latency_p50_seconds),
                     str(candidate.latency_p95_seconds),
                     str(candidate.tokens_per_second),
+                    str(candidate.generated_tokens),
                     str(candidate.gpu_memory_peak_mb),
                     str(candidate.load_time_seconds),
                     candidate.artifact_uri,
@@ -424,6 +431,7 @@ def _log_benchmark_metrics(
                 "benchmark.latency_p50_seconds": result.latency_p50_seconds,
                 "benchmark.latency_p95_seconds": result.latency_p95_seconds,
                 "benchmark.tokens_per_second": result.tokens_per_second,
+                "benchmark.generated_tokens": float(result.generated_tokens),
                 "benchmark.gpu_memory_allocated_mb": result.gpu_memory_allocated_mb,
                 "benchmark.gpu_memory_peak_mb": result.gpu_memory_peak_mb,
                 "benchmark.load_time_seconds": result.load_time_seconds,

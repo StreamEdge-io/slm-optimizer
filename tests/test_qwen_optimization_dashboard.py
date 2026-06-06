@@ -56,7 +56,10 @@ class QwenOptimizationDashboardTests(unittest.TestCase):
         self.assertIn("Search Volume Counts", titles)
         self.assertIn("Search Candidate Outcomes", titles)
         self.assertIn("Optimizer Duration", titles)
-        self.assertIn("Trial Latency P95", titles)
+        self.assertIn("Generation-Complete Latency P95", titles)
+        self.assertIn("Generation Max Tokens Context", titles)
+        self.assertIn("Generation Throughput", titles)
+        self.assertIn("Generation Latency By Token Budget", titles)
         self.assertIn("Trial Failure Classifications", titles)
         self.assertIn("Search Exit Health", titles)
         self.assertIn("Disk Guardrails", titles)
@@ -106,6 +109,7 @@ class QwenOptimizationDashboardTests(unittest.TestCase):
             for panel in dashboard["panels"]
             for target in panel.get("targets", [])
         )
+        dashboard_json = json.dumps(dashboard)
         required_metrics = [
             "slm_qwen_optimizer_trials",
             "slm_qwen_optimizer_unique_candidates",
@@ -119,8 +123,9 @@ class QwenOptimizationDashboardTests(unittest.TestCase):
             "slm_qwen_optimizer_benchmark_worker_failed",
             "slm_qwen_optimizer_quality_gate_rejections",
             "slm_qwen_optimizer_trial_failure_classifications",
-            "slm_qwen_optimizer_trial_search_latency_p95_seconds",
-            "slm_qwen_optimizer_trial_deployment_latency_p95_seconds",
+            "slm_qwen_optimizer_generation_latency_seconds",
+            "slm_qwen_optimizer_generation_throughput_tokens_per_second",
+            "slm_qwen_optimizer_generation_latency_context",
             "slm_qwen_optimizer_actual_duration_seconds",
             "slm_qwen_optimizer_exit_code",
             "slm_qwen_optimizer_exit_classified_failures",
@@ -137,6 +142,10 @@ class QwenOptimizationDashboardTests(unittest.TestCase):
 
         for metric in required_metrics:
             self.assertIn(metric, expressions)
+        self.assertNotIn("slm_qwen_optimizer_trial_search_latency_p95_seconds", expressions)
+        self.assertNotIn("slm_qwen_optimizer_trial_deployment_latency_p95_seconds", expressions)
+        self.assertIn('quantile="0.95"', expressions)
+        self.assertIn("@ {{max_tokens}} max tokens", dashboard_json)
 
     def test_dashboard_includes_adaptive_reject_metrics(self):
         dashboard = load_dashboard()
@@ -206,6 +215,8 @@ class QwenOptimizationDashboardTests(unittest.TestCase):
 
         self.assertIn("## Search Prometheus Panels", runbook)
         self.assertIn("qwen-optimizer-metrics.prom", runbook)
+        self.assertIn("Generation-Complete Latency P95", runbook)
+        self.assertIn("max tokens", runbook)
         self.assertIn("## Adaptive Reject Learning Panels", runbook)
         self.assertIn("Boolean-like fields render as `True` or `False`", runbook)
         self.assertIn("Adaptive Reject Highest-Risk Regions", runbook)

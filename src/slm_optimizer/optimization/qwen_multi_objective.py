@@ -510,6 +510,7 @@ class QwenMultiObjectiveReport:
             "quality_assessment_summary": _quality_assessment_summary(self),
             "operational_summary": _operational_summary(self),
             "adaptive_search_scope_identity": dict(self.adaptive_search_scope_identity),
+            "generation_latency_summary": _generation_latency_summary(self),
             "stage_timing_summary": _stage_timing_summary(self),
             "kd_timing_summary": _kd_timing_summary(self.trials),
             "convergence_artifacts": _convergence_artifact_references(),
@@ -1094,6 +1095,7 @@ def run_qwen_multi_objective_trial(
                 "search.tokens_per_second": float(accepted_candidate.search_tokens_per_second),
                 "search.benchmark_iterations": float(accepted_candidate.search_benchmark_iterations),
                 "search.benchmark_warmup_iterations": float(accepted_candidate.search_benchmark_warmup_iterations),
+                "search.generated_tokens": float(getattr(accepted_candidate, "search_generated_tokens", 0.0)),
             }
         )
 
@@ -3634,12 +3636,14 @@ def _deployment_benchmark_metrics(benchmark: object) -> dict[str, float]:
         "deployment.latency_p50_seconds": float(getattr(benchmark, "latency_p50_seconds", 0.0)),
         "deployment.latency_p95_seconds": float(getattr(benchmark, "latency_p95_seconds")),
         "deployment.tokens_per_second": float(getattr(benchmark, "tokens_per_second", 0.0)),
+        "deployment.generated_tokens": float(getattr(benchmark, "generated_tokens", 0.0)),
         "deployment.gpu_memory_allocated_mb": float(getattr(benchmark, "gpu_memory_allocated_mb", 0.0)),
         "deployment.gpu_memory_peak_mb": float(getattr(benchmark, "gpu_memory_peak_mb", 0.0)),
         "deployment.load_time_seconds": float(getattr(benchmark, "load_time_seconds", 0.0)),
         "benchmark.latency_p50_seconds": float(getattr(benchmark, "latency_p50_seconds", 0.0)),
         "benchmark.latency_p95_seconds": float(getattr(benchmark, "latency_p95_seconds")),
         "benchmark.tokens_per_second": float(getattr(benchmark, "tokens_per_second", 0.0)),
+        "benchmark.generated_tokens": float(getattr(benchmark, "generated_tokens", 0.0)),
         "benchmark.gpu_memory_allocated_mb": float(getattr(benchmark, "gpu_memory_allocated_mb", 0.0)),
         "benchmark.gpu_memory_peak_mb": float(getattr(benchmark, "gpu_memory_peak_mb", 0.0)),
         "benchmark.load_time_seconds": float(getattr(benchmark, "load_time_seconds", 0.0)),
@@ -6789,6 +6793,9 @@ def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict
                 "accuracy": accuracy,
                 "accuracy_proportion_of_baseline": accuracy_proportion,
                 "latency_p95_seconds": latency,
+                "latency_semantics": "generation_complete",
+                "generation_max_tokens": _generation_max_tokens(report),
+                "generation_benchmark_iterations": _generation_benchmark_iterations(report),
                 "latency_proportion_of_baseline": latency_proportion,
                 "throughput_tokens_per_second": throughput,
                 "throughput_proportion_of_baseline": throughput_proportion,
@@ -6797,6 +6804,9 @@ def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict
                 "kd_loss_final": _optional_float(metrics.get("kd.loss_final")),
                 "width_materialization": _width_materialization_label(metrics),
                 "latency_claim_ready": _latency_claim_ready_label(metrics),
+                "latency_semantics": "generation_complete",
+                "generation_max_tokens": _generation_max_tokens(report),
+                "generation_benchmark_iterations": _generation_benchmark_iterations(report),
                 "search_latency_p95_seconds": _optional_float(metrics.get("search.latency_p95_seconds")),
                 "deployment_latency_p50_seconds": _optional_float(metrics.get("deployment.latency_p50_seconds")),
                 "deployment_latency_p95_seconds": _optional_float(metrics.get("deployment.latency_p95_seconds")),
@@ -6829,6 +6839,9 @@ def _structural_materialization_validation_summary(report: QwenMultiObjectiveRep
                 "candidate_id": trial.candidate_id,
                 "width_materialization": _width_materialization_label(metrics),
                 "latency_claim_ready": _latency_claim_ready_label(metrics),
+                "latency_semantics": "generation_complete",
+                "generation_max_tokens": _generation_max_tokens(report),
+                "generation_benchmark_iterations": _generation_benchmark_iterations(report),
                 "search_latency_p95_seconds": _optional_float(metrics.get("search.latency_p95_seconds")),
                 "deployment_latency_p50_seconds": _optional_float(metrics.get("deployment.latency_p50_seconds")),
                 "deployment_latency_p95_seconds": _optional_float(metrics.get("deployment.latency_p95_seconds")),
@@ -7340,6 +7353,110 @@ def _trial_kd_timing(metrics: Mapping[str, float]) -> dict[str, float]:
     return timing
 
 
+def _generation_latency_summary(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
+    return _generation_latency_rows(report)
+
+
+def _generation_latency_rows(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
+    max_tokens = _generation_max_tokens(report)
+    default_iterations = _generation_benchmark_iterations(report)
+    rows: list[dict[str, object]] = []
+    baseline_iterations = _optional_int(report.baseline_metrics.get("baseline.benchmark_iterations")) or default_iterations
+    for quantile, metric_key in (("0.50", "baseline.latency_p50_seconds"), ("0.95", "baseline.latency_p95_seconds")):
+        latency = _optional_float(report.baseline_metrics.get(metric_key))
+        if latency is not None:
+            rows.append(
+                _generation_latency_row(
+                    latency_source="baseline",
+                    quantile=quantile,
+                    latency_seconds=latency,
+                    max_tokens=max_tokens,
+                    benchmark_iterations=baseline_iterations,
+                    tokens_per_second=_optional_float(report.baseline_metrics.get("baseline.tokens_per_second")),
+                )
+            )
+    for trial in report.trials:
+        search_iterations = _optional_int(trial.metrics.get("search.benchmark_iterations")) or default_iterations
+        for quantile, metric_key in (("0.50", "search.latency_p50_seconds"), ("0.95", "search.latency_p95_seconds")):
+            latency = _optional_float(trial.metrics.get(metric_key))
+            if latency is not None:
+                rows.append(
+                    _generation_latency_row(
+                        latency_source="search",
+                        quantile=quantile,
+                        latency_seconds=latency,
+                        max_tokens=max_tokens,
+                        benchmark_iterations=search_iterations,
+                        generated_tokens=_optional_int(trial.metrics.get("search.generated_tokens")),
+                        tokens_per_second=_optional_float(trial.metrics.get("search.tokens_per_second")),
+                        trial=trial,
+                    )
+                )
+        deployment_iterations = _optional_int(trial.metrics.get("benchmark.iterations")) or default_iterations
+        for quantile, metric_key in (("0.50", "deployment.latency_p50_seconds"), ("0.95", "deployment.latency_p95_seconds")):
+            latency = _optional_float(trial.metrics.get(metric_key))
+            if latency is not None:
+                rows.append(
+                    _generation_latency_row(
+                        latency_source="deployment",
+                        quantile=quantile,
+                        latency_seconds=latency,
+                        max_tokens=max_tokens,
+                        benchmark_iterations=deployment_iterations,
+                        generated_tokens=_optional_int(
+                            trial.metrics.get("deployment.generated_tokens", trial.metrics.get("benchmark.generated_tokens"))
+                        ),
+                        tokens_per_second=_optional_float(
+                            trial.metrics.get("deployment.tokens_per_second", trial.metrics.get("benchmark.tokens_per_second"))
+                        ),
+                        trial=trial,
+                    )
+                )
+    return rows
+
+
+def _generation_latency_row(
+    *,
+    latency_source: str,
+    quantile: str,
+    latency_seconds: float,
+    max_tokens: int | None,
+    benchmark_iterations: int | None,
+    tokens_per_second: float | None,
+    generated_tokens: int | None = None,
+    trial: QwenMultiObjectiveTrialResult | None = None,
+) -> dict[str, object]:
+    return {
+        "latency_semantics": "generation_complete",
+        "latency_source": latency_source,
+        "quantile": quantile,
+        "generation_latency_seconds": latency_seconds,
+        "max_tokens": max_tokens,
+        "benchmark_iterations": benchmark_iterations,
+        "generated_tokens": generated_tokens,
+        "tokens_per_second": tokens_per_second,
+        "trial_number": trial.trial_number if trial else None,
+        "candidate_id": trial.candidate_id if trial else "",
+        "finalist_candidate": bool(trial.finalist_candidate) if trial else False,
+        "calibration_candidate": bool(trial and "deployment.latency_p95_seconds" in trial.metrics),
+    }
+
+
+def _generation_max_tokens(report: QwenMultiObjectiveReport) -> int | None:
+    return _optional_int(report.run_parameters.get("benchmark_max_new_tokens"))
+
+
+def _generation_benchmark_iterations(report: QwenMultiObjectiveReport) -> int | None:
+    return _optional_int(report.run_parameters.get("benchmark_iterations"))
+
+
+def _optional_int(value: object) -> int | None:
+    parsed = _optional_float(value)
+    if parsed is None:
+        return None
+    return int(parsed)
+
+
 def _kd_timing_summary(trials: Sequence[QwenMultiObjectiveTrialResult]) -> dict[str, float]:
     materialized_finalists = [trial for trial in trials if trial.materialized and trial.finalist_candidate]
     timed = [trial for trial in materialized_finalists if "kd.wall_clock_seconds" in trial.metrics]
@@ -7408,6 +7525,9 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "kd_started_at",
                 "kd_finished_at",
                 "kd_wall_clock_seconds",
+                "latency_semantics",
+                "generation_max_tokens",
+                "generation_benchmark_iterations",
                 "search_latency_p95_seconds",
                 "deployment_latency_p50_seconds",
                 "deployment_latency_p95_seconds",
@@ -7469,6 +7589,9 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "kd_started_at": trial.metrics.get("kd.started_at", ""),
                     "kd_finished_at": trial.metrics.get("kd.finished_at", ""),
                     "kd_wall_clock_seconds": trial.metrics.get("kd.wall_clock_seconds", ""),
+                    "latency_semantics": "generation_complete",
+                    "generation_max_tokens": _generation_max_tokens(report) or "",
+                    "generation_benchmark_iterations": _generation_benchmark_iterations(report) or "",
                     "search_latency_p95_seconds": trial.metrics.get("search.latency_p95_seconds", ""),
                     "deployment_latency_p50_seconds": trial.metrics.get("deployment.latency_p50_seconds", ""),
                     "deployment_latency_p95_seconds": trial.metrics.get("deployment.latency_p95_seconds", ""),
@@ -7531,6 +7654,9 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
             "kd_started_at": trial.metrics.get("kd.started_at"),
             "kd_finished_at": trial.metrics.get("kd.finished_at"),
             "kd_wall_clock_seconds": trial.metrics.get("kd.wall_clock_seconds"),
+            "latency_semantics": "generation_complete",
+            "generation_max_tokens": _generation_max_tokens(report),
+            "generation_benchmark_iterations": _generation_benchmark_iterations(report),
             "search_latency_p95_seconds": trial.metrics.get("search.latency_p95_seconds"),
             "deployment_latency_p50_seconds": trial.metrics.get("deployment.latency_p50_seconds"),
             "deployment_latency_p95_seconds": trial.metrics.get("deployment.latency_p95_seconds"),
@@ -8557,18 +8683,21 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
         "| --- | ---: |",
         f"| tinyBenchmarks composite accuracy | {_format_report_value(baseline['tinybenchmarks_composite_score'])} |",
         f"| p95 deployment latency seconds | {_format_report_value(baseline['deployment_latency_p95_seconds'])} |",
+        f"| latency semantics | generation_complete |",
+        f"| generation max tokens | {_format_report_value(_generation_max_tokens(report))} |",
+        f"| benchmark iterations | {_format_report_value(_generation_benchmark_iterations(report))} |",
         f"| throughput tokens/sec | {_format_report_value(baseline['throughput_tokens_per_second'])} |",
         f"| heldout loss | {_format_report_value(baseline['heldout_loss'])} |",
         f"| perplexity | {_format_report_value(baseline['perplexity'])} |",
         "",
         "## Finalists",
         "",
-        "| Trial | Candidate | Set | Intervention | Accuracy | Accuracy/base | Latency p95 | Latency/base | Throughput | Throughput/base | KD recovery | KD loss initial | KD loss final |",
-        "| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Trial | Candidate | Set | Intervention | Accuracy | Accuracy/base | Latency p95 | Max tokens | Iterations | Latency/base | Throughput | Throughput/base | KD recovery | KD loss initial | KD loss final |",
+        "| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in finalists:
         lines.append(
-            "| {trial_number} | {candidate_id} | {membership} | {pruning_intervention} | {accuracy} | {accuracy_base} | {latency} | {latency_base} | {throughput} | {throughput_base} | {kd_recovery} | {kd_initial} | {kd_final} |".format(
+            "| {trial_number} | {candidate_id} | {membership} | {pruning_intervention} | {accuracy} | {accuracy_base} | {latency} | {max_tokens} | {iterations} | {latency_base} | {throughput} | {throughput_base} | {kd_recovery} | {kd_initial} | {kd_final} |".format(
                 trial_number=row["trial_number"],
                 candidate_id=row["candidate_id"],
                 membership=row["membership"],
@@ -8576,6 +8705,8 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
                 accuracy=_format_report_value(row["accuracy"]),
                 accuracy_base=_format_report_value(row["accuracy_proportion_of_baseline"]),
                 latency=_format_report_value(row["latency_p95_seconds"]),
+                max_tokens=_format_report_value(row["generation_max_tokens"]),
+                iterations=_format_report_value(row["generation_benchmark_iterations"]),
                 latency_base=_format_report_value(row["latency_proportion_of_baseline"]),
                 throughput=_format_report_value(row["throughput_tokens_per_second"]),
                 throughput_base=_format_report_value(row["throughput_proportion_of_baseline"]),
@@ -8585,23 +8716,25 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             )
         )
     if not finalists:
-        lines.append("| | | | No finalized finalists selected | | | | | | | | | |")
+        lines.append("| | | | No finalized finalists selected | | | | | | | | | | | | |")
     lines.extend(
         [
             "",
             "## Structural Materialization Validation",
             "",
-            "| Trial | Candidate | Materialization | Latency claim ready | Search p95 | Deployment p50 | Deployment p95 | Throughput | GPU memory MB | Load seconds | Calibration error |",
-            "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| Trial | Candidate | Materialization | Latency claim ready | Max tokens | Iterations | Search p95 | Deployment p50 | Deployment p95 | Throughput | GPU memory MB | Load seconds | Calibration error |",
+            "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
     )
     for row in structural_validation:
         lines.append(
-            "| {trial_number} | {candidate_id} | {width_materialization} | {latency_claim_ready} | {search_p95} | {deployment_p50} | {deployment_p95} | {throughput} | {gpu_memory} | {load_time} | {calibration_error} |".format(
+            "| {trial_number} | {candidate_id} | {width_materialization} | {latency_claim_ready} | {max_tokens} | {iterations} | {search_p95} | {deployment_p50} | {deployment_p95} | {throughput} | {gpu_memory} | {load_time} | {calibration_error} |".format(
                 trial_number=row["trial_number"],
                 candidate_id=row["candidate_id"],
                 width_materialization=row["width_materialization"],
                 latency_claim_ready=row["latency_claim_ready"],
+                max_tokens=_format_report_value(row["generation_max_tokens"]),
+                iterations=_format_report_value(row["generation_benchmark_iterations"]),
                 search_p95=_format_report_value(row["search_latency_p95_seconds"]),
                 deployment_p50=_format_report_value(row["deployment_latency_p50_seconds"]),
                 deployment_p95=_format_report_value(row["deployment_latency_p95_seconds"]),
@@ -8612,7 +8745,7 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             )
         )
     if not structural_validation:
-        lines.append("| | | No finalized materialized candidates | | | | | | | | |")
+        lines.append("| | | No finalized materialized candidates | | | | | | | | | | |")
     lines.extend(
         [
             "",
@@ -9591,6 +9724,12 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# TYPE slm_qwen_optimizer_adaptive_search_region_best_reward gauge",
         "# HELP slm_qwen_optimizer_adaptive_search_region_action Adaptive search action by region and action label.",
         "# TYPE slm_qwen_optimizer_adaptive_search_region_action gauge",
+        "# HELP slm_qwen_optimizer_generation_latency_seconds Generation-complete inference latency by source, quantile, and token budget.",
+        "# TYPE slm_qwen_optimizer_generation_latency_seconds gauge",
+        "# HELP slm_qwen_optimizer_generation_throughput_tokens_per_second Generation throughput by source and token budget.",
+        "# TYPE slm_qwen_optimizer_generation_throughput_tokens_per_second gauge",
+        "# HELP slm_qwen_optimizer_generation_latency_context Generation latency context marker with max-token and iteration labels.",
+        "# TYPE slm_qwen_optimizer_generation_latency_context gauge",
     ]
     for row in _adaptive_reject_distribution_rows(report):
         labels = (
@@ -9634,6 +9773,40 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
             f'category="{_prometheus_label_value(category)}"'
         )
         lines.append(f"slm_qwen_optimizer_trial_failure_classifications{{{labels}}} {float(count)}")
+    for row in _generation_latency_rows(report):
+        trial_number = "" if row["trial_number"] is None else str(row["trial_number"])
+        max_tokens = "" if row["max_tokens"] is None else str(row["max_tokens"])
+        iterations = "" if row["benchmark_iterations"] is None else str(row["benchmark_iterations"])
+        generated_tokens = "" if row["generated_tokens"] is None else str(row["generated_tokens"])
+        labels = (
+            f'latency_source="{_prometheus_label_value(str(row["latency_source"]))}",'
+            f'quantile="{_prometheus_label_value(str(row["quantile"]))}",'
+            f'max_tokens="{_prometheus_label_value(max_tokens)}",'
+            f'benchmark_iterations="{_prometheus_label_value(iterations)}",'
+            f'generated_tokens="{_prometheus_label_value(generated_tokens)}",'
+            f'candidate_id="{_prometheus_label_value(str(row["candidate_id"]))}",'
+            f'trial_number="{_prometheus_label_value(trial_number)}"'
+        )
+        context_labels = (
+            f'latency_source="{_prometheus_label_value(str(row["latency_source"]))}",'
+            f'quantile="{_prometheus_label_value(str(row["quantile"]))}",'
+            f'max_tokens="{_prometheus_label_value(max_tokens)}",'
+            f'benchmark_iterations="{_prometheus_label_value(iterations)}",'
+            f'generated_tokens="{_prometheus_label_value(generated_tokens)}",'
+            f'candidate_id="{_prometheus_label_value(str(row["candidate_id"]))}",'
+            f'trial_number="{_prometheus_label_value(trial_number)}"'
+        )
+        lines.append(
+            f"slm_qwen_optimizer_generation_latency_seconds{{{labels}}} "
+            f"{float(row['generation_latency_seconds'])}"
+        )
+        if row["tokens_per_second"] is not None:
+            lines.append(
+                f"slm_qwen_optimizer_generation_throughput_tokens_per_second{{{labels}}} "
+                f"{float(row['tokens_per_second'])}"
+            )
+        context_value = float(row["max_tokens"]) if row["max_tokens"] is not None else 0.0
+        lines.append(f"slm_qwen_optimizer_generation_latency_context{{{context_labels}}} {context_value}")
     for trial in report.trials:
         failure_classification = str(trial.failure_details.get("classification", ""))
         failure_category = str(trial.failure_details.get("category", ""))
@@ -9650,10 +9823,6 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
                 f"slm_qwen_optimizer_trial_calibrated{{{labels}}} {1.0 if 'deployment.latency_p95_seconds' in trial.metrics else 0.0}",
                 f"slm_qwen_optimizer_trial_checkpoint_materialized{{{labels}}} "
                 f"{float(trial.metrics.get('checkpoint.materialized', 0.0))}",
-                f"slm_qwen_optimizer_trial_search_latency_p95_seconds{{{labels}}} "
-                f"{float(trial.metrics.get('search.latency_p95_seconds', 0.0))}",
-                f"slm_qwen_optimizer_trial_deployment_latency_p95_seconds{{{labels}}} "
-                f"{float(trial.metrics.get('deployment.latency_p95_seconds', 0.0))}",
             ]
         )
     return "\n".join(lines) + "\n"

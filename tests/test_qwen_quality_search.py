@@ -167,6 +167,7 @@ class QwenQualitySearchTests(unittest.TestCase):
         self.assertEqual(payload["width_pruning_group_map"]["group_count"], 12)
         self.assertTrue(group_map_written)
         self.assertEqual(payload["candidates"][0]["search_benchmark_iterations"], 3)
+        self.assertGreater(payload["candidates"][0]["search_generated_tokens"], 0)
         self.assertIn("search_latency_p95_seconds", payload["candidates"][0])
         self.assertEqual(TinyTokenizer.padding_sides, ["right", "right", "left", "right", "left"])
 
