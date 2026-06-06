@@ -49,9 +49,11 @@ width_group_layer_min="${SLM_QWEN_WIDTH_GROUP_LAYER_MIN:-}"
 width_group_layer_max="${SLM_QWEN_WIDTH_GROUP_LAYER_MAX:-}"
 width_group_targets="${SLM_QWEN_WIDTH_GROUP_TARGETS:-}"
 width_group_max_groups_per_trial="${SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL:-1}"
+width_group_max_groups_per_trial_by_target="${SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET:-}"
 width_group_slots_enabled="${SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED:-0}"
 width_group_score_strategy="${SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY:-none}"
 width_group_score_top_k_per_bucket="${SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET:-}"
+width_materialization_policy="${SLM_QWEN_WIDTH_MATERIALIZATION_POLICY:-hf_structural}"
 namespace="${K3S_MLFLOW_NAMESPACE:-mlflow}"
 secret_name="${K3S_MLFLOW_SECRET_NAME:-mlflow-stack-secrets}"
 mlflow_port="${K3S_MLFLOW_PORT:-15000}"
@@ -82,9 +84,11 @@ Environment:
   SLM_QWEN_WIDTH_GROUP_LAYER_MAX     Optional structured width-group maximum layer.
   SLM_QWEN_WIDTH_GROUP_TARGETS       Optional structured width-group target-family constraint.
   SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL Maximum structured width groups per trial. Default: 1
+  SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET Optional target caps, e.g. mlp=2;self_attn=0
   SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED Set to 1 to enable multi-slot structured group selection.
   SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY Width-group scoring strategy: none or weight_magnitude. Default: none
   SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET Optional top-k scored groups retained per target/layer bucket.
+  SLM_QWEN_WIDTH_MATERIALIZATION_POLICY hf_structural or search_safe. Default: hf_structural
   SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK Set to 1 for smoke-only dense width artifact materialization.
   SLM_QWEN_BENCHMARK_ITERATIONS      Latency benchmark iterations. Default: 3
   SLM_QWEN_BASELINE_GPU_DEVICES      Optional comma-separated GPU IDs for parallel baseline accuracy/latency benchmarking.
@@ -262,6 +266,7 @@ args=(
   --width-keep-ratios-by-target "$width_keep_ratios_by_target"
   --width-targets "$width_targets"
   --width-group-max-groups-per-trial "$width_group_max_groups_per_trial"
+  --width-materialization-policy "$width_materialization_policy"
   --width-group-score-strategy "$width_group_score_strategy"
   --benchmark-iterations "$benchmark_iterations"
   --benchmark-max-new-tokens "$benchmark_tokens"
@@ -340,6 +345,10 @@ fi
 
 if [[ -n "$width_group_targets" ]]; then
   args+=(--width-group-targets "$width_group_targets")
+fi
+
+if [[ -n "$width_group_max_groups_per_trial_by_target" ]]; then
+  args+=(--width-group-max-groups-per-trial-by-target "$width_group_max_groups_per_trial_by_target")
 fi
 
 if [[ -n "$width_group_score_top_k_per_bucket" ]]; then

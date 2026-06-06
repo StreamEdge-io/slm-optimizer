@@ -29,6 +29,8 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     KD_OPTIMIZER_SGD,
     MATERIALIZATION_POLICY_LEAN,
     MATERIALIZATION_POLICY_PER_TRIAL,
+    WIDTH_MATERIALIZATION_POLICY_HF_STRUCTURAL,
+    WIDTH_MATERIALIZATION_POLICY_SEARCH_SAFE,
     QwenMultiObjectiveConfig,
     QwenMultiObjectiveReport,
     QwenMultiObjectiveSearchSpace,
@@ -68,6 +70,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _parse_benchmark_gpu_devices,
     _parse_baseline_gpu_devices,
     _parse_search_gpu_devices,
+    _parse_width_group_caps_by_target,
     _move_batch_to_device,
     _move_teacher_logits_to_student_device,
     _materialize_lean_calibration_candidate_worker_batch,
@@ -92,6 +95,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _parse_optional_int_env,
     _parse_str_env,
     _parse_width_keep_ratios_by_target,
+    _with_structured_width_group_choices,
     _structured_width_group_choices_from_map,
     _search_space_size,
     _select_finalist_trial_numbers,
@@ -699,9 +703,16 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertTrue(record.duplicate)
 
     def test_structured_width_group_slots_reject_duplicate_group_selection(self):
+        class DuplicateSlotTrial(ScriptedTrial):
+            def suggest_categorical(self, name, choices):
+                if name == "width_group_slot_2_group_id__target_mlp__layer_20":
+                    self.params[name] = "layer20-mlp-channel0"
+                    return "layer20-mlp-channel0"
+                return super().suggest_categorical(name, choices)
+
         with self.assertRaisesRegex(DuplicateStructuredWidthSlotSelection, "duplicate structured width group"):
             sample_qwen_multi_objective_params(
-                ScriptedTrial(
+                DuplicateSlotTrial(
                     categorical_choices={
                         "width_group_slot_1_target_family": "mlp",
                         "width_group_slot_1_layer_index__target_mlp": 20,
@@ -1072,6 +1083,159 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 ),
                 group_map,
             )
+
+    def test_hf_structural_width_policy_filters_sparse_attention_groups(self):
+        group_map = QwenWidthPruningGroupMap(
+            model_id="tiny-qwen",
+            discovery_version=DISCOVERY_VERSION,
+            width_targets=("self_attn", "mlp"),
+            layers=(20,),
+            groups=(
+                QwenWidthPruningGroup(
+                    "attn-head",
+                    20,
+                    "self_attn",
+                    "attention_head",
+                    ("model.layers.20.self_attn.q_proj",),
+                    (0,),
+                ),
+                QwenWidthPruningGroup(
+                    "mlp-channel",
+                    20,
+                    "mlp",
+                    "mlp_intermediate_channel",
+                    ("model.layers.20.mlp.gate_proj",),
+                    (0,),
+                ),
+            ),
+        )
+
+        config = _with_structured_width_group_choices(QwenMultiObjectiveConfig(), group_map)
+
+        self.assertEqual(config.width_materialization_policy, WIDTH_MATERIALIZATION_POLICY_HF_STRUCTURAL)
+        self.assertEqual([choice.group_id for choice in config.search_space.width_group_choices], ["mlp-channel"])
+        self.assertEqual(config.width_materialization_filter_summary["raw_choice_count"], 2)
+        self.assertEqual(config.width_materialization_filter_summary["filtered_choice_count"], 1)
+        self.assertEqual(config.width_materialization_filter_summary["excluded_choice_count"], 1)
+        self.assertEqual(
+            config.width_materialization_filter_summary["excluded_reasons"],
+            {"sparse_attention_requires_uniform_all_layer_primitive": 1},
+        )
+
+    def test_search_safe_width_policy_keeps_attention_groups(self):
+        group_map = QwenWidthPruningGroupMap(
+            model_id="tiny-qwen",
+            discovery_version=DISCOVERY_VERSION,
+            width_targets=("self_attn", "mlp"),
+            layers=(20,),
+            groups=(
+                QwenWidthPruningGroup(
+                    "attn-head",
+                    20,
+                    "self_attn",
+                    "attention_head",
+                    ("model.layers.20.self_attn.q_proj",),
+                    (0,),
+                ),
+                QwenWidthPruningGroup(
+                    "mlp-channel",
+                    20,
+                    "mlp",
+                    "mlp_intermediate_channel",
+                    ("model.layers.20.mlp.gate_proj",),
+                    (0,),
+                ),
+            ),
+        )
+
+        config = _with_structured_width_group_choices(
+            QwenMultiObjectiveConfig(width_materialization_policy=WIDTH_MATERIALIZATION_POLICY_SEARCH_SAFE),
+            group_map,
+        )
+
+        self.assertEqual([choice.group_id for choice in config.search_space.width_group_choices], ["attn-head", "mlp-channel"])
+        self.assertEqual(config.width_materialization_filter_summary["excluded_choice_count"], 0)
+
+    def test_hf_structural_policy_fails_when_all_requested_groups_are_filtered(self):
+        group_map = QwenWidthPruningGroupMap(
+            model_id="tiny-qwen",
+            discovery_version=DISCOVERY_VERSION,
+            width_targets=("self_attn",),
+            layers=(20,),
+            groups=(
+                QwenWidthPruningGroup(
+                    "attn-head",
+                    20,
+                    "self_attn",
+                    "attention_head",
+                    ("model.layers.20.self_attn.q_proj",),
+                    (0,),
+                ),
+            ),
+        )
+
+        with self.assertRaisesRegex(ValueError, "filtered all discovered width groups"):
+            _with_structured_width_group_choices(
+                QwenMultiObjectiveConfig(search_space=QwenMultiObjectiveSearchSpace(width_keep_ratios=(0.95,))),
+                group_map,
+            )
+
+    def test_width_group_caps_by_target_disable_attention_target(self):
+        search_space = QwenMultiObjectiveSearchSpace(
+            depth_layer_min=20,
+            depth_layer_max=20,
+            depth_layer_counts=(1,),
+            width_keep_ratios=(0.95,),
+            width_group_choices=(
+                QwenStructuredWidthGroupChoice("layer20-attn-head0", 20, "self_attn", 0),
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel0", 20, "mlp", 0),
+            ),
+            width_group_max_groups_per_trial=1,
+            width_group_max_groups_per_trial_by_target={"self_attn": 0, "mlp": 2},
+        )
+
+        params = sample_qwen_multi_objective_params(FakeTrial(), search_space)
+
+        self.assertEqual(params["width_target_family"], "mlp")
+        self.assertEqual(params["width_group_ids"], ("layer20-mlp-channel0",))
+        self.assertEqual(params["width_budget_group_count_cap"], 1)
+
+    def test_width_group_slot_sampling_enforces_per_target_caps(self):
+        class RecordingTrial(ScriptedTrial):
+            def __init__(self):
+                super().__init__(
+                    categorical_choices={
+                        "width_group_slot_1_target_family": "self_attn",
+                    }
+                )
+                self.choice_history = {}
+
+            def suggest_categorical(self, name, choices):
+                self.choice_history[name] = tuple(choices)
+                return super().suggest_categorical(name, choices)
+
+        search_space = QwenMultiObjectiveSearchSpace(
+            depth_layer_min=20,
+            depth_layer_max=20,
+            depth_layer_counts=(1,),
+            width_keep_ratios=(0.5,),
+            width_group_choices=(
+                QwenStructuredWidthGroupChoice("layer20-attn-head0", 20, "self_attn", 0),
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel0", 20, "mlp", 1),
+                QwenStructuredWidthGroupChoice("layer21-mlp-channel0", 21, "mlp", 2),
+            ),
+            width_group_max_groups_per_trial=2,
+            width_group_max_groups_per_trial_by_target={"self_attn": 1, "mlp": 2},
+            width_group_slots_enabled=True,
+        )
+        trial = RecordingTrial()
+
+        params = sample_qwen_multi_objective_params(trial, search_space)
+
+        self.assertEqual(trial.choice_history["width_group_slot_1_target_family"], ("mlp", "self_attn"))
+        self.assertEqual(trial.choice_history["width_group_slot_2_target_family"], ("mlp",))
+        self.assertEqual(params["width_group_ids"], ("layer20-attn-head0", "layer20-mlp-channel0"))
+        self.assertEqual(params["width_group_count"], 2)
 
     def test_structured_width_group_sampling_preserves_score_metadata(self):
         search_space = QwenMultiObjectiveSearchSpace(
@@ -4865,6 +5029,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     "self_attn,mlp",
                     "--width-group-max-groups-per-trial",
                     "2",
+                    "--width-group-max-groups-per-trial-by-target",
+                    "mlp=2;self_attn=0",
+                    "--width-materialization-policy",
+                    "search_safe",
                     "--enable-width-group-slots",
                     "--allow-width-dense-fallback",
                 ]
@@ -4875,8 +5043,55 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.search_space.width_keep_ratios, (0.95, 1.0))
         self.assertEqual(config.search_space.width_targets, ("self_attn", "mlp"))
         self.assertEqual(config.search_space.width_group_max_groups_per_trial, 2)
+        self.assertEqual(config.search_space.width_group_max_groups_per_trial_by_target, {"mlp": 2, "self_attn": 0})
         self.assertTrue(config.search_space.width_group_slots_enabled)
+        self.assertEqual(config.width_materialization_policy, WIDTH_MATERIALIZATION_POLICY_SEARCH_SAFE)
         self.assertTrue(config.allow_width_dense_fallback)
+
+    def test_width_materialization_policy_defaults_to_hf_structural_and_parses_target_caps(self):
+        self.assertEqual(QwenMultiObjectiveConfig().width_materialization_policy, WIDTH_MATERIALIZATION_POLICY_HF_STRUCTURAL)
+        self.assertFalse(QwenMultiObjectiveConfig().allow_width_dense_fallback)
+        self.assertEqual(_parse_width_group_caps_by_target("mlp=2;self_attn=0"), {"mlp": 2, "self_attn": 0})
+        with self.assertRaisesRegex(ValueError, "counts cannot be negative"):
+            _parse_width_group_caps_by_target("mlp=-1")
+
+    def test_width_materialization_policy_is_reported_to_json_markdown_and_mlflow(self):
+        report = qwen_report_with_trials(
+            (),
+            width_search_parameters={
+                "width_materialization_policy": "hf_structural",
+                "width_group_max_groups_per_trial": 1,
+                "width_group_max_groups_per_trial_by_target": {"mlp": 2, "self_attn": 0},
+                "width_group_choice_count": 4,
+                "width_materialization_filter_summary": {
+                    "policy": "hf_structural",
+                    "raw_choice_count": 7,
+                    "filtered_choice_count": 4,
+                    "excluded_choice_count": 3,
+                    "filtered_counts_by_target": {"mlp": 4},
+                    "excluded_reasons": {"sparse_attention_requires_uniform_all_layer_primitive": 3},
+                },
+            },
+            run_parameters={"allow_width_dense_fallback": False},
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            _write_reports(output_dir, report, ())
+            payload = json.loads((output_dir / "qwen-multi-objective-report.json").read_text(encoding="utf-8"))
+            markdown = (output_dir / "qwen-finalist-summary.md").read_text(encoding="utf-8")
+            metrics = _mlflow_summary_metrics(output_dir, report)
+            params = _mlflow_summary_params(report)
+
+        self.assertEqual(payload["width_search_parameters"]["width_materialization_policy"], "hf_structural")
+        self.assertEqual(payload["run_parameters"]["allow_width_dense_fallback"], False)
+        self.assertIn("## Width Search Materialization Policy", markdown)
+        self.assertIn("| policy | hf_structural |", markdown)
+        self.assertEqual(params["width_materialization_policy"], "hf_structural")
+        self.assertEqual(params["allow_width_dense_fallback"], "false")
+        self.assertEqual(metrics["summary.width_group_choice_count_raw"], 7.0)
+        self.assertEqual(metrics["summary.width_group_choice_count_filtered"], 4.0)
+        self.assertEqual(metrics["summary.width_group_choice_count_excluded"], 3.0)
 
     def test_width_ratio_reaches_quality_search_candidate_spec(self):
         with mock.patch(

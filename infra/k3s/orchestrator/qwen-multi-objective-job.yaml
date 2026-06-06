@@ -107,6 +107,9 @@ spec:
               if [[ -n "${SLM_QWEN_WIDTH_GROUP_TARGETS:-}" ]]; then
                 width_group_args+=(--width-group-targets "$SLM_QWEN_WIDTH_GROUP_TARGETS")
               fi
+              if [[ -n "${SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET:-}" ]]; then
+                width_group_args+=(--width-group-max-groups-per-trial-by-target "$SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET")
+              fi
               if [[ "${SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED:-0}" == "1" ]]; then
                 width_group_args+=(--enable-width-group-slots)
               fi
@@ -183,6 +186,7 @@ spec:
                 --width-keep-ratios-by-target "$SLM_QWEN_WIDTH_KEEP_RATIOS_BY_TARGET" \
                 --width-targets "$SLM_QWEN_WIDTH_TARGETS" \
                 --width-group-max-groups-per-trial "$SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL" \
+                --width-materialization-policy "$SLM_QWEN_WIDTH_MATERIALIZATION_POLICY" \
                 --search-parallelism "$SLM_QWEN_SEARCH_PARALLELISM" \
                 --benchmark-iterations "$SLM_QWEN_BENCHMARK_ITERATIONS" \
                 --benchmark-max-new-tokens "$SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS" \
@@ -271,12 +275,16 @@ spec:
               value: "__WIDTH_GROUP_TARGETS__"
             - name: SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL
               value: "__WIDTH_GROUP_MAX_GROUPS_PER_TRIAL__"
+            - name: SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET
+              value: "__WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET__"
             - name: SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED
               value: "__WIDTH_GROUP_SLOTS_ENABLED__"
             - name: SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY
               value: "__WIDTH_GROUP_SCORE_STRATEGY__"
             - name: SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET
               value: "__WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET__"
+            - name: SLM_QWEN_WIDTH_MATERIALIZATION_POLICY
+              value: "__WIDTH_MATERIALIZATION_POLICY__"
             - name: SLM_QWEN_DEPTH_LAYER_MIN
               value: "__DEPTH_LAYER_MIN__"
             - name: SLM_QWEN_DEPTH_LAYER_MAX

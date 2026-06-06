@@ -34,9 +34,11 @@ width_group_layer_min="${SLM_QWEN_WIDTH_GROUP_LAYER_MIN:-}"
 width_group_layer_max="${SLM_QWEN_WIDTH_GROUP_LAYER_MAX:-}"
 width_group_targets="${SLM_QWEN_WIDTH_GROUP_TARGETS:-}"
 width_group_max_groups_per_trial="${SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL:-1}"
+width_group_max_groups_per_trial_by_target="${SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET:-}"
 width_group_slots_enabled="${SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED:-0}"
 width_group_score_strategy="${SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY:-none}"
 width_group_score_top_k_per_bucket="${SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET:-}"
+width_materialization_policy="${SLM_QWEN_WIDTH_MATERIALIZATION_POLICY:-hf_structural}"
 depth_layer_min="${SLM_QWEN_DEPTH_LAYER_MIN:-20}"
 depth_layer_max="${SLM_QWEN_DEPTH_LAYER_MAX:-26}"
 depth_layer_counts="${SLM_QWEN_DEPTH_LAYER_COUNTS:-1,2}"
@@ -61,7 +63,7 @@ checkpoint_top_k="${SLM_QWEN_CHECKPOINT_TOP_K:-1}"
 checkpoint_retention_limit="${SLM_QWEN_CHECKPOINT_RETENTION_LIMIT:-1}"
 checkpoint_selection_mode="${SLM_QWEN_CHECKPOINT_SELECTION_MODE:-best_so_far}"
 checkpoint_tinybenchmarks="${SLM_QWEN_CHECKPOINT_TINYBENCHMARKS:-1}"
-allow_width_dense_fallback="${SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK:-1}"
+allow_width_dense_fallback="${SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK:-0}"
 disable_latency_calibration="${SLM_QWEN_DISABLE_LATENCY_CALIBRATION:-0}"
 benchmark_iterations="${SLM_QWEN_BENCHMARK_ITERATIONS:-2}"
 benchmark_max_new_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
@@ -223,13 +225,15 @@ Environment:
   SLM_QWEN_WIDTH_GROUP_LAYER_MAX       Optional structured width-group maximum layer.
   SLM_QWEN_WIDTH_GROUP_TARGETS         Optional structured width-group target-family constraint.
   SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL Maximum structured width groups per trial. Default: 1
+  SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET Optional target caps, e.g. mlp=2;self_attn=0
   SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED   Set to 1 to enable multi-slot structured group selection.
   SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY  Width-group scoring strategy: none or weight_magnitude. Default: none
   SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET Optional top-k scored groups retained per target/layer bucket.
+  SLM_QWEN_WIDTH_MATERIALIZATION_POLICY hf_structural or search_safe. Default: hf_structural
   SLM_QWEN_DEPTH_LAYER_MIN              Optional depth layer minimum index.
   SLM_QWEN_DEPTH_LAYER_MAX              Optional depth layer maximum index.
   SLM_QWEN_DEPTH_LAYER_COUNTS           Optional comma-separated depth removal window sizes (e.g. 1,2).
-  SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK  Dense fallback for smoke materialization. Default: 1
+  SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK  Dense fallback for smoke materialization. Default: 0
 USAGE
 }
 
@@ -355,9 +359,11 @@ sed \
   -e "s|__WIDTH_GROUP_LAYER_MAX__|$width_group_layer_max|g" \
   -e "s|__WIDTH_GROUP_TARGETS__|$width_group_targets|g" \
   -e "s|__WIDTH_GROUP_MAX_GROUPS_PER_TRIAL__|$width_group_max_groups_per_trial|g" \
+  -e "s|__WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET__|$width_group_max_groups_per_trial_by_target|g" \
   -e "s|__WIDTH_GROUP_SLOTS_ENABLED__|$width_group_slots_enabled|g" \
   -e "s|__WIDTH_GROUP_SCORE_STRATEGY__|$width_group_score_strategy|g" \
   -e "s|__WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET__|$width_group_score_top_k_per_bucket|g" \
+  -e "s|__WIDTH_MATERIALIZATION_POLICY__|$width_materialization_policy|g" \
   -e "s|__DEPTH_LAYER_MIN__|$depth_layer_min|g" \
   -e "s|__DEPTH_LAYER_MAX__|$depth_layer_max|g" \
   -e "s|__DEPTH_LAYER_COUNTS__|$depth_layer_counts|g" \
