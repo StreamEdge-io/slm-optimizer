@@ -5279,6 +5279,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("slm_qwen_optimizer_uniform_attention_generated_choices 1.0", prometheus)
         self.assertIn("slm_qwen_optimizer_uniform_attention_query_heads_per_kv 6.0", prometheus)
         self.assertIn('slm_qwen_optimizer_uniform_attention_width_mode{mode="gqa"} 1.0', prometheus)
+        self.assertIn(
+            'slm_qwen_optimizer_uniform_attention_skipped_reasons{reason="incomplete_kv_share_group_for_1_heads_per_layer"} 1.0',
+            prometheus,
+        )
 
     def test_width_ratio_reaches_quality_search_candidate_spec(self):
         with mock.patch(

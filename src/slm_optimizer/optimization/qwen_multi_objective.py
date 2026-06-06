@@ -10291,6 +10291,8 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_uniform_attention_width_mode Uniform attention width pruning mode selected from discovered groups.",
         "# TYPE slm_qwen_optimizer_uniform_attention_width_mode gauge",
         f'slm_qwen_optimizer_uniform_attention_width_mode{{mode="{_prometheus_label_value(uniform_attention_mode)}"}} 1.0',
+        "# HELP slm_qwen_optimizer_uniform_attention_skipped_reasons Uniform attention width choices skipped by reason.",
+        "# TYPE slm_qwen_optimizer_uniform_attention_skipped_reasons gauge",
         "# HELP slm_qwen_optimizer_pruning_runtime_exceptions Qwen optimizer pruning runtime exceptions.",
         "# TYPE slm_qwen_optimizer_pruning_runtime_exceptions gauge",
         f"slm_qwen_optimizer_pruning_runtime_exceptions {summary_metrics['summary.pruning_runtime_exception_count']}",
@@ -10372,6 +10374,10 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_generation_latency_context Generation latency context marker with max-token and iteration labels.",
         "# TYPE slm_qwen_optimizer_generation_latency_context gauge",
     ]
+    uniform_skipped_reasons = dict(uniform_attention_summary.get("skipped", {}) or {})
+    for reason, count in sorted(uniform_skipped_reasons.items()):
+        labels = f'reason="{_prometheus_label_value(str(reason))}"'
+        lines.append(f"slm_qwen_optimizer_uniform_attention_skipped_reasons{{{labels}}} {float(count or 0)}")
     for row in _adaptive_reject_distribution_rows(report):
         labels = (
             f'dimension="{_prometheus_label_value(str(row["dimension"]))}",'
