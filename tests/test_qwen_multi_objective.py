@@ -1173,6 +1173,101 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 group_map,
             )
 
+    def test_uniform_attention_width_pruning_generates_all_layer_structural_choice(self):
+        group_map = QwenWidthPruningGroupMap(
+            model_id="tiny-qwen",
+            discovery_version=DISCOVERY_VERSION,
+            width_targets=("self_attn",),
+            layers=(20, 21),
+            groups=(
+                QwenWidthPruningGroup(
+                    "layer20-attn-head0",
+                    20,
+                    "self_attn",
+                    "attention_head",
+                    ("model.layers.20.self_attn.q_proj",),
+                    (0,),
+                    score=0.8,
+                ),
+                QwenWidthPruningGroup(
+                    "layer20-attn-head1",
+                    20,
+                    "self_attn",
+                    "attention_head",
+                    ("model.layers.20.self_attn.q_proj",),
+                    (1,),
+                    score=0.1,
+                ),
+                QwenWidthPruningGroup(
+                    "layer21-attn-head0",
+                    21,
+                    "self_attn",
+                    "attention_head",
+                    ("model.layers.21.self_attn.q_proj",),
+                    (0,),
+                    score=0.7,
+                ),
+                QwenWidthPruningGroup(
+                    "layer21-attn-head1",
+                    21,
+                    "self_attn",
+                    "attention_head",
+                    ("model.layers.21.self_attn.q_proj",),
+                    (1,),
+                    score=0.2,
+                ),
+            ),
+        )
+
+        config = _with_structured_width_group_choices(
+            QwenMultiObjectiveConfig(
+                search_space=QwenMultiObjectiveSearchSpace(width_keep_ratios=(0.95,)),
+                uniform_attention_width_pruning_enabled=True,
+            ),
+            group_map,
+        )
+
+        self.assertEqual(len(config.search_space.width_group_choices), 1)
+        choice = config.search_space.width_group_choices[0]
+        self.assertEqual(choice.group_id, "uniform-attn-heads-per-layer-1")
+        self.assertEqual(choice.layer_index, -1)
+        self.assertEqual(choice.expanded_group_ids, ("layer20-attn-head0", "layer21-attn-head0"))
+        self.assertEqual(config.width_materialization_filter_summary["uniform_attention_generated_choice_count"], 1)
+        self.assertEqual(config.width_materialization_filter_summary["filtered_counts_by_target"], {"self_attn": 1})
+
+    def test_uniform_attention_width_sampling_expands_to_concrete_group_ids(self):
+        search_space = QwenMultiObjectiveSearchSpace(
+            depth_layer_min=20,
+            depth_layer_max=20,
+            depth_layer_counts=(1,),
+            width_keep_ratios=(0.95,),
+            width_group_choices=(
+                QwenStructuredWidthGroupChoice(
+                    "uniform-attn-heads-per-layer-1",
+                    -1,
+                    "self_attn",
+                    0,
+                    affected_channel_count=2,
+                    expanded_group_ids=("layer20-attn-head0", "layer21-attn-head0"),
+                    metadata={
+                        "uniform_attention": True,
+                        "heads_removed_per_layer": 1,
+                        "layer_count": 2,
+                        "selection_strategy": "weight_magnitude",
+                    },
+                ),
+            ),
+        )
+
+        params = sample_qwen_multi_objective_params(FakeTrial(), search_space)
+
+        self.assertEqual(params["width_layer_index"], -1)
+        self.assertEqual(params["width_group_choice_ids"], ("uniform-attn-heads-per-layer-1",))
+        self.assertEqual(params["width_group_ids"], ("layer20-attn-head0", "layer21-attn-head0"))
+        self.assertEqual(params["width_group_count"], 2)
+        self.assertTrue(params["width_uniform_attention_pruning"])
+        self.assertEqual(params["width_uniform_attention"]["heads_removed_per_layer"], 1)
+
     def test_width_group_caps_by_target_disable_attention_target(self):
         search_space = QwenMultiObjectiveSearchSpace(
             depth_layer_min=20,
@@ -4989,6 +5084,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     "mlp=2;self_attn=0",
                     "--width-materialization-policy",
                     "search_safe",
+                    "--enable-uniform-attention-width-pruning",
+                    "--uniform-attention-heads-removed-per-layer",
+                    "1,2",
                     "--enable-width-group-slots",
                     "--allow-width-dense-fallback",
                 ]
@@ -5002,6 +5100,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.search_space.width_group_max_groups_per_trial_by_target, {"mlp": 2, "self_attn": 0})
         self.assertTrue(config.search_space.width_group_slots_enabled)
         self.assertEqual(config.width_materialization_policy, WIDTH_MATERIALIZATION_POLICY_SEARCH_SAFE)
+        self.assertTrue(config.uniform_attention_width_pruning_enabled)
+        self.assertEqual(config.uniform_attention_heads_removed_per_layer, (1, 2))
         self.assertTrue(config.allow_width_dense_fallback)
 
     def test_width_materialization_policy_defaults_to_hf_structural_and_parses_target_caps(self):
@@ -5019,11 +5119,14 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "width_group_max_groups_per_trial": 1,
                 "width_group_max_groups_per_trial_by_target": {"mlp": 2, "self_attn": 0},
                 "width_group_choice_count": 4,
+                "uniform_attention_width_pruning_enabled": True,
+                "uniform_attention_heads_removed_per_layer": [1],
                 "width_materialization_filter_summary": {
                     "policy": "hf_structural",
                     "raw_choice_count": 7,
                     "filtered_choice_count": 4,
                     "excluded_choice_count": 3,
+                    "uniform_attention_generated_choice_count": 1,
                     "filtered_counts_by_target": {"mlp": 4},
                     "excluded_reasons": {"sparse_attention_requires_uniform_all_layer_primitive": 3},
                 },
@@ -5043,11 +5146,14 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(payload["run_parameters"]["allow_width_dense_fallback"], False)
         self.assertIn("## Width Search Materialization Policy", markdown)
         self.assertIn("| policy | hf_structural |", markdown)
+        self.assertIn("| uniform attention enabled | True |", markdown)
         self.assertEqual(params["width_materialization_policy"], "hf_structural")
         self.assertEqual(params["allow_width_dense_fallback"], "false")
+        self.assertEqual(params["uniform_attention_width_pruning_enabled"], "true")
         self.assertEqual(metrics["summary.width_group_choice_count_raw"], 7.0)
         self.assertEqual(metrics["summary.width_group_choice_count_filtered"], 4.0)
         self.assertEqual(metrics["summary.width_group_choice_count_excluded"], 3.0)
+        self.assertEqual(metrics["summary.uniform_attention_generated_choice_count"], 1.0)
 
     def test_width_ratio_reaches_quality_search_candidate_spec(self):
         with mock.patch(
