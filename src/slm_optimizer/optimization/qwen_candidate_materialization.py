@@ -272,8 +272,9 @@ def _materialize_one_candidate(
                 width_materialization = "dense_mask_fallback"
             else:
                 raise ValueError(
-                    "per-layer attention-head structural materialization is not compatible with global Qwen config; "
-                    "enable --allow-width-dense-fallback or restrict structural width groups to MLP/global-compatible attention"
+                    "attention-head structural materialization requires complete KV-share units and valid remaining "
+                    "attention metadata; enable --allow-width-dense-fallback for smoke runs or restrict structural "
+                    "width groups to MLP/materializable attention choices"
                 )
         else:
             _apply_dense_width_fallback(model, width_keep_ratio, width_targets)
@@ -547,20 +548,7 @@ def _structural_width_groups_are_config_compatible(
     removed_heads_by_layer: dict[int, int] = {}
     for group in attention_groups:
         removed_heads_by_layer[group.layer_index] = removed_heads_by_layer.get(group.layer_index, 0) + 1
-    if set(removed_heads_by_layer) != set(range(layer_count)):
-        return False
-    if len(set(removed_heads_by_layer.values())) != 1:
-        return False
     if not _selected_attention_groups_are_complete_kv_share_units(all_groups, selected_group_ids):
-        return False
-    prunable_kv_keys = _fully_selected_attention_kv_keys(all_groups, selected_group_ids)
-    removed_kv_heads_by_layer: dict[int, set[tuple[tuple[str, tuple[int, ...]], ...]]] = {}
-    for group in attention_groups:
-        kv_key = _attention_kv_share_key(group)
-        if kv_key is not None and kv_key in prunable_kv_keys:
-            removed_kv_heads_by_layer.setdefault(group.layer_index, set()).add(kv_key)
-    removed_kv_counts = [len(removed_kv_heads_by_layer.get(layer_index, set())) for layer_index in range(layer_count)]
-    if len(set(removed_kv_counts)) != 1:
         return False
     return _remaining_attention_metadata_is_compatible(
         model,
@@ -905,14 +893,15 @@ def _remaining_attention_metadata_is_compatible(
             groups_by_layer.setdefault(int(group.layer_index), []).append(group)
     for layer_index in range(layer_count):
         layer_groups = groups_by_layer.get(layer_index, [])
+        removed_query_heads = int(removed_heads_by_layer.get(layer_index, 0))
         kv_keys = {_attention_kv_share_key(group) for group in layer_groups}
         kv_keys.discard(None)
-        if not kv_keys:
+        if not kv_keys and removed_query_heads <= 0:
             continue
         pruned_kv_keys = _fully_selected_attention_kv_keys(layer_groups, selected)
         total_query_heads = _configured_attention_head_count(model, fallback=len(layer_groups))
         total_kv_heads = _configured_kv_head_count(model, fallback=len(kv_keys))
-        remaining_query_heads = total_query_heads - int(removed_heads_by_layer.get(layer_index, 0))
+        remaining_query_heads = total_query_heads - removed_query_heads
         remaining_kv_heads = total_kv_heads - len(pruned_kv_keys)
         if remaining_query_heads <= 0 or remaining_kv_heads <= 0:
             return False

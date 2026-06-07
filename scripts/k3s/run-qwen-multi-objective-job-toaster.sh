@@ -41,6 +41,7 @@ width_group_score_top_k_per_bucket="${SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKE
 width_materialization_policy="${SLM_QWEN_WIDTH_MATERIALIZATION_POLICY:-hf_structural}"
 uniform_attention_width_pruning_enabled="${SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED:-0}"
 uniform_attention_heads_removed_per_layer="${SLM_QWEN_UNIFORM_ATTENTION_HEADS_REMOVED_PER_LAYER:-1}"
+layer_local_attention_width_pruning_enabled="${SLM_QWEN_LAYER_LOCAL_ATTENTION_WIDTH_PRUNING_ENABLED:-0}"
 depth_layer_min="${SLM_QWEN_DEPTH_LAYER_MIN:-20}"
 depth_layer_max="${SLM_QWEN_DEPTH_LAYER_MAX:-26}"
 depth_layer_counts="${SLM_QWEN_DEPTH_LAYER_COUNTS:-1,2}"
@@ -234,6 +235,7 @@ Environment:
   SLM_QWEN_WIDTH_MATERIALIZATION_POLICY hf_structural or search_safe. Default: hf_structural
   SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED Set to 1 to expose uniform all-layer attention-head pruning. Default: 0
   SLM_QWEN_UNIFORM_ATTENTION_HEADS_REMOVED_PER_LAYER Comma-separated uniform head counts. Default: 1
+  SLM_QWEN_LAYER_LOCAL_ATTENTION_WIDTH_PRUNING_ENABLED Set to 1 to expose layer-local complete-KV-unit attention choices. Default: 0
   SLM_QWEN_DEPTH_LAYER_MIN              Optional depth layer minimum index.
   SLM_QWEN_DEPTH_LAYER_MAX              Optional depth layer maximum index.
   SLM_QWEN_DEPTH_LAYER_COUNTS           Optional comma-separated depth removal window sizes (e.g. 1,2).
@@ -370,6 +372,7 @@ sed \
   -e "s|__WIDTH_MATERIALIZATION_POLICY__|$width_materialization_policy|g" \
   -e "s|__UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED__|$uniform_attention_width_pruning_enabled|g" \
   -e "s|__UNIFORM_ATTENTION_HEADS_REMOVED_PER_LAYER__|$uniform_attention_heads_removed_per_layer|g" \
+  -e "s|__LAYER_LOCAL_ATTENTION_WIDTH_PRUNING_ENABLED__|$layer_local_attention_width_pruning_enabled|g" \
   -e "s|__DEPTH_LAYER_MIN__|$depth_layer_min|g" \
   -e "s|__DEPTH_LAYER_MAX__|$depth_layer_max|g" \
   -e "s|__DEPTH_LAYER_COUNTS__|$depth_layer_counts|g" \

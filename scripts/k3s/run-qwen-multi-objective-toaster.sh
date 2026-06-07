@@ -56,6 +56,7 @@ width_group_score_top_k_per_bucket="${SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKE
 width_materialization_policy="${SLM_QWEN_WIDTH_MATERIALIZATION_POLICY:-hf_structural}"
 uniform_attention_width_pruning_enabled="${SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED:-0}"
 uniform_attention_heads_removed_per_layer="${SLM_QWEN_UNIFORM_ATTENTION_HEADS_REMOVED_PER_LAYER:-1}"
+layer_local_attention_width_pruning_enabled="${SLM_QWEN_LAYER_LOCAL_ATTENTION_WIDTH_PRUNING_ENABLED:-0}"
 namespace="${K3S_MLFLOW_NAMESPACE:-mlflow}"
 secret_name="${K3S_MLFLOW_SECRET_NAME:-mlflow-stack-secrets}"
 mlflow_port="${K3S_MLFLOW_PORT:-15000}"
@@ -93,6 +94,7 @@ Environment:
   SLM_QWEN_WIDTH_MATERIALIZATION_POLICY hf_structural or search_safe. Default: hf_structural
   SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED Set to 1 to expose uniform all-layer attention-head pruning. Default: 0
   SLM_QWEN_UNIFORM_ATTENTION_HEADS_REMOVED_PER_LAYER Comma-separated uniform head counts. Default: 1
+  SLM_QWEN_LAYER_LOCAL_ATTENTION_WIDTH_PRUNING_ENABLED Set to 1 to expose layer-local complete-KV-unit attention choices. Default: 0
   SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK Set to 1 for smoke-only dense width artifact materialization.
   SLM_QWEN_BENCHMARK_ITERATIONS      Latency benchmark iterations. Default: 3
   SLM_QWEN_BASELINE_GPU_DEVICES      Optional comma-separated GPU IDs for parallel baseline accuracy/latency benchmarking.
@@ -366,6 +368,10 @@ fi
 
 if [[ "$uniform_attention_width_pruning_enabled" == "1" ]]; then
   args+=(--enable-uniform-attention-width-pruning)
+fi
+
+if [[ "$layer_local_attention_width_pruning_enabled" == "1" ]]; then
+  args+=(--enable-layer-local-attention-width-pruning)
 fi
 
 if [[ -n "$run_until" ]]; then
