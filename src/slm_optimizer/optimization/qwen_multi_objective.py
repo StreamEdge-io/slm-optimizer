@@ -4433,6 +4433,12 @@ def _record_trial_adaptive_choice(trial: object, name: str, value: object) -> No
     params = getattr(trial, "params", None)
     if isinstance(params, dict):
         params[name] = value
+    set_user_attr = getattr(trial, "set_user_attr", None)
+    if callable(set_user_attr):
+        try:
+            set_user_attr(name, value)
+        except Exception:
+            pass
 
 
 def _sample_structured_width_params(

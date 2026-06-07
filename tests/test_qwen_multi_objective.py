@@ -1662,6 +1662,11 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         self.assertEqual(len(study.trials), 2)
         self.assertTrue(all(trial.state == optuna.trial.TrialState.COMPLETE for trial in study.trials))
+        self.assertEqual(study.trials[0].user_attrs["width_group_slot_1_target_family"], "self_attn")
+        self.assertEqual(study.trials[0].user_attrs["width_group_slot_2_target_family"], "mlp")
+        self.assertEqual(study.trials[1].user_attrs["width_group_slot_1_target_family"], "mlp")
+        self.assertEqual(study.trials[1].user_attrs["width_group_slot_2_target_family"], "mlp")
+        self.assertEqual(study.trials[1].user_attrs["width_group_slot_2_group_id__target_mlp__layer_21"], "layer21-mlp-channel0")
 
     def test_structured_width_group_sampling_preserves_score_metadata(self):
         search_space = QwenMultiObjectiveSearchSpace(
