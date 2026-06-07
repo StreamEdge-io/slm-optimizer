@@ -4360,6 +4360,33 @@ def _suggest_adaptive_categorical(
     return selected
 
 
+def _suggest_adaptive_indexed_choice(
+    trial: object,
+    state: _AdaptiveSearchWeightState | None,
+    dimension: str,
+    name: str,
+    choices: Sequence[object],
+) -> object:
+    normalized = tuple(choices)
+    if not normalized:
+        raise ValueError(f"{name} choices cannot be empty")
+    if state is not None and state.enabled_for(dimension) and hasattr(trial, "suggest_float"):
+        weights = [
+            state.weight(dimension, _adaptive_search_region_label(dimension, choice), choice_count=len(normalized))
+            for choice in normalized
+        ]
+        if sum(weights) > 0.0:
+            unit = float(trial.suggest_float(f"{name}__adaptive_weighted_unit", 0.0, 1.0))
+            selected = _weighted_choice(normalized, weights, unit)
+            _record_trial_adaptive_choice(trial, name, selected)
+            return selected
+
+    index = int(trial.suggest_int(f"{name}__index", 0, len(normalized) - 1))
+    selected = normalized[index]
+    _record_trial_adaptive_choice(trial, name, selected)
+    return selected
+
+
 def _suggest_adaptive_depth_layer(
     trial: object,
     state: _AdaptiveSearchWeightState | None,
@@ -4646,7 +4673,7 @@ def _sample_width_group_slots(
             target = str(target_family)
         else:
             target = str(
-                _suggest_adaptive_categorical(
+                _suggest_adaptive_indexed_choice(
                     trial,
                     adaptive_search_state,
                     "width_target_family",
@@ -4658,7 +4685,7 @@ def _sample_width_group_slots(
         if not layer_choices:
             raise ValueError(f"structured width slot {slot} has no remaining layers for target family {target!r}")
         layer_index = int(
-            _suggest_adaptive_categorical(
+            _suggest_adaptive_indexed_choice(
                 trial,
                 adaptive_search_state,
                 "width_group_layer",
@@ -4670,7 +4697,10 @@ def _sample_width_group_slots(
         if not bucket:
             raise ValueError(f"structured width slot {slot} has no remaining groups for target={target!r} layer={layer_index}")
         group_id = str(
-            trial.suggest_categorical(
+            _suggest_adaptive_indexed_choice(
+                trial,
+                None,
+                "width_group_id",
                 _structured_width_slot_group_param_name(search_space, slot, target, layer_index),
                 tuple(choice.group_id for choice in bucket),
             )
