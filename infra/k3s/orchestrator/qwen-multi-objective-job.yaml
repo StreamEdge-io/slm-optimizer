@@ -122,6 +122,9 @@ spec:
               if [[ "${SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED:-0}" == "1" ]]; then
                 width_group_args+=(--enable-uniform-attention-width-pruning)
               fi
+              if [[ "${SLM_QWEN_LAYER_LOCAL_ATTENTION_WIDTH_PRUNING_ENABLED:-0}" == "1" ]]; then
+                width_group_args+=(--enable-layer-local-attention-width-pruning)
+              fi
               depth_args=()
               if [[ -n "${SLM_QWEN_DEPTH_LAYER_MIN:-}" ]]; then
                 depth_args+=(--depth-layer-min "$SLM_QWEN_DEPTH_LAYER_MIN")
@@ -293,6 +296,8 @@ spec:
               value: "__UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED__"
             - name: SLM_QWEN_UNIFORM_ATTENTION_HEADS_REMOVED_PER_LAYER
               value: "__UNIFORM_ATTENTION_HEADS_REMOVED_PER_LAYER__"
+            - name: SLM_QWEN_LAYER_LOCAL_ATTENTION_WIDTH_PRUNING_ENABLED
+              value: "__LAYER_LOCAL_ATTENTION_WIDTH_PRUNING_ENABLED__"
             - name: SLM_QWEN_DEPTH_LAYER_MIN
               value: "__DEPTH_LAYER_MIN__"
             - name: SLM_QWEN_DEPTH_LAYER_MAX

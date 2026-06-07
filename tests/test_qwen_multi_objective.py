@@ -1340,6 +1340,158 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertTrue(params["width_uniform_attention_pruning"])
         self.assertEqual(params["width_uniform_attention"]["heads_removed_per_layer"], 1)
 
+    def test_layer_local_attention_width_pruning_generates_gqa_units(self):
+        groups = []
+        for layer in (20, 21):
+            for head in range(4):
+                kv = 0 if head < 2 else 1
+                groups.append(
+                    QwenWidthPruningGroup(
+                        f"layer{layer}-attn-head{head}",
+                        layer,
+                        "self_attn",
+                        "attention_head",
+                        (
+                            f"model.layers.{layer}.self_attn.q_proj",
+                            f"model.layers.{layer}.self_attn.k_proj",
+                            f"model.layers.{layer}.self_attn.v_proj",
+                            f"model.layers.{layer}.self_attn.o_proj",
+                        ),
+                        (head,),
+                        module_channel_indices={
+                            f"model.layers.{layer}.self_attn.q_proj": (head,),
+                            f"model.layers.{layer}.self_attn.k_proj": (kv,),
+                            f"model.layers.{layer}.self_attn.v_proj": (kv,),
+                            f"model.layers.{layer}.self_attn.o_proj": (head,),
+                        },
+                        score=1.0 - (kv * 0.2) - (layer - 20) * 0.05,
+                    )
+                )
+        group_map = QwenWidthPruningGroupMap(
+            model_id="tiny-qwen-gqa",
+            discovery_version=DISCOVERY_VERSION,
+            width_targets=("self_attn",),
+            layers=(20, 21),
+            groups=tuple(groups),
+        )
+
+        config = _with_structured_width_group_choices(
+            QwenMultiObjectiveConfig(
+                search_space=QwenMultiObjectiveSearchSpace(width_keep_ratios=(0.95,)),
+                layer_local_attention_width_pruning_enabled=True,
+            ),
+            group_map,
+        )
+
+        self.assertEqual(len(config.search_space.width_group_choices), 4)
+        first = config.search_space.width_group_choices[0]
+        self.assertEqual(first.group_id, "layer20.self_attn.gqa_kv_unit0")
+        self.assertEqual(first.layer_index, 20)
+        self.assertEqual(first.expanded_group_ids, ("layer20-attn-head0", "layer20-attn-head1"))
+        self.assertEqual(first.metadata["attention_choice_mode"], "gqa_layer_local_structural_attention")
+        self.assertEqual(first.metadata["attention_query_heads_per_kv"], 2)
+        self.assertEqual(first.metadata["kv_handling"], "complete_kv_share_groups_only")
+        summary = config.width_materialization_filter_summary
+        self.assertEqual(summary["layer_local_attention_generated_choice_count"], 4)
+        self.assertEqual(summary["filtered_counts_by_target"], {"self_attn": 4})
+        layer_local_summary = summary["layer_local_attention_summary"]
+        self.assertEqual(layer_local_summary["attention_width_mode"], "gqa")
+        self.assertEqual(layer_local_summary["attention_query_heads_per_kv"], 2)
+        self.assertEqual(layer_local_summary["attention_materializable_unit_count"], 4)
+
+    def test_layer_local_attention_width_pruning_skips_mqa(self):
+        groups = tuple(
+            QwenWidthPruningGroup(
+                f"layer20-attn-head{head}",
+                20,
+                "self_attn",
+                "attention_head",
+                (
+                    "model.layers.20.self_attn.q_proj",
+                    "model.layers.20.self_attn.k_proj",
+                    "model.layers.20.self_attn.v_proj",
+                    "model.layers.20.self_attn.o_proj",
+                ),
+                (head,),
+                module_channel_indices={
+                    "model.layers.20.self_attn.q_proj": (head,),
+                    "model.layers.20.self_attn.k_proj": (0,),
+                    "model.layers.20.self_attn.v_proj": (0,),
+                    "model.layers.20.self_attn.o_proj": (head,),
+                },
+            )
+            for head in range(2)
+        ) + (
+            QwenWidthPruningGroup(
+                "layer20-mlp-channel0",
+                20,
+                "mlp",
+                "mlp_intermediate_channel",
+                (
+                    "model.layers.20.mlp.gate_proj",
+                    "model.layers.20.mlp.up_proj",
+                    "model.layers.20.mlp.down_proj",
+                ),
+                (0,),
+            ),
+        )
+        group_map = QwenWidthPruningGroupMap(
+            model_id="tiny-qwen-mqa",
+            discovery_version=DISCOVERY_VERSION,
+            width_targets=("self_attn", "mlp"),
+            layers=(20,),
+            groups=groups,
+        )
+
+        config = _with_structured_width_group_choices(
+            QwenMultiObjectiveConfig(
+                search_space=QwenMultiObjectiveSearchSpace(width_keep_ratios=(0.95,)),
+                layer_local_attention_width_pruning_enabled=True,
+            ),
+            group_map,
+        )
+        self.assertEqual([choice.group_id for choice in config.search_space.width_group_choices], ["layer20-mlp-channel0"])
+        summary = config.width_materialization_filter_summary["layer_local_attention_summary"]
+        self.assertEqual(summary["generated_choice_count"], 0)
+        self.assertEqual(summary["attention_width_mode"], "mqa_unsupported")
+        self.assertEqual(summary["skipped"], {"mqa_attention_width_pruning_unsupported": 1})
+
+    def test_layer_local_attention_width_sampling_expands_to_concrete_group_ids(self):
+        search_space = QwenMultiObjectiveSearchSpace(
+            depth_layer_min=20,
+            depth_layer_max=20,
+            depth_layer_counts=(1,),
+            width_keep_ratios=(0.95,),
+            width_group_choices=(
+                QwenStructuredWidthGroupChoice(
+                    "layer20.self_attn.gqa_kv_unit0",
+                    20,
+                    "self_attn",
+                    0,
+                    affected_channel_count=2,
+                    expanded_group_ids=("layer20-attn-head0", "layer20-attn-head1"),
+                    metadata={
+                        "layer_local_attention": True,
+                        "attention_choice_mode": "gqa_layer_local_structural_attention",
+                        "heads_removed": 2,
+                        "layer_index": 20,
+                        "selection_strategy": "weight_magnitude",
+                        "kv_handling": "complete_kv_share_groups_only",
+                    },
+                ),
+            ),
+        )
+
+        params = sample_qwen_multi_objective_params(FakeTrial(), search_space)
+
+        self.assertEqual(params["width_layer_index"], 20)
+        self.assertEqual(params["width_group_choice_ids"], ("layer20.self_attn.gqa_kv_unit0",))
+        self.assertEqual(params["width_group_ids"], ("layer20-attn-head0", "layer20-attn-head1"))
+        self.assertEqual(params["width_group_count"], 2)
+        self.assertTrue(params["width_layer_local_attention_pruning"])
+        self.assertEqual(params["width_layer_local_attention"]["choice_modes"], ("gqa_layer_local_structural_attention",))
+        self.assertEqual(params["width_layer_local_attention"]["expanded_group_count"], 2)
+
     def test_width_group_caps_by_target_disable_attention_target(self):
         search_space = QwenMultiObjectiveSearchSpace(
             depth_layer_min=20,
@@ -5196,6 +5348,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     "--enable-uniform-attention-width-pruning",
                     "--uniform-attention-heads-removed-per-layer",
                     "1,2",
+                    "--enable-layer-local-attention-width-pruning",
                     "--enable-width-group-slots",
                     "--allow-width-dense-fallback",
                 ]
@@ -5211,6 +5364,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.width_materialization_policy, WIDTH_MATERIALIZATION_POLICY_SEARCH_SAFE)
         self.assertTrue(config.uniform_attention_width_pruning_enabled)
         self.assertEqual(config.uniform_attention_heads_removed_per_layer, (1, 2))
+        self.assertTrue(config.layer_local_attention_width_pruning_enabled)
         self.assertTrue(config.allow_width_dense_fallback)
 
     def test_width_materialization_policy_defaults_to_hf_structural_and_parses_target_caps(self):
@@ -5220,9 +5374,42 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "counts cannot be negative"):
             _parse_width_group_caps_by_target("mlp=-1")
 
+    def test_cli_layer_local_attention_width_pruning_defaults_from_environment(self):
+        with mock.patch.dict("os.environ", {"SLM_QWEN_LAYER_LOCAL_ATTENTION_WIDTH_PRUNING_ENABLED": "1"}), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization"
+        ) as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(["--run-id", "layer-local-env", "--deterministic-smoke"])
+
+        self.assertEqual(exit_code, 0)
+        self.assertTrue(run_mock.call_args.args[0].layer_local_attention_width_pruning_enabled)
+
     def test_width_materialization_policy_is_reported_to_json_markdown_and_mlflow(self):
+        layer_local_trial = QwenMultiObjectiveTrialResult(
+            trial_number=7,
+            candidate_id="gqa-layer-local",
+            params={
+                "depth_layer": 20,
+                "depth_layers": (20,),
+                "width_keep_ratio": 0.95,
+                "width_targets": ("self_attn",),
+                "width_layer_local_attention_pruning": True,
+                "width_layer_local_attention": {
+                    "choice_modes": ("gqa_layer_local_structural_attention",),
+                    "expanded_group_count": 6,
+                },
+            },
+            benchmark_score=0.92,
+            latency_p95_seconds=0.2,
+            state="COMPLETE",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            finalist_candidate=True,
+            materialized=True,
+            metrics={"materialization.width_structural_tensor_surgery": 1.0},
+        )
         report = qwen_report_with_trials(
-            (),
+            (layer_local_trial,),
             width_search_parameters={
                 "width_materialization_policy": "hf_structural",
                 "width_group_max_groups_per_trial": 1,
@@ -5230,6 +5417,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "width_group_choice_count": 4,
                 "uniform_attention_width_pruning_enabled": True,
                 "uniform_attention_heads_removed_per_layer": [1],
+                "layer_local_attention_width_pruning_enabled": True,
                 "width_materialization_filter_summary": {
                     "policy": "hf_structural",
                     "raw_choice_count": 7,
@@ -5241,6 +5429,13 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                         "attention_query_heads_per_kv": 6,
                         "attention_materializable_unit_count": 56,
                         "skipped": {"incomplete_kv_share_group_for_1_heads_per_layer": 1},
+                    },
+                    "layer_local_attention_generated_choice_count": 56,
+                    "layer_local_attention_summary": {
+                        "attention_width_mode": "gqa",
+                        "attention_query_heads_per_kv": 6,
+                        "attention_materializable_unit_count": 56,
+                        "skipped": {},
                     },
                     "filtered_counts_by_target": {"mlp": 4},
                     "excluded_reasons": {"sparse_attention_requires_uniform_all_layer_primitive": 3},
@@ -5260,25 +5455,54 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         self.assertEqual(payload["width_search_parameters"]["width_materialization_policy"], "hf_structural")
         self.assertEqual(payload["run_parameters"]["allow_width_dense_fallback"], False)
+        self.assertEqual(payload["attention_width_mode_outcome_summary"][0]["mode"], "gqa_layer_local_structural_attention")
+        self.assertEqual(payload["attention_width_mode_outcome_summary"][0]["sample_count"], 1)
         self.assertIn("## Width Search Materialization Policy", markdown)
         self.assertIn("| policy | hf_structural |", markdown)
         self.assertIn("| uniform attention enabled | True |", markdown)
         self.assertIn("| uniform attention mode | gqa |", markdown)
         self.assertIn("| uniform attention query heads per KV | 6 |", markdown)
+        self.assertIn("| layer-local attention enabled | True |", markdown)
+        self.assertIn("| layer-local attention generated choices | 56 |", markdown)
+        self.assertIn("| layer-local attention mode | gqa |", markdown)
+        self.assertIn("## Attention Width Mode Outcomes", markdown)
+        self.assertIn("| gqa_layer_local_structural_attention | 1 | 1 | 0 | 0 | 1 | 0 | 1 | 1 | 0.92 |", markdown)
         self.assertEqual(params["width_materialization_policy"], "hf_structural")
         self.assertEqual(params["allow_width_dense_fallback"], "false")
         self.assertEqual(params["uniform_attention_width_pruning_enabled"], "true")
         self.assertEqual(params["uniform_attention_width_mode"], "gqa")
         self.assertEqual(params["uniform_attention_query_heads_per_kv"], "6")
+        self.assertEqual(params["layer_local_attention_width_pruning_enabled"], "true")
+        self.assertEqual(params["layer_local_attention_width_mode"], "gqa")
+        self.assertEqual(params["layer_local_attention_query_heads_per_kv"], "6")
         self.assertEqual(metrics["summary.width_group_choice_count_raw"], 7.0)
         self.assertEqual(metrics["summary.width_group_choice_count_filtered"], 4.0)
         self.assertEqual(metrics["summary.width_group_choice_count_excluded"], 3.0)
         self.assertEqual(metrics["summary.uniform_attention_generated_choice_count"], 1.0)
         self.assertEqual(metrics["summary.uniform_attention_query_heads_per_kv"], 6.0)
         self.assertEqual(metrics["summary.uniform_attention_materializable_unit_count"], 56.0)
+        self.assertEqual(metrics["summary.layer_local_attention_generated_choice_count"], 56.0)
+        self.assertEqual(metrics["summary.layer_local_attention_query_heads_per_kv"], 6.0)
+        self.assertEqual(metrics["summary.layer_local_attention_materializable_unit_count"], 56.0)
+        self.assertEqual(metrics["summary.layer_local_attention_sample_count"], 1.0)
+        self.assertEqual(metrics["summary.layer_local_attention_pass_count"], 1.0)
+        self.assertEqual(metrics["summary.layer_local_attention_reject_count"], 0.0)
+        self.assertEqual(metrics["summary.layer_local_attention_finalist_count"], 1.0)
+        self.assertEqual(metrics["summary.layer_local_attention_materialized_count"], 1.0)
         self.assertIn("slm_qwen_optimizer_uniform_attention_generated_choices 1.0", prometheus)
         self.assertIn("slm_qwen_optimizer_uniform_attention_query_heads_per_kv 6.0", prometheus)
         self.assertIn('slm_qwen_optimizer_uniform_attention_width_mode{mode="gqa"} 1.0', prometheus)
+        self.assertIn("slm_qwen_optimizer_layer_local_attention_generated_choices 56.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_layer_local_attention_query_heads_per_kv 6.0", prometheus)
+        self.assertIn('slm_qwen_optimizer_layer_local_attention_width_mode{mode="gqa"} 1.0', prometheus)
+        self.assertIn(
+            'slm_qwen_optimizer_attention_width_mode_samples{mode="gqa_layer_local_structural_attention"} 1.0',
+            prometheus,
+        )
+        self.assertIn(
+            'slm_qwen_optimizer_attention_width_mode_materialized{mode="gqa_layer_local_structural_attention"} 1.0',
+            prometheus,
+        )
         self.assertIn(
             'slm_qwen_optimizer_uniform_attention_skipped_reasons{reason="incomplete_kv_share_group_for_1_heads_per_layer"} 1.0',
             prometheus,

@@ -439,7 +439,7 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
         self.assertEqual(saved_config["attn_num_key_value_heads"], 1)
         self.assertEqual(saved_config["num_key_value_heads"], 1)
 
-    def test_sparse_attention_width_group_uses_dense_fallback_when_allowed(self):
+    def test_layer_local_attention_width_group_prefers_structural_when_fallback_allowed(self):
         group_map = QwenWidthPruningGroupMap(
             model_id="Qwen/Qwen2-1.5B",
             discovery_version="qwen-width-pruning-groups-v1",
@@ -492,13 +492,15 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
             saved_config = json.loads((output_dir / "depth1" / "config.json").read_text(encoding="utf-8"))
 
         self.assertEqual(report.materialized_count, 1)
-        self.assertEqual(manifest["pruning"]["width_materialization"], "dense_mask_fallback")
-        self.assertEqual(manifest["pruning"]["width_surgery"], {})
-        self.assertEqual(saved_config["num_attention_heads"], 2)
-        self.assertEqual(saved_config["attn_num_heads"], 2)
-        self.assertFalse(manifest["validation"]["latency_claim_ready"])
+        self.assertEqual(manifest["pruning"]["width_materialization"], "structural_tensor_surgery")
+        self.assertEqual(manifest["pruning"]["width_group_ids"], ["layer0.self_attn.head0"])
+        self.assertEqual(saved_config["num_attention_heads"], 1)
+        self.assertEqual(saved_config["attn_num_heads"], 1)
+        self.assertEqual(saved_config["num_key_value_heads"], 1)
+        self.assertEqual(saved_config["attn_num_key_value_heads"], 1)
+        self.assertTrue(manifest["validation"]["latency_claim_ready"])
 
-    def test_sparse_attention_width_group_without_dense_fallback_is_skipped(self):
+    def test_layer_local_attention_width_group_materializes_without_dense_fallback(self):
         group_map = QwenWidthPruningGroupMap(
             model_id="Qwen/Qwen2-1.5B",
             discovery_version="qwen-width-pruning-groups-v1",
@@ -546,10 +548,12 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
                 tokenizer_cls=FakeTokenizer,
                 model_cls=TwoLayerStructuralFakeModel,
             )
+            manifest = json.loads((output_dir / "depth1" / "manifest.json").read_text(encoding="utf-8"))
 
-        self.assertEqual(report.materialized_count, 0)
-        self.assertEqual(report.skipped_count, 1)
-        self.assertIn("global Qwen config", report.skipped_candidates[0]["reason"])
+        self.assertEqual(report.materialized_count, 1)
+        self.assertEqual(report.skipped_count, 0)
+        self.assertEqual(manifest["pruning"]["width_materialization"], "structural_tensor_surgery")
+        self.assertEqual(manifest["pruning"]["width_group_ids"], ["layer0.self_attn.head0"])
 
     def test_uniform_query_attention_with_nonuniform_kv_uses_dense_fallback(self):
         groups = (
@@ -1038,18 +1042,19 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
 
         self.assertEqual(report.materialized_count, 0)
         self.assertEqual(report.skipped_count, 1)
-        self.assertIn("global Qwen config", report.skipped_candidates[0]["reason"])
+        self.assertIn("complete KV-share units", report.skipped_candidates[0]["reason"])
         self.assertFalse((output_dir / "depth1" / "config.json").exists())
 
     def test_complete_gqa_attention_kv_unit_materializes_structurally(self):
         class GqaStructuralFakeModel(StructuralFakeModel):
             @classmethod
             def from_pretrained(cls, model_id, **kwargs):
-                model = cls()
+                model = cls(layer_count=2)
                 model.config.num_attention_heads = 4
                 model.config.num_key_value_heads = 2
-                model.model.layers[0].self_attn.num_heads = 4
-                model.model.layers[0].self_attn.num_key_value_heads = 2
+                for layer in model.model.layers:
+                    layer.self_attn.num_heads = 4
+                    layer.self_attn.num_key_value_heads = 2
                 return model
 
         groups = tuple(
@@ -1078,7 +1083,7 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
             model_id="Qwen/Qwen2-1.5B",
             discovery_version="qwen-width-pruning-groups-v1",
             width_targets=("self_attn",),
-            layers=(0,),
+            layers=(0, 1),
             groups=groups,
         )
         with tempfile.TemporaryDirectory() as directory:
@@ -1113,6 +1118,7 @@ class QwenCandidateMaterializationTests(unittest.TestCase):
         self.assertEqual(saved_config["attn_num_key_value_heads"], 1)
         self.assertEqual(saved_config["num_attention_heads"], 2)
         self.assertEqual(saved_config["num_key_value_heads"], 1)
+        self.assertEqual(saved_config["num_hidden_layers"], 2)
         changed_modules = {
             module["module"] for group in manifest["pruning"]["width_surgery"]["groups"] for module in group["modules"]
         }
