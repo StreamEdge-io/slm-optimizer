@@ -656,6 +656,62 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("width_group_slot_1_target_family", trial.params)
         self.assertIn("width_group_slot_2_target_family", trial.params)
 
+    def test_structured_width_group_slots_filter_overlapping_expanded_attention_choices(self):
+        trial = ScriptedTrial(
+            categorical_choices={
+                "width_group_slot_1_target_family": "self_attn",
+                "width_group_slot_1_layer_index__target_self_attn": -1,
+                "width_group_slot_1_group_id__target_self_attn__layer_-1": "uniform-attn-heads-per-layer-2",
+            }
+        )
+        params = sample_qwen_multi_objective_params(
+            trial,
+            QwenMultiObjectiveSearchSpace(
+                depth_layer_min=20,
+                depth_layer_max=20,
+                depth_layer_counts=(1,),
+                width_keep_ratios=(0.1,),
+                width_group_choices=(
+                    QwenStructuredWidthGroupChoice(
+                        "uniform-attn-heads-per-layer-2",
+                        -1,
+                        "self_attn",
+                        0,
+                        affected_channel_count=4,
+                        expanded_group_ids=("layer20-attn-head0", "layer20-attn-head1"),
+                        metadata={
+                            "uniform_attention": True,
+                            "heads_removed_per_layer": 2,
+                            "selection_strategy": "weight_magnitude",
+                        },
+                    ),
+                    QwenStructuredWidthGroupChoice(
+                        "layer20.self_attn.gqa_kv_unit0",
+                        20,
+                        "self_attn",
+                        1,
+                        affected_channel_count=2,
+                        expanded_group_ids=("layer20-attn-head0", "layer20-attn-head1"),
+                        metadata={
+                            "layer_local_attention": True,
+                            "attention_choice_mode": "gqa_layer_local_structural_attention",
+                            "heads_removed": 2,
+                            "selection_strategy": "weight_magnitude",
+                        },
+                    ),
+                ),
+                width_group_max_groups_per_trial=2,
+                width_group_slots_enabled=True,
+            ),
+        )
+
+        self.assertEqual(params["width_group_choice_ids"], ("uniform-attn-heads-per-layer-2",))
+        self.assertEqual(params["width_group_ids"], ("layer20-attn-head0", "layer20-attn-head1"))
+        self.assertEqual(params["width_group_slot_count"], 1)
+        self.assertTrue(params["width_uniform_attention_pruning"])
+        self.assertFalse(params["width_layer_local_attention_pruning"])
+        self.assertNotIn("width_group_slot_2_target_family", trial.params)
+
     def test_structured_width_group_slots_use_canonical_unordered_recipe_identity(self):
         search_space = QwenMultiObjectiveSearchSpace(
             depth_layer_min=20,

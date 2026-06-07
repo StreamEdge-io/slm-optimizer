@@ -21,7 +21,7 @@ import traceback
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Mapping, Sequence
+from typing import Callable, Iterable, Mapping, Sequence
 
 from .nas import DeterministicTrial, NASTrial, TrialState, compute_pareto_front
 from .kd import (
@@ -4639,6 +4639,8 @@ def _sample_width_group_slots(
             selected_by_id,
         )
         if not remaining_target_choices:
+            if selected_by_id:
+                break
             raise ValueError(f"structured width slot {slot} has no target family with remaining capacity")
         if target_family:
             target = str(target_family)
@@ -4699,7 +4701,7 @@ def _sample_width_group_slots(
     return {
         "width_structured": True,
         "width_group_slots_enabled": True,
-        "width_group_slot_count": group_count,
+        "width_group_slot_count": len(selected_groups),
         "width_group_slots": tuple(slot_details),
         "width_target_family": selected_targets[0] if len(selected_targets) == 1 else "multiple",
         "width_layer_index": selected_layers[0] if len(selected_layers) == 1 else None,
@@ -4903,11 +4905,10 @@ def _structured_width_remaining_layer_choices(
     target: str,
     selected_by_id: Mapping[str, QwenStructuredWidthGroupChoice],
 ) -> tuple[int, ...]:
-    selected = set(selected_by_id)
     return tuple(
         layer
         for layer in _structured_width_layer_choices(search_space, target)
-        if any(choice.group_id not in selected for choice in _structured_width_bucket(search_space, target, layer))
+        if _structured_width_remaining_bucket(search_space, target, layer, selected_by_id)
     )
 
 
@@ -4918,7 +4919,22 @@ def _structured_width_remaining_bucket(
     selected_by_id: Mapping[str, QwenStructuredWidthGroupChoice],
 ) -> tuple[QwenStructuredWidthGroupChoice, ...]:
     selected = set(selected_by_id)
-    return tuple(choice for choice in _structured_width_bucket(search_space, target, layer_index) if choice.group_id not in selected)
+    selected_raw_ids = _structured_width_selected_raw_group_ids(selected_by_id.values())
+    return tuple(
+        choice
+        for choice in _structured_width_bucket(search_space, target, layer_index)
+        if choice.group_id not in selected
+        and selected_raw_ids.isdisjoint(_structured_width_choice_group_ids(choice))
+    )
+
+
+def _structured_width_selected_raw_group_ids(
+    choices: Iterable[QwenStructuredWidthGroupChoice],
+) -> set[str]:
+    selected: set[str] = set()
+    for choice in choices:
+        selected.update(_structured_width_choice_group_ids(choice))
+    return selected
 
 
 def _width_group_max_groups_for_target(search_space: QwenMultiObjectiveSearchSpace, target: str) -> int:
