@@ -79,9 +79,9 @@ benchmark_max_new_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
 search_gpu_devices="${SLM_QWEN_SEARCH_GPU_DEVICES:-}"
 search_parallelism="${SLM_QWEN_SEARCH_PARALLELISM:-}"
 baseline_gpu_devices="${SLM_QWEN_BASELINE_GPU_DEVICES:-}"
-baseline_max_parallelism="${SLM_QWEN_BASELINE_MAX_PARALLELISM:-1}"
+baseline_max_parallelism="${SLM_QWEN_BASELINE_MAX_PARALLELISM:-}"
 benchmark_gpu_devices="${SLM_QWEN_BENCHMARK_GPU_DEVICES:-}"
-benchmark_max_parallelism="${SLM_QWEN_BENCHMARK_MAX_PARALLELISM:-1}"
+benchmark_max_parallelism="${SLM_QWEN_BENCHMARK_MAX_PARALLELISM:-}"
 min_free_disk_gb="${SLM_QWEN_MIN_FREE_DISK_GB:-50}"
 max_deadline_trials="${SLM_QWEN_MAX_DEADLINE_TRIALS:-100000}"
 fail_hard_on_candidate_failures="${SLM_QWEN_FAIL_HARD_ON_CANDIDATE_FAILURES:-0}"
@@ -215,9 +215,9 @@ Environment:
   SLM_QWEN_SEARCH_GPU_DEVICES          Comma-separated in-pod CUDA ordinals for parallel search workers. Default: derived from requested GPU count
   SLM_QWEN_SEARCH_PARALLELISM          Max concurrent search trials. Default: requested GPU count
   SLM_QWEN_BASELINE_GPU_DEVICES        Optional comma-separated in-pod CUDA ordinals for parallel baseline accuracy/latency workers.
-  SLM_QWEN_BASELINE_MAX_PARALLELISM    Max concurrent baseline workers. Default: 1
+  SLM_QWEN_BASELINE_MAX_PARALLELISM    Max concurrent baseline workers. Default: requested GPU count
   SLM_QWEN_BENCHMARK_GPU_DEVICES       Optional comma-separated in-pod CUDA ordinals for parallel finalist benchmarking.
-  SLM_QWEN_BENCHMARK_MAX_PARALLELISM   Max concurrent benchmark workers. Default: 1
+  SLM_QWEN_BENCHMARK_MAX_PARALLELISM   Max concurrent benchmark workers. Default: requested GPU count
   SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION Set to 1 for periodic checkpoint finalist materialization.
   SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS  Completed-trial interval for checkpoints. Default: 0
   SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS Wall-clock interval for checkpoints. Default: 0
@@ -268,6 +268,18 @@ if [[ -z "$search_parallelism" && "$gpu_count" =~ ^[0-9]+$ ]]; then
 fi
 if [[ -z "$search_parallelism" ]]; then
   search_parallelism="1"
+fi
+if [[ -z "$baseline_max_parallelism" && "$gpu_count" =~ ^[0-9]+$ ]]; then
+  baseline_max_parallelism="$gpu_count"
+fi
+if [[ -z "$baseline_max_parallelism" ]]; then
+  baseline_max_parallelism="1"
+fi
+if [[ -z "$benchmark_max_parallelism" && "$gpu_count" =~ ^[0-9]+$ ]]; then
+  benchmark_max_parallelism="$gpu_count"
+fi
+if [[ -z "$benchmark_max_parallelism" ]]; then
+  benchmark_max_parallelism="1"
 fi
 
 if [[ -z "$benchmark_gpu_devices" && "$gpu_count" =~ ^[0-9]+$ && "$benchmark_max_parallelism" =~ ^[0-9]+$ ]] &&

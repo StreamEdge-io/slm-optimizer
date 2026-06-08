@@ -201,6 +201,8 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("SLM_QWEN_SEARCH_PARALLELISM", script)
         self.assertIn('search_gpu_devices="$(container_gpu_ordinals "$gpu_count")"', script)
         self.assertIn('search_parallelism="$gpu_count"', script)
+        self.assertIn('baseline_max_parallelism="$gpu_count"', script)
+        self.assertIn('benchmark_max_parallelism="$gpu_count"', script)
         self.assertIn("SLM_QWEN_BASELINE_GPU_DEVICES", script)
         self.assertIn("SLM_QWEN_BASELINE_MAX_PARALLELISM", script)
         self.assertIn("SLM_QWEN_BENCHMARK_GPU_DEVICES", script)
