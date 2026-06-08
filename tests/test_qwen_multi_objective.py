@@ -1805,6 +1805,53 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(len(study.trials), 4)
         self.assertTrue(all(trial.state == optuna.trial.TrialState.COMPLETE for trial in study.trials))
 
+    def test_prefiltered_categorical_width_recipe_sampling_keeps_spaces_stable_across_ratios(self):
+        try:
+            import optuna
+        except ModuleNotFoundError:
+            self.skipTest("optuna is not installed")
+
+        search_space = QwenMultiObjectiveSearchSpace(
+            depth_layer_min=20,
+            depth_layer_max=20,
+            depth_layer_counts=(1,),
+            width_keep_ratios=(0.95, 0.5),
+            width_targets=("mlp",),
+            width_group_search_mode=WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES,
+            width_recipe_bundle_catalog_target=20,
+            width_group_max_groups_per_trial=2,
+            width_group_choices=(
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel0", 20, "mlp", 0),
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel1", 20, "mlp", 1),
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel2", 20, "mlp", 2),
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel3", 20, "mlp", 3),
+            ),
+        )
+        study = optuna.create_study(
+            directions=["maximize", "minimize"],
+            sampler=optuna.samplers.NSGAIISampler(population_size=2, seed=1347),
+        )
+        study.enqueue_trial({"depth_removed_layer_count": 1, "depth_layer": 20, "width_keep_ratio": 0.95})
+        study.enqueue_trial({"depth_removed_layer_count": 1, "depth_layer": 20, "width_keep_ratio": 0.5})
+
+        def objective(trial):
+            params = sample_qwen_multi_objective_params(trial, search_space)
+            self.assertIn(params["width_group_count"], {1, 2})
+            self.assertTrue(params["width_group_ids"])
+            return 1.0, 1.0
+
+        study.optimize(objective, n_trials=2)
+
+        self.assertEqual(len(study.trials), 2)
+        self.assertTrue(all(trial.state == optuna.trial.TrialState.COMPLETE for trial in study.trials))
+        trait_distributions = [
+            trial.distributions["width_recipe_trait_key"]
+            for trial in study.trials
+            if "width_recipe_trait_key" in trial.distributions
+        ]
+        self.assertEqual(len(trait_distributions), 2)
+        self.assertEqual(trait_distributions[0], trait_distributions[1])
+
     def test_structured_width_group_sampling_preserves_score_metadata(self):
         search_space = QwenMultiObjectiveSearchSpace(
             depth_layer_min=20,
