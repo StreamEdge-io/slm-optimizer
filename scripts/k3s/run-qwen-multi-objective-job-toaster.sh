@@ -76,6 +76,7 @@ allow_width_dense_fallback="${SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK:-0}"
 disable_latency_calibration="${SLM_QWEN_DISABLE_LATENCY_CALIBRATION:-0}"
 benchmark_iterations="${SLM_QWEN_BENCHMARK_ITERATIONS:-2}"
 benchmark_max_new_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
+benchmark_torch_dtype="${SLM_QWEN_BENCHMARK_TORCH_DTYPE:-auto}"
 search_gpu_devices="${SLM_QWEN_SEARCH_GPU_DEVICES:-}"
 search_parallelism="${SLM_QWEN_SEARCH_PARALLELISM:-}"
 baseline_gpu_devices="${SLM_QWEN_BASELINE_GPU_DEVICES:-}"
@@ -218,6 +219,7 @@ Environment:
   SLM_QWEN_BASELINE_MAX_PARALLELISM    Max concurrent baseline workers. Default: 1
   SLM_QWEN_BENCHMARK_GPU_DEVICES       Optional comma-separated in-pod CUDA ordinals for parallel finalist benchmarking.
   SLM_QWEN_BENCHMARK_MAX_PARALLELISM   Max concurrent benchmark workers. Default: 1
+  SLM_QWEN_BENCHMARK_TORCH_DTYPE       Baseline/deployment benchmark model dtype: auto, default, float16, bfloat16, or float32. Default: auto
   SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION Set to 1 for periodic checkpoint finalist materialization.
   SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS  Completed-trial interval for checkpoints. Default: 0
   SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS Wall-clock interval for checkpoints. Default: 0
@@ -419,6 +421,7 @@ sed \
   -e "s|__DISABLE_LATENCY_CALIBRATION__|$disable_latency_calibration|g" \
   -e "s|__BENCHMARK_ITERATIONS__|$benchmark_iterations|g" \
   -e "s|__BENCHMARK_MAX_NEW_TOKENS__|$benchmark_max_new_tokens|g" \
+  -e "s|__BENCHMARK_TORCH_DTYPE__|$benchmark_torch_dtype|g" \
   -e "s|__SEARCH_GPU_DEVICES__|$search_gpu_devices|g" \
   -e "s|__SEARCH_PARALLELISM__|$search_parallelism|g" \
   -e "s|__BASELINE_GPU_DEVICES__|$baseline_gpu_devices|g" \

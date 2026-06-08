@@ -35,7 +35,12 @@ from .kd import (
     run_distillation,
 )
 from .pruning import PruningMetadata
-from .qwen_candidate_benchmark import QwenCandidateBenchmarkConfig, _percentile, benchmark_qwen_candidates
+from .qwen_candidate_benchmark import (
+    BENCHMARK_TORCH_DTYPES,
+    QwenCandidateBenchmarkConfig,
+    _percentile,
+    benchmark_qwen_candidates,
+)
 from .qwen_candidate_materialization import (
     QwenCandidateMaterializationConfig,
     load_materialized_qwen_candidate_model,
@@ -228,6 +233,7 @@ class QwenMultiObjectiveConfig:
     tinybenchmarks_generation_max_tokens: int | None = None
     benchmark_iterations: int = 3
     benchmark_max_new_tokens: int = 16
+    benchmark_torch_dtype: str = "auto"
     baseline_gpu_devices: tuple[str, ...] = ()
     baseline_max_parallelism: int = 1
     search_gpu_devices: tuple[str, ...] = ()
@@ -1691,6 +1697,7 @@ def run_qwen_multi_objective_trial(
                 local_files_only=config.local_files_only,
                 limit=config.tinybenchmarks_limit,
                 generation_max_tokens=config.tinybenchmarks_generation_max_tokens,
+                torch_dtype=config.benchmark_torch_dtype,
             )
         )
         if tinybench_report.failure_modes:
@@ -1705,6 +1712,7 @@ def run_qwen_multi_objective_trial(
                 device=config.device,
                 benchmark_iterations=config.benchmark_iterations,
                 max_new_tokens=config.benchmark_max_new_tokens,
+                torch_dtype=config.benchmark_torch_dtype,
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
                 mlflow_experiment_name=config.mlflow_experiment_name,
@@ -2325,6 +2333,7 @@ def _run_baseline_worker(
             local_files_only=config.local_files_only,
             limit=config.tinybenchmarks_limit,
             generation_max_tokens=config.tinybenchmarks_generation_max_tokens,
+            torch_dtype=config.benchmark_torch_dtype,
         )
     )
     if tinybench_report.failure_modes:
@@ -2340,6 +2349,7 @@ def _run_baseline_worker(
             device=config.device,
             benchmark_iterations=config.benchmark_iterations,
             max_new_tokens=config.benchmark_max_new_tokens,
+            torch_dtype=config.benchmark_torch_dtype,
             local_files_only=config.local_files_only,
             mlflow_tracking_uri=config.mlflow_tracking_uri,
             mlflow_experiment_name=config.mlflow_experiment_name,
@@ -2356,6 +2366,10 @@ def _run_baseline_worker(
             "tokens_per_second": benchmark.tokens_per_second,
             "gpu_memory_peak_mb": benchmark.gpu_memory_peak_mb,
             "gpu_memory_allocated_mb": benchmark.gpu_memory_allocated_mb,
+            "gpu_memory_model_loaded_mb": benchmark.gpu_memory_model_loaded_mb,
+            "gpu_memory_model_load_delta_mb": benchmark.gpu_memory_model_load_delta_mb,
+            "gpu_memory_generation_peak_delta_mb": benchmark.gpu_memory_generation_peak_delta_mb,
+            "gpu_memory_reserved_mb": benchmark.gpu_memory_reserved_mb,
             "load_time_seconds": benchmark.load_time_seconds,
         }
     )
@@ -3173,6 +3187,7 @@ def _benchmark_materialized_lean_calibration_candidate(
                     local_files_only=config.local_files_only,
                     limit=config.tinybenchmarks_limit,
                     generation_max_tokens=config.tinybenchmarks_generation_max_tokens,
+                    torch_dtype=config.benchmark_torch_dtype,
                 )
             )
             if tinybench_report.failure_modes:
@@ -3191,6 +3206,7 @@ def _benchmark_materialized_lean_calibration_candidate(
                 device=config.device,
                 benchmark_iterations=config.benchmark_iterations,
                 max_new_tokens=config.benchmark_max_new_tokens,
+                torch_dtype=config.benchmark_torch_dtype,
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
                 mlflow_experiment_name=config.mlflow_experiment_name,
@@ -3919,6 +3935,7 @@ def _run_baseline_evaluation(
                 local_files_only=config.local_files_only,
                 limit=config.tinybenchmarks_limit,
                 generation_max_tokens=config.tinybenchmarks_generation_max_tokens,
+                torch_dtype=config.benchmark_torch_dtype,
             )
         )
         if tinybench_report.failure_modes:
@@ -3935,6 +3952,7 @@ def _run_baseline_evaluation(
                 device=config.device,
                 benchmark_iterations=config.benchmark_iterations,
                 max_new_tokens=config.benchmark_max_new_tokens,
+                torch_dtype=config.benchmark_torch_dtype,
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
                 mlflow_experiment_name=config.mlflow_experiment_name,
@@ -3951,6 +3969,10 @@ def _run_baseline_evaluation(
                 "baseline.tokens_per_second": benchmark.tokens_per_second,
                 "baseline.gpu_memory_peak_mb": benchmark.gpu_memory_peak_mb,
                 "baseline.gpu_memory_allocated_mb": benchmark.gpu_memory_allocated_mb,
+                "baseline.gpu_memory_model_loaded_mb": benchmark.gpu_memory_model_loaded_mb,
+                "baseline.gpu_memory_model_load_delta_mb": benchmark.gpu_memory_model_load_delta_mb,
+                "baseline.gpu_memory_generation_peak_delta_mb": benchmark.gpu_memory_generation_peak_delta_mb,
+                "baseline.gpu_memory_reserved_mb": benchmark.gpu_memory_reserved_mb,
                 "baseline.load_time_seconds": benchmark.load_time_seconds,
             }
         )
@@ -4023,6 +4045,10 @@ def _merge_parallel_baseline_metrics(worker_metrics: Sequence[tuple[str, Mapping
     load_times: list[float] = []
     allocated_memory: list[float] = []
     peak_memory: list[float] = []
+    model_loaded_memory: list[float] = []
+    model_load_delta_memory: list[float] = []
+    generation_peak_delta_memory: list[float] = []
+    reserved_memory: list[float] = []
 
     for gpu_device, metrics in worker_metrics:
         token = _safe_metric_key(_safe_evidence_token(gpu_device))
@@ -4039,6 +4065,10 @@ def _merge_parallel_baseline_metrics(worker_metrics: Sequence[tuple[str, Mapping
         _append_positive(metrics.get("load_time_seconds"), load_times)
         _append_positive(metrics.get("gpu_memory_allocated_mb"), allocated_memory)
         _append_positive(metrics.get("gpu_memory_peak_mb"), peak_memory)
+        _append_positive(metrics.get("gpu_memory_model_loaded_mb"), model_loaded_memory)
+        _append_positive(metrics.get("gpu_memory_model_load_delta_mb"), model_load_delta_memory)
+        _append_positive(metrics.get("gpu_memory_generation_peak_delta_mb"), generation_peak_delta_memory)
+        _append_positive(metrics.get("gpu_memory_reserved_mb"), reserved_memory)
 
     for key, values in tinybench_by_key.items():
         merged[f"baseline.{key}"] = round(sum(values) / len(values), 6)
@@ -4068,6 +4098,14 @@ def _merge_parallel_baseline_metrics(worker_metrics: Sequence[tuple[str, Mapping
         merged["baseline.gpu_memory_allocated_mb"] = round(max(allocated_memory), 6)
     if peak_memory:
         merged["baseline.gpu_memory_peak_mb"] = round(max(peak_memory), 6)
+    if model_loaded_memory:
+        merged["baseline.gpu_memory_model_loaded_mb"] = round(max(model_loaded_memory), 6)
+    if model_load_delta_memory:
+        merged["baseline.gpu_memory_model_load_delta_mb"] = round(max(model_load_delta_memory), 6)
+    if generation_peak_delta_memory:
+        merged["baseline.gpu_memory_generation_peak_delta_mb"] = round(max(generation_peak_delta_memory), 6)
+    if reserved_memory:
+        merged["baseline.gpu_memory_reserved_mb"] = round(max(reserved_memory), 6)
     return merged
 
 
@@ -4140,6 +4178,12 @@ def _deployment_benchmark_metrics(benchmark: object) -> dict[str, float]:
         "deployment.generated_tokens": float(getattr(benchmark, "generated_tokens", 0.0)),
         "deployment.gpu_memory_allocated_mb": float(getattr(benchmark, "gpu_memory_allocated_mb", 0.0)),
         "deployment.gpu_memory_peak_mb": float(getattr(benchmark, "gpu_memory_peak_mb", 0.0)),
+        "deployment.gpu_memory_model_loaded_mb": float(getattr(benchmark, "gpu_memory_model_loaded_mb", 0.0)),
+        "deployment.gpu_memory_model_load_delta_mb": float(getattr(benchmark, "gpu_memory_model_load_delta_mb", 0.0)),
+        "deployment.gpu_memory_generation_peak_delta_mb": float(
+            getattr(benchmark, "gpu_memory_generation_peak_delta_mb", 0.0)
+        ),
+        "deployment.gpu_memory_reserved_mb": float(getattr(benchmark, "gpu_memory_reserved_mb", 0.0)),
         "deployment.load_time_seconds": float(getattr(benchmark, "load_time_seconds", 0.0)),
         "benchmark.latency_p50_seconds": float(getattr(benchmark, "latency_p50_seconds", 0.0)),
         "benchmark.latency_p95_seconds": float(getattr(benchmark, "latency_p95_seconds")),
@@ -4147,6 +4191,12 @@ def _deployment_benchmark_metrics(benchmark: object) -> dict[str, float]:
         "benchmark.generated_tokens": float(getattr(benchmark, "generated_tokens", 0.0)),
         "benchmark.gpu_memory_allocated_mb": float(getattr(benchmark, "gpu_memory_allocated_mb", 0.0)),
         "benchmark.gpu_memory_peak_mb": float(getattr(benchmark, "gpu_memory_peak_mb", 0.0)),
+        "benchmark.gpu_memory_model_loaded_mb": float(getattr(benchmark, "gpu_memory_model_loaded_mb", 0.0)),
+        "benchmark.gpu_memory_model_load_delta_mb": float(getattr(benchmark, "gpu_memory_model_load_delta_mb", 0.0)),
+        "benchmark.gpu_memory_generation_peak_delta_mb": float(
+            getattr(benchmark, "gpu_memory_generation_peak_delta_mb", 0.0)
+        ),
+        "benchmark.gpu_memory_reserved_mb": float(getattr(benchmark, "gpu_memory_reserved_mb", 0.0)),
         "benchmark.load_time_seconds": float(getattr(benchmark, "load_time_seconds", 0.0)),
     }
 
@@ -7025,6 +7075,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--benchmark-iterations", type=int, default=3)
     parser.add_argument("--benchmark-max-new-tokens", type=int, default=16)
     parser.add_argument(
+        "--benchmark-torch-dtype",
+        choices=BENCHMARK_TORCH_DTYPES,
+        default=os.environ.get("SLM_QWEN_BENCHMARK_TORCH_DTYPE", "auto"),
+        help="Torch dtype for baseline and deployment benchmark model loading. Default: auto.",
+    )
+    parser.add_argument(
         "--baseline-gpu-devices",
         default=os.environ.get("SLM_QWEN_BASELINE_GPU_DEVICES", ""),
         help="Optional comma-separated GPU identifiers for parallel baseline accuracy and latency benchmarking.",
@@ -7436,6 +7492,7 @@ def main(argv: list[str] | None = None) -> int:
             tinybenchmarks_generation_max_tokens=args.tinybenchmarks_generation_max_tokens,
             benchmark_iterations=args.benchmark_iterations,
             benchmark_max_new_tokens=args.benchmark_max_new_tokens,
+            benchmark_torch_dtype=args.benchmark_torch_dtype,
             baseline_gpu_devices=_parse_baseline_gpu_devices(args.baseline_gpu_devices),
             baseline_max_parallelism=args.baseline_max_parallelism,
             search_gpu_devices=_parse_search_gpu_devices(args.search_gpu_devices),
@@ -7809,6 +7866,7 @@ def _log_trial_to_mlflow(
                 "kd.torch_dtype": config.kd_torch_dtype,
                 "kd.allow_high_memory": str(config.kd_allow_high_memory).lower(),
                 "kd.mlflow_log_interval": str(config.kd_mlflow_log_interval),
+                "benchmark.torch_dtype": config.benchmark_torch_dtype,
                 "finalist_top_k": str(config.finalist_top_k),
                 "checkpoint_materialization_enabled": str(config.checkpoint_materialization_enabled).lower(),
                 "checkpoint.selection_mode": config.checkpoint_selection_mode,
@@ -7903,6 +7961,7 @@ def _log_baseline_to_mlflow(config: QwenMultiObjectiveConfig, metrics: Mapping[s
                 "tinybenchmarks.tasks": ",".join(config.tinybenchmarks_tasks),
                 "benchmark_iterations": str(config.benchmark_iterations),
                 "benchmark_max_new_tokens": str(config.benchmark_max_new_tokens),
+                "benchmark_torch_dtype": config.benchmark_torch_dtype,
             }
         )
         mlflow.log_metrics(dict(metrics))
@@ -7999,6 +8058,7 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "baseline_max_parallelism": str(report.baseline_max_parallelism),
         "benchmark_gpu_devices": ",".join(report.benchmark_gpu_devices),
         "benchmark_max_parallelism": str(report.benchmark_max_parallelism),
+        "benchmark_torch_dtype": str(report.run_parameters.get("benchmark_torch_dtype", "")),
         "pareto_finalist_top_k": "" if report.pareto_finalist_top_k is None else str(report.pareto_finalist_top_k),
         "kd_mode": report.kd_mode,
         "kd_epochs": str(report.kd_epochs),
@@ -8273,6 +8333,14 @@ def _baseline_performance_summary(baseline_metrics: Mapping[str, float]) -> dict
         "tinybenchmarks_composite_score": _optional_float(baseline_metrics.get("baseline.tinybenchmarks.composite_score")),
         "deployment_latency_p95_seconds": _optional_float(baseline_metrics.get("baseline.latency_p95_seconds")),
         "throughput_tokens_per_second": _optional_float(baseline_metrics.get("baseline.tokens_per_second")),
+        "gpu_memory_allocated_mb": _optional_float(baseline_metrics.get("baseline.gpu_memory_allocated_mb")),
+        "gpu_memory_generation_peak_mb": _optional_float(baseline_metrics.get("baseline.gpu_memory_peak_mb")),
+        "gpu_memory_model_loaded_mb": _optional_float(baseline_metrics.get("baseline.gpu_memory_model_loaded_mb")),
+        "gpu_memory_model_load_delta_mb": _optional_float(baseline_metrics.get("baseline.gpu_memory_model_load_delta_mb")),
+        "gpu_memory_generation_peak_delta_mb": _optional_float(
+            baseline_metrics.get("baseline.gpu_memory_generation_peak_delta_mb")
+        ),
+        "gpu_memory_reserved_mb": _optional_float(baseline_metrics.get("baseline.gpu_memory_reserved_mb")),
         "heldout_loss": _optional_float(baseline_metrics.get("baseline.heldout_loss")),
         "perplexity": _optional_float(baseline_metrics.get("baseline.perplexity")),
     }
@@ -8333,6 +8401,16 @@ def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict
                 "deployment_latency_p50_seconds": _optional_float(metrics.get("deployment.latency_p50_seconds")),
                 "deployment_latency_p95_seconds": _optional_float(metrics.get("deployment.latency_p95_seconds")),
                 "deployment_gpu_memory_peak_mb": _optional_float(metrics.get("deployment.gpu_memory_peak_mb")),
+                "deployment_gpu_memory_model_loaded_mb": _optional_float(
+                    metrics.get("deployment.gpu_memory_model_loaded_mb")
+                ),
+                "deployment_gpu_memory_model_load_delta_mb": _optional_float(
+                    metrics.get("deployment.gpu_memory_model_load_delta_mb")
+                ),
+                "deployment_gpu_memory_generation_peak_delta_mb": _optional_float(
+                    metrics.get("deployment.gpu_memory_generation_peak_delta_mb")
+                ),
+                "deployment_gpu_memory_reserved_mb": _optional_float(metrics.get("deployment.gpu_memory_reserved_mb")),
                 "deployment_load_time_seconds": _optional_float(metrics.get("deployment.load_time_seconds")),
                 "latency_calibration_error_seconds": _optional_float(
                     metrics.get("latency.calibration.search_to_deployment_error_seconds")
@@ -8369,6 +8447,16 @@ def _structural_materialization_validation_summary(report: QwenMultiObjectiveRep
                 "deployment_latency_p95_seconds": _optional_float(metrics.get("deployment.latency_p95_seconds")),
                 "deployment_tokens_per_second": _optional_float(metrics.get("deployment.tokens_per_second")),
                 "deployment_gpu_memory_peak_mb": _optional_float(metrics.get("deployment.gpu_memory_peak_mb")),
+                "deployment_gpu_memory_model_loaded_mb": _optional_float(
+                    metrics.get("deployment.gpu_memory_model_loaded_mb")
+                ),
+                "deployment_gpu_memory_model_load_delta_mb": _optional_float(
+                    metrics.get("deployment.gpu_memory_model_load_delta_mb")
+                ),
+                "deployment_gpu_memory_generation_peak_delta_mb": _optional_float(
+                    metrics.get("deployment.gpu_memory_generation_peak_delta_mb")
+                ),
+                "deployment_gpu_memory_reserved_mb": _optional_float(metrics.get("deployment.gpu_memory_reserved_mb")),
                 "deployment_load_time_seconds": _optional_float(metrics.get("deployment.load_time_seconds")),
                 "latency_calibration_error_seconds": _optional_float(
                     metrics.get("latency.calibration.search_to_deployment_error_seconds")
@@ -8864,6 +8952,7 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "baseline_max_parallelism": config.baseline_max_parallelism,
         "benchmark_iterations": config.benchmark_iterations,
         "benchmark_max_new_tokens": config.benchmark_max_new_tokens,
+        "benchmark_torch_dtype": config.benchmark_torch_dtype,
         "benchmark_gpu_devices": list(config.benchmark_gpu_devices),
         "benchmark_max_parallelism": config.benchmark_max_parallelism,
         "tinybenchmarks_tasks": list(config.tinybenchmarks_tasks),
@@ -8905,6 +8994,77 @@ def _trial_kd_timing(metrics: Mapping[str, float]) -> dict[str, float]:
 
 def _generation_latency_summary(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
     return _generation_latency_rows(report)
+
+
+def _generation_memory_rows(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
+    max_tokens = _generation_max_tokens(report)
+    default_iterations = _generation_benchmark_iterations(report)
+    rows: list[dict[str, object]] = []
+    baseline_iterations = _optional_int(report.baseline_metrics.get("baseline.benchmark_iterations")) or default_iterations
+    for scope, metric_key in (
+        ("allocator_current", "baseline.gpu_memory_allocated_mb"),
+        ("generation_allocator_peak_after_reset", "baseline.gpu_memory_peak_mb"),
+        ("model_loaded_allocator_current", "baseline.gpu_memory_model_loaded_mb"),
+        ("model_load_allocator_delta", "baseline.gpu_memory_model_load_delta_mb"),
+        ("generation_allocator_peak_delta", "baseline.gpu_memory_generation_peak_delta_mb"),
+        ("allocator_reserved", "baseline.gpu_memory_reserved_mb"),
+    ):
+        memory_mb = _optional_float(report.baseline_metrics.get(metric_key))
+        if memory_mb is not None:
+            rows.append(
+                _generation_memory_row(
+                    latency_source="baseline",
+                    memory_scope=scope,
+                    memory_megabytes=memory_mb,
+                    max_tokens=max_tokens,
+                    benchmark_iterations=baseline_iterations,
+                )
+            )
+    for trial in report.trials:
+        deployment_iterations = _optional_int(trial.metrics.get("benchmark.iterations")) or default_iterations
+        for scope, metric_key in (
+            ("allocator_current", "deployment.gpu_memory_allocated_mb"),
+            ("generation_allocator_peak_after_reset", "deployment.gpu_memory_peak_mb"),
+            ("model_loaded_allocator_current", "deployment.gpu_memory_model_loaded_mb"),
+            ("model_load_allocator_delta", "deployment.gpu_memory_model_load_delta_mb"),
+            ("generation_allocator_peak_delta", "deployment.gpu_memory_generation_peak_delta_mb"),
+            ("allocator_reserved", "deployment.gpu_memory_reserved_mb"),
+        ):
+            memory_mb = _optional_float(trial.metrics.get(metric_key))
+            if memory_mb is not None:
+                rows.append(
+                    _generation_memory_row(
+                        latency_source="deployment",
+                        memory_scope=scope,
+                        memory_megabytes=memory_mb,
+                        max_tokens=max_tokens,
+                        benchmark_iterations=deployment_iterations,
+                        trial=trial,
+                    )
+                )
+    return rows
+
+
+def _generation_memory_row(
+    *,
+    latency_source: str,
+    memory_scope: str,
+    memory_megabytes: float,
+    max_tokens: int | None,
+    benchmark_iterations: int | None,
+    trial: QwenMultiObjectiveTrialResult | None = None,
+) -> dict[str, object]:
+    return {
+        "latency_source": latency_source,
+        "memory_scope": memory_scope,
+        "memory_megabytes": memory_megabytes,
+        "max_tokens": max_tokens,
+        "benchmark_iterations": benchmark_iterations,
+        "trial_number": trial.trial_number if trial else None,
+        "candidate_id": trial.candidate_id if trial else "",
+        "finalist_candidate": bool(trial.finalist_candidate) if trial else False,
+        "calibration_candidate": bool(trial and "deployment.latency_p95_seconds" in trial.metrics),
+    }
 
 
 def _generation_latency_rows(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
@@ -9136,6 +9296,10 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "deployment_latency_p95_seconds",
                 "deployment_tokens_per_second",
                 "deployment_gpu_memory_peak_mb",
+                "deployment_gpu_memory_model_loaded_mb",
+                "deployment_gpu_memory_model_load_delta_mb",
+                "deployment_gpu_memory_generation_peak_delta_mb",
+                "deployment_gpu_memory_reserved_mb",
                 "deployment_load_time_seconds",
                 "width_materialization",
                 "latency_claim_ready",
@@ -9209,6 +9373,16 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "deployment_latency_p95_seconds": trial.metrics.get("deployment.latency_p95_seconds", ""),
                     "deployment_tokens_per_second": trial.metrics.get("deployment.tokens_per_second", ""),
                     "deployment_gpu_memory_peak_mb": trial.metrics.get("deployment.gpu_memory_peak_mb", ""),
+                    "deployment_gpu_memory_model_loaded_mb": trial.metrics.get(
+                        "deployment.gpu_memory_model_loaded_mb", ""
+                    ),
+                    "deployment_gpu_memory_model_load_delta_mb": trial.metrics.get(
+                        "deployment.gpu_memory_model_load_delta_mb", ""
+                    ),
+                    "deployment_gpu_memory_generation_peak_delta_mb": trial.metrics.get(
+                        "deployment.gpu_memory_generation_peak_delta_mb", ""
+                    ),
+                    "deployment_gpu_memory_reserved_mb": trial.metrics.get("deployment.gpu_memory_reserved_mb", ""),
                     "deployment_load_time_seconds": trial.metrics.get("deployment.load_time_seconds", ""),
                     "width_materialization": _width_materialization_label(trial.metrics),
                     "latency_claim_ready": trial.metrics.get("materialization.latency_claim_ready", ""),
@@ -10399,7 +10573,13 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
         f"| latency semantics | generation_complete |",
         f"| generation max tokens | {_format_report_value(_generation_max_tokens(report))} |",
         f"| benchmark iterations | {_format_report_value(_generation_benchmark_iterations(report))} |",
+        f"| benchmark torch dtype policy | {_format_report_value(report.run_parameters.get('benchmark_torch_dtype'))} |",
         f"| throughput tokens/sec | {_format_report_value(baseline['throughput_tokens_per_second'])} |",
+        f"| GPU memory model loaded MB | {_format_report_value(baseline['gpu_memory_model_loaded_mb'])} |",
+        f"| GPU memory model load delta MB | {_format_report_value(baseline['gpu_memory_model_load_delta_mb'])} |",
+        f"| GPU memory generation peak delta MB | {_format_report_value(baseline['gpu_memory_generation_peak_delta_mb'])} |",
+        f"| GPU memory allocator peak MB | {_format_report_value(baseline['gpu_memory_generation_peak_mb'])} |",
+        f"| GPU memory reserved MB | {_format_report_value(baseline['gpu_memory_reserved_mb'])} |",
         f"| heldout loss | {_format_report_value(baseline['heldout_loss'])} |",
         f"| perplexity | {_format_report_value(baseline['perplexity'])} |",
         "",
@@ -10435,13 +10615,13 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             "",
             "## Structural Materialization Validation",
             "",
-            "| Trial | Candidate | Materialization | Latency claim ready | Max tokens | Iterations | Search p95 | Deployment p50 | Deployment p95 | Throughput | GPU memory MB | Load seconds | Calibration error |",
-            "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| Trial | Candidate | Materialization | Latency claim ready | Max tokens | Iterations | Search p95 | Deployment p50 | Deployment p95 | Throughput | Model loaded MB | Generation peak delta MB | Allocator peak MB | Load seconds | Calibration error |",
+            "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
     )
     for row in structural_validation:
         lines.append(
-            "| {trial_number} | {candidate_id} | {width_materialization} | {latency_claim_ready} | {max_tokens} | {iterations} | {search_p95} | {deployment_p50} | {deployment_p95} | {throughput} | {gpu_memory} | {load_time} | {calibration_error} |".format(
+            "| {trial_number} | {candidate_id} | {width_materialization} | {latency_claim_ready} | {max_tokens} | {iterations} | {search_p95} | {deployment_p50} | {deployment_p95} | {throughput} | {model_loaded_memory} | {generation_peak_delta} | {gpu_memory} | {load_time} | {calibration_error} |".format(
                 trial_number=row["trial_number"],
                 candidate_id=row["candidate_id"],
                 width_materialization=row["width_materialization"],
@@ -10452,13 +10632,15 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
                 deployment_p50=_format_report_value(row["deployment_latency_p50_seconds"]),
                 deployment_p95=_format_report_value(row["deployment_latency_p95_seconds"]),
                 throughput=_format_report_value(row["deployment_tokens_per_second"]),
+                model_loaded_memory=_format_report_value(row["deployment_gpu_memory_model_loaded_mb"]),
+                generation_peak_delta=_format_report_value(row["deployment_gpu_memory_generation_peak_delta_mb"]),
                 gpu_memory=_format_report_value(row["deployment_gpu_memory_peak_mb"]),
                 load_time=_format_report_value(row["deployment_load_time_seconds"]),
                 calibration_error=_format_report_value(row["latency_calibration_error_percent"]),
             )
         )
     if not structural_validation:
-        lines.append("| | | No finalized materialized candidates | | | | | | | | | | |")
+        lines.append("| | | No finalized materialized candidates | | | | | | | | | | | | |")
     lines.extend(
         [
             "",
@@ -10729,6 +10911,8 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("tinybenchmarks_tasks cannot be empty")
     if config.benchmark_iterations <= 0:
         raise ValueError("benchmark_iterations must be positive")
+    if config.benchmark_torch_dtype not in BENCHMARK_TORCH_DTYPES:
+        raise ValueError(f"benchmark_torch_dtype must be one of {', '.join(BENCHMARK_TORCH_DTYPES)}")
     if config.search_parallelism <= 0:
         raise ValueError("search_parallelism must be positive")
     if config.baseline_max_parallelism <= 0:
@@ -11588,6 +11772,8 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# TYPE slm_qwen_optimizer_generation_latency_seconds gauge",
         "# HELP slm_qwen_optimizer_generation_throughput_tokens_per_second Generation throughput by source and token budget.",
         "# TYPE slm_qwen_optimizer_generation_throughput_tokens_per_second gauge",
+        "# HELP slm_qwen_optimizer_generation_gpu_memory_megabytes Generation benchmark GPU memory by source, scope, and token budget.",
+        "# TYPE slm_qwen_optimizer_generation_gpu_memory_megabytes gauge",
         "# HELP slm_qwen_optimizer_generation_latency_context Generation latency context marker with max-token and iteration labels.",
         "# TYPE slm_qwen_optimizer_generation_latency_context gauge",
     ]
@@ -11690,6 +11876,22 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
             )
         context_value = float(row["max_tokens"]) if row["max_tokens"] is not None else 0.0
         lines.append(f"slm_qwen_optimizer_generation_latency_context{{{context_labels}}} {context_value}")
+    for row in _generation_memory_rows(report):
+        trial_number = "" if row["trial_number"] is None else str(row["trial_number"])
+        max_tokens = "" if row["max_tokens"] is None else str(row["max_tokens"])
+        iterations = "" if row["benchmark_iterations"] is None else str(row["benchmark_iterations"])
+        labels = (
+            f'latency_source="{_prometheus_label_value(str(row["latency_source"]))}",'
+            f'memory_scope="{_prometheus_label_value(str(row["memory_scope"]))}",'
+            f'max_tokens="{_prometheus_label_value(max_tokens)}",'
+            f'benchmark_iterations="{_prometheus_label_value(iterations)}",'
+            f'candidate_id="{_prometheus_label_value(str(row["candidate_id"]))}",'
+            f'trial_number="{_prometheus_label_value(trial_number)}"'
+        )
+        lines.append(
+            f"slm_qwen_optimizer_generation_gpu_memory_megabytes{{{labels}}} "
+            f"{float(row['memory_megabytes'])}"
+        )
     for trial in report.trials:
         failure_classification = str(trial.failure_details.get("classification", ""))
         failure_category = str(trial.failure_details.get("category", ""))

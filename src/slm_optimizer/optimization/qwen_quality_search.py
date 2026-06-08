@@ -476,7 +476,10 @@ def _masked_generation_latency(
     if hasattr(tokenizer, "padding_side"):
         tokenizer.padding_side = "left"
     try:
-        return _run_generate_benchmark(torch, model, tokenizer, benchmark_config, device)
+        latencies, generated_tokens, _generation_start_allocated = _run_generate_benchmark(
+            torch, model, tokenizer, benchmark_config, device
+        )
+        return latencies, generated_tokens
     finally:
         if original_padding_side is not None:
             tokenizer.padding_side = original_padding_side

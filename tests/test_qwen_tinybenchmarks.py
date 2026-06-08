@@ -36,9 +36,27 @@ class QwenTinyBenchmarksTests(unittest.TestCase):
         model_args = command[command.index("--model_args") + 1]
         self.assertIn("pretrained=/tmp/candidate", model_args)
         self.assertIn("local_files_only=True", model_args)
+        self.assertIn("dtype=float16", model_args)
         self.assertIn("--limit", command)
         self.assertIn("--gen_kwargs", command)
         self.assertIn("max_gen_toks=128", command)
+
+    def test_tinybenchmarks_dtype_can_use_default_or_operator_override(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command = build_tinybenchmarks_command(
+                TinyBenchmarksConfig(
+                    run_id="tinybench",
+                    model_path="/tmp/candidate",
+                    output_dir=Path(directory),
+                    torch_dtype="default",
+                    extra_model_args={"dtype": "bfloat16"},
+                ),
+                Path(directory) / "raw.json",
+            )
+
+        model_args = command[command.index("--model_args") + 1]
+        self.assertIn("dtype=bfloat16", model_args)
+        self.assertNotIn("dtype=default", model_args)
 
     def test_parses_tinybenchmarks_scores_and_mlflow_metrics(self):
         payload = {
@@ -64,6 +82,9 @@ class QwenTinyBenchmarksTests(unittest.TestCase):
 
         self.assertEqual(report.benchmark_score, 0.665)
         self.assertEqual(report.wall_clock_seconds, 12.345679)
+        self.assertEqual(report.requested_torch_dtype, "auto")
+        self.assertEqual(report.resolved_torch_dtype, "float16")
+        self.assertEqual(report.to_dict()["resolved_torch_dtype"], "float16")
         self.assertTrue(report.stdout_path.endswith("stdout.log"))
         self.assertTrue(report.stderr_path.endswith("stderr.log"))
         self.assertEqual(len(report.task_scores), 2)
@@ -181,6 +202,18 @@ class QwenTinyBenchmarksTests(unittest.TestCase):
                         model_path="/tmp/candidate",
                         output_dir=Path(directory),
                         generation_max_tokens=0,
+                    )
+                )
+
+    def test_rejects_unknown_torch_dtype(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, "torch_dtype must be one of"):
+                run_tinybenchmarks(
+                    TinyBenchmarksConfig(
+                        run_id="tinybench",
+                        model_path="/tmp/candidate",
+                        output_dir=Path(directory),
+                        torch_dtype="fp8",
                     )
                 )
 

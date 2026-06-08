@@ -5601,6 +5601,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "SLM_QWEN_BASELINE_MAX_PARALLELISM": "2",
                 "SLM_QWEN_BENCHMARK_GPU_DEVICES": "1,2",
                 "SLM_QWEN_BENCHMARK_MAX_PARALLELISM": "2",
+                "SLM_QWEN_BENCHMARK_TORCH_DTYPE": "bfloat16",
             },
         ), mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
             run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
@@ -5612,6 +5613,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.baseline_max_parallelism, 2)
         self.assertEqual(config.benchmark_gpu_devices, ("1", "2"))
         self.assertEqual(config.benchmark_max_parallelism, 2)
+        self.assertEqual(config.benchmark_torch_dtype, "bfloat16")
 
     def test_cli_accepts_parallel_search_settings_from_environment(self):
         with mock.patch.dict(
@@ -7124,6 +7126,11 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "deployment.latency_p95_seconds": 0.25,
                 "deployment.tokens_per_second": 80.0,
                 "deployment.generated_tokens": 512.0,
+                "deployment.gpu_memory_peak_mb": 4100.0,
+                "deployment.gpu_memory_model_loaded_mb": 3900.0,
+                "deployment.gpu_memory_model_load_delta_mb": 3800.0,
+                "deployment.gpu_memory_generation_peak_delta_mb": 200.0,
+                "deployment.gpu_memory_reserved_mb": 4200.0,
                 "materialization.retained_artifact": 1.0,
                 "benchmark.worker_failed": 1.0,
                 "kd.started_at": 100.0,
@@ -7170,7 +7177,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             latency_calibration_enabled=True,
             latency_calibration_count=3,
             min_free_disk_gb=50.0,
-            run_parameters={"benchmark_iterations": 10, "benchmark_max_new_tokens": 64},
+            run_parameters={"benchmark_iterations": 10, "benchmark_max_new_tokens": 64, "benchmark_torch_dtype": "auto"},
             trials=(trial,),
         )
         fake_run = mock.MagicMock()
@@ -7261,6 +7268,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("slm_qwen_optimizer_generation_throughput_tokens_per_second", prometheus)
         self.assertIn("slm_qwen_optimizer_generation_latency_context", prometheus)
         self.assertIn("slm_qwen_optimizer_generation_latency_context{", prometheus)
+        self.assertIn("slm_qwen_optimizer_generation_gpu_memory_megabytes", prometheus)
+        self.assertIn('latency_source="deployment",memory_scope="model_loaded_allocator_current"', prometheus)
         self.assertIn("} 64.0", prometheus)
         self.assertNotIn("slm_qwen_optimizer_trial_search_latency_p95_seconds", prometheus)
         self.assertNotIn("slm_qwen_optimizer_trial_deployment_latency_p95_seconds", prometheus)
@@ -7311,6 +7320,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "deployment.latency_p95_seconds": 0.25,
                 "deployment.tokens_per_second": 80.0,
                 "deployment.gpu_memory_peak_mb": 4100.0,
+                "deployment.gpu_memory_model_loaded_mb": 3900.0,
+                "deployment.gpu_memory_model_load_delta_mb": 3800.0,
+                "deployment.gpu_memory_generation_peak_delta_mb": 200.0,
+                "deployment.gpu_memory_reserved_mb": 4200.0,
                 "deployment.load_time_seconds": 2.5,
                 "benchmark.tokens_per_second": 80.0,
                 "kd.loss_initial": 0.7,
@@ -7353,6 +7366,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "deployment.latency_p95_seconds": 0.2,
                 "deployment.tokens_per_second": 90.0,
                 "deployment.gpu_memory_peak_mb": 3900.0,
+                "deployment.gpu_memory_model_loaded_mb": 3700.0,
+                "deployment.gpu_memory_model_load_delta_mb": 3600.0,
+                "deployment.gpu_memory_generation_peak_delta_mb": 180.0,
+                "deployment.gpu_memory_reserved_mb": 4000.0,
                 "deployment.load_time_seconds": 2.0,
                 "benchmark.tokens_per_second": 90.0,
                 "kd.loss_initial": 0.8,
@@ -7431,7 +7448,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             mlflow_experiment_name="qwen-summary",
             image_reference="slm-optimizer:test",
             width_search_parameters={"width_keep_ratios": [0.9, 0.95], "width_targets": ["self_attn", "mlp"]},
-            run_parameters={"benchmark_iterations": 10, "benchmark_max_new_tokens": 64},
+            run_parameters={"benchmark_iterations": 10, "benchmark_max_new_tokens": 64, "benchmark_torch_dtype": "auto"},
             trials=(pareto_trial, topk_trial, failed_finalist),
         )
 
@@ -7461,6 +7478,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertTrue(row["latency_claim_ready"])
         self.assertEqual(row["deployment_latency_p50_seconds"], 0.22)
         self.assertEqual(row["deployment_gpu_memory_peak_mb"], 4100.0)
+        self.assertEqual(row["deployment_gpu_memory_model_loaded_mb"], 3900.0)
+        self.assertEqual(row["deployment_gpu_memory_generation_peak_delta_mb"], 200.0)
+        self.assertEqual(row["deployment_gpu_memory_reserved_mb"], 4200.0)
         self.assertEqual(row["deployment_load_time_seconds"], 2.5)
         self.assertEqual(row["latency_calibration_error_percent"], -19.354839)
         self.assertEqual(validation_row["width_materialization"], "structural_tensor_surgery")
@@ -7474,6 +7494,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(csv_rows[0]["latency_semantics"], "generation_complete")
         self.assertEqual(csv_rows[0]["generation_max_tokens"], "64")
         self.assertEqual(csv_rows[0]["generation_benchmark_iterations"], "10")
+        self.assertEqual(csv_rows[0]["deployment_gpu_memory_model_loaded_mb"], "3900.0")
         self.assertEqual(tradeoff[0]["width_materialization"], "structural_tensor_surgery")
         self.assertTrue(tradeoff[0]["latency_claim_ready"])
         self.assertEqual(tradeoff[0]["latency_semantics"], "generation_complete")
@@ -7508,6 +7529,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("topk-mlp", markdown)
         self.assertIn("Structural Materialization Validation", markdown)
         self.assertIn("generation_complete", markdown)
+        self.assertIn("benchmark torch dtype policy", markdown)
+        self.assertIn("Model loaded MB", markdown)
         self.assertIn("Max tokens", markdown)
         self.assertIn("structural_tensor_surgery", markdown)
         self.assertIn("Failed Finalists", markdown)
@@ -7638,6 +7661,10 @@ class QwenBaselineMetricsTests(unittest.TestCase):
                         tokens_per_second=80.0,
                         gpu_memory_allocated_mb=1000.0,
                         gpu_memory_peak_mb=1200.0,
+                        gpu_memory_model_loaded_mb=1100.0,
+                        gpu_memory_model_load_delta_mb=1000.0,
+                        gpu_memory_generation_peak_delta_mb=100.0,
+                        gpu_memory_reserved_mb=1300.0,
                         load_time_seconds=1.0,
                         quality={"loss_regression": 0.02},
                     ),
@@ -7692,6 +7719,8 @@ class QwenBaselineMetricsTests(unittest.TestCase):
         self.assertEqual(tinybenchmarks_configs[0].run_id, "baseline-baseline")
         self.assertEqual(tinybenchmarks_configs[0].generation_max_tokens, 64)
         self.assertEqual(tinybenchmarks_configs[1].generation_max_tokens, 64)
+        self.assertEqual(tinybenchmarks_configs[0].torch_dtype, "auto")
+        self.assertEqual(tinybenchmarks_configs[1].torch_dtype, "auto")
         self.assertEqual(report.trials[0].metrics["deployment.latency_p95_delta_seconds"], -0.1)
         self.assertEqual(report.trials[0].metrics["deployment.latency_p95_delta_percent"], -0.2)
         self.assertEqual(report.trials[0].metrics["tinybenchmarks.composite_score_delta"], -0.08)

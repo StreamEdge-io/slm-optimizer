@@ -15,6 +15,7 @@ from typing import Mapping, Sequence
 
 
 DEFAULT_TINYBENCHMARK_TASKS = ("tinyBenchmarks",)
+TINYBENCHMARK_TORCH_DTYPES = ("auto", "default", "float16", "bfloat16", "float32")
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,7 @@ class TinyBenchmarksConfig:
     limit: int | None = None
     num_fewshot: int | None = None
     generation_max_tokens: int | None = None
+    torch_dtype: str = "auto"
     extra_model_args: Mapping[str, str] = field(default_factory=dict)
 
 
@@ -58,6 +60,8 @@ class TinyBenchmarksReport:
     wall_clock_seconds: float = 0.0
     raw_total_evaluation_time_seconds: float | None = None
     runtime_observations: tuple[Mapping[str, object], ...] = ()
+    requested_torch_dtype: str = "auto"
+    resolved_torch_dtype: str = "unknown"
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -74,6 +78,8 @@ class TinyBenchmarksReport:
             "wall_clock_seconds": self.wall_clock_seconds,
             "raw_total_evaluation_time_seconds": self.raw_total_evaluation_time_seconds,
             "runtime_observations": [dict(observation) for observation in self.runtime_observations],
+            "requested_torch_dtype": self.requested_torch_dtype,
+            "resolved_torch_dtype": self.resolved_torch_dtype,
         }
 
     def mlflow_metrics(self) -> dict[str, float]:
@@ -138,6 +144,8 @@ def run_tinybenchmarks(config: TinyBenchmarksConfig) -> TinyBenchmarksReport:
             stderr_path=str(stderr_path),
             wall_clock_seconds=round(time.monotonic() - start, 6),
             runtime_observations=_runtime_observations(exc.stderr or ""),
+            requested_torch_dtype=config.torch_dtype,
+            resolved_torch_dtype=_resolve_torch_dtype(config.torch_dtype, config.device),
         )
         _write_report(config.output_dir, report)
         return report
@@ -167,6 +175,9 @@ def build_tinybenchmarks_command(config: TinyBenchmarksConfig, raw_results_path:
         "trust_remote_code": "True",
         "local_files_only": str(config.local_files_only),
     }
+    resolved_dtype = _resolve_torch_dtype(config.torch_dtype, config.device)
+    if resolved_dtype != "default":
+        model_args["dtype"] = resolved_dtype
     model_args.update(config.extra_model_args)
     command = [
         sys.executable,
@@ -242,6 +253,8 @@ def parse_tinybenchmarks_results(
         wall_clock_seconds=round(wall_clock_seconds, 6),
         raw_total_evaluation_time_seconds=_optional_float(payload.get("total_evaluation_time_seconds")),
         runtime_observations=tuple(runtime_observations),
+        requested_torch_dtype=config.torch_dtype,
+        resolved_torch_dtype=_resolve_torch_dtype(config.torch_dtype, config.device),
     )
 
 
@@ -257,6 +270,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--limit", type=int)
     parser.add_argument("--num-fewshot", type=int)
     parser.add_argument("--generation-max-tokens", type=int)
+    parser.add_argument(
+        "--torch-dtype",
+        choices=TINYBENCHMARK_TORCH_DTYPES,
+        default="auto",
+        help="Torch dtype for lm-eval Hugging Face model loading. Default: auto.",
+    )
     args = parser.parse_args(argv)
     report = run_tinybenchmarks(
         TinyBenchmarksConfig(
@@ -270,6 +289,7 @@ def main(argv: list[str] | None = None) -> int:
             limit=args.limit,
             num_fewshot=args.num_fewshot,
             generation_max_tokens=args.generation_max_tokens,
+            torch_dtype=args.torch_dtype,
         )
     )
     print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
@@ -296,6 +316,16 @@ def _validate_config(config: TinyBenchmarksConfig) -> None:
         raise ValueError("tinyBenchmarks IRT aggregation requires the full selected item set; do not use --limit")
     if config.generation_max_tokens is not None and config.generation_max_tokens <= 0:
         raise ValueError("generation_max_tokens must be positive")
+    if config.torch_dtype not in TINYBENCHMARK_TORCH_DTYPES:
+        raise ValueError(f"torch_dtype must be one of {', '.join(TINYBENCHMARK_TORCH_DTYPES)}")
+
+
+def _resolve_torch_dtype(requested: str, device: str) -> str:
+    if requested not in TINYBENCHMARK_TORCH_DTYPES:
+        raise ValueError(f"unknown torch_dtype: {requested}")
+    if requested == "auto":
+        return "float16" if device in {"auto", "cuda"} else "float32"
+    return requested
 
 
 def _optional_float(value: object) -> float | None:
