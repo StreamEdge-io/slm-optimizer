@@ -1716,6 +1716,40 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertTrue(any(bundle.attention_mode == "gqa_layer_local_attention" for bundle in first))
         self.assertTrue(all(len(bundle.width_group_choice_ids) <= 2 for bundle in first))
 
+    def test_categorical_width_recipe_catalog_uses_cached_layer_buckets(self):
+        choices = tuple(
+            QwenStructuredWidthGroupChoice(
+                f"layer{layer}-mlp-channel{channel}",
+                layer,
+                "mlp",
+                layer * 100 + channel,
+                score=1.0 / (channel + 1),
+                score_rank=channel + 1,
+            )
+            for layer in range(20, 26)
+            for channel in range(12)
+        )
+        search_space = QwenMultiObjectiveSearchSpace(
+            depth_layer_min=20,
+            depth_layer_max=25,
+            depth_layer_counts=(1,),
+            width_keep_ratios=(0.9,),
+            width_group_search_mode=WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES,
+            width_recipe_bundle_catalog_target=25,
+            width_recipe_bundle_per_stratum_limit=4,
+            width_group_max_groups_per_trial=2,
+            width_group_choices=choices,
+        )
+
+        with mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._width_recipe_layer_bucket",
+            side_effect=AssertionError("uncached layer bucket scanner was called"),
+        ):
+            catalog = _categorical_width_recipe_bundle_catalog(search_space)
+
+        self.assertEqual(len(catalog), 25)
+        self.assertTrue(all(bundle.layer_bucket in {"early", "middle", "late", "mixed"} for bundle in catalog))
+
     def test_prefiltered_categorical_width_recipe_sampling_uses_nominal_categoricals(self):
         class WidthOnlyCategoricalTrial(FakeTrial):
             def __init__(self):

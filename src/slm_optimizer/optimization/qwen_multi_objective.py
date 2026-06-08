@@ -4852,7 +4852,14 @@ def _sample_categorical_width_recipe_bundle(
     group_count = int(budget["realized_group_count"])
     if not bundles:
         raise ValueError("categorical width recipe sampling has no prefiltered bundles")
-    eligible = _eligible_categorical_width_recipe_bundles(search_space, bundles, target_choices, group_count)
+    choices_by_id = _width_recipe_choice_index(search_space)
+    eligible = _eligible_categorical_width_recipe_bundles(
+        search_space,
+        bundles,
+        target_choices,
+        group_count,
+        choices_by_id=choices_by_id,
+    )
     if not eligible:
         raise ValueError(
             "categorical width recipe sampling has no eligible prefiltered bundles for "
@@ -4870,7 +4877,7 @@ def _sample_categorical_width_recipe_bundle(
     bundle_id_param = f"width_recipe_bundle_id__context_{context_token}__trait_{_stable_short_token(trait_key)}"
     selected_bundle_id = str(trial.suggest_categorical(bundle_id_param, bundle_choices))
     selected = next(bundle for bundle in by_trait[trait_key] if bundle.recipe_id == selected_bundle_id)
-    selected_groups = _width_recipe_bundle_choices(search_space, selected)
+    selected_groups = _width_recipe_bundle_choices(search_space, selected, choices_by_id=choices_by_id)
     uniform_attention = _uniform_attention_selection_metadata(selected_groups)
     layer_local_attention = _layer_local_attention_selection_metadata(selected_groups)
     selected_targets = tuple(sorted({choice.target for choice in selected_groups}))
@@ -4965,11 +4972,21 @@ def _eligible_categorical_width_recipe_bundles(
     bundles: Sequence[QwenCategoricalWidthRecipeBundle],
     target_choices: Sequence[str],
     group_count: int,
+    *,
+    choices_by_id: Mapping[str, QwenStructuredWidthGroupChoice] | None = None,
 ) -> tuple[QwenCategoricalWidthRecipeBundle, ...]:
+    if choices_by_id is None:
+        choices_by_id = _width_recipe_choice_index(search_space)
     return tuple(
         bundle
         for bundle in bundles
-        if _categorical_bundle_is_eligible(bundle, target_choices, group_count, search_space)
+        if _categorical_bundle_is_eligible(
+            bundle,
+            target_choices,
+            group_count,
+            search_space,
+            choices_by_id=choices_by_id,
+        )
     )
 
 
@@ -4993,14 +5010,17 @@ def _categorical_bundle_is_eligible(
     target_choices: Sequence[str],
     group_count: int,
     search_space: QwenMultiObjectiveSearchSpace,
+    *,
+    choices_by_id: Mapping[str, QwenStructuredWidthGroupChoice] | None = None,
 ) -> bool:
     if len(bundle.width_group_choice_ids) != int(group_count):
         return False
     target_set = set(str(target) for target in target_choices)
-    bundle_targets = {choice.target for choice in _width_recipe_bundle_choices(search_space, bundle)}
+    choices = _width_recipe_bundle_choices(search_space, bundle, choices_by_id=choices_by_id)
+    bundle_targets = {choice.target for choice in choices}
     if not bundle_targets or not bundle_targets.issubset(target_set):
         return False
-    return _width_recipe_bundle_respects_target_caps(search_space, _width_recipe_bundle_choices(search_space, bundle))
+    return _width_recipe_bundle_respects_target_caps(search_space, choices)
 
 
 def _categorical_width_recipe_bundle_catalog(
@@ -5010,6 +5030,7 @@ def _categorical_width_recipe_bundle_catalog(
     choices = _structured_width_available_choices(search_space, target_choices)
     if not choices:
         return ()
+    layer_buckets = _width_recipe_layer_bucket_map(choices)
     candidates = _ranked_width_recipe_catalog_candidates(search_space, choices)
     max_groups = min(
         max(1, _width_group_max_groups_for_targets(search_space, target_choices)),
@@ -5031,7 +5052,7 @@ def _categorical_width_recipe_bundle_catalog(
             if key in seen:
                 continue
             seen.add(key)
-            bundles.append(_width_recipe_bundle_from_choices(search_space, selected))
+            bundles.append(_width_recipe_bundle_from_choices(search_space, selected, layer_buckets=layer_buckets))
         if len(bundles) >= target_count:
             break
     return tuple(bundles)
@@ -5042,8 +5063,13 @@ def _ranked_width_recipe_catalog_candidates(
     choices: Sequence[QwenStructuredWidthGroupChoice],
 ) -> tuple[QwenStructuredWidthGroupChoice, ...]:
     strata: dict[str, list[QwenStructuredWidthGroupChoice]] = {}
+    layer_buckets = _width_recipe_layer_bucket_map(choices)
+    trait_keys = {
+        choice.group_id: _width_recipe_choice_trait_key(choice, choices, layer_buckets=layer_buckets)
+        for choice in choices
+    }
     for choice in choices:
-        strata.setdefault(_width_recipe_choice_trait_key(choice, choices), []).append(choice)
+        strata.setdefault(trait_keys[choice.group_id], []).append(choice)
     selected: list[QwenStructuredWidthGroupChoice] = []
     per_stratum = max(1, int(search_space.width_recipe_bundle_per_stratum_limit))
     for trait_key in sorted(strata):
@@ -5058,7 +5084,7 @@ def _ranked_width_recipe_catalog_candidates(
             selected,
             key=lambda choice: _width_recipe_catalog_rank_key(
                 search_space,
-                _width_recipe_choice_trait_key(choice, choices),
+                trait_keys[choice.group_id],
                 choice,
             ),
         )
@@ -5082,13 +5108,15 @@ def _width_recipe_catalog_rank_key(
 def _width_recipe_bundle_from_choices(
     search_space: QwenMultiObjectiveSearchSpace,
     selected: Sequence[QwenStructuredWidthGroupChoice],
+    *,
+    layer_buckets: Mapping[int, str] | None = None,
 ) -> QwenCategoricalWidthRecipeBundle:
     ordered = tuple(sorted(selected, key=lambda choice: choice.ordinal))
     target_family = _width_recipe_bundle_target_family(ordered)
     layer_indices = tuple(sorted({int(choice.layer_index) for choice in ordered}))
     trait_parts = {
         "target": target_family,
-        "layer": _width_recipe_bundle_layer_bucket(search_space, ordered),
+        "layer": _width_recipe_bundle_layer_bucket(search_space, ordered, layer_buckets=layer_buckets),
         "attention": _width_recipe_bundle_attention_mode(ordered),
         "score": _width_recipe_bundle_score_bucket(ordered),
         "channels": _width_recipe_bundle_affected_channel_bucket(ordered),
@@ -5117,12 +5145,18 @@ def _width_recipe_bundle_from_choices(
 def _width_recipe_choice_trait_key(
     choice: QwenStructuredWidthGroupChoice,
     all_choices: Sequence[QwenStructuredWidthGroupChoice],
+    *,
+    layer_buckets: Mapping[int, str] | None = None,
 ) -> str:
     metadata = dict(choice.metadata)
+    if layer_buckets is None:
+        layer_bucket = _width_recipe_layer_bucket(choice.layer_index, all_choices)
+    else:
+        layer_bucket = _width_recipe_layer_bucket_from_map(choice.layer_index, layer_buckets)
     return "|".join(
         (
             f"target={choice.target}",
-            f"layer={_width_recipe_layer_bucket(choice.layer_index, all_choices)}",
+            f"layer={layer_bucket}",
             f"attention={_width_recipe_choice_attention_mode(choice)}",
             f"score={_width_recipe_choice_score_bucket(choice)}",
             f"channels={_width_recipe_affected_channel_bucket(_structured_width_choice_channel_count(choice))}",
@@ -5134,9 +5168,17 @@ def _width_recipe_choice_trait_key(
 def _width_recipe_bundle_choices(
     search_space: QwenMultiObjectiveSearchSpace,
     bundle: QwenCategoricalWidthRecipeBundle,
+    *,
+    choices_by_id: Mapping[str, QwenStructuredWidthGroupChoice] | None = None,
 ) -> tuple[QwenStructuredWidthGroupChoice, ...]:
-    by_id = {choice.group_id: choice for choice in search_space.width_group_choices}
+    by_id = choices_by_id if choices_by_id is not None else _width_recipe_choice_index(search_space)
     return tuple(by_id[group_id] for group_id in bundle.width_group_choice_ids if group_id in by_id)
+
+
+def _width_recipe_choice_index(
+    search_space: QwenMultiObjectiveSearchSpace,
+) -> dict[str, QwenStructuredWidthGroupChoice]:
+    return {choice.group_id: choice for choice in search_space.width_group_choices}
 
 
 def _width_recipe_bundle_target_family(choices: Sequence[QwenStructuredWidthGroupChoice]) -> str:
@@ -5147,9 +5189,42 @@ def _width_recipe_bundle_target_family(choices: Sequence[QwenStructuredWidthGrou
 def _width_recipe_bundle_layer_bucket(
     search_space: QwenMultiObjectiveSearchSpace,
     choices: Sequence[QwenStructuredWidthGroupChoice],
+    *,
+    layer_buckets: Mapping[int, str] | None = None,
 ) -> str:
-    buckets = sorted({_width_recipe_layer_bucket(choice.layer_index, search_space.width_group_choices) for choice in choices})
+    if layer_buckets is None:
+        layer_buckets = _width_recipe_layer_bucket_map(search_space.width_group_choices)
+    buckets = sorted({_width_recipe_layer_bucket_from_map(choice.layer_index, layer_buckets) for choice in choices})
     return buckets[0] if len(buckets) == 1 else "mixed"
+
+
+def _width_recipe_layer_bucket_map(
+    all_choices: Sequence[QwenStructuredWidthGroupChoice],
+) -> dict[int, str]:
+    layers = sorted({int(choice.layer_index) for choice in all_choices if int(choice.layer_index) >= 0})
+    if not layers:
+        return {}
+    last_position = max(1, len(layers) - 1)
+    buckets: dict[int, str] = {}
+    for position, layer in enumerate(layers):
+        ratio = position / last_position
+        if ratio < 1 / 3:
+            buckets[layer] = "early"
+        elif ratio < 2 / 3:
+            buckets[layer] = "middle"
+        else:
+            buckets[layer] = "late"
+    return buckets
+
+
+def _width_recipe_layer_bucket_from_map(
+    layer_index: int,
+    layer_buckets: Mapping[int, str],
+) -> str:
+    layer = int(layer_index)
+    if layer < 0:
+        return "global"
+    return str(layer_buckets.get(layer, "unknown"))
 
 
 def _width_recipe_layer_bucket(
@@ -5251,11 +5326,12 @@ def _width_recipe_bundle_catalog_summary(search_space: QwenMultiObjectiveSearchS
     by_trait: dict[str, int] = {}
     by_target: dict[str, int] = {}
     raw_strata: dict[str, int] = {}
+    raw_layer_buckets = _width_recipe_layer_bucket_map(raw_choices)
     for bundle in bundles:
         by_trait[bundle.trait_key] = by_trait.get(bundle.trait_key, 0) + 1
         by_target[bundle.target_family] = by_target.get(bundle.target_family, 0) + 1
     for choice in raw_choices:
-        trait_key = _width_recipe_choice_trait_key(choice, raw_choices)
+        trait_key = _width_recipe_choice_trait_key(choice, raw_choices, layer_buckets=raw_layer_buckets)
         raw_strata[trait_key] = raw_strata.get(trait_key, 0) + 1
     context_counts = {
         _categorical_width_recipe_context_key(targets, group_count): len(
