@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -57,6 +58,46 @@ class QwenTinyBenchmarksTests(unittest.TestCase):
         model_args = command[command.index("--model_args") + 1]
         self.assertIn("dtype=bfloat16", model_args)
         self.assertNotIn("dtype=default", model_args)
+
+    def test_auto_device_dtype_follows_cuda_availability(self):
+        class FakeCuda:
+            def __init__(self, available):
+                self._available = available
+
+            def is_available(self):
+                return self._available
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
+            sys.modules,
+            {"torch": type("FakeTorch", (), {"cuda": FakeCuda(False)})},
+        ):
+            command = build_tinybenchmarks_command(
+                TinyBenchmarksConfig(
+                    run_id="tinybench",
+                    model_path="/tmp/candidate",
+                    output_dir=Path(directory),
+                    device="auto",
+                ),
+                Path(directory) / "raw.json",
+            )
+            model_args = command[command.index("--model_args") + 1]
+            self.assertIn("dtype=float32", model_args)
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
+            sys.modules,
+            {"torch": type("FakeTorch", (), {"cuda": FakeCuda(True)})},
+        ):
+            command = build_tinybenchmarks_command(
+                TinyBenchmarksConfig(
+                    run_id="tinybench",
+                    model_path="/tmp/candidate",
+                    output_dir=Path(directory),
+                    device="auto",
+                ),
+                Path(directory) / "raw.json",
+            )
+            model_args = command[command.index("--model_args") + 1]
+            self.assertIn("dtype=float16", model_args)
 
     def test_parses_tinybenchmarks_scores_and_mlflow_metrics(self):
         payload = {

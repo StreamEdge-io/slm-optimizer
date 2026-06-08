@@ -324,8 +324,22 @@ def _resolve_torch_dtype(requested: str, device: str) -> str:
     if requested not in TINYBENCHMARK_TORCH_DTYPES:
         raise ValueError(f"unknown torch_dtype: {requested}")
     if requested == "auto":
-        return "float16" if device in {"auto", "cuda"} else "float32"
+        if device == "cuda":
+            return "float16"
+        if device == "auto":
+            return "float16" if _cuda_available() else "float32"
+        return "float32"
     return requested
+
+
+def _cuda_available() -> bool:
+    try:
+        import torch  # type: ignore[import-not-found]
+    except Exception:
+        return False
+    cuda = getattr(torch, "cuda", None)
+    is_available = getattr(cuda, "is_available", None)
+    return bool(callable(is_available) and is_available())
 
 
 def _optional_float(value: object) -> float | None:
