@@ -2389,18 +2389,6 @@ def _candidate_manifest_from_materialization_report(path: Path) -> dict[str, obj
     return dict(candidate)
 
 
-def _candidate_requires_manifest_loader(candidate_dir: Path) -> bool:
-    metadata_path = candidate_dir / "pruning_metadata.json"
-    if not metadata_path.exists():
-        return False
-    try:
-        payload = json.loads(metadata_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return False
-    pruning = payload.get("pruning", {})
-    return isinstance(pruning, Mapping) and pruning.get("width_materialization") == "structural_tensor_surgery"
-
-
 def _ensure_materialization_report_file(path: Path, report: object) -> None:
     if path.exists():
         return
@@ -3152,14 +3140,13 @@ def _benchmark_materialized_lean_calibration_candidate(
         candidate_dir = Path(str(candidate_manifest["candidate_dir"]))
         kd_loss_curve = _read_candidate_kd_loss_curve(candidate_dir)
 
-        structural_manifest_loader_required = _candidate_requires_manifest_loader(candidate_dir)
-        effective_skip_tinybenchmarks = skip_tinybenchmarks or structural_manifest_loader_required
+        effective_skip_tinybenchmarks = skip_tinybenchmarks
 
         if effective_skip_tinybenchmarks:
             tinybench_score = result.benchmark_score
             tinybench_ran = 0.0
             metrics["tinybenchmarks.skipped"] = 1.0
-            metrics["tinybenchmarks.skipped_structural_manifest_loader"] = 1.0 if structural_manifest_loader_required else 0.0
+            metrics["tinybenchmarks.skipped_structural_manifest_loader"] = 0.0
         else:
             failure_stage = f"{stage_name}_tinybenchmarks"
             tinybench_report = tinybenchmarks_runner(
@@ -8364,6 +8351,12 @@ def _baseline_performance_summary(baseline_metrics: Mapping[str, float]) -> dict
     }
 
 
+def _finalist_quality_value(trial: QwenMultiObjectiveTrialResult, metrics: Mapping[str, object]) -> float | None:
+    if _optional_float(metrics.get("tinybenchmarks.skipped")) == 1.0:
+        return None
+    return _optional_float(metrics.get("tinybenchmarks.composite_score", trial.benchmark_score))
+
+
 def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
     baseline = report.baseline_metrics
     baseline_score = _positive_float(baseline.get("baseline.tinybenchmarks.composite_score"))
@@ -8380,7 +8373,11 @@ def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict
         if not _successful_finalized_candidate(trial):
             continue
         metrics = dict(trial.metrics)
-        accuracy = _optional_float(metrics.get("tinybenchmarks.composite_score", trial.benchmark_score))
+        accuracy = _finalist_quality_value(trial, metrics)
+        quality_validated = (
+            _optional_float(metrics.get("tinybenchmarks.skipped")) != 1.0
+            and "tinybenchmarks.composite_score" in metrics
+        )
         latency = _optional_float(metrics.get("deployment.latency_p95_seconds", trial.latency_p95_seconds))
         throughput = _optional_float(metrics.get("benchmark.tokens_per_second"))
         accuracy_proportion = _ratio(accuracy, baseline_score)
@@ -8400,6 +8397,7 @@ def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict
                 ),
                 "accuracy": accuracy,
                 "accuracy_proportion_of_baseline": accuracy_proportion,
+                "quality_validated": quality_validated,
                 "latency_p95_seconds": latency,
                 "latency_semantics": "generation_complete",
                 "generation_max_tokens": _generation_max_tokens(report),
@@ -8554,6 +8552,12 @@ def _quality_assessment_summary(report: QwenMultiObjectiveReport) -> dict[str, o
         }
     if failed_finalists:
         notes.append(f"{len(failed_finalists)} finalist candidate(s) failed finalization and were excluded.")
+    unvalidated_rows = [row for row in rows if not row.get("quality_validated")]
+    if unvalidated_rows:
+        notes.append(
+            f"{len(unvalidated_rows)} finalized finalist candidate(s) lack validated finalist tinyBenchmarks; "
+            "accuracy ratios are omitted or should be treated as unvalidated."
+        )
 
     duplicates = sorted(
         {
@@ -8574,11 +8578,16 @@ def _quality_assessment_summary(report: QwenMultiObjectiveReport) -> dict[str, o
                     f"{row['candidate_id']} width pruning did not improve p95 latency enough to justify quality loss."
                 )
 
-    best_quality = max(rows, key=lambda row: float(row.get("accuracy_proportion_of_baseline") or -1.0))
+    validated_rows = [row for row in rows if row.get("quality_validated")]
+    best_quality = (
+        max(validated_rows, key=lambda row: float(row.get("accuracy_proportion_of_baseline") or -1.0))
+        if validated_rows
+        else None
+    )
     best_latency = min(rows, key=lambda row: float(row.get("latency_p95_seconds") or float("inf")))
-    best_balanced = max(rows, key=_balanced_quality_latency_score)
+    best_balanced = max(validated_rows or rows, key=_balanced_quality_latency_score)
     return {
-        "best_quality_retention_candidate_id": best_quality["candidate_id"],
+        "best_quality_retention_candidate_id": best_quality["candidate_id"] if best_quality else None,
         "best_latency_candidate_id": best_latency["candidate_id"],
         "best_balanced_candidate_id": best_balanced["candidate_id"],
         "notes": notes,
@@ -10491,16 +10500,17 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
         "",
         "## Finalists",
         "",
-        "| Trial | Candidate | Set | Intervention | Accuracy | Accuracy/base | Latency p95 | Max tokens | Iterations | Latency/base | Throughput | Throughput/base | KD recovery | KD loss initial | KD loss final |",
-        "| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Trial | Candidate | Set | Intervention | Quality validated | Accuracy | Accuracy/base | Latency p95 | Max tokens | Iterations | Latency/base | Throughput | Throughput/base | KD recovery | KD loss initial | KD loss final |",
+        "| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in finalists:
         lines.append(
-            "| {trial_number} | {candidate_id} | {membership} | {pruning_intervention} | {accuracy} | {accuracy_base} | {latency} | {max_tokens} | {iterations} | {latency_base} | {throughput} | {throughput_base} | {kd_recovery} | {kd_initial} | {kd_final} |".format(
+            "| {trial_number} | {candidate_id} | {membership} | {pruning_intervention} | {quality_validated} | {accuracy} | {accuracy_base} | {latency} | {max_tokens} | {iterations} | {latency_base} | {throughput} | {throughput_base} | {kd_recovery} | {kd_initial} | {kd_final} |".format(
                 trial_number=row["trial_number"],
                 candidate_id=row["candidate_id"],
                 membership=row["membership"],
                 pruning_intervention=row["pruning_intervention"],
+                quality_validated=_format_report_value(row["quality_validated"]),
                 accuracy=_format_report_value(row["accuracy"]),
                 accuracy_base=_format_report_value(row["accuracy_proportion_of_baseline"]),
                 latency=_format_report_value(row["latency_p95_seconds"]),
@@ -10515,7 +10525,7 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             )
         )
     if not finalists:
-        lines.append("| | | | No finalized finalists selected | | | | | | | | | | | | |")
+        lines.append("| | | | No finalized finalists selected | | | | | | | | | | | | | |")
     lines.extend(
         [
             "",

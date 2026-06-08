@@ -3913,7 +3913,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(report.trials[0].benchmark_score, 0.9)
         self.assertEqual(report.trials[0].metrics["tinybenchmarks.composite_score"], 0.9)
 
-    def test_structural_width_finalist_skips_generic_tinybenchmarks_loader(self):
+    def test_structural_width_finalist_runs_tinybenchmarks(self):
         quality_results = [fake_quality_report(0.01)]
         tinybenchmarks_calls = []
 
@@ -3981,10 +3981,15 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 tinybenchmarks_runner=fake_tinybenchmarks,
             )
 
-        self.assertEqual(tinybenchmarks_calls, [])
-        self.assertEqual(report.trials[0].benchmark_score, 0.99)
-        self.assertEqual(report.trials[0].metrics["tinybenchmarks.skipped"], 1.0)
-        self.assertEqual(report.trials[0].metrics["tinybenchmarks.skipped_structural_manifest_loader"], 1.0)
+        self.assertEqual(len(tinybenchmarks_calls), 1)
+        self.assertTrue(
+            tinybenchmarks_calls[0].startswith("structural-finalist-skip-generic-tinybenchmarks-trial-0000-")
+        )
+        self.assertTrue(tinybenchmarks_calls[0].endswith("-finalist"))
+        self.assertEqual(report.trials[0].benchmark_score, 0.9)
+        self.assertEqual(report.trials[0].metrics["tinybenchmarks.composite_score"], 0.9)
+        self.assertEqual(report.trials[0].metrics["tinybenchmarks.skipped_structural_manifest_loader"], 0.0)
+        self.assertNotIn("tinybenchmarks.skipped", report.trials[0].metrics)
         self.assertEqual(report.trials[0].metrics["deployment.latency_p95_seconds"], 0.25)
 
     def test_checkpoint_materialization_is_disabled_by_default(self):
@@ -7615,6 +7620,77 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("Exit Decision", markdown)
         self.assertIn("completed_with_classified_candidate_failures", markdown)
         self.assertIn("failed-finalist", markdown)
+
+    def test_skipped_finalist_tinybenchmarks_do_not_use_proxy_accuracy(self):
+        trial = QwenMultiObjectiveTrialResult(
+            trial_number=0,
+            candidate_id="skipped-quality",
+            params={"depth_layers": (20,), "width_keep_ratio": 0.95, "width_targets": ("self_attn",)},
+            benchmark_score=0.99,
+            latency_p95_seconds=0.25,
+            state="COMPLETE",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            finalist_candidate=True,
+            pareto_finalist_retained=True,
+            materialized=True,
+            metrics={
+                "tinybenchmarks.skipped": 1.0,
+                "tinybenchmarks.skipped_structural_manifest_loader": 1.0,
+                "deployment.latency_p95_seconds": 0.25,
+                "benchmark.tokens_per_second": 80.0,
+            },
+        )
+        report = QwenMultiObjectiveReport(
+            run_id="skipped-summary",
+            study_name="skipped-summary",
+            directions=("maximize", "minimize"),
+            trial_count=1,
+            completed_count=1,
+            failed_count=0,
+            pareto_count=1,
+            unique_candidate_count=1,
+            duplicate_candidate_count=0,
+            duplicate_pruned_count=0,
+            pruned_count=0,
+            exhausted_search_space=False,
+            requested_duration_seconds=None,
+            effective_duration_gate=None,
+            stop_reason="trial_count_reached",
+            wall_clock_seconds=1.0,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            finalist_top_k=1,
+            search_gpu_devices=(),
+            search_parallelism=1,
+            baseline_gpu_devices=(),
+            baseline_max_parallelism=1,
+            benchmark_gpu_devices=(),
+            benchmark_max_parallelism=1,
+            pareto_finalist_top_k=1,
+            kd_mode=KD_MODE_QWEN_TEACHER_STUDENT,
+            kd_epochs=300,
+            pareto_retained_count=1,
+            pareto_skipped_count=0,
+            extra_quality_finalist_count=0,
+            latency_calibration_enabled=False,
+            latency_calibration_count=0,
+            baseline_metrics={
+                "baseline.tinybenchmarks.composite_score": 1.0,
+                "baseline.latency_p95_seconds": 0.5,
+                "baseline.tokens_per_second": 100.0,
+            },
+            trials=(trial,),
+        )
+
+        summary = report.to_dict()
+        row = summary["finalist_performance_summary"][0]
+        assessment = summary["quality_assessment_summary"]
+
+        self.assertIsNone(row["accuracy"])
+        self.assertIsNone(row["accuracy_proportion_of_baseline"])
+        self.assertFalse(row["quality_validated"])
+        self.assertIsNone(assessment["best_quality_retention_candidate_id"])
+        self.assertTrue(any("lack validated finalist tinyBenchmarks" in note for note in assessment["notes"]))
 
     def test_pruning_intervention_summary_uses_group_number_and_channel_count(self):
         params = {
