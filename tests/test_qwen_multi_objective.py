@@ -94,6 +94,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _pruning_intervention_summary_with_channel_counts,
     _structured_width_budget,
     _categorical_width_recipe_bundle_catalog,
+    _validate_categorical_width_recipe_contexts,
     _parse_optional_int_env,
     _parse_str_env,
     _parse_width_keep_ratios_by_target,
@@ -1756,9 +1757,15 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         params = sample_qwen_multi_objective_params(trial, search_space)
 
         self.assertEqual(params["width_group_search_mode"], WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES)
-        self.assertIn("width_recipe_trait_key", trial.categorical_ranges)
-        self.assertTrue(any(name.startswith("width_recipe_bundle_id__trait_") for name in trial.categorical_ranges))
+        trait_names = [name for name in trial.categorical_ranges if name.startswith("width_recipe_trait_key__context_")]
+        self.assertEqual(len(trait_names), 1)
+        bundle_names = [name for name in trial.categorical_ranges if name.startswith("width_recipe_bundle_id__context_")]
+        self.assertEqual(len(bundle_names), 1)
         self.assertTrue(params["width_recipe_bundle_id"].startswith("width_bundle:"))
+        self.assertIn(params["width_recipe_bundle_id"], trial.categorical_ranges[bundle_names[0]])
+        self.assertIn("targets=", params["width_recipe_context"])
+        self.assertNotIn("width_recipe_requested_bundle_id", params)
+        self.assertNotIn("width_recipe_bundle_repaired", params)
         self.assertTrue(params["width_group_ids"])
 
     def test_prefiltered_categorical_width_recipe_sampling_avoids_optuna_dynamic_spaces_with_nsgaii(self):
@@ -1838,6 +1845,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             params = sample_qwen_multi_objective_params(trial, search_space)
             self.assertIn(params["width_group_count"], {1, 2})
             self.assertTrue(params["width_group_ids"])
+            trial.set_user_attr("width_recipe_bundle_id", params["width_recipe_bundle_id"])
+            trial.set_user_attr("width_recipe_context", params["width_recipe_context"])
             return 1.0, 1.0
 
         study.optimize(objective, n_trials=2)
@@ -1845,12 +1854,52 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(len(study.trials), 2)
         self.assertTrue(all(trial.state == optuna.trial.TrialState.COMPLETE for trial in study.trials))
         trait_distributions = [
-            trial.distributions["width_recipe_trait_key"]
+            (name, distribution)
             for trial in study.trials
-            if "width_recipe_trait_key" in trial.distributions
+            for name, distribution in trial.distributions.items()
+            if name.startswith("width_recipe_trait_key__context_")
         ]
         self.assertEqual(len(trait_distributions), 2)
-        self.assertEqual(trait_distributions[0], trait_distributions[1])
+        self.assertNotEqual(trait_distributions[0][0], trait_distributions[1][0])
+        for trial in study.trials:
+            bundle_names = [
+                name
+                for name in trial.distributions
+                if name.startswith("width_recipe_bundle_id__context_")
+            ]
+            self.assertEqual(len(bundle_names), 1)
+            selected_bundle_id = trial.user_attrs["width_recipe_bundle_id"]
+            self.assertIn(selected_bundle_id, trial.distributions[bundle_names[0]].choices)
+            self.assertNotIn("width_recipe_requested_bundle_id", trial.params)
+            self.assertNotIn("width_recipe_bundle_repaired", trial.params)
+
+    def test_prefiltered_categorical_width_recipe_context_validation_fails_without_valid_bundle(self):
+        search_space = QwenMultiObjectiveSearchSpace(
+            depth_layer_min=20,
+            depth_layer_max=20,
+            depth_layer_counts=(1,),
+            width_keep_ratios=(0.95, 0.5),
+            width_targets=("mlp",),
+            width_group_search_mode=WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES,
+            width_recipe_bundle_catalog_target=20,
+            width_group_max_groups_per_trial=2,
+            width_group_choices=(
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel0", 20, "mlp", 0),
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel1", 20, "mlp", 1),
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel2", 20, "mlp", 2),
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel3", 20, "mlp", 3),
+            ),
+        )
+        one_group_bundles = tuple(
+            bundle
+            for bundle in _categorical_width_recipe_bundle_catalog(search_space)
+            if len(bundle.width_group_choice_ids) == 1
+        )
+        self.assertTrue(one_group_bundles)
+        search_space = replace(search_space, width_recipe_bundles=one_group_bundles)
+
+        with self.assertRaisesRegex(ValueError, "no valid bundles.*groups=2"):
+            _validate_categorical_width_recipe_contexts(search_space)
 
     def test_structured_width_group_sampling_preserves_score_metadata(self):
         search_space = QwenMultiObjectiveSearchSpace(
@@ -5751,8 +5800,13 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     "hard_cap": 50000,
                     "per_stratum_limit": 32,
                     "ranked_selection_enabled": True,
+                    "discovered_choice_count": 7,
+                    "post_stratum_candidate_count": 4,
                     "bundle_count": 123,
                     "trait_count": 7,
+                    "context_count": 2,
+                    "catalog_target_reached": False,
+                    "catalog_hard_cap_reached": False,
                 },
                 "uniform_attention_width_pruning_enabled": True,
                 "uniform_attention_heads_removed_per_layer": [1],
@@ -5807,6 +5861,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("| width search mode | prefiltered_categorical_bundles |", markdown)
         self.assertIn("| recipe bundle catalog size | 123 |", markdown)
         self.assertIn("| recipe bundle trait count | 7 |", markdown)
+        self.assertIn("| recipe bundle context count | 2 |", markdown)
+        self.assertIn("| recipe bundle discovered / post-stratum choices | 7/4 |", markdown)
+        self.assertIn("| recipe bundle target reached | False |", markdown)
         self.assertIn("| uniform attention enabled | True |", markdown)
         self.assertIn("| uniform attention mode | gqa |", markdown)
         self.assertIn("| uniform attention query heads per KV | 6 |", markdown)
@@ -5828,8 +5885,13 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(params["layer_local_attention_query_heads_per_kv"], "6")
         self.assertEqual(metrics["summary.width_group_choice_count_raw"], 7.0)
         self.assertEqual(metrics["summary.width_recipe_bundle_catalog_enabled"], 1.0)
+        self.assertEqual(metrics["summary.width_recipe_bundle_discovered_choice_count"], 7.0)
+        self.assertEqual(metrics["summary.width_recipe_bundle_post_stratum_candidate_count"], 4.0)
         self.assertEqual(metrics["summary.width_recipe_bundle_count"], 123.0)
         self.assertEqual(metrics["summary.width_recipe_bundle_trait_count"], 7.0)
+        self.assertEqual(metrics["summary.width_recipe_bundle_context_count"], 2.0)
+        self.assertEqual(metrics["summary.width_recipe_bundle_catalog_target_reached"], 0.0)
+        self.assertEqual(metrics["summary.width_recipe_bundle_catalog_hard_cap_reached"], 0.0)
         self.assertEqual(metrics["summary.width_group_choice_count_filtered"], 4.0)
         self.assertEqual(metrics["summary.width_group_choice_count_excluded"], 3.0)
         self.assertEqual(metrics["summary.uniform_attention_generated_choice_count"], 1.0)
