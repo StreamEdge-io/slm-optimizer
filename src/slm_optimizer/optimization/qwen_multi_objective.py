@@ -2403,18 +2403,6 @@ def _candidate_manifest_from_materialization_report(path: Path) -> dict[str, obj
     return dict(candidate)
 
 
-def _candidate_requires_manifest_loader(candidate_dir: Path) -> bool:
-    metadata_path = candidate_dir / "pruning_metadata.json"
-    if not metadata_path.exists():
-        return False
-    try:
-        payload = json.loads(metadata_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return False
-    pruning = payload.get("pruning", {})
-    return isinstance(pruning, Mapping) and pruning.get("width_materialization") == "structural_tensor_surgery"
-
-
 def _ensure_materialization_report_file(path: Path, report: object) -> None:
     if path.exists():
         return
@@ -3166,14 +3154,13 @@ def _benchmark_materialized_lean_calibration_candidate(
         candidate_dir = Path(str(candidate_manifest["candidate_dir"]))
         kd_loss_curve = _read_candidate_kd_loss_curve(candidate_dir)
 
-        structural_manifest_loader_required = _candidate_requires_manifest_loader(candidate_dir)
-        effective_skip_tinybenchmarks = skip_tinybenchmarks or structural_manifest_loader_required
+        effective_skip_tinybenchmarks = skip_tinybenchmarks
 
         if effective_skip_tinybenchmarks:
             tinybench_score = result.benchmark_score
             tinybench_ran = 0.0
             metrics["tinybenchmarks.skipped"] = 1.0
-            metrics["tinybenchmarks.skipped_structural_manifest_loader"] = 1.0 if structural_manifest_loader_required else 0.0
+            metrics["tinybenchmarks.skipped_structural_manifest_loader"] = 0.0
         else:
             failure_stage = f"{stage_name}_tinybenchmarks"
             tinybench_report = tinybenchmarks_runner(
@@ -4902,7 +4889,14 @@ def _sample_categorical_width_recipe_bundle(
     group_count = int(budget["realized_group_count"])
     if not bundles:
         raise ValueError("categorical width recipe sampling has no prefiltered bundles")
-    eligible = _eligible_categorical_width_recipe_bundles(search_space, bundles, target_choices, group_count)
+    choices_by_id = _width_recipe_choice_index(search_space)
+    eligible = _eligible_categorical_width_recipe_bundles(
+        search_space,
+        bundles,
+        target_choices,
+        group_count,
+        choices_by_id=choices_by_id,
+    )
     if not eligible:
         raise ValueError(
             "categorical width recipe sampling has no eligible prefiltered bundles for "
@@ -4920,7 +4914,7 @@ def _sample_categorical_width_recipe_bundle(
     bundle_id_param = f"width_recipe_bundle_id__context_{context_token}__trait_{_stable_short_token(trait_key)}"
     selected_bundle_id = str(trial.suggest_categorical(bundle_id_param, bundle_choices))
     selected = next(bundle for bundle in by_trait[trait_key] if bundle.recipe_id == selected_bundle_id)
-    selected_groups = _width_recipe_bundle_choices(search_space, selected)
+    selected_groups = _width_recipe_bundle_choices(search_space, selected, choices_by_id=choices_by_id)
     uniform_attention = _uniform_attention_selection_metadata(selected_groups)
     layer_local_attention = _layer_local_attention_selection_metadata(selected_groups)
     selected_targets = tuple(sorted({choice.target for choice in selected_groups}))
@@ -5015,11 +5009,21 @@ def _eligible_categorical_width_recipe_bundles(
     bundles: Sequence[QwenCategoricalWidthRecipeBundle],
     target_choices: Sequence[str],
     group_count: int,
+    *,
+    choices_by_id: Mapping[str, QwenStructuredWidthGroupChoice] | None = None,
 ) -> tuple[QwenCategoricalWidthRecipeBundle, ...]:
+    if choices_by_id is None:
+        choices_by_id = _width_recipe_choice_index(search_space)
     return tuple(
         bundle
         for bundle in bundles
-        if _categorical_bundle_is_eligible(bundle, target_choices, group_count, search_space)
+        if _categorical_bundle_is_eligible(
+            bundle,
+            target_choices,
+            group_count,
+            search_space,
+            choices_by_id=choices_by_id,
+        )
     )
 
 
@@ -5043,14 +5047,17 @@ def _categorical_bundle_is_eligible(
     target_choices: Sequence[str],
     group_count: int,
     search_space: QwenMultiObjectiveSearchSpace,
+    *,
+    choices_by_id: Mapping[str, QwenStructuredWidthGroupChoice] | None = None,
 ) -> bool:
     if len(bundle.width_group_choice_ids) != int(group_count):
         return False
     target_set = set(str(target) for target in target_choices)
-    bundle_targets = {choice.target for choice in _width_recipe_bundle_choices(search_space, bundle)}
+    choices = _width_recipe_bundle_choices(search_space, bundle, choices_by_id=choices_by_id)
+    bundle_targets = {choice.target for choice in choices}
     if not bundle_targets or not bundle_targets.issubset(target_set):
         return False
-    return _width_recipe_bundle_respects_target_caps(search_space, _width_recipe_bundle_choices(search_space, bundle))
+    return _width_recipe_bundle_respects_target_caps(search_space, choices)
 
 
 def _categorical_width_recipe_bundle_catalog(
@@ -5060,6 +5067,7 @@ def _categorical_width_recipe_bundle_catalog(
     choices = _structured_width_available_choices(search_space, target_choices)
     if not choices:
         return ()
+    layer_buckets = _width_recipe_layer_bucket_map(choices)
     candidates = _ranked_width_recipe_catalog_candidates(search_space, choices)
     max_groups = min(
         max(1, _width_group_max_groups_for_targets(search_space, target_choices)),
@@ -5081,7 +5089,7 @@ def _categorical_width_recipe_bundle_catalog(
             if key in seen:
                 continue
             seen.add(key)
-            bundles.append(_width_recipe_bundle_from_choices(search_space, selected))
+            bundles.append(_width_recipe_bundle_from_choices(search_space, selected, layer_buckets=layer_buckets))
         if len(bundles) >= target_count:
             break
     return tuple(bundles)
@@ -5092,8 +5100,13 @@ def _ranked_width_recipe_catalog_candidates(
     choices: Sequence[QwenStructuredWidthGroupChoice],
 ) -> tuple[QwenStructuredWidthGroupChoice, ...]:
     strata: dict[str, list[QwenStructuredWidthGroupChoice]] = {}
+    layer_buckets = _width_recipe_layer_bucket_map(choices)
+    trait_keys = {
+        choice.group_id: _width_recipe_choice_trait_key(choice, choices, layer_buckets=layer_buckets)
+        for choice in choices
+    }
     for choice in choices:
-        strata.setdefault(_width_recipe_choice_trait_key(choice, choices), []).append(choice)
+        strata.setdefault(trait_keys[choice.group_id], []).append(choice)
     selected: list[QwenStructuredWidthGroupChoice] = []
     per_stratum = max(1, int(search_space.width_recipe_bundle_per_stratum_limit))
     for trait_key in sorted(strata):
@@ -5108,7 +5121,7 @@ def _ranked_width_recipe_catalog_candidates(
             selected,
             key=lambda choice: _width_recipe_catalog_rank_key(
                 search_space,
-                _width_recipe_choice_trait_key(choice, choices),
+                trait_keys[choice.group_id],
                 choice,
             ),
         )
@@ -5132,13 +5145,15 @@ def _width_recipe_catalog_rank_key(
 def _width_recipe_bundle_from_choices(
     search_space: QwenMultiObjectiveSearchSpace,
     selected: Sequence[QwenStructuredWidthGroupChoice],
+    *,
+    layer_buckets: Mapping[int, str] | None = None,
 ) -> QwenCategoricalWidthRecipeBundle:
     ordered = tuple(sorted(selected, key=lambda choice: choice.ordinal))
     target_family = _width_recipe_bundle_target_family(ordered)
     layer_indices = tuple(sorted({int(choice.layer_index) for choice in ordered}))
     trait_parts = {
         "target": target_family,
-        "layer": _width_recipe_bundle_layer_bucket(search_space, ordered),
+        "layer": _width_recipe_bundle_layer_bucket(search_space, ordered, layer_buckets=layer_buckets),
         "attention": _width_recipe_bundle_attention_mode(ordered),
         "score": _width_recipe_bundle_score_bucket(ordered),
         "channels": _width_recipe_bundle_affected_channel_bucket(ordered),
@@ -5167,12 +5182,18 @@ def _width_recipe_bundle_from_choices(
 def _width_recipe_choice_trait_key(
     choice: QwenStructuredWidthGroupChoice,
     all_choices: Sequence[QwenStructuredWidthGroupChoice],
+    *,
+    layer_buckets: Mapping[int, str] | None = None,
 ) -> str:
     metadata = dict(choice.metadata)
+    if layer_buckets is None:
+        layer_bucket = _width_recipe_layer_bucket(choice.layer_index, all_choices)
+    else:
+        layer_bucket = _width_recipe_layer_bucket_from_map(choice.layer_index, layer_buckets)
     return "|".join(
         (
             f"target={choice.target}",
-            f"layer={_width_recipe_layer_bucket(choice.layer_index, all_choices)}",
+            f"layer={layer_bucket}",
             f"attention={_width_recipe_choice_attention_mode(choice)}",
             f"score={_width_recipe_choice_score_bucket(choice)}",
             f"channels={_width_recipe_affected_channel_bucket(_structured_width_choice_channel_count(choice))}",
@@ -5184,9 +5205,17 @@ def _width_recipe_choice_trait_key(
 def _width_recipe_bundle_choices(
     search_space: QwenMultiObjectiveSearchSpace,
     bundle: QwenCategoricalWidthRecipeBundle,
+    *,
+    choices_by_id: Mapping[str, QwenStructuredWidthGroupChoice] | None = None,
 ) -> tuple[QwenStructuredWidthGroupChoice, ...]:
-    by_id = {choice.group_id: choice for choice in search_space.width_group_choices}
+    by_id = choices_by_id if choices_by_id is not None else _width_recipe_choice_index(search_space)
     return tuple(by_id[group_id] for group_id in bundle.width_group_choice_ids if group_id in by_id)
+
+
+def _width_recipe_choice_index(
+    search_space: QwenMultiObjectiveSearchSpace,
+) -> dict[str, QwenStructuredWidthGroupChoice]:
+    return {choice.group_id: choice for choice in search_space.width_group_choices}
 
 
 def _width_recipe_bundle_target_family(choices: Sequence[QwenStructuredWidthGroupChoice]) -> str:
@@ -5197,9 +5226,42 @@ def _width_recipe_bundle_target_family(choices: Sequence[QwenStructuredWidthGrou
 def _width_recipe_bundle_layer_bucket(
     search_space: QwenMultiObjectiveSearchSpace,
     choices: Sequence[QwenStructuredWidthGroupChoice],
+    *,
+    layer_buckets: Mapping[int, str] | None = None,
 ) -> str:
-    buckets = sorted({_width_recipe_layer_bucket(choice.layer_index, search_space.width_group_choices) for choice in choices})
+    if layer_buckets is None:
+        layer_buckets = _width_recipe_layer_bucket_map(search_space.width_group_choices)
+    buckets = sorted({_width_recipe_layer_bucket_from_map(choice.layer_index, layer_buckets) for choice in choices})
     return buckets[0] if len(buckets) == 1 else "mixed"
+
+
+def _width_recipe_layer_bucket_map(
+    all_choices: Sequence[QwenStructuredWidthGroupChoice],
+) -> dict[int, str]:
+    layers = sorted({int(choice.layer_index) for choice in all_choices if int(choice.layer_index) >= 0})
+    if not layers:
+        return {}
+    last_position = max(1, len(layers) - 1)
+    buckets: dict[int, str] = {}
+    for position, layer in enumerate(layers):
+        ratio = position / last_position
+        if ratio < 1 / 3:
+            buckets[layer] = "early"
+        elif ratio < 2 / 3:
+            buckets[layer] = "middle"
+        else:
+            buckets[layer] = "late"
+    return buckets
+
+
+def _width_recipe_layer_bucket_from_map(
+    layer_index: int,
+    layer_buckets: Mapping[int, str],
+) -> str:
+    layer = int(layer_index)
+    if layer < 0:
+        return "global"
+    return str(layer_buckets.get(layer, "unknown"))
 
 
 def _width_recipe_layer_bucket(
@@ -5301,15 +5363,23 @@ def _width_recipe_bundle_catalog_summary(search_space: QwenMultiObjectiveSearchS
     by_trait: dict[str, int] = {}
     by_target: dict[str, int] = {}
     raw_strata: dict[str, int] = {}
+    raw_layer_buckets = _width_recipe_layer_bucket_map(raw_choices)
     for bundle in bundles:
         by_trait[bundle.trait_key] = by_trait.get(bundle.trait_key, 0) + 1
         by_target[bundle.target_family] = by_target.get(bundle.target_family, 0) + 1
     for choice in raw_choices:
-        trait_key = _width_recipe_choice_trait_key(choice, raw_choices)
+        trait_key = _width_recipe_choice_trait_key(choice, raw_choices, layer_buckets=raw_layer_buckets)
         raw_strata[trait_key] = raw_strata.get(trait_key, 0) + 1
+    choices_by_id = _width_recipe_choice_index(search_space) if enabled else {}
     context_counts = {
         _categorical_width_recipe_context_key(targets, group_count): len(
-            _eligible_categorical_width_recipe_bundles(search_space, bundles, targets, group_count)
+            _eligible_categorical_width_recipe_bundles(
+                search_space,
+                bundles,
+                targets,
+                group_count,
+                choices_by_id=choices_by_id,
+            )
         )
         for targets, group_count in contexts
     }
@@ -5756,6 +5826,7 @@ def _search_space_size(search_space: QwenMultiObjectiveSearchSpace) -> int:
     depth_choice_count = sum(_contiguous_depth_window_count(depth_layer_count, int(count)) for count in set(search_space.depth_layer_counts))
     if search_space.width_group_search_mode == WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES:
         bundles = search_space.width_recipe_bundles or _categorical_width_recipe_bundle_catalog(search_space)
+        choices_by_id = _width_recipe_choice_index(search_space)
         width_choice_count = 0
         if search_space.width_keep_ratios_by_target:
             for target in _structured_width_target_choices(search_space):
@@ -5778,6 +5849,7 @@ def _search_space_size(search_space: QwenMultiObjectiveSearchSpace) -> int:
                             target_choices,
                             int(budget["realized_group_count"]),
                             search_space,
+                            choices_by_id=choices_by_id,
                         )
                     )
             return depth_choice_count * width_choice_count
@@ -5800,6 +5872,7 @@ def _search_space_size(search_space: QwenMultiObjectiveSearchSpace) -> int:
                     targets,
                     int(budget["realized_group_count"]),
                     search_space,
+                    choices_by_id=choices_by_id,
                 )
             )
         return depth_choice_count * width_choice_count
@@ -8346,6 +8419,12 @@ def _baseline_performance_summary(baseline_metrics: Mapping[str, float]) -> dict
     }
 
 
+def _finalist_quality_value(trial: QwenMultiObjectiveTrialResult, metrics: Mapping[str, object]) -> float | None:
+    if _optional_float(metrics.get("tinybenchmarks.skipped")) == 1.0:
+        return None
+    return _optional_float(metrics.get("tinybenchmarks.composite_score", trial.benchmark_score))
+
+
 def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
     baseline = report.baseline_metrics
     baseline_score = _positive_float(baseline.get("baseline.tinybenchmarks.composite_score"))
@@ -8362,7 +8441,11 @@ def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict
         if not _successful_finalized_candidate(trial):
             continue
         metrics = dict(trial.metrics)
-        accuracy = _optional_float(metrics.get("tinybenchmarks.composite_score", trial.benchmark_score))
+        accuracy = _finalist_quality_value(trial, metrics)
+        quality_validated = (
+            _optional_float(metrics.get("tinybenchmarks.skipped")) != 1.0
+            and "tinybenchmarks.composite_score" in metrics
+        )
         latency = _optional_float(metrics.get("deployment.latency_p95_seconds", trial.latency_p95_seconds))
         throughput = _optional_float(metrics.get("benchmark.tokens_per_second"))
         accuracy_proportion = _ratio(accuracy, baseline_score)
@@ -8382,6 +8465,7 @@ def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict
                 ),
                 "accuracy": accuracy,
                 "accuracy_proportion_of_baseline": accuracy_proportion,
+                "quality_validated": quality_validated,
                 "latency_p95_seconds": latency,
                 "latency_semantics": "generation_complete",
                 "generation_max_tokens": _generation_max_tokens(report),
@@ -8556,6 +8640,12 @@ def _quality_assessment_summary(report: QwenMultiObjectiveReport) -> dict[str, o
         }
     if failed_finalists:
         notes.append(f"{len(failed_finalists)} finalist candidate(s) failed finalization and were excluded.")
+    unvalidated_rows = [row for row in rows if not row.get("quality_validated")]
+    if unvalidated_rows:
+        notes.append(
+            f"{len(unvalidated_rows)} finalized finalist candidate(s) lack validated finalist tinyBenchmarks; "
+            "accuracy ratios are omitted or should be treated as unvalidated."
+        )
 
     duplicates = sorted(
         {
@@ -8576,11 +8666,16 @@ def _quality_assessment_summary(report: QwenMultiObjectiveReport) -> dict[str, o
                     f"{row['candidate_id']} width pruning did not improve p95 latency enough to justify quality loss."
                 )
 
-    best_quality = max(rows, key=lambda row: float(row.get("accuracy_proportion_of_baseline") or -1.0))
+    validated_rows = [row for row in rows if row.get("quality_validated")]
+    best_quality = (
+        max(validated_rows, key=lambda row: float(row.get("accuracy_proportion_of_baseline") or -1.0))
+        if validated_rows
+        else None
+    )
     best_latency = min(rows, key=lambda row: float(row.get("latency_p95_seconds") or float("inf")))
-    best_balanced = max(rows, key=_balanced_quality_latency_score)
+    best_balanced = max(validated_rows or rows, key=_balanced_quality_latency_score)
     return {
-        "best_quality_retention_candidate_id": best_quality["candidate_id"],
+        "best_quality_retention_candidate_id": best_quality["candidate_id"] if best_quality else None,
         "best_latency_candidate_id": best_latency["candidate_id"],
         "best_balanced_candidate_id": best_balanced["candidate_id"],
         "notes": notes,
@@ -10585,16 +10680,17 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
         "",
         "## Finalists",
         "",
-        "| Trial | Candidate | Set | Intervention | Accuracy | Accuracy/base | Latency p95 | Max tokens | Iterations | Latency/base | Throughput | Throughput/base | KD recovery | KD loss initial | KD loss final |",
-        "| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Trial | Candidate | Set | Intervention | Quality validated | Accuracy | Accuracy/base | Latency p95 | Max tokens | Iterations | Latency/base | Throughput | Throughput/base | KD recovery | KD loss initial | KD loss final |",
+        "| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in finalists:
         lines.append(
-            "| {trial_number} | {candidate_id} | {membership} | {pruning_intervention} | {accuracy} | {accuracy_base} | {latency} | {max_tokens} | {iterations} | {latency_base} | {throughput} | {throughput_base} | {kd_recovery} | {kd_initial} | {kd_final} |".format(
+            "| {trial_number} | {candidate_id} | {membership} | {pruning_intervention} | {quality_validated} | {accuracy} | {accuracy_base} | {latency} | {max_tokens} | {iterations} | {latency_base} | {throughput} | {throughput_base} | {kd_recovery} | {kd_initial} | {kd_final} |".format(
                 trial_number=row["trial_number"],
                 candidate_id=row["candidate_id"],
                 membership=row["membership"],
                 pruning_intervention=row["pruning_intervention"],
+                quality_validated=_format_report_value(row["quality_validated"]),
                 accuracy=_format_report_value(row["accuracy"]),
                 accuracy_base=_format_report_value(row["accuracy_proportion_of_baseline"]),
                 latency=_format_report_value(row["latency_p95_seconds"]),
@@ -10609,7 +10705,7 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             )
         )
     if not finalists:
-        lines.append("| | | | No finalized finalists selected | | | | | | | | | | | | |")
+        lines.append("| | | | No finalized finalists selected | | | | | | | | | | | | | |")
     lines.extend(
         [
             "",

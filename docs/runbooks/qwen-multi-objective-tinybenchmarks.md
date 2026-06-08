@@ -128,8 +128,153 @@ The k3s Job resource defaults are intentionally configurable for toaster:
 - `K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT=/var/lib/slm-optimizer/qwen-multi-objective`
 - `SLM_QWEN_SEARCH_GPU_DEVICES=0,1` when `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT=2`
 - `SLM_QWEN_SEARCH_PARALLELISM=2` when `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT=2`
+- `SLM_QWEN_BASELINE_MAX_PARALLELISM=2` when `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT=2`
+- `SLM_QWEN_BENCHMARK_MAX_PARALLELISM=2` when `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT=2`
 
 After a successful Job, the launcher runs `scripts/k3s/validate-qwen-multi-objective-soak-lifecycle-toaster.sh` by default. Set `K3S_QWEN_LIFECYCLE_VALIDATE=0` only for local manifest debugging when Prometheus is intentionally unavailable.
+
+## Recommended Run Profiles
+
+Use these profiles as the starting point for current categorical recipe-bundle runs. All toaster profiles should use two GPUs and two-way phase parallelism when `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT=2`; using one-wide baseline, search, or finalist benchmarking wastes available toaster resources and makes run timing harder to compare.
+
+| profile | purpose | trials | top-quality finalists | Pareto finalists | KD epochs | tinyBenchmarks |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| short smoke | launch/config/categorical-space sanity | 120 | 1 | 1 | 1 | enabled, token-capped |
+| medium smoke | diagnostic confidence across known categorical failure points | 500 | 2 | 2 | 100 | enabled, token-capped |
+| quality materialization | quality finalist artifacts and final comparison | 5000 | 3 | 3 | 300 | enabled, token-capped |
+
+Export this common categorical bundle block before running any profile:
+
+```bash
+export SLM_QWEN_WIDTH_GROUP_SEARCH_MODE=prefiltered_categorical_bundles
+export SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_SEED=1347
+export SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_TARGET=5000
+export SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_HARD_CAP=50000
+export SLM_QWEN_WIDTH_RECIPE_BUNDLE_PER_STRATUM_LIMIT=32
+export SLM_QWEN_WIDTH_RECIPE_BUNDLE_RANKED_SELECTION_ENABLED=1
+export SLM_QWEN_WIDTH_MATERIALIZATION_POLICY=hf_structural
+export SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=0
+export SLM_QWEN_WIDTH_KEEP_RATIOS=0.95,0.99
+export SLM_QWEN_WIDTH_KEEP_RATIOS_BY_TARGET='self_attn=0.95,0.99;mlp=0.90,0.95,0.99'
+export SLM_QWEN_WIDTH_TARGETS=self_attn,mlp
+export SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL=2
+export SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET='mlp=2;self_attn=1'
+export SLM_QWEN_LAYER_LOCAL_ATTENTION_WIDTH_PRUNING_ENABLED=1
+export SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED=0
+```
+
+Export this common toaster parallelism block before running any profile:
+
+```bash
+export K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT=2
+export SLM_QWEN_SEARCH_GPU_DEVICES=0,1
+export SLM_QWEN_SEARCH_PARALLELISM=2
+export SLM_QWEN_BASELINE_GPU_DEVICES=0,1
+export SLM_QWEN_BASELINE_MAX_PARALLELISM=2
+export SLM_QWEN_BENCHMARK_GPU_DEVICES=0,1
+export SLM_QWEN_BENCHMARK_MAX_PARALLELISM=2
+```
+
+Short smoke:
+
+```bash
+RUN_ID=qwen-categorical-short-smoke-$(date -u +%Y%m%dT%H%M%SZ)
+
+K3S_QWEN_MULTI_OBJECTIVE_JOB_NAME="$RUN_ID" \
+SLM_QWEN_MULTI_RUN_ID="$RUN_ID" \
+SLM_QWEN_MULTI_ROOT="/var/lib/slm-optimizer/qwen-multi-objective/$RUN_ID" \
+SLM_QWEN_MULTI_EXPERIMENT="$RUN_ID" \
+SLM_QWEN_MULTI_STUDY="$RUN_ID" \
+SLM_QWEN_MULTI_TRIALS=120 \
+SLM_QWEN_MATERIALIZATION_POLICY=lean \
+SLM_QWEN_FINALIST_TOP_K=1 \
+SLM_QWEN_PARETO_FINALIST_TOP_K=1 \
+SLM_QWEN_LATENCY_CALIBRATION_COUNT=1 \
+SLM_QWEN_KD_MODE=qwen-teacher-student \
+SLM_QWEN_KD_EPOCHS=1 \
+SLM_QWEN_TINYBENCH_TASKS=tinyBenchmarks \
+SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS=16 \
+SLM_QWEN_BENCHMARK_ITERATIONS=10 \
+SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS=16 \
+SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION=0 \
+SLM_QWEN_MIN_FREE_DISK_GB=50 \
+scripts/k3s/run-qwen-multi-objective-job-toaster.sh
+```
+
+Medium smoke:
+
+```bash
+RUN_ID=qwen-categorical-medium-smoke-$(date -u +%Y%m%dT%H%M%SZ)
+
+K3S_QWEN_MULTI_OBJECTIVE_JOB_NAME="$RUN_ID" \
+SLM_QWEN_MULTI_RUN_ID="$RUN_ID" \
+SLM_QWEN_MULTI_ROOT="/var/lib/slm-optimizer/qwen-multi-objective/$RUN_ID" \
+SLM_QWEN_MULTI_EXPERIMENT="$RUN_ID" \
+SLM_QWEN_MULTI_STUDY="$RUN_ID" \
+SLM_QWEN_MULTI_TRIALS=500 \
+SLM_QWEN_MATERIALIZATION_POLICY=lean \
+SLM_QWEN_FINALIST_TOP_K=2 \
+SLM_QWEN_PARETO_FINALIST_TOP_K=2 \
+SLM_QWEN_LATENCY_CALIBRATION_COUNT=2 \
+SLM_QWEN_KD_MODE=qwen-teacher-student \
+SLM_QWEN_KD_EPOCHS=100 \
+SLM_QWEN_TINYBENCH_TASKS=tinyBenchmarks \
+SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS=16 \
+SLM_QWEN_BENCHMARK_ITERATIONS=10 \
+SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS=16 \
+SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION=0 \
+SLM_QWEN_MIN_FREE_DISK_GB=50 \
+scripts/k3s/run-qwen-multi-objective-job-toaster.sh
+```
+
+Quality materialization:
+
+```bash
+RUN_ID=qwen-categorical-quality-5000-$(date -u +%Y%m%dT%H%M%SZ)
+
+K3S_QWEN_MULTI_OBJECTIVE_JOB_NAME="$RUN_ID" \
+K3S_QWEN_MULTI_OBJECTIVE_ACTIVE_DEADLINE_SECONDS= \
+SLM_QWEN_MULTI_RUN_ID="$RUN_ID" \
+SLM_QWEN_MULTI_ROOT="/var/lib/slm-optimizer/qwen-multi-objective/$RUN_ID" \
+SLM_QWEN_MULTI_EXPERIMENT="$RUN_ID" \
+SLM_QWEN_MULTI_STUDY="$RUN_ID" \
+SLM_QWEN_MULTI_TRIALS=5000 \
+SLM_QWEN_MATERIALIZATION_POLICY=lean \
+SLM_QWEN_FINALIST_TOP_K=3 \
+SLM_QWEN_PARETO_FINALIST_TOP_K=3 \
+SLM_QWEN_LATENCY_CALIBRATION_COUNT=3 \
+SLM_QWEN_KD_MODE=qwen-teacher-student \
+SLM_QWEN_KD_EPOCHS=300 \
+SLM_QWEN_KD_DEVICE_STRATEGY=auto \
+SLM_QWEN_KD_OPTIMIZER=sgd \
+SLM_QWEN_TINYBENCH_TASKS=tinyBenchmarks \
+SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS=16 \
+SLM_QWEN_BENCHMARK_ITERATIONS=10 \
+SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS=16 \
+SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION=0 \
+SLM_QWEN_MIN_FREE_DISK_GB=50 \
+scripts/k3s/run-qwen-multi-objective-job-toaster.sh
+```
+
+For the quality profile, run the launcher from a long-lived shell or background supervisor. Do not rely on the default client wait timeout for a 5000-trial job.
+
+tinyBenchmarks options:
+
+- Keep `SLM_QWEN_TINYBENCH_TASKS=tinyBenchmarks` for medium smoke and quality materialization so search quality and final reports remain comparable.
+- Use `SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS=16` when isolating search/materialization changes from token-budget changes. Increase it only when the test explicitly studies longer generation.
+- Do not use `SLM_QWEN_TINYBENCH_LIMIT` with the `tinyBenchmarks` task group for quality evidence; the IRT aggregation expects the full selected item set.
+- `SLM_QWEN_CHECKPOINT_TINYBENCHMARKS=0` disables tinyBenchmarks only for periodic checkpoint materializations. It does not disable baseline scoring, search scoring, or final finalist scoring.
+- `SLM_QWEN_KD_MODE=disabled` skips KD only. It is not a tinyBenchmarks disable switch.
+- There is no global operator switch that disables all tinyBenchmarks scoring while preserving comparable optimizer quality metrics. For fast validation, use the short smoke profile and token cap; for quality materialization, keep tinyBenchmarks enabled.
+
+Profile acceptance checks:
+
+- The Job requests two GPUs and reports `search_parallelism=2`, `baseline_max_parallelism=2`, and `benchmark_max_parallelism=2`.
+- The run stops with `trial_count_reached` unless intentionally run in deadline/min-duration mode.
+- Logs contain no Optuna dynamic categorical-space errors such as `does not support dynamic value space`.
+- `qwen-width-recipe-bundle-catalog.json` exists, `bundle_count=5000`, `catalog_target_reached=true`, and `catalog_hard_cap_reached=false`.
+- Finalists materialize without dense fallback: `materialization.width_dense_fallback=0`.
+- Medium and quality profiles retain finalist benchmark artifacts, latency calibration artifacts, KD telemetry, and `qwen-finalist-summary.md`.
 
 ## Host-Local Toaster Command
 
