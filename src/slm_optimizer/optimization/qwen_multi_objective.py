@@ -5333,9 +5333,16 @@ def _width_recipe_bundle_catalog_summary(search_space: QwenMultiObjectiveSearchS
     for choice in raw_choices:
         trait_key = _width_recipe_choice_trait_key(choice, raw_choices, layer_buckets=raw_layer_buckets)
         raw_strata[trait_key] = raw_strata.get(trait_key, 0) + 1
+    choices_by_id = _width_recipe_choice_index(search_space) if enabled else {}
     context_counts = {
         _categorical_width_recipe_context_key(targets, group_count): len(
-            _eligible_categorical_width_recipe_bundles(search_space, bundles, targets, group_count)
+            _eligible_categorical_width_recipe_bundles(
+                search_space,
+                bundles,
+                targets,
+                group_count,
+                choices_by_id=choices_by_id,
+            )
         )
         for targets, group_count in contexts
     }
@@ -5782,6 +5789,7 @@ def _search_space_size(search_space: QwenMultiObjectiveSearchSpace) -> int:
     depth_choice_count = sum(_contiguous_depth_window_count(depth_layer_count, int(count)) for count in set(search_space.depth_layer_counts))
     if search_space.width_group_search_mode == WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES:
         bundles = search_space.width_recipe_bundles or _categorical_width_recipe_bundle_catalog(search_space)
+        choices_by_id = _width_recipe_choice_index(search_space)
         width_choice_count = 0
         if search_space.width_keep_ratios_by_target:
             for target in _structured_width_target_choices(search_space):
@@ -5804,6 +5812,7 @@ def _search_space_size(search_space: QwenMultiObjectiveSearchSpace) -> int:
                             target_choices,
                             int(budget["realized_group_count"]),
                             search_space,
+                            choices_by_id=choices_by_id,
                         )
                     )
             return depth_choice_count * width_choice_count
@@ -5826,6 +5835,7 @@ def _search_space_size(search_space: QwenMultiObjectiveSearchSpace) -> int:
                     targets,
                     int(budget["realized_group_count"]),
                     search_space,
+                    choices_by_id=choices_by_id,
                 )
             )
         return depth_choice_count * width_choice_count

@@ -94,6 +94,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _pruning_intervention_summary_with_channel_counts,
     _structured_width_budget,
     _categorical_width_recipe_bundle_catalog,
+    _width_recipe_bundle_catalog_summary,
     _validate_categorical_width_recipe_contexts,
     _parse_optional_int_env,
     _parse_str_env,
@@ -2059,6 +2060,72 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         )
 
         self.assertEqual(_search_space_size(search_space), 6)
+
+    def test_categorical_search_space_size_reuses_width_choice_index(self):
+        base_space = QwenMultiObjectiveSearchSpace(
+            depth_layer_min=20,
+            depth_layer_max=22,
+            depth_layer_counts=(1, 2),
+            width_keep_ratios_by_target={"self_attn": (0.95,), "mlp": (0.95,)},
+            width_targets=("self_attn", "mlp"),
+            width_group_search_mode=WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES,
+            width_group_max_groups_per_trial=2,
+            width_group_max_groups_per_trial_by_target={"self_attn": 1, "mlp": 2},
+            width_group_choices=(
+                QwenStructuredWidthGroupChoice("layer20-attn-head0", 20, "self_attn", 0),
+                QwenStructuredWidthGroupChoice("layer21-attn-head0", 21, "self_attn", 1),
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel0", 20, "mlp", 2),
+                QwenStructuredWidthGroupChoice("layer21-mlp-channel0", 21, "mlp", 3),
+                QwenStructuredWidthGroupChoice("layer22-mlp-channel0", 22, "mlp", 4),
+            ),
+            width_recipe_bundle_catalog_target=8,
+            width_recipe_bundle_catalog_hard_cap=8,
+            width_recipe_bundle_per_stratum_limit=8,
+        )
+        search_space = replace(
+            base_space,
+            width_recipe_bundles=_categorical_width_recipe_bundle_catalog(base_space),
+        )
+
+        with mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._width_recipe_choice_index",
+            wraps=sys.modules["slm_optimizer.optimization.qwen_multi_objective"]._width_recipe_choice_index,
+        ) as choice_index:
+            self.assertGreater(_search_space_size(search_space), 0)
+
+        self.assertEqual(choice_index.call_count, 1)
+
+    def test_categorical_width_recipe_summary_reuses_width_choice_index(self):
+        base_space = QwenMultiObjectiveSearchSpace(
+            width_keep_ratios_by_target={"self_attn": (0.95,), "mlp": (0.95,)},
+            width_targets=("self_attn", "mlp"),
+            width_group_search_mode=WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES,
+            width_group_max_groups_per_trial=2,
+            width_group_max_groups_per_trial_by_target={"self_attn": 1, "mlp": 2},
+            width_group_choices=(
+                QwenStructuredWidthGroupChoice("layer20-attn-head0", 20, "self_attn", 0),
+                QwenStructuredWidthGroupChoice("layer21-attn-head0", 21, "self_attn", 1),
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel0", 20, "mlp", 2),
+                QwenStructuredWidthGroupChoice("layer21-mlp-channel0", 21, "mlp", 3),
+                QwenStructuredWidthGroupChoice("layer22-mlp-channel0", 22, "mlp", 4),
+            ),
+            width_recipe_bundle_catalog_target=8,
+            width_recipe_bundle_catalog_hard_cap=8,
+            width_recipe_bundle_per_stratum_limit=8,
+        )
+        search_space = replace(
+            base_space,
+            width_recipe_bundles=_categorical_width_recipe_bundle_catalog(base_space),
+        )
+
+        with mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._width_recipe_choice_index",
+            wraps=sys.modules["slm_optimizer.optimization.qwen_multi_objective"]._width_recipe_choice_index,
+        ) as choice_index:
+            summary = _width_recipe_bundle_catalog_summary(search_space)
+
+        self.assertGreater(summary["bundle_count"], 0)
+        self.assertEqual(choice_index.call_count, 1)
 
     def test_invalid_width_group_reference_fails_before_objective_evaluation(self):
         with tempfile.TemporaryDirectory() as directory:
