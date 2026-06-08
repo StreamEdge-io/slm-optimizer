@@ -740,6 +740,17 @@ The metric semantics are:
 - `objective.latency_p95_seconds`: the latency value currently used by the optimizer objective. In lean search before materialization this is masked-search latency; after finalist materialization, and in `per-trial` mode, this is deployment latency. Source flags are logged with `objective.latency_source.search_masked` and `objective.latency_source.deployment`.
 - `search.wall_clock_seconds`: operational stage duration for quality search. It includes setup and quality-evaluation work and is not a latency objective.
 
+Benchmark model dtype is controlled by `SLM_QWEN_BENCHMARK_TORCH_DTYPE` and `--benchmark-torch-dtype`. The default `auto` resolves to `float16` for CUDA benchmark paths and `float32` for CPU benchmark paths. This setting is passed to baseline latency benchmarking, deployment latency benchmarking, and tinyBenchmarks model loading. Reports record `benchmark_torch_dtype` in run parameters and tinyBenchmarks artifacts record `requested_torch_dtype` and `resolved_torch_dtype` so operators can confirm baseline and finalist quality runs did not silently fall back to an unintended dtype.
+
+Generation benchmark GPU memory fields are allocator-local measurements from the process that loads and benchmarks the model. They should be compared with DCGM residency metrics as complementary signals, not identical measurements:
+
+- `gpu_memory_model_loaded_mb`: allocator memory after tokenizer/model load and before generation.
+- `gpu_memory_model_load_delta_mb`: allocator increase from before model load to the loaded-model checkpoint.
+- `gpu_memory_generation_peak_delta_mb`: allocator peak increase during the generation loop after the generation peak counter is reset.
+- `gpu_memory_peak_mb`: allocator peak during generation after peak reset. This is the legacy field and does not include the full phase residency before the reset.
+- `gpu_memory_reserved_mb`: allocator-reserved memory after generation, when available from PyTorch.
+- `gpu_memory_peak_scope`: scope label for `gpu_memory_peak_mb`, currently `generation_allocator_after_reset`.
+
 Calibration metrics include search-to-deployment error seconds, search-to-deployment error percent, and search-to-deployment rank correlation when at least two calibrated samples are available.
 
 Latency proportionality analysis extends calibration by asking whether differences between masked search proxy latencies track differences between materialized deployment latencies. The optimizer writes `qwen-latency-calibration-analysis.json`, `qwen-latency-calibration-pairs.csv`, and `qwen-latency-calibration-proxy-vs-deployment.png` when reports are generated. These artifacts compare calibrated candidates pairwise and summarize whether the search proxy is directionally and proportionally useful for optimization.
@@ -772,7 +783,7 @@ Baseline metrics include:
 - `baseline.heldout_loss` and `baseline.perplexity`
 - `baseline.tinybenchmarks.composite_score`
 - `baseline.latency_p50_seconds` and `baseline.latency_p95_seconds`
-- `baseline.tokens_per_second`, `baseline.gpu_memory_peak_mb`, and `baseline.load_time_seconds`
+- `baseline.tokens_per_second`, `baseline.gpu_memory_peak_mb`, `baseline.gpu_memory_model_loaded_mb`, `baseline.gpu_memory_generation_peak_delta_mb`, `baseline.gpu_memory_reserved_mb`, and `baseline.load_time_seconds`
 - `baseline.parallel_enabled`, `baseline.parallel_worker_count`, and per-GPU `baseline.gpu.<device>.*` metrics when baseline parallelism is enabled
 
 Parallel baseline aggregation rules:
@@ -782,7 +793,7 @@ Parallel baseline aggregation rules:
 - Weighted composite example: if GPU 0 covers two task names with composite `0.80` and GPU 1 covers one task name with composite `1.00`, the aggregate is `((0.80 * 2) + (1.00 * 1)) / (2 + 1) = 0.866667`.
 - Task-specific tinyBenchmarks metrics such as `baseline.tinybenchmarks.<task>.score` are averaged only across workers that emit that specific metric.
 - `baseline.latency_p95_seconds` uses the same benchmark prompt set on each participating GPU. If per-GPU p95 latency spread is at most 10%, the aggregate is the mean p95 across workers. If spread exceeds 10%, the aggregate uses the slower GPU p95 and records `baseline.gpu.latency_p95_spread_warning=1.0`.
-- `baseline.latency_p50_seconds`, `baseline.tokens_per_second`, and `baseline.load_time_seconds` are averaged across workers. `baseline.gpu_memory_allocated_mb` and `baseline.gpu_memory_peak_mb` use the maximum observed worker value.
+- `baseline.latency_p50_seconds`, `baseline.tokens_per_second`, and `baseline.load_time_seconds` are averaged across workers. Baseline allocator memory fields use the maximum observed worker value so the aggregate preserves the highest per-GPU residency or generation peak observed by any worker.
 
 Candidate records include baseline-relative deltas when the paired metrics are available:
 
@@ -1040,6 +1051,7 @@ The `qwen-optimizer-metrics.prom` artifact can be copied or mounted into a Prome
 - `slm_qwen_optimizer_generation_latency_seconds{latency_source="<source>",quantile="<quantile>",max_tokens="<tokens>",benchmark_iterations="<count>"}`
 - `slm_qwen_optimizer_generation_throughput_tokens_per_second{latency_source="<source>",quantile="<quantile>",max_tokens="<tokens>",benchmark_iterations="<count>"}`
 - `slm_qwen_optimizer_generation_latency_context{latency_source="<source>",quantile="<quantile>",max_tokens="<tokens>",benchmark_iterations="<count>"}`
+- `slm_qwen_optimizer_generation_gpu_memory_megabytes{latency_source="<source>",memory_scope="<scope>",max_tokens="<tokens>",benchmark_iterations="<count>"}`
 - `slm_qwen_optimizer_pruning_runtime_exceptions`
 - `slm_qwen_optimizer_trial_failure_classifications{classification="<classification>",category="<category>"}`
 - `slm_qwen_optimizer_disk_free_gb`

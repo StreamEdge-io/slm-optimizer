@@ -41,10 +41,12 @@ class FakeTokenizer:
 
 class FakeModel:
     load_calls = []
+    load_kwargs = []
 
     @classmethod
     def from_pretrained(cls, candidate_dir, **kwargs):
         cls.load_calls.append(candidate_dir)
+        cls.load_kwargs.append(kwargs)
         return cls()
 
     def to(self, device):
@@ -55,6 +57,9 @@ class FakeModel:
 
     def generate(self, **kwargs):
         return FakeTensor(rows=2, columns=10)
+
+    def parameters(self):
+        return iter((types.SimpleNamespace(dtype="torch.float16"),))
 
 
 class FailingModel(FakeModel):
@@ -87,9 +92,15 @@ class FakeCuda:
     def max_memory_allocated(self):
         return 128 * 1048576
 
+    def memory_reserved(self):
+        return 256 * 1048576
+
 
 class FakeTorch:
     cuda = FakeCuda()
+    float16 = "torch.float16"
+    bfloat16 = "torch.bfloat16"
+    float32 = "torch.float32"
 
     def no_grad(self):
         return FakeNoGrad()
@@ -152,12 +163,22 @@ class QwenCandidateBenchmarkTests(unittest.TestCase):
         self.assertGreater(report.candidates[0].tokens_per_second, 0.0)
         self.assertEqual(report.candidates[0].generated_tokens, 24)
         self.assertEqual(report.candidates[0].gpu_memory_peak_mb, 128.0)
+        self.assertEqual(report.candidates[0].gpu_memory_model_loaded_mb, 64.0)
+        self.assertEqual(report.candidates[0].gpu_memory_generation_peak_delta_mb, 64.0)
+        self.assertEqual(report.candidates[0].gpu_memory_reserved_mb, 256.0)
+        self.assertEqual(report.candidates[0].requested_torch_dtype, "float16")
+        self.assertEqual(report.candidates[0].resolved_torch_dtype, "float16")
         self.assertEqual(payload["candidates"][0]["artifact_uri"], "s3://mlflow/artifacts/fast")
         self.assertEqual(payload["candidates"][0]["generated_tokens"], 24)
+        self.assertEqual(payload["candidates"][0]["gpu_memory_peak_scope"], "generation_allocator_after_reset")
+        self.assertEqual(payload["candidates"][0]["resolved_torch_dtype"], "float16")
         self.assertIn("candidate_id", table)
         self.assertIn("generated_tokens", table)
+        self.assertIn("gpu_memory_model_loaded_mb", table)
+        self.assertIn("resolved_torch_dtype", table)
         self.assertIn("fast", table)
         self.assertEqual(FakeModel.load_calls[-1], "/tmp/fast")
+        self.assertEqual(FakeModel.load_kwargs[-1]["dtype"], "torch.float16")
         self.assertEqual(FakeTokenizer.instances[-1].padding_side, "left")
         self.assertEqual(FakeTokenizer.load_kwargs[-1]["fix_mistral_regex"], True)
 
@@ -207,7 +228,12 @@ class QwenCandidateBenchmarkTests(unittest.TestCase):
         logged_metrics = mlflow.log_metrics.call_args.args[0]
         self.assertIn("benchmark.latency_p95_seconds", logged_metrics)
         self.assertIn("benchmark.tokens_per_second", logged_metrics)
+        self.assertIn("benchmark.gpu_memory_model_loaded_mb", logged_metrics)
+        self.assertIn("benchmark.gpu_memory_generation_peak_delta_mb", logged_metrics)
         self.assertEqual(logged_metrics["benchmark.generated_tokens"], 36.0)
+        logged_params = mlflow.log_params.call_args.args[0]
+        self.assertEqual(logged_params["benchmark.requested_torch_dtype"], "float16")
+        self.assertEqual(logged_params["benchmark.resolved_torch_dtype"], "float16")
 
     def test_caller_owned_mlflow_mode_returns_metrics_without_stage_run(self):
         mlflow = mock.MagicMock()
