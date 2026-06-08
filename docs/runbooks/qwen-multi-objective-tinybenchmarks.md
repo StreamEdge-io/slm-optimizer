@@ -251,6 +251,12 @@ For example, with `width_keep_ratio=0.95`, a bucket with 100 one-channel groups 
 
 Width-group slot order is only an Optuna parameterization detail. The optimizer samples later `width_group_id_N` slots from the remaining groups in the selected target/layer bucket, so one trial cannot select the same group twice. After sampling, the resolved mask set is canonicalized by the discovered group ordinal before building `width_group_ids` and `recipe_id`; for example, selecting `groupA` then `groupB` and selecting `groupB` then `groupA` both represent the same mask set and produce the same recipe key. `width_group_count` is capped to the selected bucket size, even when `width_group_max_groups_per_trial` is larger than the available groups.
 
+`SLM_QWEN_WIDTH_GROUP_SEARCH_MODE=prefiltered_categorical_bundles` switches width selection from slot-indexed choices to a deterministic catalog of fully realized, prefiltered recipe bundles. The catalog is built after materialization filtering, so `hf_structural` runs only expose bundles made from MLP-compatible groups, uniform all-layer attention choices, or layer-local complete-GQA-unit attention choices that survived preflight. The optimizer samples `width_recipe_trait_key` and a trait-specific `width_recipe_bundle_id` with native Optuna categorical distributions, preserving nominal semantics for width choices while keeping each parameter's value space stable across the study.
+
+Bundle traits summarize target family, layer bucket, attention mode, score bucket, and affected-channel bucket. The bundle itself records the concrete `width_group_choice_ids`, expanded `width_group_ids`, realized group count, affected-channel budget, scores, and score ranks. Reports include `width_group_search_mode`, `width_recipe_bundle_catalog_summary`, and trial-level `width_recipe_*` fields in JSON, CSV, candidate recipes, MLflow summary params, and `qwen-finalist-summary.md`. Runs also write `qwen-width-recipe-bundle-catalog.json`, which records the deterministic catalog summary and the sampled bundles observed during the run.
+
+Recommended starting controls for this mode are the defaults unless a diagnostic run needs a smaller catalog: seed `1347`, catalog target `5000`, hard cap `50000`, per-stratum limit `32`, and ranked selection enabled. Use `SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_TARGET=2000` for short diagnostic jobs and `10000` to `25000` for longer search jobs after the catalog shape has been validated. Ranked selection uses static group scores when available; otherwise the catalog order is seeded and repeatable.
+
 Finalist report intervention summaries show the selected width group IDs, not only the group count. For example, `width mlp keep 0.99 group_ids [layer20-mlp-channel0]` means that exact discovered group was pruned; if a legacy or partial trial record has no `width_group_ids`, the summary falls back to `group_count <n>`.
 
 The CLI and toaster runners expose the same structured constraints:
@@ -260,6 +266,12 @@ The CLI and toaster runners expose the same structured constraints:
 - `--width-group-targets` / `SLM_QWEN_WIDTH_GROUP_TARGETS`
 - `--width-group-max-groups-per-trial` / `SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL`
 - `--width-group-max-groups-per-trial-by-target` / `SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET`
+- `--width-group-search-mode` / `SLM_QWEN_WIDTH_GROUP_SEARCH_MODE`
+- `--width-recipe-bundle-catalog-seed` / `SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_SEED`
+- `--width-recipe-bundle-catalog-target` / `SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_TARGET`
+- `--width-recipe-bundle-catalog-hard-cap` / `SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_HARD_CAP`
+- `--width-recipe-bundle-per-stratum-limit` / `SLM_QWEN_WIDTH_RECIPE_BUNDLE_PER_STRATUM_LIMIT`
+- `--disable-width-recipe-bundle-ranked-selection` / `SLM_QWEN_WIDTH_RECIPE_BUNDLE_RANKED_SELECTION_ENABLED=0`
 - `--width-materialization-policy` / `SLM_QWEN_WIDTH_MATERIALIZATION_POLICY`
 - `--enable-uniform-attention-width-pruning` / `SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED`
 - `--uniform-attention-heads-removed-per-layer` / `SLM_QWEN_UNIFORM_ATTENTION_HEADS_REMOVED_PER_LAYER`
