@@ -1,0 +1,370 @@
+# Qwen Optimization Search Architecture
+
+This document explains the Qwen optimization search process from structural width-group discovery through Optuna NSGA-II execution. It is the maintenance contract for changes that affect search-space construction, legality filtering, stratification, scoring, bundle creation, Optuna decision variables, adaptive search behavior, or search execution semantics.
+
+## Version History
+
+| Version | Date | Issue/PR | Author or change source | Summary | Affected optimization steps |
+| --- | --- | --- | --- | --- | --- |
+| 0.1 | 2026-06-07 | Issue #365 / implementation PR | Codex implementation from issue requirements | Initial architecture document and maintenance contract for Qwen optimization search. | 1-8 |
+
+## Scope
+
+The current Qwen optimizer is a multi-objective search over candidate pruning recipes. The objective tuple is:
+
+```text
+(benchmark_score, latency_p95_seconds)
+```
+
+Optuna maximizes `benchmark_score` and minimizes `latency_p95_seconds`. The production path uses Optuna's `NSGAIISampler`, where NSGA means Non-dominated Sorting Genetic Algorithm. NSGA-II maintains a population of candidate trials, ranks candidates by Pareto dominance, and uses crowding distance to preserve diversity along the quality-latency frontier.
+
+The optimizer must generalize beyond one Qwen configuration. Model-specific facts such as Qwen GQA structure are used as legality checks, not as hard-coded preferences for good recipes. The search should discover useful patterns through measured quality and latency results while avoiding recipes that cannot produce real structural artifacts.
+
+## Step 1: Structural Width-Group Discovery
+
+Purpose: build the raw set of dependency-safe width groups that can be considered for width pruning.
+
+Inputs:
+
+- Qwen model configuration and loaded module shapes.
+- Width targets such as `self_attn` and `mlp`.
+- Runtime settings including `SLM_QWEN_WIDTH_TARGETS`, `SLM_QWEN_WIDTH_GROUP_DISCOVERY_MAX_WORKERS`, and `SLM_QWEN_WIDTH_GROUP_INCLUDE_WEIGHT_MAGNITUDE`.
+
+Outputs:
+
+- `qwen-width-pruning-group-map.json`.
+- Group IDs, target family, layer index, group kind, channel indices, module-channel mappings, optional scores, and an artifact hash.
+
+Important runtime settings:
+
+- `SLM_QWEN_WIDTH_TARGETS`
+- `SLM_QWEN_WIDTH_GROUP_DISCOVERY_MAX_WORKERS`
+- `SLM_QWEN_WIDTH_GROUP_INCLUDE_WEIGHT_MAGNITUDE`
+- `SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY`
+
+Failure modes:
+
+- Model loading fails before discovery.
+- A target family has no discoverable groups.
+- The group map is stale or does not match the model configuration.
+- Optional score generation is requested but cannot produce scores.
+
+Quality impact:
+
+- Discovery defines the raw search universe. Missing legal groups can prevent the optimizer from finding good candidates.
+- Overly broad discovery is acceptable only if later fast legality filters remove non-materializable choices before Optuna sees them.
+
+## Step 2: Fast Legality Filtering
+
+Purpose: remove choices that are invalid for the selected materialization policy before the expensive search starts.
+
+Inputs:
+
+- Raw width-group map.
+- Materialization policy, currently `hf_structural` or `search_safe`.
+- Attention-width feature flags such as `SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED` and `SLM_QWEN_LAYER_LOCAL_ATTENTION_WIDTH_PRUNING_ENABLED`.
+- Dense fallback policy through `SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK`.
+
+Outputs:
+
+- Filtered optimizer-facing width choices.
+- `width_materialization_filter_summary` with raw, filtered, and excluded counts and skipped reasons.
+- Generated structural attention choices when enabled.
+
+Important runtime settings:
+
+- `SLM_QWEN_WIDTH_MATERIALIZATION_POLICY`
+- `SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK`
+- `SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED`
+- `SLM_QWEN_LAYER_LOCAL_ATTENTION_WIDTH_PRUNING_ENABLED`
+- `SLM_QWEN_UNIFORM_ATTENTION_HEADS_REMOVED_PER_LAYER`
+
+Failure modes:
+
+- `hf_structural` filters all requested width choices.
+- Sparse attention choices are present without a structural attention path.
+- GQA attention groups do not form complete materializable units.
+
+Quality impact:
+
+- Fast filtering prevents Optuna trials from wasting quality-gate and materialization time on recipes that cannot produce deployment-grade artifacts.
+- `search_safe` can keep broader exploratory choices, but results that require dense fallback are not deployment-latency evidence.
+
+Sparse attention heads are arbitrary subsets of attention heads within one or more layers. They are unsafe for structural GQA artifacts when they remove only part of a key/value sharing unit. Qwen uses grouped-query attention in the relevant configuration: multiple query heads share key/value projections. A materializable layer-local GQA attention choice must remove a complete KV-sharing unit so q, k, v, and o projection shapes remain consistent.
+
+## Step 3: Width-Group Stratification
+
+Purpose: organize legal groups into semantically useful buckets before catalog generation or sampling.
+
+Inputs:
+
+- Filtered width choices.
+- Target family.
+- Layer index.
+- Optional score and score rank.
+- Affected-channel count.
+- Attention metadata such as uniform attention or layer-local GQA complete-KV-unit mode.
+
+Outputs:
+
+- Strata that can include target family, layer bucket, attention mode, score bucket, and affected-channel bucket.
+
+Important runtime settings:
+
+- `SLM_QWEN_WIDTH_GROUP_LAYER_MIN`
+- `SLM_QWEN_WIDTH_GROUP_LAYER_MAX`
+- `SLM_QWEN_WIDTH_GROUP_TARGETS`
+- `SLM_QWEN_WIDTH_RECIPE_BUNDLE_PER_STRATUM_LIMIT`
+
+Failure modes:
+
+- Strata are too coarse and hide important differences.
+- Strata are too fine and create many buckets with too little evidence.
+- Layer range filters exclude all useful candidates.
+
+Quality impact:
+
+- Stratification gives NSGA-II reusable structure. It lets the optimizer learn that a family of choices is useful instead of treating every recipe as an unrelated string.
+
+Layer bucket and layer index are related but not identical. Layer index is the exact transformer layer. Layer bucket is a coarse positional group such as early, middle, late, or global. Layer buckets let the search observe broad positional trends while preserving exact layer IDs in resolved recipes.
+
+Score bucket groups choices by optional pre-search rank. Affected-channel bucket groups choices by the amount of structure removed, for example single, small, medium, or large. These buckets help separate tiny interventions from aggressive ones.
+
+## Step 4: Optional Heuristic Scoring And Ranking
+
+Purpose: use cheap pre-search signals to rank candidates before expensive quality evaluation.
+
+Inputs:
+
+- Discovered width groups.
+- Static model weights or other local metadata.
+- Settings such as `SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY=weight_magnitude` and `SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET`.
+
+Outputs:
+
+- `score` and `score_rank` on width choices.
+- Optional top-k filtering within target/layer buckets.
+
+Important runtime settings:
+
+- `SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY`
+- `SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET`
+- `SLM_QWEN_WIDTH_RECIPE_BUNDLE_RANKED_SELECTION_ENABLED`
+
+Failure modes:
+
+- Scores are requested but absent.
+- Scores become too influential and remove useful exploratory candidates.
+- Static scores fail to predict actual quality-latency behavior.
+
+Quality impact:
+
+- Scores can exist before optimization because they are computed from model artifacts, not from trial outcomes.
+- Scores should bias catalog ordering and candidate-pool bounds, not replace measured trial results.
+
+## Step 5: Bounded Candidate Pool Selection
+
+Purpose: keep the search space large enough to find useful recipes but small enough for a practical trial budget.
+
+Inputs:
+
+- Stratified legal width choices.
+- Optional rank order.
+- Catalog seed and per-stratum cap.
+- Runtime defaults: seed `1347`, per-stratum cap `32`, ranked selection enabled.
+
+Outputs:
+
+- A deterministic candidate pool used for bundle creation.
+
+Important runtime settings:
+
+- `SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_SEED`
+- `SLM_QWEN_WIDTH_RECIPE_BUNDLE_PER_STRATUM_LIMIT`
+- `SLM_QWEN_WIDTH_RECIPE_BUNDLE_RANKED_SELECTION_ENABLED`
+
+Failure modes:
+
+- Per-stratum caps are too small and remove important candidates.
+- Caps are too large and create a catalog that a 5000-trial job cannot cover well.
+- Seeded order is not stable, making results hard to reproduce.
+
+Quality impact:
+
+- Bounded pools are a fast heuristic prefilter. They should use legality and cheap ranking, not hard-coded model-specific winning parameters.
+- Seeded exploration is needed so unranked or lower-ranked strata still get representation.
+
+## Step 6: Fully Realized Recipe Bundle Creation
+
+Purpose: create concrete width recipes that can be sampled directly.
+
+Inputs:
+
+- Candidate pool from step 5.
+- Width keep ratios.
+- Global and per-target group caps, such as `SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL` and `SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET`.
+- Overlap checks using expanded raw group IDs.
+- Materialization policy.
+
+Outputs:
+
+- Fully realized recipe bundles with stable `width_recipe_bundle_id`.
+- Concrete `width_group_choice_ids` and expanded `width_group_ids`.
+- Bundle metadata: trait key, target family, layer bucket, attention mode, score bucket, affected-channel bucket, realized group count, scores, and score ranks.
+
+Important runtime settings:
+
+- `SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL`
+- `SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET`
+- `SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_TARGET`
+- `SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_HARD_CAP`
+
+Failure modes:
+
+- No eligible bundle exists for a requested target or width budget.
+- Bundles contain overlapping groups.
+- Bundles exceed per-target caps.
+- A bundle uses a choice that was legal for search but not materializable under the current policy.
+
+Quality impact:
+
+- A candidate width group is one selectable structural unit. A fully realized recipe bundle is the complete set of units that will be applied in one trial.
+- Bundles should be "greedy" only in the sense that generation fills a bounded valid catalog deterministically from high-priority and seeded candidates. Greedy catalog creation can fail if it overfills early strata and starves later strata, so catalog summaries and per-stratum limits must be monitored.
+
+Example valid bundles:
+
+- MLP single-layer bundle: `target=mlp`, `layer=middle`, `width_group_choice_ids=[layer20-mlp-channel0]`, `width_group_ids=[layer20-mlp-channel0]`.
+- GQA layer-local attention bundle: `target=self_attn`, `attention=gqa_layer_local_attention`, `width_group_choice_ids=[layer20.self_attn.gqa_kv_unit0]`, `width_group_ids=[layer20-attn-head0, layer20-attn-head1]`.
+- Mixed MLP bundle: `target=mlp`, `width_group_choice_ids=[layer20-mlp-channel0, layer21-mlp-channel0]`, valid only when MLP caps permit two groups.
+
+Example invalid bundles:
+
+- Sparse GQA bundle that removes only `layer20-attn-head0` when that head shares KV projections with another query head.
+- Mixed bundle with the same expanded raw group selected through both a uniform attention choice and a layer-local choice.
+- `self_attn` bundle when per-target cap is `self_attn=0`.
+
+## Step 7: Stable Categorical Optuna NSGA-II Search Variables
+
+Purpose: expose choices to Optuna in a way that preserves categorical meaning and keeps each parameter's value space stable.
+
+Inputs:
+
+- Depth search settings.
+- Width keep ratio settings.
+- Fully realized recipe catalog.
+- Hierarchical trait metadata.
+
+Outputs:
+
+- Stable categorical variables such as `width_target_family`, `width_recipe_trait_key`, and trait-scoped `width_recipe_bundle_id`.
+- Resolved candidate params with exact `width_group_ids`.
+
+Important runtime settings:
+
+- `SLM_QWEN_WIDTH_GROUP_SEARCH_MODE`
+- `SLM_QWEN_WIDTH_KEEP_RATIOS`
+- `SLM_QWEN_WIDTH_KEEP_RATIOS_BY_TARGET`
+- `SLM_QWEN_ADAPTIVE_SEARCH_WEIGHTS_ENABLED`
+
+Failure modes:
+
+- Dynamic categorical value spaces reuse the same parameter name with different choices across trials.
+- Integer indexes are used as surrogates for nominal choices and mislead the sampler about ordering.
+- One flat `recipe_id` categorical becomes too large for NSGA-II to learn useful structure.
+
+Quality impact:
+
+- Nominal categorical semantics matter because width groups and bundles are labels, not ordered numeric values. `bundle_9` is not "near" `bundle_10`.
+- Indexed surrogate sampling is useful as an emergency stability pattern, but it is insufficient long-term because it hides nominal identity behind arbitrary integer order.
+- Flat recipe IDs are weak for very large catalogs because NSGA-II cannot easily preserve or recombine useful structure across unrelated labels.
+- Hierarchical categorical traits help by giving the genetic search stable higher-level building blocks, such as target family or attention mode, while the bundle ID records the exact recipe.
+
+## Step 8: NSGA-II Optimization Execution
+
+Purpose: evaluate candidates and evolve toward the Pareto frontier.
+
+Inputs:
+
+- Stable search-space variables.
+- Optuna `NSGAIISampler`.
+- Trial count, population size, seed, and storage configuration.
+- Quality evaluator, materialization policy, adaptive reject/search states, and latency benchmark settings.
+
+Outputs:
+
+- Completed, failed, and pruned trial records.
+- Pareto frontier and finalist selection.
+- MLflow runs, JSON/CSV reports, Prometheus textfile metrics, and candidate artifacts.
+
+Important runtime settings:
+
+- `SLM_QWEN_MULTI_TRIALS`
+- `SLM_QWEN_OPTUNA_STORAGE_URL`
+- `SLM_QWEN_SEARCH_PARALLELISM`
+- `SLM_QWEN_SEARCH_GPU_DEVICES`
+- `SLM_QWEN_ADAPTIVE_REJECT_LEARNING_ENABLED`
+- `SLM_QWEN_ADAPTIVE_REJECT_PRUNING_ENABLED`
+
+Failure modes:
+
+- Trial budget is too small relative to catalog size.
+- Population size is too small for the number of useful strata.
+- Objective noise causes NSGA-II to preserve poor candidates or discard promising families.
+- Quality-gate rejects dominate a region before enough successful samples exist.
+- Runtime failures are misclassified as search evidence.
+
+Quality impact:
+
+- NSGA-II can succeed when the catalog has reusable structure, enough population diversity, and enough trials to revisit promising regions.
+- NSGA-II can fail when the catalog is effectively random labels, when half the catalog is never sampled in a fixed trial budget, or when legal but poor candidates dominate early generations.
+
+The current Qwen multi-objective path uses a small bounded population relative to trial count. Population size controls how many candidates participate in each generation. With a population of 8 and 5000 trials, the sampler can run many generations but only sees recipes it actually samples. If the catalog contains 10000 recipe bundles and the job runs 5000 trials, at least half the catalog will never be directly evaluated. Which unseen candidates are skipped is influenced by the sampler and seed; it is not proof that skipped candidates are bad.
+
+## 5000-Trial / 10000-Recipe Examples
+
+Successful case:
+
+- The catalog has 10000 bundles, but traits divide it into meaningful groups.
+- Early trials find that middle-layer MLP small-channel bundles retain quality and improve latency.
+- NSGA-II preserves those traits, recombines them with adjacent layer buckets and keep ratios, and explores enough nearby bundles to improve the Pareto frontier.
+- The final 5000 trials do not cover every recipe, but they cover enough useful regions to produce strong finalists.
+
+Failing case:
+
+- The catalog is a flat list of 10000 opaque recipe IDs.
+- Early random samples overrepresent high-reject attention choices.
+- NSGA-II has little structure to recombine, so later generations keep sampling labels with weak relation to prior outcomes.
+- Good attention or MLP bundles exist but are never sampled because the fixed 5000-trial budget covers only part of the catalog.
+
+Mixed case:
+
+- Trait-level structure is useful, but the population is too small relative to the number of high-value strata.
+- NSGA-II learns a few good families but loses diversity and converges too early.
+- Increasing catalog quality, reducing catalog size, or increasing population size can help more than simply increasing trial count.
+
+## Default Tuning Guidance
+
+Use these as starting defaults, not model-specific constants:
+
+- Catalog mode: keep `structured` unless a run is explicitly validating `prefiltered_categorical_bundles`.
+- Bundle seed: `1347` for repeatability.
+- Diagnostic catalog target: `2000` to `5000`.
+- Longer search catalog target: `10000` to `25000` after diagnostics confirm legal bundle diversity.
+- Hard cap: `50000`.
+- Per-stratum cap: `16` to `64`, with `32` as the default.
+- Ranked selection: enabled when trustworthy scores exist; disable it when static scores are absent or suspected to overfit.
+- 5000-trial jobs: keep catalog size close enough that important strata receive repeated samples. A 10000-bundle catalog can still work if traits are meaningful, but the job will not evaluate every bundle.
+- Population size: increase when there are many meaningful strata and diversity is collapsing; keep it modest when trial count is low because large populations delay generational pressure.
+
+## Operating And Maintenance Contract
+
+Every optimization change should update this document when it changes any step in the eight-step process. The version table entry should name the issue and PR, summarize the behavioral change, and list the affected steps.
+
+When reviewing changes, check:
+
+- Whether new search variables preserve categorical semantics.
+- Whether legality checks happen before Optuna sees invalid choices.
+- Whether materialization policy is reflected in the search space, reports, and runbooks.
+- Whether reported `width_group_ids` are the concrete deployed intervention.
+- Whether adaptive search feedback is using true quality/search evidence rather than runtime infrastructure failures.
+- Whether catalog size and population-size guidance still match observed job behavior.
