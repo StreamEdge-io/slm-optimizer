@@ -11,6 +11,9 @@ tasks="${SLM_QWEN_TINYBENCH_TASKS:-tinyBenchmarks}"
 device="${SLM_QWEN_MULTI_DEVICE:-cuda}"
 benchmark_iterations="${SLM_QWEN_BENCHMARK_ITERATIONS:-3}"
 benchmark_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
+search_benchmark_iterations="${SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS:-$benchmark_iterations}"
+search_benchmark_warmup_iterations="${SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS:-1}"
+search_benchmark_tokens="${SLM_QWEN_SEARCH_BENCHMARK_MAX_NEW_TOKENS:-$benchmark_tokens}"
 baseline_gpu_devices="${SLM_QWEN_BASELINE_GPU_DEVICES:-}"
 baseline_max_parallelism="${SLM_QWEN_BASELINE_MAX_PARALLELISM:-2}"
 benchmark_gpu_devices="${SLM_QWEN_BENCHMARK_GPU_DEVICES:-}"
@@ -115,6 +118,9 @@ Environment:
   SLM_QWEN_LAYER_LOCAL_ATTENTION_WIDTH_PRUNING_ENABLED Set to 1 to expose layer-local complete-KV-unit attention choices. Default: 0
   SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK Set to 1 for smoke-only dense width artifact materialization.
   SLM_QWEN_BENCHMARK_ITERATIONS      Latency benchmark iterations. Default: 3
+  SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS Search proxy latency iterations. Default: SLM_QWEN_BENCHMARK_ITERATIONS
+  SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS Search proxy latency warmup iterations. Default: 1
+  SLM_QWEN_SEARCH_BENCHMARK_MAX_NEW_TOKENS Search proxy latency max_new_tokens. Default: SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS
   SLM_QWEN_BASELINE_GPU_DEVICES      Optional comma-separated GPU IDs for parallel baseline accuracy/latency benchmarking.
   SLM_QWEN_BASELINE_MAX_PARALLELISM  Max concurrent baseline workers. Default: 2
   SLM_QWEN_BENCHMARK_GPU_DEVICES     Optional comma-separated GPU IDs for parallel finalist benchmarking.
@@ -302,6 +308,9 @@ args=(
   --width-group-discovery-order "$width_group_discovery_order"
   --benchmark-iterations "$benchmark_iterations"
   --benchmark-max-new-tokens "$benchmark_tokens"
+  --search-benchmark-iterations "$search_benchmark_iterations"
+  --search-benchmark-warmup-iterations "$search_benchmark_warmup_iterations"
+  --search-benchmark-max-new-tokens "$search_benchmark_tokens"
   --baseline-max-parallelism "$baseline_max_parallelism"
   --benchmark-max-parallelism "$benchmark_max_parallelism"
   --materialization-policy "$materialization_policy"
