@@ -371,6 +371,9 @@ def fake_rejected_quality_report():
                 search_tokens_per_second=100.0,
                 search_benchmark_iterations=3,
                 search_benchmark_warmup_iterations=1,
+                search_generated_tokens=0,
+                search_latency_skipped=True,
+                search_latency_skip_reason="quality_gate_rejected",
             ),
         ),
     )
@@ -6141,6 +6144,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(report.failure_details["category"], "quality_gate")
         self.assertEqual(report.metrics["failure.quality_gate_rejection"], 1.0)
         self.assertEqual(report.metrics["failure.pruning_runtime_exception"], 0.0)
+        self.assertEqual(report.metrics["search.latency_skipped"], 1.0)
+        self.assertEqual(report.metrics["search.latency_skip_reason.quality_gate_rejected"], 1.0)
 
     def test_adaptive_reject_distribution_tracks_layer_and_width_group_rejects(self):
         params = {

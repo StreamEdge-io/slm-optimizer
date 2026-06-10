@@ -1023,7 +1023,7 @@ Summary MLflow runs include `slm.run_status`, `slm.failed_count`, `slm.completed
 - `adaptive.reject_learning.pruned_region_count`
 - `adaptive.reject_learning.highest_risk_reject_rate`
 
-Heldout loss/perplexity is diagnostic telemetry only and is not the task-quality objective.
+Heldout loss/perplexity is diagnostic telemetry only and is not the task-quality objective. During search, heldout loss is evaluated before generation latency. Candidates that fail the quality gate skip search generation latency benchmarking by default and record `search.latency_skipped=1`, `search.latency_skip_reason.quality_gate_rejected=1`, and a `quality_gate_rejection` failure classification instead of emitting fake search latency measurements. Accepted candidates continue to record `search.latency_p50_seconds`, `search.latency_p95_seconds`, generated tokens, throughput, and use the masked search p95 latency as the lean-mode latency objective until finalist deployment benchmarking replaces it.
 
 ## Observability interpretation
 
