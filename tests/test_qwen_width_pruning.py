@@ -4,6 +4,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -12,6 +13,7 @@ import torch
 from slm_optimizer.optimization.qwen_width_pruning import (
     QwenWidthPruningGroup,
     QwenWidthPruningGroupMap,
+    _default_discovery_cache_dir,
     discover_qwen_width_pruning_groups,
     discover_qwen_width_pruning_groups_with_cache,
     load_qwen_width_group_map,
@@ -352,6 +354,22 @@ class QwenWidthPruningGroupDiscoveryTests(unittest.TestCase):
             self.assertEqual(attention.source, "cpu")
             self.assertNotEqual(mlp.cache_path, attention.cache_path)
             self.assertEqual(len(list(cache_dir.glob("qwen-width-pruning-group-map.*.json"))), 2)
+
+    def test_default_discovery_cache_dir_prefers_standard_hf_hub_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = {
+                "HF_HUB_CACHE": str(root / "standard-hub-cache"),
+                "HUGGINGFACE_HUB_CACHE": str(root / "deprecated-hub-cache"),
+                "HF_HOME": str(root / "hf-home"),
+            }
+            with mock.patch.dict("os.environ", env, clear=False):
+                cache_dir = _default_discovery_cache_dir("Qwen/Qwen2-1.5B")
+
+            self.assertEqual(
+                cache_dir,
+                root / "standard-hub-cache" / "models--Qwen--Qwen2-1.5B" / "slm-optimizer" / "width-discovery",
+            )
 
 def _scalar_group_score(modules, channel_indices):
     values = []

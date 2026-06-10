@@ -751,7 +751,7 @@ def _default_discovery_cache_dir(model_id: str) -> Path:
     model_path = Path(str(model_id)).expanduser()
     if model_path.exists():
         return model_path / "slm-optimizer" / "width-discovery"
-    hub_cache = os.environ.get("HUGGINGFACE_HUB_CACHE")
+    hub_cache = os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE")
     if hub_cache:
         hub_root = Path(hub_cache).expanduser()
     else:
