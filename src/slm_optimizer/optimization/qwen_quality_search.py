@@ -80,6 +80,7 @@ class QwenQualitySearchConfig:
     benchmark_warmup_iterations: int = 1
     benchmark_iterations: int = 3
     benchmark_max_new_tokens: int = 16
+    reject_latency_sample_rate: float = 0.0
     width_group_discovery_enabled: bool = True
     width_group_discovery_max_workers: int | None = None
     width_group_include_weight_magnitude: bool = False
@@ -119,6 +120,8 @@ class QwenCandidateQualityResult:
     search_benchmark_iterations: int
     search_benchmark_warmup_iterations: int
     search_generated_tokens: int = 0
+    search_latency_skipped: bool = False
+    search_latency_skip_reason: str = ""
     width_group_ids: tuple[str, ...] = ()
     width_mask_metadata: Mapping[str, object] = field(default_factory=dict)
     mlflow: Mapping[str, object] = field(default_factory=dict)
@@ -142,6 +145,8 @@ class QwenCandidateQualityResult:
             "search_benchmark_iterations": self.search_benchmark_iterations,
             "search_benchmark_warmup_iterations": self.search_benchmark_warmup_iterations,
             "search_generated_tokens": self.search_generated_tokens,
+            "search_latency_skipped": self.search_latency_skipped,
+            "search_latency_skip_reason": self.search_latency_skip_reason,
             "width_mask_metadata": dict(self.width_mask_metadata),
             "mlflow": dict(self.mlflow),
         }
@@ -161,6 +166,7 @@ class QwenQualitySearchReport:
     wall_clock_seconds: float
     candidates: tuple[QwenCandidateQualityResult, ...]
     width_pruning_group_map: Mapping[str, object] | None = None
+    prompt_cache: Mapping[str, object] = field(default_factory=dict)
     failure_modes: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
@@ -177,6 +183,7 @@ class QwenQualitySearchReport:
             "wall_clock_seconds": self.wall_clock_seconds,
             "candidates": [candidate.to_dict() for candidate in self.candidates],
             "width_pruning_group_map": dict(self.width_pruning_group_map) if self.width_pruning_group_map else None,
+            "prompt_cache": dict(self.prompt_cache),
             "failure_modes": list(self.failure_modes),
         }
 
@@ -206,6 +213,14 @@ class AppliedQwenMasks:
 
 
 @dataclass
+class _ResidentPromptBatch:
+    prompts: tuple[str, ...]
+    padding_side: str | None
+    batch: Mapping[str, Any]
+    labels: Any | None = None
+
+
+@dataclass
 class QwenResidentQualityEvaluator:
     """Long-lived Qwen runtime for lean search across many masked candidates."""
 
@@ -216,6 +231,8 @@ class QwenResidentQualityEvaluator:
     device: str
     base_loss: float
     base_perplexity: float
+    heldout_batch: _ResidentPromptBatch
+    benchmark_batch: _ResidentPromptBatch
     width_group_map: QwenWidthPruningGroupMap | None = None
 
     @classmethod
@@ -241,7 +258,29 @@ class QwenResidentQualityEvaluator:
         model.to(device)
         model.eval()
         width_group_map = _discover_width_group_map(config, model)
-        base_loss = _heldout_next_token_loss(torch, model, tokenizer, config.heldout_prompts, device)
+        heldout_batch = _prepare_prompt_batch(
+            torch,
+            tokenizer,
+            config.heldout_prompts,
+            device,
+            include_labels=True,
+        )
+        benchmark_batch = _prepare_prompt_batch(
+            torch,
+            tokenizer,
+            config.benchmark_prompts,
+            device,
+            padding_side="left",
+            include_labels=False,
+        )
+        base_loss = _heldout_next_token_loss(
+            torch,
+            model,
+            tokenizer,
+            config.heldout_prompts,
+            device,
+            prompt_batch=heldout_batch,
+        )
         return cls(
             config=config,
             torch=torch,
@@ -250,6 +289,8 @@ class QwenResidentQualityEvaluator:
             device=device,
             base_loss=base_loss,
             base_perplexity=_perplexity(base_loss),
+            heldout_batch=heldout_batch,
+            benchmark_batch=benchmark_batch,
             width_group_map=width_group_map,
         )
 
@@ -261,6 +302,8 @@ class QwenResidentQualityEvaluator:
             candidate.validate()
 
         max_loss = self.base_loss * config.max_candidate_loss
+        heldout_batch = self._heldout_batch_for(config)
+        benchmark_batch = self._benchmark_batch_for(config)
         results: list[QwenCandidateQualityResult] = []
         for candidate in config.candidates:
             with apply_qwen_pruning_masks(
@@ -276,17 +319,31 @@ class QwenResidentQualityEvaluator:
                     self.tokenizer,
                     config.heldout_prompts,
                     self.device,
-                )
-                search_latencies, search_generated_tokens = _masked_generation_latency(
-                    self.torch,
-                    self.model,
-                    self.tokenizer,
-                    config,
-                    self.device,
+                    prompt_batch=heldout_batch,
                 )
                 candidate_perplexity = _perplexity(candidate_loss)
                 loss_regression = (candidate_loss - self.base_loss) / self.base_loss if self.base_loss else math.inf
                 accepted = candidate_loss <= max_loss
+                search_latency_skipped = False
+                search_latency_skip_reason = ""
+                if accepted or _should_benchmark_rejected_candidate(config, candidate):
+                    search_latencies, search_generated_tokens = _masked_generation_latency(
+                        self.torch,
+                        self.model,
+                        self.tokenizer,
+                        config,
+                        self.device,
+                        prompt_batch=benchmark_batch,
+                    )
+                    search_benchmark_iterations = config.benchmark_iterations
+                    search_benchmark_warmup_iterations = config.benchmark_warmup_iterations
+                else:
+                    search_latencies = []
+                    search_generated_tokens = 0
+                    search_benchmark_iterations = 0
+                    search_benchmark_warmup_iterations = 0
+                    search_latency_skipped = True
+                    search_latency_skip_reason = "quality_gate_rejected"
                 mlflow_payload: Mapping[str, object] = {}
                 if accepted:
                     mlflow_payload = _log_candidate_to_mlflow(
@@ -317,9 +374,11 @@ class QwenResidentQualityEvaluator:
                     search_latency_p50_seconds=round(_percentile(search_latencies, 50), 6),
                     search_latency_p95_seconds=round(_percentile(search_latencies, 95), 6),
                     search_tokens_per_second=round(_tokens_per_second(search_generated_tokens, search_latencies), 6),
-                    search_benchmark_iterations=config.benchmark_iterations,
-                    search_benchmark_warmup_iterations=config.benchmark_warmup_iterations,
+                    search_benchmark_iterations=search_benchmark_iterations,
+                    search_benchmark_warmup_iterations=search_benchmark_warmup_iterations,
                     search_generated_tokens=int(search_generated_tokens),
+                    search_latency_skipped=search_latency_skipped,
+                    search_latency_skip_reason=search_latency_skip_reason,
                     width_mask_metadata=masks.width_mask_metadata,
                     mlflow=mlflow_payload,
                 )
@@ -338,9 +397,38 @@ class QwenResidentQualityEvaluator:
             wall_clock_seconds=round(time.monotonic() - start, 6),
             candidates=tuple(results),
             width_pruning_group_map=_group_map_report_payload(self.width_group_map),
+            prompt_cache={
+                "heldout_prompts_reused": heldout_batch is self.heldout_batch,
+                "benchmark_prompts_reused": benchmark_batch is self.benchmark_batch,
+                "heldout_prompt_count": len(config.heldout_prompts),
+                "benchmark_prompt_count": len(config.benchmark_prompts),
+            },
         )
         _write_report(config.output_dir, report)
         return report
+
+    def _heldout_batch_for(self, config: QwenQualitySearchConfig) -> _ResidentPromptBatch:
+        if tuple(config.heldout_prompts) == self.heldout_batch.prompts:
+            return self.heldout_batch
+        return _prepare_prompt_batch(
+            self.torch,
+            self.tokenizer,
+            config.heldout_prompts,
+            self.device,
+            include_labels=True,
+        )
+
+    def _benchmark_batch_for(self, config: QwenQualitySearchConfig) -> _ResidentPromptBatch:
+        if tuple(config.benchmark_prompts) == self.benchmark_batch.prompts:
+            return self.benchmark_batch
+        return _prepare_prompt_batch(
+            self.torch,
+            self.tokenizer,
+            config.benchmark_prompts,
+            self.device,
+            padding_side="left",
+            include_labels=False,
+        )
 
 
 def run_qwen_quality_search(config: QwenQualitySearchConfig | None = None) -> QwenQualitySearchReport:
@@ -432,6 +520,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-loss-regression", type=float, default=0.05)
     parser.add_argument("--benchmark-iterations", type=int, default=3)
     parser.add_argument("--benchmark-max-new-tokens", type=int, default=16)
+    parser.add_argument("--reject-latency-sample-rate", type=float, default=0.0)
     parser.add_argument("--mlflow-tracking-uri")
     parser.add_argument("--mlflow-experiment-name", default="qwen-quality-search")
     args = parser.parse_args(argv)
@@ -445,6 +534,7 @@ def main(argv: list[str] | None = None) -> int:
             max_loss_regression=args.max_loss_regression,
             benchmark_iterations=args.benchmark_iterations,
             benchmark_max_new_tokens=args.benchmark_max_new_tokens,
+            reject_latency_sample_rate=args.reject_latency_sample_rate,
             mlflow_tracking_uri=args.mlflow_tracking_uri,
             mlflow_experiment_name=args.mlflow_experiment_name,
         )
@@ -453,13 +543,52 @@ def main(argv: list[str] | None = None) -> int:
     return 0 if not report.failure_modes else 1
 
 
-def _heldout_next_token_loss(torch: Any, model: Any, tokenizer: Any, prompts: Sequence[str], device: str) -> float:
-    batch = tokenizer(tuple(prompts), return_tensors="pt", padding=True)
+def _prepare_prompt_batch(
+    torch: Any,
+    tokenizer: Any,
+    prompts: Sequence[str],
+    device: str,
+    *,
+    padding_side: str | None = None,
+    include_labels: bool = False,
+) -> _ResidentPromptBatch:
+    has_padding_side = hasattr(tokenizer, "padding_side")
+    original_padding_side = getattr(tokenizer, "padding_side", None)
+    if padding_side is not None and has_padding_side:
+        tokenizer.padding_side = padding_side
+    try:
+        batch = tokenizer(tuple(prompts), return_tensors="pt", padding=True)
+    finally:
+        if padding_side is not None and has_padding_side:
+            tokenizer.padding_side = original_padding_side
     batch = {key: value.to(device) for key, value in batch.items()}
-    labels = batch["input_ids"].clone()
-    pad_token_id = getattr(tokenizer, "pad_token_id", None)
-    if pad_token_id is not None:
-        labels[labels == pad_token_id] = -100
+    labels = None
+    if include_labels:
+        labels = batch["input_ids"].clone()
+        pad_token_id = getattr(tokenizer, "pad_token_id", None)
+        if pad_token_id is not None:
+            labels[labels == pad_token_id] = -100
+    return _ResidentPromptBatch(
+        prompts=tuple(prompts),
+        padding_side=padding_side,
+        batch=batch,
+        labels=labels,
+    )
+
+
+def _heldout_next_token_loss(
+    torch: Any,
+    model: Any,
+    tokenizer: Any,
+    prompts: Sequence[str],
+    device: str,
+    *,
+    prompt_batch: _ResidentPromptBatch | None = None,
+) -> float:
+    if prompt_batch is None:
+        prompt_batch = _prepare_prompt_batch(torch, tokenizer, prompts, device, include_labels=True)
+    batch = dict(prompt_batch.batch)
+    labels = prompt_batch.labels.clone() if prompt_batch.labels is not None else batch["input_ids"].clone()
     with torch.no_grad():
         outputs = model(**batch, labels=labels)
     return float(outputs.loss.detach().cpu().item())
@@ -471,6 +600,8 @@ def _masked_generation_latency(
     tokenizer: Any,
     config: QwenQualitySearchConfig,
     device: str,
+    *,
+    prompt_batch: _ResidentPromptBatch | None = None,
 ) -> tuple[list[float], int]:
     benchmark_config = _SearchLatencyBenchmarkConfig(
         prompts=config.benchmark_prompts,
@@ -483,7 +614,12 @@ def _masked_generation_latency(
         tokenizer.padding_side = "left"
     try:
         latencies, generated_tokens, _generation_start_allocated = _run_generate_benchmark(
-            torch, model, tokenizer, benchmark_config, device
+            torch,
+            model,
+            tokenizer,
+            benchmark_config,
+            device,
+            prepared_batch=None if prompt_batch is None else prompt_batch.batch,
         )
         return latencies, generated_tokens
     finally:
@@ -509,6 +645,17 @@ class _SearchLatencyBenchmarkConfig:
 def _tokens_per_second(generated_tokens: int, latencies: Sequence[float]) -> float:
     total_latency = sum(latencies)
     return generated_tokens / total_latency if total_latency else 0.0
+
+
+def _should_benchmark_rejected_candidate(config: QwenQualitySearchConfig, candidate: QwenPruningMaskSpec) -> bool:
+    sample_rate = float(config.reject_latency_sample_rate)
+    if sample_rate <= 0.0:
+        return False
+    if sample_rate >= 1.0:
+        return True
+    digest = hashlib.sha256(f"{config.run_id}:{candidate.candidate_id}".encode("utf-8")).hexdigest()
+    bucket = int(digest[:8], 16) / float(0xFFFFFFFF)
+    return bucket < sample_rate
 
 
 def _log_candidate_to_mlflow(
@@ -839,6 +986,8 @@ def _validate_quality_config(config: QwenQualitySearchConfig) -> None:
         raise ValueError("benchmark_max_new_tokens must be positive")
     if not config.benchmark_prompts:
         raise ValueError("benchmark_prompts cannot be empty")
+    if not 0.0 <= float(config.reject_latency_sample_rate) <= 1.0:
+        raise ValueError("reject_latency_sample_rate must be in [0.0, 1.0]")
     if config.width_group_discovery_cache_mode not in DISCOVERY_CACHE_MODES:
         raise ValueError(f"width_group_discovery_cache_mode must be one of {', '.join(DISCOVERY_CACHE_MODES)}")
     for source in config.width_group_discovery_order:

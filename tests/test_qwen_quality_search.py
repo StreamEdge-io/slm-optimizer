@@ -13,6 +13,7 @@ import torch
 from slm_optimizer.optimization.qwen_quality_search import (
     QwenPruningMaskSpec,
     QwenQualitySearchConfig,
+    QwenResidentQualityEvaluator,
     apply_qwen_pruning_masks,
     run_qwen_quality_search,
 )
@@ -95,6 +96,7 @@ class TinyQwen(torch.nn.Module):
 class TinyTokenizer:
     load_kwargs = {}
     load_count = 0
+    call_count = 0
     padding_sides = []
     pad_token_id = 0
 
@@ -105,10 +107,12 @@ class TinyTokenizer:
     def from_pretrained(cls, *args, **kwargs):
         cls.load_kwargs = dict(kwargs)
         cls.load_count += 1
+        cls.call_count = 0
         cls.padding_sides = []
         return cls()
 
     def __call__(self, prompts, return_tensors=None, padding=False):
+        self.__class__.call_count += 1
         self.__class__.padding_sides.append(self.padding_side)
         batch = len(tuple(prompts))
         return {
@@ -137,7 +141,13 @@ class QwenQualitySearchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, mock.patch(
             "slm_optimizer.optimization.qwen_quality_search._require_hf_runtime",
             return_value=(torch, TinyTokenizer, TinyQwen),
-        ):
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_quality_search._run_generate_benchmark",
+            wraps=__import__(
+                "slm_optimizer.optimization.qwen_quality_search",
+                fromlist=["_run_generate_benchmark"],
+            )._run_generate_benchmark,
+        ) as benchmark_mock:
             report = run_qwen_quality_search(
                 QwenQualitySearchConfig(
                     run_id="quality-search",
@@ -166,10 +176,84 @@ class QwenQualitySearchTests(unittest.TestCase):
         self.assertEqual(payload["candidates"][0]["width_targets"], ["self_attn", "mlp"])
         self.assertEqual(payload["width_pruning_group_map"]["group_count"], 12)
         self.assertTrue(group_map_written)
+        self.assertEqual(payload["prompt_cache"]["heldout_prompts_reused"], True)
+        self.assertEqual(payload["prompt_cache"]["benchmark_prompts_reused"], True)
         self.assertEqual(payload["candidates"][0]["search_benchmark_iterations"], 3)
         self.assertGreater(payload["candidates"][0]["search_generated_tokens"], 0)
+        self.assertFalse(payload["candidates"][0]["search_latency_skipped"])
         self.assertIn("search_latency_p95_seconds", payload["candidates"][0])
-        self.assertEqual(TinyTokenizer.padding_sides, ["right", "right", "left", "right", "left"])
+        self.assertEqual(payload["candidates"][1]["search_benchmark_iterations"], 0)
+        self.assertEqual(payload["candidates"][1]["search_generated_tokens"], 0)
+        self.assertTrue(payload["candidates"][1]["search_latency_skipped"])
+        self.assertEqual(payload["candidates"][1]["search_latency_skip_reason"], "quality_gate_rejected")
+        self.assertEqual(benchmark_mock.call_count, 1)
+        self.assertEqual(TinyTokenizer.call_count, 2)
+        self.assertEqual(TinyTokenizer.padding_sides, ["right", "left"])
+
+    def test_resident_quality_search_reuses_cached_prompt_batches(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_quality_search._require_hf_runtime",
+            return_value=(torch, TinyTokenizer, TinyQwen),
+        ):
+            evaluator = QwenResidentQualityEvaluator.from_config(
+                QwenQualitySearchConfig(
+                    run_id="quality-search-cache",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    local_files_only=True,
+                )
+            )
+            TinyTokenizer.call_count = 0
+            report = evaluator.evaluate(
+                QwenQualitySearchConfig(
+                    run_id="quality-search-cache",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    local_files_only=True,
+                    candidates=(
+                        QwenPruningMaskSpec(candidate_id="candidate-a", width_keep_ratio=0.95),
+                        QwenPruningMaskSpec(candidate_id="candidate-b", width_keep_ratio=0.90),
+                    ),
+                )
+            )
+
+        self.assertEqual(TinyTokenizer.call_count, 0)
+        self.assertTrue(report.prompt_cache["heldout_prompts_reused"])
+        self.assertTrue(report.prompt_cache["benchmark_prompts_reused"])
+        self.assertEqual(len(report.candidates), 2)
+
+    def test_reject_latency_sampling_can_benchmark_rejected_candidates(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_quality_search._require_hf_runtime",
+            return_value=(torch, TinyTokenizer, TinyQwen),
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_quality_search._run_generate_benchmark",
+            wraps=__import__(
+                "slm_optimizer.optimization.qwen_quality_search",
+                fromlist=["_run_generate_benchmark"],
+            )._run_generate_benchmark,
+        ) as benchmark_mock:
+            report = run_qwen_quality_search(
+                QwenQualitySearchConfig(
+                    run_id="quality-search-reject-sampling",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    local_files_only=True,
+                    max_loss_regression=0.05,
+                    reject_latency_sample_rate=1.0,
+                    candidates=(
+                        QwenPruningMaskSpec(candidate_id="accepted", width_keep_ratio=0.95),
+                        QwenPruningMaskSpec(candidate_id="rejected", width_keep_ratio=0.50),
+                    ),
+                )
+            )
+
+        self.assertEqual(report.accepted_count, 1)
+        self.assertEqual(report.rejected_count, 1)
+        self.assertEqual(benchmark_mock.call_count, 2)
+        self.assertFalse(report.candidates[1].search_latency_skipped)
+        self.assertEqual(report.candidates[1].search_benchmark_iterations, 3)
+        self.assertGreater(report.candidates[1].search_generated_tokens, 0)
 
     def test_accepted_candidate_creates_mlflow_run_when_tracking_is_configured(self):
         mlflow = mock.MagicMock()

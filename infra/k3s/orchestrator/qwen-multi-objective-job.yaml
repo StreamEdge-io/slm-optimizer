@@ -213,6 +213,7 @@ spec:
                 --search-benchmark-iterations "$SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS" \
                 --search-benchmark-warmup-iterations "$SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS" \
                 --search-benchmark-max-new-tokens "$SLM_QWEN_SEARCH_BENCHMARK_MAX_NEW_TOKENS" \
+                --search-workers-per-gpu "$SLM_QWEN_SEARCH_WORKERS_PER_GPU" \
                 --benchmark-iterations "$SLM_QWEN_BENCHMARK_ITERATIONS" \
                 --benchmark-max-new-tokens "$SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS" \
                 --benchmark-torch-dtype "$SLM_QWEN_BENCHMARK_TORCH_DTYPE" \
@@ -403,6 +404,8 @@ spec:
               value: "__SEARCH_GPU_DEVICES__"
             - name: SLM_QWEN_SEARCH_PARALLELISM
               value: "__SEARCH_PARALLELISM__"
+            - name: SLM_QWEN_SEARCH_WORKERS_PER_GPU
+              value: "__SEARCH_WORKERS_PER_GPU__"
             - name: SLM_QWEN_BASELINE_GPU_DEVICES
               value: "__BASELINE_GPU_DEVICES__"
             - name: SLM_QWEN_BASELINE_MAX_PARALLELISM
