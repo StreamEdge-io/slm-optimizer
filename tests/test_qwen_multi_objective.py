@@ -7733,7 +7733,14 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertTrue(tradeoff[0]["latency_claim_ready"])
         self.assertEqual(tradeoff[0]["latency_semantics"], "generation_complete")
         self.assertEqual(tradeoff[0]["generation_max_tokens"], 64)
+        self.assertEqual(tradeoff[0]["generation_benchmark_iterations"], 10)
         self.assertEqual(tradeoff[0]["generation_benchmark_warmup_iterations"], 1)
+        self.assertEqual(tradeoff[0]["search_generation_max_tokens"], 16)
+        self.assertEqual(tradeoff[0]["search_generation_benchmark_iterations"], 2)
+        self.assertEqual(tradeoff[0]["search_generation_benchmark_warmup_iterations"], 0)
+        self.assertEqual(tradeoff[0]["deployment_generation_max_tokens"], 64)
+        self.assertEqual(tradeoff[0]["deployment_generation_benchmark_iterations"], 10)
+        self.assertEqual(tradeoff[0]["deployment_generation_benchmark_warmup_iterations"], 1)
         self.assertEqual(tradeoff[0]["latency_calibration_error_percent"], -19.354839)
         self.assertTrue(
             any(
