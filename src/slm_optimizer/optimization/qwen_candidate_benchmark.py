@@ -335,11 +335,15 @@ def _run_generate_benchmark(
     tokenizer: Any,
     config: QwenCandidateBenchmarkConfig,
     device: str,
+    prepared_batch: Mapping[str, Any] | None = None,
 ) -> tuple[list[float], int, float]:
     if device == "cuda":
         torch.cuda.reset_peak_memory_stats()
-    batch = tokenizer(tuple(config.prompts), return_tensors="pt", padding=True)
-    batch = {key: value.to(device) for key, value in batch.items()}
+    if prepared_batch is None:
+        batch = tokenizer(tuple(config.prompts), return_tensors="pt", padding=True)
+        batch = {key: value.to(device) for key, value in batch.items()}
+    else:
+        batch = dict(prepared_batch)
     generation_start_allocated, _generation_start_reserved = _gpu_memory_mb(torch, device)
     for _ in range(config.warmup_iterations):
         with torch.no_grad():
