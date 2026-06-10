@@ -82,6 +82,7 @@ benchmark_max_new_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
 benchmark_torch_dtype="${SLM_QWEN_BENCHMARK_TORCH_DTYPE:-auto}"
 search_gpu_devices="${SLM_QWEN_SEARCH_GPU_DEVICES:-}"
 search_parallelism="${SLM_QWEN_SEARCH_PARALLELISM:-}"
+search_workers_per_gpu="${SLM_QWEN_SEARCH_WORKERS_PER_GPU:-1}"
 baseline_gpu_devices="${SLM_QWEN_BASELINE_GPU_DEVICES:-}"
 baseline_max_parallelism="${SLM_QWEN_BASELINE_MAX_PARALLELISM:-}"
 benchmark_gpu_devices="${SLM_QWEN_BENCHMARK_GPU_DEVICES:-}"
@@ -218,6 +219,7 @@ Environment:
   SLM_QWEN_KD_MLFLOW_LOG_INTERVAL      Log KD loss to MLflow every N epochs and always final epoch. Default: 1
   SLM_QWEN_SEARCH_GPU_DEVICES          Comma-separated in-pod CUDA ordinals for parallel search workers. Default: derived from requested GPU count
   SLM_QWEN_SEARCH_PARALLELISM          Max concurrent search trials. Default: requested GPU count
+  SLM_QWEN_SEARCH_WORKERS_PER_GPU      Max search workers assigned to each configured GPU. Default: 1
   SLM_QWEN_BASELINE_GPU_DEVICES        Optional comma-separated in-pod CUDA ordinals for parallel baseline accuracy/latency workers.
   SLM_QWEN_BASELINE_MAX_PARALLELISM    Max concurrent baseline workers. Default: requested GPU count
   SLM_QWEN_BENCHMARK_GPU_DEVICES       Optional comma-separated in-pod CUDA ordinals for parallel finalist benchmarking.
@@ -445,6 +447,7 @@ sed \
   -e "s|__BENCHMARK_TORCH_DTYPE__|$benchmark_torch_dtype|g" \
   -e "s|__SEARCH_GPU_DEVICES__|$search_gpu_devices|g" \
   -e "s|__SEARCH_PARALLELISM__|$search_parallelism|g" \
+  -e "s|__SEARCH_WORKERS_PER_GPU__|$search_workers_per_gpu|g" \
   -e "s|__BASELINE_GPU_DEVICES__|$baseline_gpu_devices|g" \
   -e "s|__BASELINE_MAX_PARALLELISM__|$baseline_max_parallelism|g" \
   -e "s|__BENCHMARK_GPU_DEVICES__|$benchmark_gpu_devices|g" \
