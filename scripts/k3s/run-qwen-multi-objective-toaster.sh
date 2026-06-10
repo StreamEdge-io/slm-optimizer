@@ -12,9 +12,9 @@ device="${SLM_QWEN_MULTI_DEVICE:-cuda}"
 benchmark_iterations="${SLM_QWEN_BENCHMARK_ITERATIONS:-3}"
 benchmark_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
 baseline_gpu_devices="${SLM_QWEN_BASELINE_GPU_DEVICES:-}"
-baseline_max_parallelism="${SLM_QWEN_BASELINE_MAX_PARALLELISM:-1}"
+baseline_max_parallelism="${SLM_QWEN_BASELINE_MAX_PARALLELISM:-2}"
 benchmark_gpu_devices="${SLM_QWEN_BENCHMARK_GPU_DEVICES:-}"
-benchmark_max_parallelism="${SLM_QWEN_BENCHMARK_MAX_PARALLELISM:-1}"
+benchmark_max_parallelism="${SLM_QWEN_BENCHMARK_MAX_PARALLELISM:-2}"
 materialization_policy="${SLM_QWEN_MATERIALIZATION_POLICY:-lean}"
 kd_mode="${SLM_QWEN_KD_MODE:-qwen-teacher-student}"
 kd_epochs="${SLM_QWEN_KD_EPOCHS:-100}"
@@ -51,8 +51,17 @@ width_group_targets="${SLM_QWEN_WIDTH_GROUP_TARGETS:-}"
 width_group_max_groups_per_trial="${SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL:-1}"
 width_group_max_groups_per_trial_by_target="${SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET:-}"
 width_group_slots_enabled="${SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED:-0}"
+width_group_search_mode="${SLM_QWEN_WIDTH_GROUP_SEARCH_MODE:-structured}"
+width_recipe_bundle_catalog_seed="${SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_SEED:-1347}"
+width_recipe_bundle_catalog_target="${SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_TARGET:-5000}"
+width_recipe_bundle_catalog_hard_cap="${SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_HARD_CAP:-50000}"
+width_recipe_bundle_per_stratum_limit="${SLM_QWEN_WIDTH_RECIPE_BUNDLE_PER_STRATUM_LIMIT:-32}"
+width_recipe_bundle_ranked_selection_enabled="${SLM_QWEN_WIDTH_RECIPE_BUNDLE_RANKED_SELECTION_ENABLED:-1}"
 width_group_score_strategy="${SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY:-none}"
 width_group_score_top_k_per_bucket="${SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET:-}"
+width_group_discovery_cache_mode="${SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_MODE:-auto}"
+width_group_discovery_order="${SLM_QWEN_WIDTH_GROUP_DISCOVERY_ORDER:-cache,cuda,cpu}"
+width_group_discovery_cache_dir="${SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_DIR:-}"
 width_materialization_policy="${SLM_QWEN_WIDTH_MATERIALIZATION_POLICY:-hf_structural}"
 uniform_attention_width_pruning_enabled="${SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED:-0}"
 uniform_attention_heads_removed_per_layer="${SLM_QWEN_UNIFORM_ATTENTION_HEADS_REMOVED_PER_LAYER:-1}"
@@ -89,8 +98,17 @@ Environment:
   SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL Maximum structured width groups per trial. Default: 1
   SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET Optional target caps, e.g. mlp=2;self_attn=0
   SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED Set to 1 to enable multi-slot structured group selection.
+  SLM_QWEN_WIDTH_GROUP_SEARCH_MODE structured or prefiltered_categorical_bundles. Default: structured
+  SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_SEED Deterministic recipe-bundle catalog seed. Default: 1347
+  SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_TARGET Target recipe-bundle catalog size. Default: 5000
+  SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_HARD_CAP Hard recipe-bundle catalog cap. Default: 50000
+  SLM_QWEN_WIDTH_RECIPE_BUNDLE_PER_STRATUM_LIMIT Maximum retained choices per catalog stratum. Default: 32
+  SLM_QWEN_WIDTH_RECIPE_BUNDLE_RANKED_SELECTION_ENABLED Set to 0 to disable score-rank ordering in catalog strata.
   SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY Width-group scoring strategy: none or weight_magnitude. Default: none
   SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET Optional top-k scored groups retained per target/layer bucket.
+  SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_MODE auto, disabled, or overwrite. Default: auto
+  SLM_QWEN_WIDTH_GROUP_DISCOVERY_ORDER Discovery priority order. Default: cache,cuda,cpu
+  SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_DIR Optional persistent discovery cache directory override.
   SLM_QWEN_WIDTH_MATERIALIZATION_POLICY hf_structural or search_safe. Default: hf_structural
   SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED Set to 1 to expose uniform all-layer attention-head pruning. Default: 0
   SLM_QWEN_UNIFORM_ATTENTION_HEADS_REMOVED_PER_LAYER Comma-separated uniform head counts. Default: 1
@@ -98,9 +116,9 @@ Environment:
   SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK Set to 1 for smoke-only dense width artifact materialization.
   SLM_QWEN_BENCHMARK_ITERATIONS      Latency benchmark iterations. Default: 3
   SLM_QWEN_BASELINE_GPU_DEVICES      Optional comma-separated GPU IDs for parallel baseline accuracy/latency benchmarking.
-  SLM_QWEN_BASELINE_MAX_PARALLELISM  Max concurrent baseline workers. Default: 1
+  SLM_QWEN_BASELINE_MAX_PARALLELISM  Max concurrent baseline workers. Default: 2
   SLM_QWEN_BENCHMARK_GPU_DEVICES     Optional comma-separated GPU IDs for parallel finalist benchmarking.
-  SLM_QWEN_BENCHMARK_MAX_PARALLELISM Max concurrent benchmark workers. Default: 1
+  SLM_QWEN_BENCHMARK_MAX_PARALLELISM Max concurrent benchmark workers. Default: 2
   SLM_QWEN_MATERIALIZATION_POLICY    lean or per-trial. Default: lean
   SLM_QWEN_KD_MODE                   qwen-teacher-student, primitive, or disabled. Default: qwen-teacher-student
   SLM_QWEN_KD_EPOCHS                 KD epochs for materialized finalists. Default: 100
@@ -272,9 +290,16 @@ args=(
   --width-keep-ratios-by-target "$width_keep_ratios_by_target"
   --width-targets "$width_targets"
   --width-group-max-groups-per-trial "$width_group_max_groups_per_trial"
+  --width-group-search-mode "$width_group_search_mode"
+  --width-recipe-bundle-catalog-seed "$width_recipe_bundle_catalog_seed"
+  --width-recipe-bundle-catalog-target "$width_recipe_bundle_catalog_target"
+  --width-recipe-bundle-catalog-hard-cap "$width_recipe_bundle_catalog_hard_cap"
+  --width-recipe-bundle-per-stratum-limit "$width_recipe_bundle_per_stratum_limit"
   --width-materialization-policy "$width_materialization_policy"
   --uniform-attention-heads-removed-per-layer "$uniform_attention_heads_removed_per_layer"
   --width-group-score-strategy "$width_group_score_strategy"
+  --width-group-discovery-cache-mode "$width_group_discovery_cache_mode"
+  --width-group-discovery-order "$width_group_discovery_order"
   --benchmark-iterations "$benchmark_iterations"
   --benchmark-max-new-tokens "$benchmark_tokens"
   --baseline-max-parallelism "$baseline_max_parallelism"
@@ -362,8 +387,16 @@ if [[ -n "$width_group_score_top_k_per_bucket" ]]; then
   args+=(--width-group-score-top-k-per-bucket "$width_group_score_top_k_per_bucket")
 fi
 
+if [[ -n "$width_group_discovery_cache_dir" ]]; then
+  args+=(--width-group-discovery-cache-dir "$width_group_discovery_cache_dir")
+fi
+
 if [[ "$width_group_slots_enabled" == "1" ]]; then
   args+=(--enable-width-group-slots)
+fi
+
+if [[ "$width_recipe_bundle_ranked_selection_enabled" == "0" ]]; then
+  args+=(--disable-width-recipe-bundle-ranked-selection)
 fi
 
 if [[ "$uniform_attention_width_pruning_enabled" == "1" ]]; then

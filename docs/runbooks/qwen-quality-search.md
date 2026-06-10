@@ -4,6 +4,8 @@ Issue #136 introduces the Epic 8 two-phase quality-search path for `Qwen/Qwen2-1
 
 The implementation loads the base model once from the local Hugging Face cache, keeps it resident on the selected device, applies temporary pruning masks through removable PyTorch hooks, evaluates heldout next-token loss/perplexity, restores the masks, and logs one MLflow run per accepted candidate.
 
+Quality search is quality-first. Each candidate computes heldout loss before search generation latency. Candidates that exceed `max_loss_regression` are rejected without running generation latency benchmarking by default, and their quality report records `search_latency_skipped=true`, `search_latency_skip_reason=quality_gate_rejected`, zero measured benchmark iterations, and zero generated tokens. Set `--reject-latency-sample-rate` above `0.0` only when diagnostic reject-latency samples are needed; `1.0` benchmarks every rejected candidate.
+
 ## Local CUDA Smoke
 
 Run on toaster with the local Hugging Face cache:

@@ -126,6 +126,7 @@ class QwenOptimizationDashboardTests(unittest.TestCase):
             "slm_qwen_optimizer_generation_latency_seconds",
             "slm_qwen_optimizer_generation_throughput_tokens_per_second",
             "slm_qwen_optimizer_generation_latency_context",
+            "slm_qwen_optimizer_generation_gpu_memory_megabytes",
             "slm_qwen_optimizer_actual_duration_seconds",
             "slm_qwen_optimizer_exit_code",
             "slm_qwen_optimizer_exit_classified_failures",

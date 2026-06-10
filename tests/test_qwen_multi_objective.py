@@ -30,6 +30,8 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     MATERIALIZATION_POLICY_PER_TRIAL,
     WIDTH_MATERIALIZATION_POLICY_HF_STRUCTURAL,
     WIDTH_MATERIALIZATION_POLICY_SEARCH_SAFE,
+    WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES,
+    WIDTH_GROUP_SEARCH_MODE_STRUCTURED,
     QwenMultiObjectiveConfig,
     QwenMultiObjectiveReport,
     QwenMultiObjectiveSearchSpace,
@@ -68,6 +70,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _mlflow_summary_params,
     _parse_benchmark_gpu_devices,
     _parse_baseline_gpu_devices,
+    _parse_discovery_order,
     _parse_search_gpu_devices,
     _parse_width_group_caps_by_target,
     _move_batch_to_device,
@@ -81,6 +84,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _optimizer_exit_code,
     _resolve_kd_devices,
     _release_kd_cuda_memory,
+    _run_parameters,
     _run_primitive_kd,
     _run_qwen_teacher_student_kd,
     _validate_kd_memory_mode,
@@ -91,6 +95,10 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _result_with_adaptive_reject_decision,
     _pruning_intervention_summary_with_channel_counts,
     _structured_width_budget,
+    _categorical_width_recipe_bundle_catalog,
+    _width_recipe_bundle_catalog_summary,
+    _width_search_parameters,
+    _validate_categorical_width_recipe_contexts,
     _parse_optional_int_env,
     _parse_str_env,
     _parse_width_keep_ratios_by_target,
@@ -363,6 +371,9 @@ def fake_rejected_quality_report():
                 search_tokens_per_second=100.0,
                 search_benchmark_iterations=3,
                 search_benchmark_warmup_iterations=1,
+                search_generated_tokens=0,
+                search_latency_skipped=True,
+                search_latency_skip_reason="quality_gate_rejected",
             ),
         ),
     )
@@ -1668,6 +1679,269 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(study.trials[1].user_attrs["width_group_slot_2_target_family"], "mlp")
         self.assertEqual(study.trials[1].user_attrs["width_group_slot_2_group_id__target_mlp__layer_21"], "layer21-mlp-channel0")
 
+    def test_categorical_width_recipe_catalog_is_deterministic_and_materializable(self):
+        search_space = QwenMultiObjectiveSearchSpace(
+            depth_layer_min=20,
+            depth_layer_max=21,
+            depth_layer_counts=(1,),
+            width_keep_ratios=(0.9,),
+            width_group_search_mode=WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES,
+            width_recipe_bundle_catalog_seed=1347,
+            width_recipe_bundle_catalog_target=10,
+            width_recipe_bundle_per_stratum_limit=2,
+            width_group_max_groups_per_trial=2,
+            width_group_max_groups_per_trial_by_target={"self_attn": 1, "mlp": 2},
+            width_group_choices=(
+                QwenStructuredWidthGroupChoice(
+                    "layer20.self_attn.gqa_kv_unit0",
+                    20,
+                    "self_attn",
+                    0,
+                    affected_channel_count=2,
+                    score=0.8,
+                    score_rank=1,
+                    expanded_group_ids=("layer20-attn-head0", "layer20-attn-head1"),
+                    metadata={"layer_local_attention": True, "attention_choice_mode": "gqa_layer_local_structural_attention"},
+                ),
+                QwenStructuredWidthGroupChoice(
+                    "layer20-mlp-channel0",
+                    20,
+                    "mlp",
+                    1,
+                    score=0.9,
+                    score_rank=1,
+                ),
+                QwenStructuredWidthGroupChoice("layer21-mlp-channel0", 21, "mlp", 2, score=0.6, score_rank=2),
+            ),
+        )
+
+        first = _categorical_width_recipe_bundle_catalog(search_space)
+        second = _categorical_width_recipe_bundle_catalog(search_space)
+
+        self.assertEqual(first, second)
+        self.assertTrue(first)
+        self.assertTrue(any(bundle.attention_mode == "gqa_layer_local_attention" for bundle in first))
+        self.assertTrue(all(len(bundle.width_group_choice_ids) <= 2 for bundle in first))
+
+    def test_categorical_width_recipe_catalog_uses_cached_layer_buckets(self):
+        choices = tuple(
+            QwenStructuredWidthGroupChoice(
+                f"layer{layer}-mlp-channel{channel}",
+                layer,
+                "mlp",
+                layer * 100 + channel,
+                score=1.0 / (channel + 1),
+                score_rank=channel + 1,
+            )
+            for layer in range(20, 26)
+            for channel in range(12)
+        )
+        search_space = QwenMultiObjectiveSearchSpace(
+            depth_layer_min=20,
+            depth_layer_max=25,
+            depth_layer_counts=(1,),
+            width_keep_ratios=(0.9,),
+            width_group_search_mode=WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES,
+            width_recipe_bundle_catalog_target=25,
+            width_recipe_bundle_per_stratum_limit=4,
+            width_group_max_groups_per_trial=2,
+            width_group_choices=choices,
+        )
+
+        with mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._width_recipe_layer_bucket",
+            side_effect=AssertionError("uncached layer bucket scanner was called"),
+        ):
+            catalog = _categorical_width_recipe_bundle_catalog(search_space)
+
+        self.assertEqual(len(catalog), 25)
+        self.assertTrue(all(bundle.layer_bucket in {"early", "middle", "late", "mixed"} for bundle in catalog))
+
+    def test_prefiltered_categorical_width_recipe_sampling_uses_nominal_categoricals(self):
+        class WidthOnlyCategoricalTrial(FakeTrial):
+            def __init__(self):
+                super().__init__()
+                self.categorical_ranges = {}
+
+            def suggest_int(self, name, low, high):
+                if name.startswith("width_"):
+                    raise AssertionError(f"width search used suggest_int for nominal choice {name}")
+                return super().suggest_int(name, low, high)
+
+            def suggest_categorical(self, name, choices):
+                self.categorical_ranges[name] = tuple(choices)
+                return super().suggest_categorical(name, choices)
+
+        search_space = QwenMultiObjectiveSearchSpace(
+            depth_layer_min=20,
+            depth_layer_max=20,
+            depth_layer_counts=(1,),
+            width_keep_ratios=(0.9,),
+            width_group_search_mode=WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES,
+            width_recipe_bundle_catalog_target=10,
+            width_group_max_groups_per_trial=1,
+            width_group_choices=(
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel0", 20, "mlp", 0),
+                QwenStructuredWidthGroupChoice(
+                    "layer20.self_attn.gqa_kv_unit0",
+                    20,
+                    "self_attn",
+                    1,
+                    affected_channel_count=2,
+                    expanded_group_ids=("layer20-attn-head0", "layer20-attn-head1"),
+                    metadata={"layer_local_attention": True, "attention_choice_mode": "gqa_layer_local_structural_attention"},
+                ),
+            ),
+        )
+        trial = WidthOnlyCategoricalTrial()
+
+        params = sample_qwen_multi_objective_params(trial, search_space)
+
+        self.assertEqual(params["width_group_search_mode"], WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES)
+        trait_names = [name for name in trial.categorical_ranges if name.startswith("width_recipe_trait_key__context_")]
+        self.assertEqual(len(trait_names), 1)
+        bundle_names = [name for name in trial.categorical_ranges if name.startswith("width_recipe_bundle_id__context_")]
+        self.assertEqual(len(bundle_names), 1)
+        self.assertTrue(params["width_recipe_bundle_id"].startswith("width_bundle:"))
+        self.assertIn(params["width_recipe_bundle_id"], trial.categorical_ranges[bundle_names[0]])
+        self.assertIn("targets=", params["width_recipe_context"])
+        self.assertNotIn("width_recipe_requested_bundle_id", params)
+        self.assertNotIn("width_recipe_bundle_repaired", params)
+        self.assertTrue(params["width_group_ids"])
+
+    def test_prefiltered_categorical_width_recipe_sampling_avoids_optuna_dynamic_spaces_with_nsgaii(self):
+        try:
+            import optuna
+        except ModuleNotFoundError:
+            self.skipTest("optuna is not installed")
+
+        search_space = QwenMultiObjectiveSearchSpace(
+            depth_layer_min=20,
+            depth_layer_max=21,
+            depth_layer_counts=(1,),
+            width_keep_ratios=(0.9,),
+            width_targets=("self_attn", "mlp"),
+            width_group_search_mode=WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES,
+            width_recipe_bundle_catalog_target=20,
+            width_group_max_groups_per_trial=2,
+            width_group_max_groups_per_trial_by_target={"self_attn": 1, "mlp": 2},
+            width_group_choices=(
+                QwenStructuredWidthGroupChoice(
+                    "layer20.self_attn.gqa_kv_unit0",
+                    20,
+                    "self_attn",
+                    0,
+                    affected_channel_count=2,
+                    expanded_group_ids=("layer20-attn-head0", "layer20-attn-head1"),
+                    metadata={"layer_local_attention": True, "attention_choice_mode": "gqa_layer_local_structural_attention"},
+                ),
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel0", 20, "mlp", 1),
+                QwenStructuredWidthGroupChoice("layer21-mlp-channel0", 21, "mlp", 2),
+            ),
+        )
+        sampler = optuna.samplers.NSGAIISampler(population_size=2, seed=1347)
+        study = optuna.create_study(directions=["maximize", "minimize"], sampler=sampler)
+
+        def objective(trial):
+            params = sample_qwen_multi_objective_params(trial, search_space)
+            self.assertIn("width_recipe_bundle_id", params)
+            self.assertTrue(params["width_group_ids"])
+            return 1.0, 1.0
+
+        study.optimize(objective, n_trials=4)
+
+        self.assertEqual(len(study.trials), 4)
+        self.assertTrue(all(trial.state == optuna.trial.TrialState.COMPLETE for trial in study.trials))
+
+    def test_prefiltered_categorical_width_recipe_sampling_keeps_spaces_stable_across_ratios(self):
+        try:
+            import optuna
+        except ModuleNotFoundError:
+            self.skipTest("optuna is not installed")
+
+        search_space = QwenMultiObjectiveSearchSpace(
+            depth_layer_min=20,
+            depth_layer_max=20,
+            depth_layer_counts=(1,),
+            width_keep_ratios=(0.95, 0.5),
+            width_targets=("mlp",),
+            width_group_search_mode=WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES,
+            width_recipe_bundle_catalog_target=20,
+            width_group_max_groups_per_trial=2,
+            width_group_choices=(
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel0", 20, "mlp", 0),
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel1", 20, "mlp", 1),
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel2", 20, "mlp", 2),
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel3", 20, "mlp", 3),
+            ),
+        )
+        study = optuna.create_study(
+            directions=["maximize", "minimize"],
+            sampler=optuna.samplers.NSGAIISampler(population_size=2, seed=1347),
+        )
+        study.enqueue_trial({"depth_removed_layer_count": 1, "depth_layer": 20, "width_keep_ratio": 0.95})
+        study.enqueue_trial({"depth_removed_layer_count": 1, "depth_layer": 20, "width_keep_ratio": 0.5})
+
+        def objective(trial):
+            params = sample_qwen_multi_objective_params(trial, search_space)
+            self.assertIn(params["width_group_count"], {1, 2})
+            self.assertTrue(params["width_group_ids"])
+            trial.set_user_attr("width_recipe_bundle_id", params["width_recipe_bundle_id"])
+            trial.set_user_attr("width_recipe_context", params["width_recipe_context"])
+            return 1.0, 1.0
+
+        study.optimize(objective, n_trials=2)
+
+        self.assertEqual(len(study.trials), 2)
+        self.assertTrue(all(trial.state == optuna.trial.TrialState.COMPLETE for trial in study.trials))
+        trait_distributions = [
+            (name, distribution)
+            for trial in study.trials
+            for name, distribution in trial.distributions.items()
+            if name.startswith("width_recipe_trait_key__context_")
+        ]
+        self.assertEqual(len(trait_distributions), 2)
+        self.assertNotEqual(trait_distributions[0][0], trait_distributions[1][0])
+        for trial in study.trials:
+            bundle_names = [
+                name
+                for name in trial.distributions
+                if name.startswith("width_recipe_bundle_id__context_")
+            ]
+            self.assertEqual(len(bundle_names), 1)
+            selected_bundle_id = trial.user_attrs["width_recipe_bundle_id"]
+            self.assertIn(selected_bundle_id, trial.distributions[bundle_names[0]].choices)
+            self.assertNotIn("width_recipe_requested_bundle_id", trial.params)
+            self.assertNotIn("width_recipe_bundle_repaired", trial.params)
+
+    def test_prefiltered_categorical_width_recipe_context_validation_fails_without_valid_bundle(self):
+        search_space = QwenMultiObjectiveSearchSpace(
+            depth_layer_min=20,
+            depth_layer_max=20,
+            depth_layer_counts=(1,),
+            width_keep_ratios=(0.95, 0.5),
+            width_targets=("mlp",),
+            width_group_search_mode=WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES,
+            width_recipe_bundle_catalog_target=20,
+            width_group_max_groups_per_trial=2,
+            width_group_choices=(
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel0", 20, "mlp", 0),
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel1", 20, "mlp", 1),
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel2", 20, "mlp", 2),
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel3", 20, "mlp", 3),
+            ),
+        )
+        one_group_bundles = tuple(
+            bundle
+            for bundle in _categorical_width_recipe_bundle_catalog(search_space)
+            if len(bundle.width_group_choice_ids) == 1
+        )
+        self.assertTrue(one_group_bundles)
+        search_space = replace(search_space, width_recipe_bundles=one_group_bundles)
+
+        with self.assertRaisesRegex(ValueError, "no valid bundles.*groups=2"):
+            _validate_categorical_width_recipe_contexts(search_space)
+
     def test_structured_width_group_sampling_preserves_score_metadata(self):
         search_space = QwenMultiObjectiveSearchSpace(
             depth_layer_min=20,
@@ -1792,6 +2066,72 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         )
 
         self.assertEqual(_search_space_size(search_space), 6)
+
+    def test_categorical_search_space_size_reuses_width_choice_index(self):
+        base_space = QwenMultiObjectiveSearchSpace(
+            depth_layer_min=20,
+            depth_layer_max=22,
+            depth_layer_counts=(1, 2),
+            width_keep_ratios_by_target={"self_attn": (0.95,), "mlp": (0.95,)},
+            width_targets=("self_attn", "mlp"),
+            width_group_search_mode=WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES,
+            width_group_max_groups_per_trial=2,
+            width_group_max_groups_per_trial_by_target={"self_attn": 1, "mlp": 2},
+            width_group_choices=(
+                QwenStructuredWidthGroupChoice("layer20-attn-head0", 20, "self_attn", 0),
+                QwenStructuredWidthGroupChoice("layer21-attn-head0", 21, "self_attn", 1),
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel0", 20, "mlp", 2),
+                QwenStructuredWidthGroupChoice("layer21-mlp-channel0", 21, "mlp", 3),
+                QwenStructuredWidthGroupChoice("layer22-mlp-channel0", 22, "mlp", 4),
+            ),
+            width_recipe_bundle_catalog_target=8,
+            width_recipe_bundle_catalog_hard_cap=8,
+            width_recipe_bundle_per_stratum_limit=8,
+        )
+        search_space = replace(
+            base_space,
+            width_recipe_bundles=_categorical_width_recipe_bundle_catalog(base_space),
+        )
+
+        with mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._width_recipe_choice_index",
+            wraps=sys.modules["slm_optimizer.optimization.qwen_multi_objective"]._width_recipe_choice_index,
+        ) as choice_index:
+            self.assertGreater(_search_space_size(search_space), 0)
+
+        self.assertEqual(choice_index.call_count, 1)
+
+    def test_categorical_width_recipe_summary_reuses_width_choice_index(self):
+        base_space = QwenMultiObjectiveSearchSpace(
+            width_keep_ratios_by_target={"self_attn": (0.95,), "mlp": (0.95,)},
+            width_targets=("self_attn", "mlp"),
+            width_group_search_mode=WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES,
+            width_group_max_groups_per_trial=2,
+            width_group_max_groups_per_trial_by_target={"self_attn": 1, "mlp": 2},
+            width_group_choices=(
+                QwenStructuredWidthGroupChoice("layer20-attn-head0", 20, "self_attn", 0),
+                QwenStructuredWidthGroupChoice("layer21-attn-head0", 21, "self_attn", 1),
+                QwenStructuredWidthGroupChoice("layer20-mlp-channel0", 20, "mlp", 2),
+                QwenStructuredWidthGroupChoice("layer21-mlp-channel0", 21, "mlp", 3),
+                QwenStructuredWidthGroupChoice("layer22-mlp-channel0", 22, "mlp", 4),
+            ),
+            width_recipe_bundle_catalog_target=8,
+            width_recipe_bundle_catalog_hard_cap=8,
+            width_recipe_bundle_per_stratum_limit=8,
+        )
+        search_space = replace(
+            base_space,
+            width_recipe_bundles=_categorical_width_recipe_bundle_catalog(base_space),
+        )
+
+        with mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._width_recipe_choice_index",
+            wraps=sys.modules["slm_optimizer.optimization.qwen_multi_objective"]._width_recipe_choice_index,
+        ) as choice_index:
+            summary = _width_recipe_bundle_catalog_summary(search_space)
+
+        self.assertGreater(summary["bundle_count"], 0)
+        self.assertEqual(choice_index.call_count, 1)
 
     def test_invalid_width_group_reference_fails_before_objective_evaluation(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -3579,7 +3919,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(report.trials[0].benchmark_score, 0.9)
         self.assertEqual(report.trials[0].metrics["tinybenchmarks.composite_score"], 0.9)
 
-    def test_structural_width_finalist_skips_generic_tinybenchmarks_loader(self):
+    def test_structural_width_finalist_runs_tinybenchmarks(self):
         quality_results = [fake_quality_report(0.01)]
         tinybenchmarks_calls = []
 
@@ -3647,10 +3987,15 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 tinybenchmarks_runner=fake_tinybenchmarks,
             )
 
-        self.assertEqual(tinybenchmarks_calls, [])
-        self.assertEqual(report.trials[0].benchmark_score, 0.99)
-        self.assertEqual(report.trials[0].metrics["tinybenchmarks.skipped"], 1.0)
-        self.assertEqual(report.trials[0].metrics["tinybenchmarks.skipped_structural_manifest_loader"], 1.0)
+        self.assertEqual(len(tinybenchmarks_calls), 1)
+        self.assertTrue(
+            tinybenchmarks_calls[0].startswith("structural-finalist-skip-generic-tinybenchmarks-trial-0000-")
+        )
+        self.assertTrue(tinybenchmarks_calls[0].endswith("-finalist"))
+        self.assertEqual(report.trials[0].benchmark_score, 0.9)
+        self.assertEqual(report.trials[0].metrics["tinybenchmarks.composite_score"], 0.9)
+        self.assertEqual(report.trials[0].metrics["tinybenchmarks.skipped_structural_manifest_loader"], 0.0)
+        self.assertNotIn("tinybenchmarks.skipped", report.trials[0].metrics)
         self.assertEqual(report.trials[0].metrics["deployment.latency_p95_seconds"], 0.25)
 
     def test_checkpoint_materialization_is_disabled_by_default(self):
@@ -5368,6 +5713,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "SLM_QWEN_BASELINE_MAX_PARALLELISM": "2",
                 "SLM_QWEN_BENCHMARK_GPU_DEVICES": "1,2",
                 "SLM_QWEN_BENCHMARK_MAX_PARALLELISM": "2",
+                "SLM_QWEN_BENCHMARK_TORCH_DTYPE": "bfloat16",
             },
         ), mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
             run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
@@ -5379,6 +5725,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.baseline_max_parallelism, 2)
         self.assertEqual(config.benchmark_gpu_devices, ("1", "2"))
         self.assertEqual(config.benchmark_max_parallelism, 2)
+        self.assertEqual(config.benchmark_torch_dtype, "bfloat16")
 
     def test_cli_accepts_parallel_search_settings_from_environment(self):
         with mock.patch.dict(
@@ -5395,6 +5742,30 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         config = run_mock.call_args.args[0]
         self.assertEqual(config.search_gpu_devices, ("0", "1"))
         self.assertEqual(config.search_parallelism, 2)
+
+    def test_cli_accepts_prefiltered_categorical_bundle_settings_from_environment(self):
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "SLM_QWEN_WIDTH_GROUP_SEARCH_MODE": WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES,
+                "SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_SEED": "99",
+                "SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_TARGET": "2000",
+                "SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_HARD_CAP": "50000",
+                "SLM_QWEN_WIDTH_RECIPE_BUNDLE_PER_STRATUM_LIMIT": "16",
+                "SLM_QWEN_WIDTH_RECIPE_BUNDLE_RANKED_SELECTION_ENABLED": "0",
+            },
+        ), mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(["--run-id", "categorical-bundles", "--deterministic-smoke"])
+
+        self.assertEqual(exit_code, 0)
+        space = run_mock.call_args.args[0].search_space
+        self.assertEqual(space.width_group_search_mode, WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES)
+        self.assertEqual(space.width_recipe_bundle_catalog_seed, 99)
+        self.assertEqual(space.width_recipe_bundle_catalog_target, 2000)
+        self.assertEqual(space.width_recipe_bundle_catalog_hard_cap, 50000)
+        self.assertEqual(space.width_recipe_bundle_per_stratum_limit, 16)
+        self.assertFalse(space.width_recipe_bundle_ranked_selection_enabled)
 
     def test_cli_accepts_pareto_finalist_cap_from_argument_and_environment(self):
         with mock.patch.dict("os.environ", {"SLM_QWEN_PARETO_FINALIST_TOP_K": "4"}), mock.patch(
@@ -5490,8 +5861,13 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(QwenMultiObjectiveConfig().width_materialization_policy, WIDTH_MATERIALIZATION_POLICY_HF_STRUCTURAL)
         self.assertFalse(QwenMultiObjectiveConfig().allow_width_dense_fallback)
         self.assertEqual(_parse_width_group_caps_by_target("mlp=2;self_attn=0"), {"mlp": 2, "self_attn": 0})
+        self.assertEqual(QwenMultiObjectiveConfig().width_group_discovery_cache_mode, "auto")
+        self.assertEqual(QwenMultiObjectiveConfig().width_group_discovery_order, ("cache", "cuda", "cpu"))
+        self.assertEqual(_parse_discovery_order("cache,gpu,cpu,cpu"), ("cache", "cuda", "cpu"))
         with self.assertRaisesRegex(ValueError, "counts cannot be negative"):
             _parse_width_group_caps_by_target("mlp=-1")
+        with self.assertRaisesRegex(ValueError, "width_group_discovery_order"):
+            _parse_discovery_order("cache,tpu")
 
     def test_cli_layer_local_attention_width_pruning_defaults_from_environment(self):
         with mock.patch.dict("os.environ", {"SLM_QWEN_LAYER_LOCAL_ATTENTION_WIDTH_PRUNING_ENABLED": "1"}), mock.patch(
@@ -5502,6 +5878,53 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         self.assertEqual(exit_code, 0)
         self.assertTrue(run_mock.call_args.args[0].layer_local_attention_width_pruning_enabled)
+
+    def test_cli_width_group_discovery_cache_controls_default_from_environment(self):
+        env = {
+            "SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_MODE": "overwrite",
+            "SLM_QWEN_WIDTH_GROUP_DISCOVERY_ORDER": "cache,cpu",
+            "SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_DIR": "/tmp/qwen-width-cache",
+        }
+        with mock.patch.dict("os.environ", env), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization"
+        ) as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(["--run-id", "width-cache-env", "--deterministic-smoke"])
+
+        config = run_mock.call_args.args[0]
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(config.width_group_discovery_cache_mode, "overwrite")
+        self.assertEqual(config.width_group_discovery_order, ("cache", "cpu"))
+        self.assertEqual(config.width_group_discovery_cache_dir, "/tmp/qwen-width-cache")
+
+    def test_width_group_discovery_cache_parameters_report_to_run_and_mlflow(self):
+        config = QwenMultiObjectiveConfig(
+            width_group_discovery_cache_mode="auto",
+            width_group_discovery_order=("cache", "cpu"),
+            width_group_discovery_cache_dir="/tmp/qwen-width-cache",
+            width_group_discovery_metadata={
+                "source": "cache",
+                "cache_status": "hit",
+                "cache_path": "/tmp/qwen-width-cache/group-map.json",
+                "scoring_device": "cpu",
+                "duration_seconds": 0.123,
+            },
+        )
+        width_params = _width_search_parameters(config)
+        run_params = _run_parameters(config)
+        report = qwen_report_with_trials(
+            (),
+            width_search_parameters=width_params,
+            run_parameters=run_params,
+        )
+        mlflow_params = _mlflow_summary_params(report)
+
+        self.assertEqual(width_params["width_group_discovery_cache_mode"], "auto")
+        self.assertEqual(width_params["width_group_discovery_order"], ["cache", "cpu"])
+        self.assertEqual(run_params["width_group_discovery_metadata"]["source"], "cache")
+        self.assertEqual(mlflow_params["width_group_discovery_source"], "cache")
+        self.assertEqual(mlflow_params["width_group_discovery_cache_status"], "hit")
+        self.assertEqual(mlflow_params["width_group_discovery_scoring_device"], "cpu")
 
     def test_width_materialization_policy_is_reported_to_json_markdown_and_mlflow(self):
         layer_local_trial = QwenMultiObjectiveTrialResult(
@@ -5531,9 +5954,26 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             (layer_local_trial,),
             width_search_parameters={
                 "width_materialization_policy": "hf_structural",
+                "width_group_search_mode": WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES,
                 "width_group_max_groups_per_trial": 1,
                 "width_group_max_groups_per_trial_by_target": {"mlp": 2, "self_attn": 0},
                 "width_group_choice_count": 4,
+                "width_recipe_bundle_catalog_summary": {
+                    "enabled": True,
+                    "mode": WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES,
+                    "seed": 1347,
+                    "target": 5000,
+                    "hard_cap": 50000,
+                    "per_stratum_limit": 32,
+                    "ranked_selection_enabled": True,
+                    "discovered_choice_count": 7,
+                    "post_stratum_candidate_count": 4,
+                    "bundle_count": 123,
+                    "trait_count": 7,
+                    "context_count": 2,
+                    "catalog_target_reached": False,
+                    "catalog_hard_cap_reached": False,
+                },
                 "uniform_attention_width_pruning_enabled": True,
                 "uniform_attention_heads_removed_per_layer": [1],
                 "layer_local_attention_width_pruning_enabled": True,
@@ -5567,17 +6007,29 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             output_dir = Path(directory)
             _write_reports(output_dir, report, ())
             payload = json.loads((output_dir / "qwen-multi-objective-report.json").read_text(encoding="utf-8"))
+            catalog_payload = json.loads(
+                (output_dir / "qwen-width-recipe-bundle-catalog.json").read_text(encoding="utf-8")
+            )
             markdown = (output_dir / "qwen-finalist-summary.md").read_text(encoding="utf-8")
             metrics = _mlflow_summary_metrics(output_dir, report)
             params = _mlflow_summary_params(report)
             prometheus = _prometheus_metrics(output_dir, report)
 
         self.assertEqual(payload["width_search_parameters"]["width_materialization_policy"], "hf_structural")
+        self.assertEqual(payload["width_recipe_bundle_catalog_artifact"], "qwen-width-recipe-bundle-catalog.json")
+        self.assertEqual(catalog_payload["summary"]["bundle_count"], 123)
+        self.assertEqual(catalog_payload["bundles"], [])
         self.assertEqual(payload["run_parameters"]["allow_width_dense_fallback"], False)
         self.assertEqual(payload["attention_width_mode_outcome_summary"][0]["mode"], "gqa_layer_local_structural_attention")
         self.assertEqual(payload["attention_width_mode_outcome_summary"][0]["sample_count"], 1)
         self.assertIn("## Width Search Materialization Policy", markdown)
         self.assertIn("| policy | hf_structural |", markdown)
+        self.assertIn("| width search mode | prefiltered_categorical_bundles |", markdown)
+        self.assertIn("| recipe bundle catalog size | 123 |", markdown)
+        self.assertIn("| recipe bundle trait count | 7 |", markdown)
+        self.assertIn("| recipe bundle context count | 2 |", markdown)
+        self.assertIn("| recipe bundle discovered / post-stratum choices | 7/4 |", markdown)
+        self.assertIn("| recipe bundle target reached | False |", markdown)
         self.assertIn("| uniform attention enabled | True |", markdown)
         self.assertIn("| uniform attention mode | gqa |", markdown)
         self.assertIn("| uniform attention query heads per KV | 6 |", markdown)
@@ -5587,6 +6039,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("## Attention Width Mode Outcomes", markdown)
         self.assertIn("| gqa_layer_local_structural_attention | 1 | 1 | 0 | 0 | 1 | 0 | 1 | 1 | 0.92 |", markdown)
         self.assertEqual(params["width_materialization_policy"], "hf_structural")
+        self.assertEqual(params["width_group_search_mode"], WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES)
+        self.assertEqual(params["width_recipe_bundle_catalog_seed"], "1347")
+        self.assertEqual(params["width_recipe_bundle_catalog_target"], "5000")
         self.assertEqual(params["allow_width_dense_fallback"], "false")
         self.assertEqual(params["uniform_attention_width_pruning_enabled"], "true")
         self.assertEqual(params["uniform_attention_width_mode"], "gqa")
@@ -5595,6 +6050,14 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(params["layer_local_attention_width_mode"], "gqa")
         self.assertEqual(params["layer_local_attention_query_heads_per_kv"], "6")
         self.assertEqual(metrics["summary.width_group_choice_count_raw"], 7.0)
+        self.assertEqual(metrics["summary.width_recipe_bundle_catalog_enabled"], 1.0)
+        self.assertEqual(metrics["summary.width_recipe_bundle_discovered_choice_count"], 7.0)
+        self.assertEqual(metrics["summary.width_recipe_bundle_post_stratum_candidate_count"], 4.0)
+        self.assertEqual(metrics["summary.width_recipe_bundle_count"], 123.0)
+        self.assertEqual(metrics["summary.width_recipe_bundle_trait_count"], 7.0)
+        self.assertEqual(metrics["summary.width_recipe_bundle_context_count"], 2.0)
+        self.assertEqual(metrics["summary.width_recipe_bundle_catalog_target_reached"], 0.0)
+        self.assertEqual(metrics["summary.width_recipe_bundle_catalog_hard_cap_reached"], 0.0)
         self.assertEqual(metrics["summary.width_group_choice_count_filtered"], 4.0)
         self.assertEqual(metrics["summary.width_group_choice_count_excluded"], 3.0)
         self.assertEqual(metrics["summary.uniform_attention_generated_choice_count"], 1.0)
@@ -5681,6 +6144,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(report.failure_details["category"], "quality_gate")
         self.assertEqual(report.metrics["failure.quality_gate_rejection"], 1.0)
         self.assertEqual(report.metrics["failure.pruning_runtime_exception"], 0.0)
+        self.assertEqual(report.metrics["search.latency_skipped"], 1.0)
+        self.assertEqual(report.metrics["search.latency_skip_reason.quality_gate_rejected"], 1.0)
 
     def test_adaptive_reject_distribution_tracks_layer_and_width_group_rejects(self):
         params = {
@@ -6827,6 +7292,11 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "deployment.latency_p95_seconds": 0.25,
                 "deployment.tokens_per_second": 80.0,
                 "deployment.generated_tokens": 512.0,
+                "deployment.gpu_memory_peak_mb": 4100.0,
+                "deployment.gpu_memory_model_loaded_mb": 3900.0,
+                "deployment.gpu_memory_model_load_delta_mb": 3800.0,
+                "deployment.gpu_memory_generation_peak_delta_mb": 200.0,
+                "deployment.gpu_memory_reserved_mb": 4200.0,
                 "materialization.retained_artifact": 1.0,
                 "benchmark.worker_failed": 1.0,
                 "kd.started_at": 100.0,
@@ -6873,7 +7343,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             latency_calibration_enabled=True,
             latency_calibration_count=3,
             min_free_disk_gb=50.0,
-            run_parameters={"benchmark_iterations": 10, "benchmark_max_new_tokens": 64},
+            run_parameters={"benchmark_iterations": 10, "benchmark_max_new_tokens": 64, "benchmark_torch_dtype": "auto"},
             trials=(trial,),
         )
         fake_run = mock.MagicMock()
@@ -6964,6 +7434,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("slm_qwen_optimizer_generation_throughput_tokens_per_second", prometheus)
         self.assertIn("slm_qwen_optimizer_generation_latency_context", prometheus)
         self.assertIn("slm_qwen_optimizer_generation_latency_context{", prometheus)
+        self.assertIn("slm_qwen_optimizer_generation_gpu_memory_megabytes", prometheus)
+        self.assertIn('latency_source="deployment",memory_scope="model_loaded_allocator_current"', prometheus)
         self.assertIn("} 64.0", prometheus)
         self.assertNotIn("slm_qwen_optimizer_trial_search_latency_p95_seconds", prometheus)
         self.assertNotIn("slm_qwen_optimizer_trial_deployment_latency_p95_seconds", prometheus)
@@ -7014,6 +7486,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "deployment.latency_p95_seconds": 0.25,
                 "deployment.tokens_per_second": 80.0,
                 "deployment.gpu_memory_peak_mb": 4100.0,
+                "deployment.gpu_memory_model_loaded_mb": 3900.0,
+                "deployment.gpu_memory_model_load_delta_mb": 3800.0,
+                "deployment.gpu_memory_generation_peak_delta_mb": 200.0,
+                "deployment.gpu_memory_reserved_mb": 4200.0,
                 "deployment.load_time_seconds": 2.5,
                 "benchmark.tokens_per_second": 80.0,
                 "kd.loss_initial": 0.7,
@@ -7056,6 +7532,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "deployment.latency_p95_seconds": 0.2,
                 "deployment.tokens_per_second": 90.0,
                 "deployment.gpu_memory_peak_mb": 3900.0,
+                "deployment.gpu_memory_model_loaded_mb": 3700.0,
+                "deployment.gpu_memory_model_load_delta_mb": 3600.0,
+                "deployment.gpu_memory_generation_peak_delta_mb": 180.0,
+                "deployment.gpu_memory_reserved_mb": 4000.0,
                 "deployment.load_time_seconds": 2.0,
                 "benchmark.tokens_per_second": 90.0,
                 "kd.loss_initial": 0.8,
@@ -7134,7 +7614,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             mlflow_experiment_name="qwen-summary",
             image_reference="slm-optimizer:test",
             width_search_parameters={"width_keep_ratios": [0.9, 0.95], "width_targets": ["self_attn", "mlp"]},
-            run_parameters={"benchmark_iterations": 10, "benchmark_max_new_tokens": 64},
+            run_parameters={"benchmark_iterations": 10, "benchmark_max_new_tokens": 64, "benchmark_torch_dtype": "auto"},
             trials=(pareto_trial, topk_trial, failed_finalist),
         )
 
@@ -7164,6 +7644,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertTrue(row["latency_claim_ready"])
         self.assertEqual(row["deployment_latency_p50_seconds"], 0.22)
         self.assertEqual(row["deployment_gpu_memory_peak_mb"], 4100.0)
+        self.assertEqual(row["deployment_gpu_memory_model_loaded_mb"], 3900.0)
+        self.assertEqual(row["deployment_gpu_memory_generation_peak_delta_mb"], 200.0)
+        self.assertEqual(row["deployment_gpu_memory_reserved_mb"], 4200.0)
         self.assertEqual(row["deployment_load_time_seconds"], 2.5)
         self.assertEqual(row["latency_calibration_error_percent"], -19.354839)
         self.assertEqual(validation_row["width_materialization"], "structural_tensor_surgery")
@@ -7177,6 +7660,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(csv_rows[0]["latency_semantics"], "generation_complete")
         self.assertEqual(csv_rows[0]["generation_max_tokens"], "64")
         self.assertEqual(csv_rows[0]["generation_benchmark_iterations"], "10")
+        self.assertEqual(csv_rows[0]["deployment_gpu_memory_model_loaded_mb"], "3900.0")
         self.assertEqual(tradeoff[0]["width_materialization"], "structural_tensor_surgery")
         self.assertTrue(tradeoff[0]["latency_claim_ready"])
         self.assertEqual(tradeoff[0]["latency_semantics"], "generation_complete")
@@ -7211,12 +7695,85 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("topk-mlp", markdown)
         self.assertIn("Structural Materialization Validation", markdown)
         self.assertIn("generation_complete", markdown)
+        self.assertIn("benchmark torch dtype policy", markdown)
+        self.assertIn("Model loaded MB", markdown)
         self.assertIn("Max tokens", markdown)
         self.assertIn("structural_tensor_surgery", markdown)
         self.assertIn("Failed Finalists", markdown)
         self.assertIn("Exit Decision", markdown)
         self.assertIn("completed_with_classified_candidate_failures", markdown)
         self.assertIn("failed-finalist", markdown)
+
+    def test_skipped_finalist_tinybenchmarks_do_not_use_proxy_accuracy(self):
+        trial = QwenMultiObjectiveTrialResult(
+            trial_number=0,
+            candidate_id="skipped-quality",
+            params={"depth_layers": (20,), "width_keep_ratio": 0.95, "width_targets": ("self_attn",)},
+            benchmark_score=0.99,
+            latency_p95_seconds=0.25,
+            state="COMPLETE",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            finalist_candidate=True,
+            pareto_finalist_retained=True,
+            materialized=True,
+            metrics={
+                "tinybenchmarks.skipped": 1.0,
+                "tinybenchmarks.skipped_structural_manifest_loader": 1.0,
+                "deployment.latency_p95_seconds": 0.25,
+                "benchmark.tokens_per_second": 80.0,
+            },
+        )
+        report = QwenMultiObjectiveReport(
+            run_id="skipped-summary",
+            study_name="skipped-summary",
+            directions=("maximize", "minimize"),
+            trial_count=1,
+            completed_count=1,
+            failed_count=0,
+            pareto_count=1,
+            unique_candidate_count=1,
+            duplicate_candidate_count=0,
+            duplicate_pruned_count=0,
+            pruned_count=0,
+            exhausted_search_space=False,
+            requested_duration_seconds=None,
+            effective_duration_gate=None,
+            stop_reason="trial_count_reached",
+            wall_clock_seconds=1.0,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            finalist_top_k=1,
+            search_gpu_devices=(),
+            search_parallelism=1,
+            baseline_gpu_devices=(),
+            baseline_max_parallelism=1,
+            benchmark_gpu_devices=(),
+            benchmark_max_parallelism=1,
+            pareto_finalist_top_k=1,
+            kd_mode=KD_MODE_QWEN_TEACHER_STUDENT,
+            kd_epochs=300,
+            pareto_retained_count=1,
+            pareto_skipped_count=0,
+            extra_quality_finalist_count=0,
+            latency_calibration_enabled=False,
+            latency_calibration_count=0,
+            baseline_metrics={
+                "baseline.tinybenchmarks.composite_score": 1.0,
+                "baseline.latency_p95_seconds": 0.5,
+                "baseline.tokens_per_second": 100.0,
+            },
+            trials=(trial,),
+        )
+
+        summary = report.to_dict()
+        row = summary["finalist_performance_summary"][0]
+        assessment = summary["quality_assessment_summary"]
+
+        self.assertIsNone(row["accuracy"])
+        self.assertIsNone(row["accuracy_proportion_of_baseline"])
+        self.assertFalse(row["quality_validated"])
+        self.assertIsNone(assessment["best_quality_retention_candidate_id"])
+        self.assertTrue(any("lack validated finalist tinyBenchmarks" in note for note in assessment["notes"]))
 
     def test_pruning_intervention_summary_uses_group_number_and_channel_count(self):
         params = {
@@ -7341,6 +7898,10 @@ class QwenBaselineMetricsTests(unittest.TestCase):
                         tokens_per_second=80.0,
                         gpu_memory_allocated_mb=1000.0,
                         gpu_memory_peak_mb=1200.0,
+                        gpu_memory_model_loaded_mb=1100.0,
+                        gpu_memory_model_load_delta_mb=1000.0,
+                        gpu_memory_generation_peak_delta_mb=100.0,
+                        gpu_memory_reserved_mb=1300.0,
                         load_time_seconds=1.0,
                         quality={"loss_regression": 0.02},
                     ),
@@ -7395,6 +7956,8 @@ class QwenBaselineMetricsTests(unittest.TestCase):
         self.assertEqual(tinybenchmarks_configs[0].run_id, "baseline-baseline")
         self.assertEqual(tinybenchmarks_configs[0].generation_max_tokens, 64)
         self.assertEqual(tinybenchmarks_configs[1].generation_max_tokens, 64)
+        self.assertEqual(tinybenchmarks_configs[0].torch_dtype, "auto")
+        self.assertEqual(tinybenchmarks_configs[1].torch_dtype, "auto")
         self.assertEqual(report.trials[0].metrics["deployment.latency_p95_delta_seconds"], -0.1)
         self.assertEqual(report.trials[0].metrics["deployment.latency_p95_delta_percent"], -0.2)
         self.assertEqual(report.trials[0].metrics["tinybenchmarks.composite_score_delta"], -0.08)

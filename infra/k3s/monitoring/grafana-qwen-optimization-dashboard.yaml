@@ -881,12 +881,40 @@ data:
           "type": "stat"
         },
         {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "mbytes"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 24,
+            "x": 0,
+            "y": 127
+          },
+          "id": 48,
+          "targets": [
+            {
+              "expr": "slm_qwen_optimizer_generation_gpu_memory_megabytes",
+              "legendFormat": "{{latency_source}} {{memory_scope}} @ {{max_tokens}} max tokens {{candidate_id}}",
+              "refId": "A"
+            }
+          ],
+          "title": "Generation Benchmark GPU Memory",
+          "type": "timeseries"
+        },
+        {
           "collapsed": false,
           "gridPos": {
             "h": 1,
             "w": 24,
             "x": 0,
-            "y": 127
+            "y": 135
           },
           "id": 34,
           "panels": [],
@@ -922,7 +950,7 @@ data:
             "h": 6,
             "w": 6,
             "x": 0,
-            "y": 128
+            "y": 136
           },
           "id": 35,
           "targets": [
@@ -949,7 +977,7 @@ data:
             "h": 6,
             "w": 6,
             "x": 6,
-            "y": 128
+            "y": 136
           },
           "id": 36,
           "targets": [
@@ -987,7 +1015,7 @@ data:
             "h": 6,
             "w": 6,
             "x": 12,
-            "y": 128
+            "y": 136
           },
           "id": 37,
           "targets": [
@@ -1015,7 +1043,7 @@ data:
             "h": 6,
             "w": 6,
             "x": 18,
-            "y": 128
+            "y": 136
           },
           "id": 38,
           "targets": [
@@ -1043,7 +1071,7 @@ data:
             "h": 8,
             "w": 24,
             "x": 0,
-            "y": 134
+            "y": 142
           },
           "id": 39,
           "targets": [
@@ -1086,7 +1114,7 @@ data:
             "h": 6,
             "w": 8,
             "x": 0,
-            "y": 142
+            "y": 150
           },
           "id": 40,
           "targets": [
@@ -1129,7 +1157,7 @@ data:
             "h": 6,
             "w": 8,
             "x": 8,
-            "y": 142
+            "y": 150
           },
           "id": 41,
           "targets": [
@@ -1157,7 +1185,7 @@ data:
             "h": 6,
             "w": 8,
             "x": 16,
-            "y": 142
+            "y": 150
           },
           "id": 42,
           "targets": [
@@ -1185,7 +1213,7 @@ data:
             "h": 6,
             "w": 8,
             "x": 0,
-            "y": 148
+            "y": 156
           },
           "id": 43,
           "targets": [
@@ -1213,7 +1241,7 @@ data:
             "h": 6,
             "w": 8,
             "x": 8,
-            "y": 148
+            "y": 156
           },
           "id": 44,
           "targets": [
@@ -1241,7 +1269,7 @@ data:
             "h": 6,
             "w": 8,
             "x": 16,
-            "y": 148
+            "y": 156
           },
           "id": 45,
           "targets": [

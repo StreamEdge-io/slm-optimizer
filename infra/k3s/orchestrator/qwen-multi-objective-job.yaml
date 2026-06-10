@@ -113,11 +113,26 @@ spec:
               if [[ "${SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED:-0}" == "1" ]]; then
                 width_group_args+=(--enable-width-group-slots)
               fi
+              width_group_args+=(
+                --width-group-search-mode "$SLM_QWEN_WIDTH_GROUP_SEARCH_MODE"
+                --width-recipe-bundle-catalog-seed "$SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_SEED"
+                --width-recipe-bundle-catalog-target "$SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_TARGET"
+                --width-recipe-bundle-catalog-hard-cap "$SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_HARD_CAP"
+                --width-recipe-bundle-per-stratum-limit "$SLM_QWEN_WIDTH_RECIPE_BUNDLE_PER_STRATUM_LIMIT"
+                --width-group-discovery-cache-mode "$SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_MODE"
+                --width-group-discovery-order "$SLM_QWEN_WIDTH_GROUP_DISCOVERY_ORDER"
+              )
+              if [[ "${SLM_QWEN_WIDTH_RECIPE_BUNDLE_RANKED_SELECTION_ENABLED:-1}" == "0" ]]; then
+                width_group_args+=(--disable-width-recipe-bundle-ranked-selection)
+              fi
               if [[ "${SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY:-none}" != "none" ]]; then
                 width_group_args+=(--width-group-score-strategy "$SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY")
               fi
               if [[ -n "${SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET:-}" ]]; then
                 width_group_args+=(--width-group-score-top-k-per-bucket "$SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET")
+              fi
+              if [[ -n "${SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_DIR:-}" ]]; then
+                width_group_args+=(--width-group-discovery-cache-dir "$SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_DIR")
               fi
               if [[ "${SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED:-0}" == "1" ]]; then
                 width_group_args+=(--enable-uniform-attention-width-pruning)
@@ -197,6 +212,7 @@ spec:
                 --search-parallelism "$SLM_QWEN_SEARCH_PARALLELISM" \
                 --benchmark-iterations "$SLM_QWEN_BENCHMARK_ITERATIONS" \
                 --benchmark-max-new-tokens "$SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS" \
+                --benchmark-torch-dtype "$SLM_QWEN_BENCHMARK_TORCH_DTYPE" \
                 --baseline-max-parallelism "$SLM_QWEN_BASELINE_MAX_PARALLELISM" \
                 --benchmark-max-parallelism "$SLM_QWEN_BENCHMARK_MAX_PARALLELISM" \
                 --materialization-policy "$SLM_QWEN_MATERIALIZATION_POLICY" \
@@ -286,10 +302,28 @@ spec:
               value: "__WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET__"
             - name: SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED
               value: "__WIDTH_GROUP_SLOTS_ENABLED__"
+            - name: SLM_QWEN_WIDTH_GROUP_SEARCH_MODE
+              value: "__WIDTH_GROUP_SEARCH_MODE__"
+            - name: SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_SEED
+              value: "__WIDTH_RECIPE_BUNDLE_CATALOG_SEED__"
+            - name: SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_TARGET
+              value: "__WIDTH_RECIPE_BUNDLE_CATALOG_TARGET__"
+            - name: SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_HARD_CAP
+              value: "__WIDTH_RECIPE_BUNDLE_CATALOG_HARD_CAP__"
+            - name: SLM_QWEN_WIDTH_RECIPE_BUNDLE_PER_STRATUM_LIMIT
+              value: "__WIDTH_RECIPE_BUNDLE_PER_STRATUM_LIMIT__"
+            - name: SLM_QWEN_WIDTH_RECIPE_BUNDLE_RANKED_SELECTION_ENABLED
+              value: "__WIDTH_RECIPE_BUNDLE_RANKED_SELECTION_ENABLED__"
             - name: SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY
               value: "__WIDTH_GROUP_SCORE_STRATEGY__"
             - name: SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET
               value: "__WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET__"
+            - name: SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_MODE
+              value: "__WIDTH_GROUP_DISCOVERY_CACHE_MODE__"
+            - name: SLM_QWEN_WIDTH_GROUP_DISCOVERY_ORDER
+              value: "__WIDTH_GROUP_DISCOVERY_ORDER__"
+            - name: SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_DIR
+              value: "__WIDTH_GROUP_DISCOVERY_CACHE_DIR__"
             - name: SLM_QWEN_WIDTH_MATERIALIZATION_POLICY
               value: "__WIDTH_MATERIALIZATION_POLICY__"
             - name: SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED
@@ -354,6 +388,8 @@ spec:
               value: "__BENCHMARK_ITERATIONS__"
             - name: SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS
               value: "__BENCHMARK_MAX_NEW_TOKENS__"
+            - name: SLM_QWEN_BENCHMARK_TORCH_DTYPE
+              value: "__BENCHMARK_TORCH_DTYPE__"
             - name: SLM_QWEN_SEARCH_GPU_DEVICES
               value: "__SEARCH_GPU_DEVICES__"
             - name: SLM_QWEN_SEARCH_PARALLELISM

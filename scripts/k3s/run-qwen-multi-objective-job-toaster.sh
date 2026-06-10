@@ -36,8 +36,17 @@ width_group_targets="${SLM_QWEN_WIDTH_GROUP_TARGETS:-}"
 width_group_max_groups_per_trial="${SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL:-1}"
 width_group_max_groups_per_trial_by_target="${SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET:-}"
 width_group_slots_enabled="${SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED:-0}"
+width_group_search_mode="${SLM_QWEN_WIDTH_GROUP_SEARCH_MODE:-structured}"
+width_recipe_bundle_catalog_seed="${SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_SEED:-1347}"
+width_recipe_bundle_catalog_target="${SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_TARGET:-5000}"
+width_recipe_bundle_catalog_hard_cap="${SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_HARD_CAP:-50000}"
+width_recipe_bundle_per_stratum_limit="${SLM_QWEN_WIDTH_RECIPE_BUNDLE_PER_STRATUM_LIMIT:-32}"
+width_recipe_bundle_ranked_selection_enabled="${SLM_QWEN_WIDTH_RECIPE_BUNDLE_RANKED_SELECTION_ENABLED:-1}"
 width_group_score_strategy="${SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY:-none}"
 width_group_score_top_k_per_bucket="${SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET:-}"
+width_group_discovery_cache_mode="${SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_MODE:-auto}"
+width_group_discovery_order="${SLM_QWEN_WIDTH_GROUP_DISCOVERY_ORDER:-cache,cuda,cpu}"
+width_group_discovery_cache_dir="${SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_DIR:-}"
 width_materialization_policy="${SLM_QWEN_WIDTH_MATERIALIZATION_POLICY:-hf_structural}"
 uniform_attention_width_pruning_enabled="${SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED:-0}"
 uniform_attention_heads_removed_per_layer="${SLM_QWEN_UNIFORM_ATTENTION_HEADS_REMOVED_PER_LAYER:-1}"
@@ -70,12 +79,13 @@ allow_width_dense_fallback="${SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK:-0}"
 disable_latency_calibration="${SLM_QWEN_DISABLE_LATENCY_CALIBRATION:-0}"
 benchmark_iterations="${SLM_QWEN_BENCHMARK_ITERATIONS:-2}"
 benchmark_max_new_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
+benchmark_torch_dtype="${SLM_QWEN_BENCHMARK_TORCH_DTYPE:-auto}"
 search_gpu_devices="${SLM_QWEN_SEARCH_GPU_DEVICES:-}"
 search_parallelism="${SLM_QWEN_SEARCH_PARALLELISM:-}"
 baseline_gpu_devices="${SLM_QWEN_BASELINE_GPU_DEVICES:-}"
-baseline_max_parallelism="${SLM_QWEN_BASELINE_MAX_PARALLELISM:-1}"
+baseline_max_parallelism="${SLM_QWEN_BASELINE_MAX_PARALLELISM:-}"
 benchmark_gpu_devices="${SLM_QWEN_BENCHMARK_GPU_DEVICES:-}"
-benchmark_max_parallelism="${SLM_QWEN_BENCHMARK_MAX_PARALLELISM:-1}"
+benchmark_max_parallelism="${SLM_QWEN_BENCHMARK_MAX_PARALLELISM:-}"
 min_free_disk_gb="${SLM_QWEN_MIN_FREE_DISK_GB:-50}"
 max_deadline_trials="${SLM_QWEN_MAX_DEADLINE_TRIALS:-100000}"
 fail_hard_on_candidate_failures="${SLM_QWEN_FAIL_HARD_ON_CANDIDATE_FAILURES:-0}"
@@ -209,9 +219,10 @@ Environment:
   SLM_QWEN_SEARCH_GPU_DEVICES          Comma-separated in-pod CUDA ordinals for parallel search workers. Default: derived from requested GPU count
   SLM_QWEN_SEARCH_PARALLELISM          Max concurrent search trials. Default: requested GPU count
   SLM_QWEN_BASELINE_GPU_DEVICES        Optional comma-separated in-pod CUDA ordinals for parallel baseline accuracy/latency workers.
-  SLM_QWEN_BASELINE_MAX_PARALLELISM    Max concurrent baseline workers. Default: 1
+  SLM_QWEN_BASELINE_MAX_PARALLELISM    Max concurrent baseline workers. Default: requested GPU count
   SLM_QWEN_BENCHMARK_GPU_DEVICES       Optional comma-separated in-pod CUDA ordinals for parallel finalist benchmarking.
-  SLM_QWEN_BENCHMARK_MAX_PARALLELISM   Max concurrent benchmark workers. Default: 1
+  SLM_QWEN_BENCHMARK_TORCH_DTYPE       Baseline/deployment benchmark model dtype: auto, default, float16, bfloat16, or float32. Default: auto
+  SLM_QWEN_BENCHMARK_MAX_PARALLELISM   Max concurrent benchmark workers. Default: requested GPU count
   SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION Set to 1 for periodic checkpoint finalist materialization.
   SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS  Completed-trial interval for checkpoints. Default: 0
   SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS Wall-clock interval for checkpoints. Default: 0
@@ -230,8 +241,17 @@ Environment:
   SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL Maximum structured width groups per trial. Default: 1
   SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET Optional target caps, e.g. mlp=2;self_attn=0
   SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED   Set to 1 to enable multi-slot structured group selection.
+  SLM_QWEN_WIDTH_GROUP_SEARCH_MODE     structured or prefiltered_categorical_bundles. Default: structured
+  SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_SEED Deterministic recipe-bundle catalog seed. Default: 1347
+  SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_TARGET Target recipe-bundle catalog size. Default: 5000
+  SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_HARD_CAP Hard recipe-bundle catalog cap. Default: 50000
+  SLM_QWEN_WIDTH_RECIPE_BUNDLE_PER_STRATUM_LIMIT Maximum retained choices per catalog stratum. Default: 32
+  SLM_QWEN_WIDTH_RECIPE_BUNDLE_RANKED_SELECTION_ENABLED Set to 0 to disable score-rank ordering in catalog strata.
   SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY  Width-group scoring strategy: none or weight_magnitude. Default: none
   SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET Optional top-k scored groups retained per target/layer bucket.
+  SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_MODE auto, disabled, or overwrite. Default: auto
+  SLM_QWEN_WIDTH_GROUP_DISCOVERY_ORDER Discovery priority order. Default: cache,cuda,cpu
+  SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_DIR Optional persistent discovery cache directory override.
   SLM_QWEN_WIDTH_MATERIALIZATION_POLICY hf_structural or search_safe. Default: hf_structural
   SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED Set to 1 to expose uniform all-layer attention-head pruning. Default: 0
   SLM_QWEN_UNIFORM_ATTENTION_HEADS_REMOVED_PER_LAYER Comma-separated uniform head counts. Default: 1
@@ -256,6 +276,18 @@ if [[ -z "$search_parallelism" && "$gpu_count" =~ ^[0-9]+$ ]]; then
 fi
 if [[ -z "$search_parallelism" ]]; then
   search_parallelism="1"
+fi
+if [[ -z "$baseline_max_parallelism" && "$gpu_count" =~ ^[0-9]+$ ]]; then
+  baseline_max_parallelism="$gpu_count"
+fi
+if [[ -z "$baseline_max_parallelism" ]]; then
+  baseline_max_parallelism="1"
+fi
+if [[ -z "$benchmark_max_parallelism" && "$gpu_count" =~ ^[0-9]+$ ]]; then
+  benchmark_max_parallelism="$gpu_count"
+fi
+if [[ -z "$benchmark_max_parallelism" ]]; then
+  benchmark_max_parallelism="1"
 fi
 
 if [[ -z "$benchmark_gpu_devices" && "$gpu_count" =~ ^[0-9]+$ && "$benchmark_max_parallelism" =~ ^[0-9]+$ ]] &&
@@ -367,8 +399,17 @@ sed \
   -e "s|__WIDTH_GROUP_MAX_GROUPS_PER_TRIAL__|$width_group_max_groups_per_trial|g" \
   -e "s|__WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET__|$width_group_max_groups_per_trial_by_target|g" \
   -e "s|__WIDTH_GROUP_SLOTS_ENABLED__|$width_group_slots_enabled|g" \
+  -e "s|__WIDTH_GROUP_SEARCH_MODE__|$width_group_search_mode|g" \
+  -e "s|__WIDTH_RECIPE_BUNDLE_CATALOG_SEED__|$width_recipe_bundle_catalog_seed|g" \
+  -e "s|__WIDTH_RECIPE_BUNDLE_CATALOG_TARGET__|$width_recipe_bundle_catalog_target|g" \
+  -e "s|__WIDTH_RECIPE_BUNDLE_CATALOG_HARD_CAP__|$width_recipe_bundle_catalog_hard_cap|g" \
+  -e "s|__WIDTH_RECIPE_BUNDLE_PER_STRATUM_LIMIT__|$width_recipe_bundle_per_stratum_limit|g" \
+  -e "s|__WIDTH_RECIPE_BUNDLE_RANKED_SELECTION_ENABLED__|$width_recipe_bundle_ranked_selection_enabled|g" \
   -e "s|__WIDTH_GROUP_SCORE_STRATEGY__|$width_group_score_strategy|g" \
   -e "s|__WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET__|$width_group_score_top_k_per_bucket|g" \
+  -e "s|__WIDTH_GROUP_DISCOVERY_CACHE_MODE__|$width_group_discovery_cache_mode|g" \
+  -e "s|__WIDTH_GROUP_DISCOVERY_ORDER__|$width_group_discovery_order|g" \
+  -e "s|__WIDTH_GROUP_DISCOVERY_CACHE_DIR__|$width_group_discovery_cache_dir|g" \
   -e "s|__WIDTH_MATERIALIZATION_POLICY__|$width_materialization_policy|g" \
   -e "s|__UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED__|$uniform_attention_width_pruning_enabled|g" \
   -e "s|__UNIFORM_ATTENTION_HEADS_REMOVED_PER_LAYER__|$uniform_attention_heads_removed_per_layer|g" \
@@ -401,6 +442,7 @@ sed \
   -e "s|__DISABLE_LATENCY_CALIBRATION__|$disable_latency_calibration|g" \
   -e "s|__BENCHMARK_ITERATIONS__|$benchmark_iterations|g" \
   -e "s|__BENCHMARK_MAX_NEW_TOKENS__|$benchmark_max_new_tokens|g" \
+  -e "s|__BENCHMARK_TORCH_DTYPE__|$benchmark_torch_dtype|g" \
   -e "s|__SEARCH_GPU_DEVICES__|$search_gpu_devices|g" \
   -e "s|__SEARCH_PARALLELISM__|$search_parallelism|g" \
   -e "s|__BASELINE_GPU_DEVICES__|$baseline_gpu_devices|g" \

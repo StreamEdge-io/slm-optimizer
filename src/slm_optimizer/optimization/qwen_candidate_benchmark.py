@@ -18,6 +18,7 @@ DEFAULT_BENCHMARK_PROMPTS = (
 MLFLOW_LOGGING_STANDALONE = "standalone"
 MLFLOW_LOGGING_CALLER_OWNED = "caller-owned"
 MLFLOW_LOGGING_MODES = (MLFLOW_LOGGING_STANDALONE, MLFLOW_LOGGING_CALLER_OWNED)
+BENCHMARK_TORCH_DTYPES = ("auto", "default", "float16", "bfloat16", "float32")
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,7 @@ class QwenCandidateBenchmarkConfig:
     warmup_iterations: int = 1
     benchmark_iterations: int = 3
     local_files_only: bool = True
+    torch_dtype: str = "auto"
     mlflow_tracking_uri: str | None = None
     mlflow_experiment_name: str = "qwen-candidate-benchmark"
     mlflow_logging_mode: str = MLFLOW_LOGGING_STANDALONE
@@ -49,7 +51,15 @@ class QwenCandidateBenchmarkResult:
     generated_tokens: int
     gpu_memory_allocated_mb: float
     gpu_memory_peak_mb: float
+    gpu_memory_model_loaded_mb: float
+    gpu_memory_model_load_delta_mb: float
+    gpu_memory_generation_peak_delta_mb: float
+    gpu_memory_reserved_mb: float
+    gpu_memory_peak_scope: str
     load_time_seconds: float
+    requested_torch_dtype: str
+    resolved_torch_dtype: str
+    device: str
     quality: Mapping[str, object]
     rank: int | None = None
     mlflow: Mapping[str, object] = field(default_factory=dict)
@@ -68,7 +78,15 @@ class QwenCandidateBenchmarkResult:
             "generated_tokens": self.generated_tokens,
             "gpu_memory_allocated_mb": self.gpu_memory_allocated_mb,
             "gpu_memory_peak_mb": self.gpu_memory_peak_mb,
+            "gpu_memory_model_loaded_mb": self.gpu_memory_model_loaded_mb,
+            "gpu_memory_model_load_delta_mb": self.gpu_memory_model_load_delta_mb,
+            "gpu_memory_generation_peak_delta_mb": self.gpu_memory_generation_peak_delta_mb,
+            "gpu_memory_reserved_mb": self.gpu_memory_reserved_mb,
+            "gpu_memory_peak_scope": self.gpu_memory_peak_scope,
             "load_time_seconds": self.load_time_seconds,
+            "requested_torch_dtype": self.requested_torch_dtype,
+            "resolved_torch_dtype": self.resolved_torch_dtype,
+            "device": self.device,
             "quality": dict(self.quality),
             "rank": self.rank,
             "mlflow": dict(self.mlflow),
@@ -153,6 +171,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--warmup-iterations", type=int, default=1)
     parser.add_argument("--benchmark-iterations", type=int, default=3)
     parser.add_argument("--allow-downloads", action="store_true")
+    parser.add_argument(
+        "--torch-dtype",
+        choices=BENCHMARK_TORCH_DTYPES,
+        default="auto",
+        help="Torch dtype for benchmark model loading: auto, default, float16, bfloat16, or float32.",
+    )
     parser.add_argument("--mlflow-tracking-uri")
     parser.add_argument("--mlflow-experiment-name", default="qwen-candidate-benchmark")
     args = parser.parse_args(argv)
@@ -166,6 +190,7 @@ def main(argv: list[str] | None = None) -> int:
             warmup_iterations=args.warmup_iterations,
             benchmark_iterations=args.benchmark_iterations,
             local_files_only=not args.allow_downloads,
+            torch_dtype=args.torch_dtype,
             mlflow_tracking_uri=args.mlflow_tracking_uri,
             mlflow_experiment_name=args.mlflow_experiment_name,
         )
@@ -191,6 +216,9 @@ def _benchmark_one_candidate(
         device = _resolve_device(torch, config.device)
         if device == "cuda" and not torch.cuda.is_available():
             raise RuntimeError("cuda_unavailable")
+        dtype, requested_dtype = _resolve_torch_dtype(torch, config.torch_dtype, device)
+        model_kwargs = {"dtype": dtype} if dtype is not None else {}
+        before_load_allocated, _before_load_peak = _gpu_memory_mb(torch, device)
         tokenizer = _load_tokenizer(tokenizer_cls, candidate_dir, config.local_files_only)
         if hasattr(tokenizer, "padding_side"):
             tokenizer.padding_side = "left"
@@ -200,12 +228,19 @@ def _benchmark_one_candidate(
             candidate_dir,
             model_cls=model_cls,
             local_files_only=config.local_files_only,
+            model_kwargs=model_kwargs,
         )
         model.to(device)
         model.eval()
+        _synchronize(torch, device)
+        model_loaded_allocated, _model_loaded_peak = _gpu_memory_mb(torch, device)
         load_time = time.monotonic() - load_start
-        latencies, generated_tokens = _run_generate_benchmark(torch, model, tokenizer, config, device)
+        latencies, generated_tokens, generation_start_allocated = _run_generate_benchmark(
+            torch, model, tokenizer, config, device
+        )
         memory_allocated, memory_peak = _gpu_memory_mb(torch, device)
+        memory_reserved = _gpu_memory_reserved_mb(torch, device)
+        resolved_dtype = _model_parameter_dtype(model)
         result = QwenCandidateBenchmarkResult(
             candidate_id=candidate_id,
             candidate_dir=candidate_dir,
@@ -218,7 +253,15 @@ def _benchmark_one_candidate(
             generated_tokens=int(generated_tokens),
             gpu_memory_allocated_mb=round(memory_allocated, 6),
             gpu_memory_peak_mb=round(memory_peak, 6),
+            gpu_memory_model_loaded_mb=round(model_loaded_allocated, 6),
+            gpu_memory_model_load_delta_mb=round(max(0.0, model_loaded_allocated - before_load_allocated), 6),
+            gpu_memory_generation_peak_delta_mb=round(max(0.0, memory_peak - generation_start_allocated), 6),
+            gpu_memory_reserved_mb=round(memory_reserved, 6),
+            gpu_memory_peak_scope="generation_allocator_after_reset",
             load_time_seconds=round(load_time, 6),
+            requested_torch_dtype=requested_dtype,
+            resolved_torch_dtype=resolved_dtype,
+            device=device,
             quality=quality,
         )
     except Exception as exc:  # pragma: no cover - exercised with fake failure paths
@@ -234,7 +277,15 @@ def _benchmark_one_candidate(
             generated_tokens=0,
             gpu_memory_allocated_mb=0.0,
             gpu_memory_peak_mb=0.0,
+            gpu_memory_model_loaded_mb=0.0,
+            gpu_memory_model_load_delta_mb=0.0,
+            gpu_memory_generation_peak_delta_mb=0.0,
+            gpu_memory_reserved_mb=0.0,
+            gpu_memory_peak_scope="generation_allocator_after_reset",
             load_time_seconds=round(time.monotonic() - load_start, 6),
+            requested_torch_dtype=config.torch_dtype,
+            resolved_torch_dtype="unknown",
+            device=config.device,
             quality=quality,
             failure_modes=(str(exc),),
         )
@@ -252,7 +303,15 @@ def _benchmark_one_candidate(
             generated_tokens=result.generated_tokens,
             gpu_memory_allocated_mb=result.gpu_memory_allocated_mb,
             gpu_memory_peak_mb=result.gpu_memory_peak_mb,
+            gpu_memory_model_loaded_mb=result.gpu_memory_model_loaded_mb,
+            gpu_memory_model_load_delta_mb=result.gpu_memory_model_load_delta_mb,
+            gpu_memory_generation_peak_delta_mb=result.gpu_memory_generation_peak_delta_mb,
+            gpu_memory_reserved_mb=result.gpu_memory_reserved_mb,
+            gpu_memory_peak_scope=result.gpu_memory_peak_scope,
             load_time_seconds=result.load_time_seconds,
+            requested_torch_dtype=result.requested_torch_dtype,
+            resolved_torch_dtype=result.resolved_torch_dtype,
+            device=result.device,
             quality=result.quality,
             rank=result.rank,
             mlflow=mlflow_payload,
@@ -276,11 +335,12 @@ def _run_generate_benchmark(
     tokenizer: Any,
     config: QwenCandidateBenchmarkConfig,
     device: str,
-) -> tuple[list[float], int]:
+) -> tuple[list[float], int, float]:
     if device == "cuda":
         torch.cuda.reset_peak_memory_stats()
     batch = tokenizer(tuple(config.prompts), return_tensors="pt", padding=True)
     batch = {key: value.to(device) for key, value in batch.items()}
+    generation_start_allocated, _generation_start_reserved = _gpu_memory_mb(torch, device)
     for _ in range(config.warmup_iterations):
         with torch.no_grad():
             model.generate(**batch, max_new_tokens=config.max_new_tokens, **_generation_kwargs(tokenizer))
@@ -295,7 +355,7 @@ def _run_generate_benchmark(
         elapsed = time.perf_counter() - started
         latencies.append(elapsed)
         generated_tokens += _generated_token_count(outputs, batch["input_ids"])
-    return latencies, generated_tokens
+    return latencies, generated_tokens, generation_start_allocated
 
 def _generation_kwargs(tokenizer: Any) -> dict[str, int]:
     pad_token_id = getattr(tokenizer, "pad_token_id", None)
@@ -348,7 +408,15 @@ def _rank_candidates(results: Sequence[QwenCandidateBenchmarkResult]) -> list[Qw
                 generated_tokens=result.generated_tokens,
                 gpu_memory_allocated_mb=result.gpu_memory_allocated_mb,
                 gpu_memory_peak_mb=result.gpu_memory_peak_mb,
+                gpu_memory_model_loaded_mb=result.gpu_memory_model_loaded_mb,
+                gpu_memory_model_load_delta_mb=result.gpu_memory_model_load_delta_mb,
+                gpu_memory_generation_peak_delta_mb=result.gpu_memory_generation_peak_delta_mb,
+                gpu_memory_reserved_mb=result.gpu_memory_reserved_mb,
+                gpu_memory_peak_scope=result.gpu_memory_peak_scope,
                 load_time_seconds=result.load_time_seconds,
+                requested_torch_dtype=result.requested_torch_dtype,
+                resolved_torch_dtype=result.resolved_torch_dtype,
+                device=result.device,
                 quality=result.quality,
                 rank=rank,
                 mlflow=result.mlflow,
@@ -367,7 +435,10 @@ def _write_reports(output_dir: Path, report: QwenCandidateBenchmarkReport) -> No
     )
     rows = [
         "rank,candidate_id,heldout_loss,loss_regression,latency_p50_seconds,latency_p95_seconds,"
-        "tokens_per_second,generated_tokens,gpu_memory_peak_mb,load_time_seconds,artifact_uri,benchmark_passed,failure_modes"
+        "tokens_per_second,generated_tokens,gpu_memory_peak_mb,gpu_memory_model_loaded_mb,"
+        "gpu_memory_model_load_delta_mb,gpu_memory_generation_peak_delta_mb,gpu_memory_reserved_mb,"
+        "gpu_memory_peak_scope,requested_torch_dtype,resolved_torch_dtype,device,load_time_seconds,"
+        "artifact_uri,benchmark_passed,failure_modes"
     ]
     for candidate in report.candidates:
         quality = dict(candidate.quality)
@@ -383,6 +454,14 @@ def _write_reports(output_dir: Path, report: QwenCandidateBenchmarkReport) -> No
                     str(candidate.tokens_per_second),
                     str(candidate.generated_tokens),
                     str(candidate.gpu_memory_peak_mb),
+                    str(candidate.gpu_memory_model_loaded_mb),
+                    str(candidate.gpu_memory_model_load_delta_mb),
+                    str(candidate.gpu_memory_generation_peak_delta_mb),
+                    str(candidate.gpu_memory_reserved_mb),
+                    candidate.gpu_memory_peak_scope,
+                    candidate.requested_torch_dtype,
+                    candidate.resolved_torch_dtype,
+                    candidate.device,
                     str(candidate.load_time_seconds),
                     candidate.artifact_uri,
                     str(candidate.benchmark_passed).lower(),
@@ -434,8 +513,20 @@ def _log_benchmark_metrics(
                 "benchmark.generated_tokens": float(result.generated_tokens),
                 "benchmark.gpu_memory_allocated_mb": result.gpu_memory_allocated_mb,
                 "benchmark.gpu_memory_peak_mb": result.gpu_memory_peak_mb,
+                "benchmark.gpu_memory_model_loaded_mb": result.gpu_memory_model_loaded_mb,
+                "benchmark.gpu_memory_model_load_delta_mb": result.gpu_memory_model_load_delta_mb,
+                "benchmark.gpu_memory_generation_peak_delta_mb": result.gpu_memory_generation_peak_delta_mb,
+                "benchmark.gpu_memory_reserved_mb": result.gpu_memory_reserved_mb,
                 "benchmark.load_time_seconds": result.load_time_seconds,
                 "benchmark.passed": float(result.benchmark_passed),
+            }
+        )
+        mlflow.log_params(
+            {
+                "benchmark.requested_torch_dtype": result.requested_torch_dtype,
+                "benchmark.resolved_torch_dtype": result.resolved_torch_dtype,
+                "benchmark.device": result.device,
+                "benchmark.gpu_memory_peak_scope": result.gpu_memory_peak_scope,
             }
         )
         mlflow.set_tags(
@@ -477,6 +568,40 @@ def _gpu_memory_mb(torch: Any, device: str) -> tuple[float, float]:
     return torch.cuda.memory_allocated() / 1048576.0, torch.cuda.max_memory_allocated() / 1048576.0
 
 
+def _gpu_memory_reserved_mb(torch: Any, device: str) -> float:
+    if device != "cuda":
+        return 0.0
+    reserved = getattr(torch.cuda, "memory_reserved", None)
+    if callable(reserved):
+        return reserved() / 1048576.0
+    return 0.0
+
+
+def _resolve_torch_dtype(torch: Any, requested: str, device: str) -> tuple[Any | None, str]:
+    normalized = requested.strip().lower()
+    if normalized == "default":
+        return None, "default"
+    if normalized == "auto":
+        normalized = "float16" if device == "cuda" else "float32"
+    dtype = getattr(torch, normalized, None)
+    if dtype is None:
+        raise ValueError(f"unknown torch_dtype: {requested}")
+    return dtype, normalized
+
+
+def _model_parameter_dtype(model: Any) -> str:
+    parameters = getattr(model, "parameters", None)
+    if not callable(parameters):
+        return "unknown"
+    try:
+        first_parameter = next(iter(parameters()))
+    except StopIteration:
+        return "unknown"
+    except TypeError:
+        return "unknown"
+    return str(getattr(first_parameter, "dtype", "unknown")).replace("torch.", "")
+
+
 def _synchronize(torch: Any, device: str) -> None:
     if device == "cuda":
         torch.cuda.synchronize()
@@ -515,6 +640,8 @@ def _validate_config(config: QwenCandidateBenchmarkConfig) -> None:
         raise ValueError("prompts cannot be empty")
     if config.mlflow_logging_mode not in MLFLOW_LOGGING_MODES:
         raise ValueError(f"mlflow_logging_mode must be one of {', '.join(MLFLOW_LOGGING_MODES)}")
+    if config.torch_dtype not in BENCHMARK_TORCH_DTYPES:
+        raise ValueError(f"torch_dtype must be one of {', '.join(BENCHMARK_TORCH_DTYPES)}")
 
 
 if __name__ == "__main__":

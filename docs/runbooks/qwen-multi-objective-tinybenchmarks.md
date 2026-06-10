@@ -128,8 +128,153 @@ The k3s Job resource defaults are intentionally configurable for toaster:
 - `K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT=/var/lib/slm-optimizer/qwen-multi-objective`
 - `SLM_QWEN_SEARCH_GPU_DEVICES=0,1` when `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT=2`
 - `SLM_QWEN_SEARCH_PARALLELISM=2` when `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT=2`
+- `SLM_QWEN_BASELINE_MAX_PARALLELISM=2` when `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT=2`
+- `SLM_QWEN_BENCHMARK_MAX_PARALLELISM=2` when `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT=2`
 
 After a successful Job, the launcher runs `scripts/k3s/validate-qwen-multi-objective-soak-lifecycle-toaster.sh` by default. Set `K3S_QWEN_LIFECYCLE_VALIDATE=0` only for local manifest debugging when Prometheus is intentionally unavailable.
+
+## Recommended Run Profiles
+
+Use these profiles as the starting point for current categorical recipe-bundle runs. All toaster profiles should use two GPUs and two-way phase parallelism when `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT=2`; using one-wide baseline, search, or finalist benchmarking wastes available toaster resources and makes run timing harder to compare.
+
+| profile | purpose | trials | top-quality finalists | Pareto finalists | KD epochs | tinyBenchmarks |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| short smoke | launch/config/categorical-space sanity | 120 | 1 | 1 | 1 | enabled, token-capped |
+| medium smoke | diagnostic confidence across known categorical failure points | 500 | 2 | 2 | 100 | enabled, token-capped |
+| quality materialization | quality finalist artifacts and final comparison | 5000 | 3 | 3 | 300 | enabled, token-capped |
+
+Export this common categorical bundle block before running any profile:
+
+```bash
+export SLM_QWEN_WIDTH_GROUP_SEARCH_MODE=prefiltered_categorical_bundles
+export SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_SEED=1347
+export SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_TARGET=5000
+export SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_HARD_CAP=50000
+export SLM_QWEN_WIDTH_RECIPE_BUNDLE_PER_STRATUM_LIMIT=32
+export SLM_QWEN_WIDTH_RECIPE_BUNDLE_RANKED_SELECTION_ENABLED=1
+export SLM_QWEN_WIDTH_MATERIALIZATION_POLICY=hf_structural
+export SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=0
+export SLM_QWEN_WIDTH_KEEP_RATIOS=0.95,0.99
+export SLM_QWEN_WIDTH_KEEP_RATIOS_BY_TARGET='self_attn=0.95,0.99;mlp=0.90,0.95,0.99'
+export SLM_QWEN_WIDTH_TARGETS=self_attn,mlp
+export SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL=2
+export SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET='mlp=2;self_attn=1'
+export SLM_QWEN_LAYER_LOCAL_ATTENTION_WIDTH_PRUNING_ENABLED=1
+export SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED=0
+```
+
+Export this common toaster parallelism block before running any profile:
+
+```bash
+export K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT=2
+export SLM_QWEN_SEARCH_GPU_DEVICES=0,1
+export SLM_QWEN_SEARCH_PARALLELISM=2
+export SLM_QWEN_BASELINE_GPU_DEVICES=0,1
+export SLM_QWEN_BASELINE_MAX_PARALLELISM=2
+export SLM_QWEN_BENCHMARK_GPU_DEVICES=0,1
+export SLM_QWEN_BENCHMARK_MAX_PARALLELISM=2
+```
+
+Short smoke:
+
+```bash
+RUN_ID=qwen-categorical-short-smoke-$(date -u +%Y%m%dT%H%M%SZ)
+
+K3S_QWEN_MULTI_OBJECTIVE_JOB_NAME="$RUN_ID" \
+SLM_QWEN_MULTI_RUN_ID="$RUN_ID" \
+SLM_QWEN_MULTI_ROOT="/var/lib/slm-optimizer/qwen-multi-objective/$RUN_ID" \
+SLM_QWEN_MULTI_EXPERIMENT="$RUN_ID" \
+SLM_QWEN_MULTI_STUDY="$RUN_ID" \
+SLM_QWEN_MULTI_TRIALS=120 \
+SLM_QWEN_MATERIALIZATION_POLICY=lean \
+SLM_QWEN_FINALIST_TOP_K=1 \
+SLM_QWEN_PARETO_FINALIST_TOP_K=1 \
+SLM_QWEN_LATENCY_CALIBRATION_COUNT=1 \
+SLM_QWEN_KD_MODE=qwen-teacher-student \
+SLM_QWEN_KD_EPOCHS=1 \
+SLM_QWEN_TINYBENCH_TASKS=tinyBenchmarks \
+SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS=16 \
+SLM_QWEN_BENCHMARK_ITERATIONS=10 \
+SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS=16 \
+SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION=0 \
+SLM_QWEN_MIN_FREE_DISK_GB=50 \
+scripts/k3s/run-qwen-multi-objective-job-toaster.sh
+```
+
+Medium smoke:
+
+```bash
+RUN_ID=qwen-categorical-medium-smoke-$(date -u +%Y%m%dT%H%M%SZ)
+
+K3S_QWEN_MULTI_OBJECTIVE_JOB_NAME="$RUN_ID" \
+SLM_QWEN_MULTI_RUN_ID="$RUN_ID" \
+SLM_QWEN_MULTI_ROOT="/var/lib/slm-optimizer/qwen-multi-objective/$RUN_ID" \
+SLM_QWEN_MULTI_EXPERIMENT="$RUN_ID" \
+SLM_QWEN_MULTI_STUDY="$RUN_ID" \
+SLM_QWEN_MULTI_TRIALS=500 \
+SLM_QWEN_MATERIALIZATION_POLICY=lean \
+SLM_QWEN_FINALIST_TOP_K=2 \
+SLM_QWEN_PARETO_FINALIST_TOP_K=2 \
+SLM_QWEN_LATENCY_CALIBRATION_COUNT=2 \
+SLM_QWEN_KD_MODE=qwen-teacher-student \
+SLM_QWEN_KD_EPOCHS=100 \
+SLM_QWEN_TINYBENCH_TASKS=tinyBenchmarks \
+SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS=16 \
+SLM_QWEN_BENCHMARK_ITERATIONS=10 \
+SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS=16 \
+SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION=0 \
+SLM_QWEN_MIN_FREE_DISK_GB=50 \
+scripts/k3s/run-qwen-multi-objective-job-toaster.sh
+```
+
+Quality materialization:
+
+```bash
+RUN_ID=qwen-categorical-quality-5000-$(date -u +%Y%m%dT%H%M%SZ)
+
+K3S_QWEN_MULTI_OBJECTIVE_JOB_NAME="$RUN_ID" \
+K3S_QWEN_MULTI_OBJECTIVE_ACTIVE_DEADLINE_SECONDS= \
+SLM_QWEN_MULTI_RUN_ID="$RUN_ID" \
+SLM_QWEN_MULTI_ROOT="/var/lib/slm-optimizer/qwen-multi-objective/$RUN_ID" \
+SLM_QWEN_MULTI_EXPERIMENT="$RUN_ID" \
+SLM_QWEN_MULTI_STUDY="$RUN_ID" \
+SLM_QWEN_MULTI_TRIALS=5000 \
+SLM_QWEN_MATERIALIZATION_POLICY=lean \
+SLM_QWEN_FINALIST_TOP_K=3 \
+SLM_QWEN_PARETO_FINALIST_TOP_K=3 \
+SLM_QWEN_LATENCY_CALIBRATION_COUNT=3 \
+SLM_QWEN_KD_MODE=qwen-teacher-student \
+SLM_QWEN_KD_EPOCHS=300 \
+SLM_QWEN_KD_DEVICE_STRATEGY=auto \
+SLM_QWEN_KD_OPTIMIZER=sgd \
+SLM_QWEN_TINYBENCH_TASKS=tinyBenchmarks \
+SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS=16 \
+SLM_QWEN_BENCHMARK_ITERATIONS=10 \
+SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS=16 \
+SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION=0 \
+SLM_QWEN_MIN_FREE_DISK_GB=50 \
+scripts/k3s/run-qwen-multi-objective-job-toaster.sh
+```
+
+For the quality profile, run the launcher from a long-lived shell or background supervisor. Do not rely on the default client wait timeout for a 5000-trial job.
+
+tinyBenchmarks options:
+
+- Keep `SLM_QWEN_TINYBENCH_TASKS=tinyBenchmarks` for medium smoke and quality materialization so search quality and final reports remain comparable.
+- Use `SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS=16` when isolating search/materialization changes from token-budget changes. Increase it only when the test explicitly studies longer generation.
+- Do not use `SLM_QWEN_TINYBENCH_LIMIT` with the `tinyBenchmarks` task group for quality evidence; the IRT aggregation expects the full selected item set.
+- `SLM_QWEN_CHECKPOINT_TINYBENCHMARKS=0` disables tinyBenchmarks only for periodic checkpoint materializations. It does not disable baseline scoring, search scoring, or final finalist scoring.
+- `SLM_QWEN_KD_MODE=disabled` skips KD only. It is not a tinyBenchmarks disable switch.
+- There is no global operator switch that disables all tinyBenchmarks scoring while preserving comparable optimizer quality metrics. For fast validation, use the short smoke profile and token cap; for quality materialization, keep tinyBenchmarks enabled.
+
+Profile acceptance checks:
+
+- The Job requests two GPUs and reports `search_parallelism=2`, `baseline_max_parallelism=2`, and `benchmark_max_parallelism=2`.
+- The run stops with `trial_count_reached` unless intentionally run in deadline/min-duration mode.
+- Logs contain no Optuna dynamic categorical-space errors such as `does not support dynamic value space`.
+- `qwen-width-recipe-bundle-catalog.json` exists, `bundle_count=5000`, `catalog_target_reached=true`, and `catalog_hard_cap_reached=false`.
+- Finalists materialize without dense fallback: `materialization.width_dense_fallback=0`.
+- Medium and quality profiles retain finalist benchmark artifacts, latency calibration artifacts, KD telemetry, and `qwen-finalist-summary.md`.
 
 ## Host-Local Toaster Command
 
@@ -251,6 +396,12 @@ For example, with `width_keep_ratio=0.95`, a bucket with 100 one-channel groups 
 
 Width-group slot order is only an Optuna parameterization detail. The optimizer samples later `width_group_id_N` slots from the remaining groups in the selected target/layer bucket, so one trial cannot select the same group twice. After sampling, the resolved mask set is canonicalized by the discovered group ordinal before building `width_group_ids` and `recipe_id`; for example, selecting `groupA` then `groupB` and selecting `groupB` then `groupA` both represent the same mask set and produce the same recipe key. `width_group_count` is capped to the selected bucket size, even when `width_group_max_groups_per_trial` is larger than the available groups.
 
+`SLM_QWEN_WIDTH_GROUP_SEARCH_MODE=prefiltered_categorical_bundles` switches width selection from slot-indexed choices to a deterministic catalog of fully realized, prefiltered recipe bundles. The catalog is built after materialization filtering, so `hf_structural` runs only expose bundles made from MLP-compatible groups, uniform all-layer attention choices, or layer-local complete-GQA-unit attention choices that survived preflight. The optimizer samples `width_recipe_trait_key` and a trait-specific `width_recipe_bundle_id` with native Optuna categorical distributions, preserving nominal semantics for width choices while keeping each parameter's value space stable across the study.
+
+Bundle traits summarize target family, layer bucket, attention mode, score bucket, and affected-channel bucket. The bundle itself records the concrete `width_group_choice_ids`, expanded `width_group_ids`, realized group count, affected-channel budget, scores, and score ranks. Reports include `width_group_search_mode`, `width_recipe_bundle_catalog_summary`, and trial-level `width_recipe_*` fields in JSON, CSV, candidate recipes, MLflow summary params, and `qwen-finalist-summary.md`. Runs also write `qwen-width-recipe-bundle-catalog.json`, which records the deterministic catalog summary and the sampled bundles observed during the run.
+
+Recommended starting controls for this mode are the defaults unless a diagnostic run needs a smaller catalog: seed `1347`, catalog target `5000`, hard cap `50000`, per-stratum limit `32`, and ranked selection enabled. Use `SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_TARGET=2000` for short diagnostic jobs and `10000` to `25000` for longer search jobs after the catalog shape has been validated. Ranked selection uses static group scores when available; otherwise the catalog order is seeded and repeatable.
+
 Finalist report intervention summaries show the selected width group IDs, not only the group count. For example, `width mlp keep 0.99 group_ids [layer20-mlp-channel0]` means that exact discovered group was pruned; if a legacy or partial trial record has no `width_group_ids`, the summary falls back to `group_count <n>`.
 
 The CLI and toaster runners expose the same structured constraints:
@@ -260,6 +411,12 @@ The CLI and toaster runners expose the same structured constraints:
 - `--width-group-targets` / `SLM_QWEN_WIDTH_GROUP_TARGETS`
 - `--width-group-max-groups-per-trial` / `SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL`
 - `--width-group-max-groups-per-trial-by-target` / `SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET`
+- `--width-group-search-mode` / `SLM_QWEN_WIDTH_GROUP_SEARCH_MODE`
+- `--width-recipe-bundle-catalog-seed` / `SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_SEED`
+- `--width-recipe-bundle-catalog-target` / `SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_TARGET`
+- `--width-recipe-bundle-catalog-hard-cap` / `SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_HARD_CAP`
+- `--width-recipe-bundle-per-stratum-limit` / `SLM_QWEN_WIDTH_RECIPE_BUNDLE_PER_STRATUM_LIMIT`
+- `--disable-width-recipe-bundle-ranked-selection` / `SLM_QWEN_WIDTH_RECIPE_BUNDLE_RANKED_SELECTION_ENABLED=0`
 - `--width-materialization-policy` / `SLM_QWEN_WIDTH_MATERIALIZATION_POLICY`
 - `--enable-uniform-attention-width-pruning` / `SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED`
 - `--uniform-attention-heads-removed-per-layer` / `SLM_QWEN_UNIFORM_ATTENTION_HEADS_REMOVED_PER_LAYER`
@@ -442,6 +599,12 @@ Set `SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY=weight_magnitude` to score groups by th
 
 Set `SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET=N` with `weight_magnitude` to retain only the top N scored groups within each `(target_family, layer_index)` bucket. Leave it empty to rank all discovered groups without filtering.
 
+Set `SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_MODE` to control persistent discovery caching. The default `auto` reads a valid model-local cache first, computes discovery on cache miss, and writes the computed group map back to cache. `disabled` bypasses persistent cache reads and writes. `overwrite` recomputes discovery and atomically replaces an existing cache entry.
+
+Set `SLM_QWEN_WIDTH_GROUP_DISCOVERY_ORDER` to control source priority. The default `cache,cuda,cpu` uses a valid cache when available, otherwise attempts CUDA vectorized scoring before CPU vectorized scoring. Use `cache,cpu` to keep discovery scoring off the GPU.
+
+Set `SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_DIR` only when the default model-local cache directory is not appropriate. By default, remote Hugging Face model IDs cache under the local model cache, such as `<HF_HOME>/hub/models--Qwen--Qwen2-1.5B/slm-optimizer/width-discovery/`; local model paths cache under `<model_path>/slm-optimizer/width-discovery/`.
+
 Selected trial metadata includes `width_group_scores` and `width_group_score_ranks` in the candidate recipe, architecture descriptor, `qwen-multi-objective-trials.csv`, and `qwen-ranked-tradeoff-table.json`. Use these fields to compare scored selection against the structured baseline and to confirm whether selected groups came from the highest-ranked groups in their target/layer bucket.
 
 
@@ -583,6 +746,17 @@ The metric semantics are:
 - `objective.latency_p95_seconds`: the latency value currently used by the optimizer objective. In lean search before materialization this is masked-search latency; after finalist materialization, and in `per-trial` mode, this is deployment latency. Source flags are logged with `objective.latency_source.search_masked` and `objective.latency_source.deployment`.
 - `search.wall_clock_seconds`: operational stage duration for quality search. It includes setup and quality-evaluation work and is not a latency objective.
 
+Benchmark model dtype is controlled by `SLM_QWEN_BENCHMARK_TORCH_DTYPE` and `--benchmark-torch-dtype`. The default `auto` resolves to `float16` for CUDA benchmark paths and `float32` for CPU benchmark paths. This setting is passed to baseline latency benchmarking, deployment latency benchmarking, and tinyBenchmarks model loading. Reports record `benchmark_torch_dtype` in run parameters and tinyBenchmarks artifacts record `requested_torch_dtype` and `resolved_torch_dtype` so operators can confirm baseline and finalist quality runs did not silently fall back to an unintended dtype.
+
+Generation benchmark GPU memory fields are allocator-local measurements from the process that loads and benchmarks the model. They should be compared with DCGM residency metrics as complementary signals, not identical measurements:
+
+- `gpu_memory_model_loaded_mb`: allocator memory after tokenizer/model load and before generation.
+- `gpu_memory_model_load_delta_mb`: allocator increase from before model load to the loaded-model checkpoint.
+- `gpu_memory_generation_peak_delta_mb`: allocator peak increase during the generation loop after the generation peak counter is reset.
+- `gpu_memory_peak_mb`: allocator peak during generation after peak reset. This is the legacy field and does not include the full phase residency before the reset.
+- `gpu_memory_reserved_mb`: allocator-reserved memory after generation, when available from PyTorch.
+- `gpu_memory_peak_scope`: scope label for `gpu_memory_peak_mb`, currently `generation_allocator_after_reset`.
+
 Calibration metrics include search-to-deployment error seconds, search-to-deployment error percent, and search-to-deployment rank correlation when at least two calibrated samples are available.
 
 Latency proportionality analysis extends calibration by asking whether differences between masked search proxy latencies track differences between materialized deployment latencies. The optimizer writes `qwen-latency-calibration-analysis.json`, `qwen-latency-calibration-pairs.csv`, and `qwen-latency-calibration-proxy-vs-deployment.png` when reports are generated. These artifacts compare calibrated candidates pairwise and summarize whether the search proxy is directionally and proportionally useful for optimization.
@@ -615,7 +789,7 @@ Baseline metrics include:
 - `baseline.heldout_loss` and `baseline.perplexity`
 - `baseline.tinybenchmarks.composite_score`
 - `baseline.latency_p50_seconds` and `baseline.latency_p95_seconds`
-- `baseline.tokens_per_second`, `baseline.gpu_memory_peak_mb`, and `baseline.load_time_seconds`
+- `baseline.tokens_per_second`, `baseline.gpu_memory_peak_mb`, `baseline.gpu_memory_model_loaded_mb`, `baseline.gpu_memory_generation_peak_delta_mb`, `baseline.gpu_memory_reserved_mb`, and `baseline.load_time_seconds`
 - `baseline.parallel_enabled`, `baseline.parallel_worker_count`, and per-GPU `baseline.gpu.<device>.*` metrics when baseline parallelism is enabled
 
 Parallel baseline aggregation rules:
@@ -625,7 +799,7 @@ Parallel baseline aggregation rules:
 - Weighted composite example: if GPU 0 covers two task names with composite `0.80` and GPU 1 covers one task name with composite `1.00`, the aggregate is `((0.80 * 2) + (1.00 * 1)) / (2 + 1) = 0.866667`.
 - Task-specific tinyBenchmarks metrics such as `baseline.tinybenchmarks.<task>.score` are averaged only across workers that emit that specific metric.
 - `baseline.latency_p95_seconds` uses the same benchmark prompt set on each participating GPU. If per-GPU p95 latency spread is at most 10%, the aggregate is the mean p95 across workers. If spread exceeds 10%, the aggregate uses the slower GPU p95 and records `baseline.gpu.latency_p95_spread_warning=1.0`.
-- `baseline.latency_p50_seconds`, `baseline.tokens_per_second`, and `baseline.load_time_seconds` are averaged across workers. `baseline.gpu_memory_allocated_mb` and `baseline.gpu_memory_peak_mb` use the maximum observed worker value.
+- `baseline.latency_p50_seconds`, `baseline.tokens_per_second`, and `baseline.load_time_seconds` are averaged across workers. Baseline allocator memory fields use the maximum observed worker value so the aggregate preserves the highest per-GPU residency or generation peak observed by any worker.
 
 Candidate records include baseline-relative deltas when the paired metrics are available:
 
@@ -849,7 +1023,7 @@ Summary MLflow runs include `slm.run_status`, `slm.failed_count`, `slm.completed
 - `adaptive.reject_learning.pruned_region_count`
 - `adaptive.reject_learning.highest_risk_reject_rate`
 
-Heldout loss/perplexity is diagnostic telemetry only and is not the task-quality objective.
+Heldout loss/perplexity is diagnostic telemetry only and is not the task-quality objective. During search, heldout loss is evaluated before generation latency. Candidates that fail the quality gate skip search generation latency benchmarking by default and record `search.latency_skipped=1`, `search.latency_skip_reason.quality_gate_rejected=1`, and a `quality_gate_rejection` failure classification instead of emitting fake search latency measurements. Accepted candidates continue to record `search.latency_p50_seconds`, `search.latency_p95_seconds`, generated tokens, throughput, and use the masked search p95 latency as the lean-mode latency objective until finalist deployment benchmarking replaces it.
 
 ## Observability interpretation
 
@@ -883,6 +1057,7 @@ The `qwen-optimizer-metrics.prom` artifact can be copied or mounted into a Prome
 - `slm_qwen_optimizer_generation_latency_seconds{latency_source="<source>",quantile="<quantile>",max_tokens="<tokens>",benchmark_iterations="<count>"}`
 - `slm_qwen_optimizer_generation_throughput_tokens_per_second{latency_source="<source>",quantile="<quantile>",max_tokens="<tokens>",benchmark_iterations="<count>"}`
 - `slm_qwen_optimizer_generation_latency_context{latency_source="<source>",quantile="<quantile>",max_tokens="<tokens>",benchmark_iterations="<count>"}`
+- `slm_qwen_optimizer_generation_gpu_memory_megabytes{latency_source="<source>",memory_scope="<scope>",max_tokens="<tokens>",benchmark_iterations="<count>"}`
 - `slm_qwen_optimizer_pruning_runtime_exceptions`
 - `slm_qwen_optimizer_trial_failure_classifications{classification="<classification>",category="<category>"}`
 - `slm_qwen_optimizer_disk_free_gb`

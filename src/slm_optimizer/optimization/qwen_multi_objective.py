@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 import traceback
+import warnings
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,7 +35,12 @@ from .kd import (
     run_distillation,
 )
 from .pruning import PruningMetadata
-from .qwen_candidate_benchmark import QwenCandidateBenchmarkConfig, _percentile, benchmark_qwen_candidates
+from .qwen_candidate_benchmark import (
+    BENCHMARK_TORCH_DTYPES,
+    QwenCandidateBenchmarkConfig,
+    _percentile,
+    benchmark_qwen_candidates,
+)
 from .qwen_candidate_materialization import (
     QwenCandidateMaterializationConfig,
     load_materialized_qwen_candidate_model,
@@ -58,9 +64,12 @@ from .qwen_tinybenchmarks import (
     run_tinybenchmarks,
 )
 from .qwen_width_pruning import (
+    DISCOVERY_CACHE_DEFAULT_ORDER,
+    DISCOVERY_CACHE_MODES,
+    DISCOVERY_SOURCES,
     QwenWidthPruningGroup,
     QwenWidthPruningGroupMap,
-    discover_qwen_width_pruning_groups,
+    discover_qwen_width_pruning_groups_with_cache,
     load_qwen_width_group_map,
     qwen_width_group_map_to_json,
 )
@@ -75,6 +84,12 @@ WIDTH_MATERIALIZATION_POLICY_SEARCH_SAFE = "search_safe"
 WIDTH_MATERIALIZATION_POLICIES = (
     WIDTH_MATERIALIZATION_POLICY_HF_STRUCTURAL,
     WIDTH_MATERIALIZATION_POLICY_SEARCH_SAFE,
+)
+WIDTH_GROUP_SEARCH_MODE_STRUCTURED = "structured"
+WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES = "prefiltered_categorical_bundles"
+WIDTH_GROUP_SEARCH_MODES = (
+    WIDTH_GROUP_SEARCH_MODE_STRUCTURED,
+    WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES,
 )
 CHECKPOINT_SELECTION_BEST_SO_FAR = "best_so_far"
 CHECKPOINT_SELECTION_INTERVAL_ALIGNED = "interval_aligned"
@@ -137,6 +152,44 @@ class QwenStructuredWidthGroupChoice:
 
 
 @dataclass(frozen=True)
+class QwenCategoricalWidthRecipeBundle:
+    """A fully materializable width-choice bundle exposed as an Optuna categorical value."""
+
+    recipe_id: str
+    trait_key: str
+    target_family: str
+    layer_bucket: str
+    layer_indices: tuple[int, ...]
+    attention_mode: str
+    score_bucket: str
+    affected_channel_bucket: str
+    width_group_choice_ids: tuple[str, ...]
+    width_group_ids: tuple[str, ...]
+    affected_channel_count: int
+    width_group_scores: tuple[float | None, ...] = ()
+    width_group_score_ranks: tuple[int | None, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "recipe_id": self.recipe_id,
+            "trait_key": self.trait_key,
+            "target_family": self.target_family,
+            "layer_bucket": self.layer_bucket,
+            "layer_indices": list(self.layer_indices),
+            "attention_mode": self.attention_mode,
+            "score_bucket": self.score_bucket,
+            "affected_channel_bucket": self.affected_channel_bucket,
+            "width_group_choice_ids": list(self.width_group_choice_ids),
+            "width_group_ids": list(self.width_group_ids),
+            "width_group_choice_count": len(self.width_group_choice_ids),
+            "width_group_count": len(self.width_group_ids),
+            "affected_channel_count": self.affected_channel_count,
+            "width_group_scores": list(self.width_group_scores),
+            "width_group_score_ranks": list(self.width_group_score_ranks),
+        }
+
+
+@dataclass(frozen=True)
 class QwenMultiObjectiveSearchSpace:
     """Qwen pruning variables sampled by one Optuna trial."""
 
@@ -154,6 +207,13 @@ class QwenMultiObjectiveSearchSpace:
     width_group_max_groups_per_trial: int = 1
     width_group_max_groups_per_trial_by_target: Mapping[str, int] = field(default_factory=dict)
     width_group_slots_enabled: bool = False
+    width_group_search_mode: str = WIDTH_GROUP_SEARCH_MODE_STRUCTURED
+    width_recipe_bundle_catalog_seed: int = 1347
+    width_recipe_bundle_catalog_target: int = 5000
+    width_recipe_bundle_catalog_hard_cap: int = 50000
+    width_recipe_bundle_per_stratum_limit: int = 32
+    width_recipe_bundle_ranked_selection_enabled: bool = True
+    width_recipe_bundles: tuple[QwenCategoricalWidthRecipeBundle, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -176,6 +236,7 @@ class QwenMultiObjectiveConfig:
     tinybenchmarks_generation_max_tokens: int | None = None
     benchmark_iterations: int = 3
     benchmark_max_new_tokens: int = 16
+    benchmark_torch_dtype: str = "auto"
     baseline_gpu_devices: tuple[str, ...] = ()
     baseline_max_parallelism: int = 1
     search_gpu_devices: tuple[str, ...] = ()
@@ -215,6 +276,10 @@ class QwenMultiObjectiveConfig:
     width_group_discovery_enabled: bool = True
     width_group_discovery_max_workers: int | None = None
     width_group_include_weight_magnitude: bool = False
+    width_group_discovery_cache_mode: str = "auto"
+    width_group_discovery_order: tuple[str, ...] = DISCOVERY_CACHE_DEFAULT_ORDER
+    width_group_discovery_cache_dir: str | None = None
+    width_group_discovery_metadata: Mapping[str, object] = field(default_factory=dict)
     width_group_score_strategy: str = "none"
     width_group_score_top_k_per_bucket: int | None = None
     width_materialization_policy: str = WIDTH_MATERIALIZATION_POLICY_HF_STRUCTURAL
@@ -445,6 +510,7 @@ class QwenMultiObjectiveReport:
     image_reference: str = ""
     resource_requests: Mapping[str, str] = field(default_factory=dict)
     width_search_parameters: Mapping[str, object] = field(default_factory=dict)
+    width_recipe_bundle_catalog: tuple[Mapping[str, object], ...] = ()
     run_parameters: Mapping[str, object] = field(default_factory=dict)
     runtime_environment: Mapping[str, str] = field(default_factory=dict)
     adaptive_search_scope_identity: Mapping[str, object] = field(default_factory=dict)
@@ -517,6 +583,9 @@ class QwenMultiObjectiveReport:
             "width_pruning_group_map_path": self.width_pruning_group_map_path,
             "width_pruning_group_map_hash": self.width_pruning_group_map_hash,
             "width_search_parameters": dict(self.width_search_parameters),
+            "width_recipe_bundle_catalog_artifact": "qwen-width-recipe-bundle-catalog.json"
+            if dict(self.width_search_parameters.get("width_recipe_bundle_catalog_summary", {}) or {}).get("enabled")
+            else "",
             "run_parameters": dict(self.run_parameters),
             "resource_requests": dict(self.resource_requests),
             "runtime_environment": dict(self.runtime_environment),
@@ -592,6 +661,7 @@ def run_qwen_multi_objective_optimization(
             run_config = _with_resident_width_pruning_group_map(run_config, resident_quality_evaluator)
     else:
         run_config = _with_width_pruning_group_preflight(run_config)
+    _validate_categorical_width_recipe_contexts(run_config.search_space)
     _emit_optimizer_stage(
         "width_group_discovery",
         "complete",
@@ -739,6 +809,7 @@ def run_qwen_multi_objective_optimization(
         image_reference=_runtime_image_reference(),
         resource_requests=_runtime_resource_requests(),
         width_search_parameters=_width_search_parameters(run_config),
+        width_recipe_bundle_catalog=_width_recipe_bundle_catalog_payload(run_config.search_space),
         run_parameters=_run_parameters(run_config),
         runtime_environment=_runtime_environment_summary(run_config),
         adaptive_search_scope_identity=_adaptive_search_scope_identity(run_config),
@@ -790,7 +861,17 @@ def _with_width_pruning_group_preflight(config: QwenMultiObjectiveConfig) -> Qwe
         return config
     if config.width_pruning_group_map_path:
         group_map = load_qwen_width_group_map(config.width_pruning_group_map_path)
-        return _with_structured_width_group_choices(config, group_map)
+        return _with_structured_width_group_choices(
+            config,
+            group_map,
+            width_group_discovery_metadata={
+                "source": "explicit_map",
+                "cache_status": "",
+                "cache_path": "",
+                "scoring_device": str(group_map.config.get("scoring_device", "")),
+                "duration_seconds": 0.0,
+            },
+        )
     if not _width_pruning_requested(config.search_space):
         return config
 
@@ -802,19 +883,24 @@ def _with_width_pruning_group_preflight(config: QwenMultiObjectiveConfig) -> Qwe
         trust_remote_code=True,
         dtype=dtype,
     )
-    group_map = discover_qwen_width_pruning_groups(
+    discovery = discover_qwen_width_pruning_groups_with_cache(
         model,
         model_id=config.model_id,
         width_targets=config.search_space.width_targets,
         max_workers=config.width_group_discovery_max_workers,
         include_weight_magnitude=_width_group_requires_weight_magnitude(config),
+        cache_mode=config.width_group_discovery_cache_mode,
+        discovery_order=config.width_group_discovery_order,
+        cache_dir=config.width_group_discovery_cache_dir,
     )
+    group_map = discovery.group_map
     path = config.output_dir / "qwen-width-pruning-group-map.json"
     path.write_text(qwen_width_group_map_to_json(group_map), encoding="utf-8")
     return _with_structured_width_group_choices(
         config,
         group_map,
         width_pruning_group_map_path=str(path),
+        width_group_discovery_metadata=discovery.metadata(),
     )
 
 
@@ -823,18 +909,30 @@ def _with_structured_width_group_choices(
     group_map: QwenWidthPruningGroupMap,
     *,
     width_pruning_group_map_path: str | None = None,
+    width_group_discovery_metadata: Mapping[str, object] | None = None,
 ) -> QwenMultiObjectiveConfig:
     choices, filter_summary = _materialization_filtered_width_group_choices(config, group_map)
+    updated_space = replace(
+        config.search_space,
+        width_group_ids=tuple(choice.group_id for choice in choices),
+        width_group_choices=choices,
+    )
+    if updated_space.width_group_search_mode == WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES:
+        updated_space = replace(
+            updated_space,
+            width_recipe_bundles=_categorical_width_recipe_bundle_catalog(updated_space),
+        )
     return replace(
         config,
-        search_space=replace(
-            config.search_space,
-            width_group_ids=tuple(choice.group_id for choice in choices),
-            width_group_choices=choices,
-        ),
+        search_space=updated_space,
         width_materialization_filter_summary=filter_summary,
         width_pruning_group_map_path=width_pruning_group_map_path or config.width_pruning_group_map_path,
         width_pruning_group_map_hash=group_map.artifact_hash,
+        width_group_discovery_metadata=(
+            dict(width_group_discovery_metadata)
+            if width_group_discovery_metadata is not None
+            else dict(config.width_group_discovery_metadata)
+        ),
     )
 
 
@@ -1347,6 +1445,9 @@ def _resident_quality_evaluator_for_lean(config: QwenMultiObjectiveConfig) -> Qw
         width_group_discovery_enabled=config.width_group_discovery_enabled,
         width_group_discovery_max_workers=config.width_group_discovery_max_workers,
         width_group_include_weight_magnitude=_width_group_requires_weight_magnitude(config),
+        width_group_discovery_cache_mode=config.width_group_discovery_cache_mode,
+        width_group_discovery_order=config.width_group_discovery_order,
+        width_group_discovery_cache_dir=config.width_group_discovery_cache_dir,
         width_pruning_group_map_path=config.width_pruning_group_map_path,
     )
     return QwenResidentQualityEvaluator.from_config(evaluator_config)
@@ -1378,7 +1479,18 @@ def _with_resident_width_pruning_group_map(
         config,
         evaluator.width_group_map,
         width_pruning_group_map_path=group_map_path,
+        width_group_discovery_metadata=_discovery_metadata_from_group_map(evaluator.width_group_map),
     )
+
+
+def _discovery_metadata_from_group_map(group_map: QwenWidthPruningGroupMap) -> dict[str, object]:
+    return {
+        "source": str(group_map.config.get("discovery_source", "")),
+        "cache_status": "",
+        "cache_path": "",
+        "scoring_device": str(group_map.config.get("scoring_device", "")),
+        "duration_seconds": 0.0,
+    }
 
 
 def _ensure_quality_report_width_group_map(config: QwenMultiObjectiveConfig, quality_dir: Path) -> None:
@@ -1509,6 +1621,23 @@ def run_qwen_multi_objective_trial(
         if quality_report.failure_modes:
             raise RuntimeError(";".join(quality_report.failure_modes))
         if quality_report.accepted_count == 0:
+            rejected_candidate = next((candidate for candidate in quality_report.candidates if not candidate.accepted), None)
+            if rejected_candidate is not None:
+                metrics.update(
+                    {
+                        "quality.loss_regression": float(rejected_candidate.loss_regression),
+                        "quality.heldout_loss": float(rejected_candidate.heldout_loss),
+                        "quality.perplexity": float(rejected_candidate.perplexity),
+                        "search.wall_clock_seconds": float(getattr(quality_report, "wall_clock_seconds", 0.0)),
+                        "search.latency_skipped": 1.0
+                        if bool(getattr(rejected_candidate, "search_latency_skipped", False))
+                        else 0.0,
+                        "search.latency_skip_reason.quality_gate_rejected": 1.0
+                        if str(getattr(rejected_candidate, "search_latency_skip_reason", ""))
+                        == "quality_gate_rejected"
+                        else 0.0,
+                    }
+                )
             raise RuntimeError("quality_gate_rejected")
 
         accepted_candidate = next((candidate for candidate in quality_report.candidates if candidate.accepted), None)
@@ -1627,6 +1756,7 @@ def run_qwen_multi_objective_trial(
                 local_files_only=config.local_files_only,
                 limit=config.tinybenchmarks_limit,
                 generation_max_tokens=config.tinybenchmarks_generation_max_tokens,
+                torch_dtype=config.benchmark_torch_dtype,
             )
         )
         if tinybench_report.failure_modes:
@@ -1641,6 +1771,7 @@ def run_qwen_multi_objective_trial(
                 device=config.device,
                 benchmark_iterations=config.benchmark_iterations,
                 max_new_tokens=config.benchmark_max_new_tokens,
+                torch_dtype=config.benchmark_torch_dtype,
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
                 mlflow_experiment_name=config.mlflow_experiment_name,
@@ -2261,6 +2392,7 @@ def _run_baseline_worker(
             local_files_only=config.local_files_only,
             limit=config.tinybenchmarks_limit,
             generation_max_tokens=config.tinybenchmarks_generation_max_tokens,
+            torch_dtype=config.benchmark_torch_dtype,
         )
     )
     if tinybench_report.failure_modes:
@@ -2276,6 +2408,7 @@ def _run_baseline_worker(
             device=config.device,
             benchmark_iterations=config.benchmark_iterations,
             max_new_tokens=config.benchmark_max_new_tokens,
+            torch_dtype=config.benchmark_torch_dtype,
             local_files_only=config.local_files_only,
             mlflow_tracking_uri=config.mlflow_tracking_uri,
             mlflow_experiment_name=config.mlflow_experiment_name,
@@ -2292,6 +2425,10 @@ def _run_baseline_worker(
             "tokens_per_second": benchmark.tokens_per_second,
             "gpu_memory_peak_mb": benchmark.gpu_memory_peak_mb,
             "gpu_memory_allocated_mb": benchmark.gpu_memory_allocated_mb,
+            "gpu_memory_model_loaded_mb": benchmark.gpu_memory_model_loaded_mb,
+            "gpu_memory_model_load_delta_mb": benchmark.gpu_memory_model_load_delta_mb,
+            "gpu_memory_generation_peak_delta_mb": benchmark.gpu_memory_generation_peak_delta_mb,
+            "gpu_memory_reserved_mb": benchmark.gpu_memory_reserved_mb,
             "load_time_seconds": benchmark.load_time_seconds,
         }
     )
@@ -2323,18 +2460,6 @@ def _candidate_manifest_from_materialization_report(path: Path) -> dict[str, obj
     if not isinstance(candidate, Mapping):
         raise RuntimeError(f"materialization_report_invalid_candidate:{path}")
     return dict(candidate)
-
-
-def _candidate_requires_manifest_loader(candidate_dir: Path) -> bool:
-    metadata_path = candidate_dir / "pruning_metadata.json"
-    if not metadata_path.exists():
-        return False
-    try:
-        payload = json.loads(metadata_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return False
-    pruning = payload.get("pruning", {})
-    return isinstance(pruning, Mapping) and pruning.get("width_materialization") == "structural_tensor_surgery"
 
 
 def _ensure_materialization_report_file(path: Path, report: object) -> None:
@@ -3088,14 +3213,13 @@ def _benchmark_materialized_lean_calibration_candidate(
         candidate_dir = Path(str(candidate_manifest["candidate_dir"]))
         kd_loss_curve = _read_candidate_kd_loss_curve(candidate_dir)
 
-        structural_manifest_loader_required = _candidate_requires_manifest_loader(candidate_dir)
-        effective_skip_tinybenchmarks = skip_tinybenchmarks or structural_manifest_loader_required
+        effective_skip_tinybenchmarks = skip_tinybenchmarks
 
         if effective_skip_tinybenchmarks:
             tinybench_score = result.benchmark_score
             tinybench_ran = 0.0
             metrics["tinybenchmarks.skipped"] = 1.0
-            metrics["tinybenchmarks.skipped_structural_manifest_loader"] = 1.0 if structural_manifest_loader_required else 0.0
+            metrics["tinybenchmarks.skipped_structural_manifest_loader"] = 0.0
         else:
             failure_stage = f"{stage_name}_tinybenchmarks"
             tinybench_report = tinybenchmarks_runner(
@@ -3109,6 +3233,7 @@ def _benchmark_materialized_lean_calibration_candidate(
                     local_files_only=config.local_files_only,
                     limit=config.tinybenchmarks_limit,
                     generation_max_tokens=config.tinybenchmarks_generation_max_tokens,
+                    torch_dtype=config.benchmark_torch_dtype,
                 )
             )
             if tinybench_report.failure_modes:
@@ -3127,6 +3252,7 @@ def _benchmark_materialized_lean_calibration_candidate(
                 device=config.device,
                 benchmark_iterations=config.benchmark_iterations,
                 max_new_tokens=config.benchmark_max_new_tokens,
+                torch_dtype=config.benchmark_torch_dtype,
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
                 mlflow_experiment_name=config.mlflow_experiment_name,
@@ -3855,6 +3981,7 @@ def _run_baseline_evaluation(
                 local_files_only=config.local_files_only,
                 limit=config.tinybenchmarks_limit,
                 generation_max_tokens=config.tinybenchmarks_generation_max_tokens,
+                torch_dtype=config.benchmark_torch_dtype,
             )
         )
         if tinybench_report.failure_modes:
@@ -3871,6 +3998,7 @@ def _run_baseline_evaluation(
                 device=config.device,
                 benchmark_iterations=config.benchmark_iterations,
                 max_new_tokens=config.benchmark_max_new_tokens,
+                torch_dtype=config.benchmark_torch_dtype,
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
                 mlflow_experiment_name=config.mlflow_experiment_name,
@@ -3887,6 +4015,10 @@ def _run_baseline_evaluation(
                 "baseline.tokens_per_second": benchmark.tokens_per_second,
                 "baseline.gpu_memory_peak_mb": benchmark.gpu_memory_peak_mb,
                 "baseline.gpu_memory_allocated_mb": benchmark.gpu_memory_allocated_mb,
+                "baseline.gpu_memory_model_loaded_mb": benchmark.gpu_memory_model_loaded_mb,
+                "baseline.gpu_memory_model_load_delta_mb": benchmark.gpu_memory_model_load_delta_mb,
+                "baseline.gpu_memory_generation_peak_delta_mb": benchmark.gpu_memory_generation_peak_delta_mb,
+                "baseline.gpu_memory_reserved_mb": benchmark.gpu_memory_reserved_mb,
                 "baseline.load_time_seconds": benchmark.load_time_seconds,
             }
         )
@@ -3959,6 +4091,10 @@ def _merge_parallel_baseline_metrics(worker_metrics: Sequence[tuple[str, Mapping
     load_times: list[float] = []
     allocated_memory: list[float] = []
     peak_memory: list[float] = []
+    model_loaded_memory: list[float] = []
+    model_load_delta_memory: list[float] = []
+    generation_peak_delta_memory: list[float] = []
+    reserved_memory: list[float] = []
 
     for gpu_device, metrics in worker_metrics:
         token = _safe_metric_key(_safe_evidence_token(gpu_device))
@@ -3975,6 +4111,10 @@ def _merge_parallel_baseline_metrics(worker_metrics: Sequence[tuple[str, Mapping
         _append_positive(metrics.get("load_time_seconds"), load_times)
         _append_positive(metrics.get("gpu_memory_allocated_mb"), allocated_memory)
         _append_positive(metrics.get("gpu_memory_peak_mb"), peak_memory)
+        _append_positive(metrics.get("gpu_memory_model_loaded_mb"), model_loaded_memory)
+        _append_positive(metrics.get("gpu_memory_model_load_delta_mb"), model_load_delta_memory)
+        _append_positive(metrics.get("gpu_memory_generation_peak_delta_mb"), generation_peak_delta_memory)
+        _append_positive(metrics.get("gpu_memory_reserved_mb"), reserved_memory)
 
     for key, values in tinybench_by_key.items():
         merged[f"baseline.{key}"] = round(sum(values) / len(values), 6)
@@ -4004,6 +4144,14 @@ def _merge_parallel_baseline_metrics(worker_metrics: Sequence[tuple[str, Mapping
         merged["baseline.gpu_memory_allocated_mb"] = round(max(allocated_memory), 6)
     if peak_memory:
         merged["baseline.gpu_memory_peak_mb"] = round(max(peak_memory), 6)
+    if model_loaded_memory:
+        merged["baseline.gpu_memory_model_loaded_mb"] = round(max(model_loaded_memory), 6)
+    if model_load_delta_memory:
+        merged["baseline.gpu_memory_model_load_delta_mb"] = round(max(model_load_delta_memory), 6)
+    if generation_peak_delta_memory:
+        merged["baseline.gpu_memory_generation_peak_delta_mb"] = round(max(generation_peak_delta_memory), 6)
+    if reserved_memory:
+        merged["baseline.gpu_memory_reserved_mb"] = round(max(reserved_memory), 6)
     return merged
 
 
@@ -4076,6 +4224,12 @@ def _deployment_benchmark_metrics(benchmark: object) -> dict[str, float]:
         "deployment.generated_tokens": float(getattr(benchmark, "generated_tokens", 0.0)),
         "deployment.gpu_memory_allocated_mb": float(getattr(benchmark, "gpu_memory_allocated_mb", 0.0)),
         "deployment.gpu_memory_peak_mb": float(getattr(benchmark, "gpu_memory_peak_mb", 0.0)),
+        "deployment.gpu_memory_model_loaded_mb": float(getattr(benchmark, "gpu_memory_model_loaded_mb", 0.0)),
+        "deployment.gpu_memory_model_load_delta_mb": float(getattr(benchmark, "gpu_memory_model_load_delta_mb", 0.0)),
+        "deployment.gpu_memory_generation_peak_delta_mb": float(
+            getattr(benchmark, "gpu_memory_generation_peak_delta_mb", 0.0)
+        ),
+        "deployment.gpu_memory_reserved_mb": float(getattr(benchmark, "gpu_memory_reserved_mb", 0.0)),
         "deployment.load_time_seconds": float(getattr(benchmark, "load_time_seconds", 0.0)),
         "benchmark.latency_p50_seconds": float(getattr(benchmark, "latency_p50_seconds", 0.0)),
         "benchmark.latency_p95_seconds": float(getattr(benchmark, "latency_p95_seconds")),
@@ -4083,6 +4237,12 @@ def _deployment_benchmark_metrics(benchmark: object) -> dict[str, float]:
         "benchmark.generated_tokens": float(getattr(benchmark, "generated_tokens", 0.0)),
         "benchmark.gpu_memory_allocated_mb": float(getattr(benchmark, "gpu_memory_allocated_mb", 0.0)),
         "benchmark.gpu_memory_peak_mb": float(getattr(benchmark, "gpu_memory_peak_mb", 0.0)),
+        "benchmark.gpu_memory_model_loaded_mb": float(getattr(benchmark, "gpu_memory_model_loaded_mb", 0.0)),
+        "benchmark.gpu_memory_model_load_delta_mb": float(getattr(benchmark, "gpu_memory_model_load_delta_mb", 0.0)),
+        "benchmark.gpu_memory_generation_peak_delta_mb": float(
+            getattr(benchmark, "gpu_memory_generation_peak_delta_mb", 0.0)
+        ),
+        "benchmark.gpu_memory_reserved_mb": float(getattr(benchmark, "gpu_memory_reserved_mb", 0.0)),
         "benchmark.load_time_seconds": float(getattr(benchmark, "load_time_seconds", 0.0)),
     }
 
@@ -4557,6 +4717,13 @@ def _sample_width_group_variables(
     target_family: str | None = None,
     adaptive_search_state: _AdaptiveSearchWeightState | None = None,
 ) -> dict[str, object]:
+    if search_space.width_group_search_mode == WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES:
+        return _sample_categorical_width_recipe_bundle(
+            trial,
+            search_space,
+            width_keep_ratio,
+            target_family=target_family,
+        )
     if search_space.width_group_slots_enabled:
         return _sample_width_group_slots(
             trial,
@@ -4760,6 +4927,578 @@ def _sample_width_group_slots(
         "width_group_score_ranks": tuple(choice.score_rank for choice in selected_groups),
         "width_group_choice_ids": tuple(choice.group_id for choice in selected_groups),
     }
+
+
+def _sample_categorical_width_recipe_bundle(
+    trial: object,
+    search_space: QwenMultiObjectiveSearchSpace,
+    width_keep_ratio: float,
+    *,
+    target_family: str | None = None,
+) -> dict[str, object]:
+    bundles = search_space.width_recipe_bundles or _categorical_width_recipe_bundle_catalog(search_space)
+    target_choices = (str(target_family),) if target_family else _structured_width_target_choices(search_space)
+    if not target_choices:
+        raise ValueError("categorical width recipe sampling has no enabled target families")
+    available_choices = _structured_width_available_choices(search_space, target_choices)
+    if not available_choices:
+        raise ValueError("categorical width recipe sampling has no eligible groups")
+    max_groups = _width_group_max_groups_for_targets(search_space, target_choices)
+    budget = _structured_width_budget(width_keep_ratio, available_choices, max_groups)
+    group_count = int(budget["realized_group_count"])
+    if not bundles:
+        raise ValueError("categorical width recipe sampling has no prefiltered bundles")
+    choices_by_id = _width_recipe_choice_index(search_space)
+    eligible = _eligible_categorical_width_recipe_bundles(
+        search_space,
+        bundles,
+        target_choices,
+        group_count,
+        choices_by_id=choices_by_id,
+    )
+    if not eligible:
+        raise ValueError(
+            "categorical width recipe sampling has no eligible prefiltered bundles for "
+            f"targets={','.join(target_choices)} group_count={group_count}"
+        )
+    by_trait: dict[str, list[QwenCategoricalWidthRecipeBundle]] = {}
+    for bundle in eligible:
+        by_trait.setdefault(bundle.trait_key, []).append(bundle)
+    context_key = _categorical_width_recipe_context_key(target_choices, group_count)
+    context_token = _stable_short_token(context_key)
+    trait_choices = tuple(sorted(by_trait))
+    trait_param = f"width_recipe_trait_key__context_{context_token}"
+    trait_key = str(trial.suggest_categorical(trait_param, trait_choices))
+    bundle_choices = tuple(sorted((bundle.recipe_id for bundle in by_trait[trait_key])))
+    bundle_id_param = f"width_recipe_bundle_id__context_{context_token}__trait_{_stable_short_token(trait_key)}"
+    selected_bundle_id = str(trial.suggest_categorical(bundle_id_param, bundle_choices))
+    selected = next(bundle for bundle in by_trait[trait_key] if bundle.recipe_id == selected_bundle_id)
+    selected_groups = _width_recipe_bundle_choices(search_space, selected, choices_by_id=choices_by_id)
+    uniform_attention = _uniform_attention_selection_metadata(selected_groups)
+    layer_local_attention = _layer_local_attention_selection_metadata(selected_groups)
+    selected_targets = tuple(sorted({choice.target for choice in selected_groups}))
+    selected_layers = tuple(sorted({choice.layer_index for choice in selected_groups}))
+    slot_details = tuple(
+        {
+            "slot": index + 1,
+            "target_family": choice.target,
+            "layer_index": choice.layer_index,
+            "group_id": choice.group_id,
+        }
+        for index, choice in enumerate(selected_groups)
+    )
+    return {
+        "width_structured": True,
+        "width_group_search_mode": WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES,
+        "width_recipe_bundle_id": selected.recipe_id,
+        "width_recipe_trait_key": selected.trait_key,
+        "width_recipe_context": context_key,
+        "width_recipe_target_family": selected.target_family,
+        "width_recipe_layer_bucket": selected.layer_bucket,
+        "width_recipe_attention_mode": selected.attention_mode,
+        "width_recipe_score_bucket": selected.score_bucket,
+        "width_recipe_affected_channel_bucket": selected.affected_channel_bucket,
+        "width_group_slots_enabled": True,
+        "width_group_slot_count": len(selected.width_group_choice_ids),
+        "width_group_slots": slot_details,
+        "width_target_family": selected_targets[0] if len(selected_targets) == 1 else "multiple",
+        "width_layer_index": selected_layers[0] if len(selected_layers) == 1 else None,
+        "width_group_count": len(selected.width_group_ids),
+        "width_group_ids": selected.width_group_ids,
+        "width_uniform_attention_pruning": bool(uniform_attention),
+        "width_uniform_attention": uniform_attention,
+        "width_layer_local_attention_pruning": bool(layer_local_attention),
+        "width_layer_local_attention": layer_local_attention,
+        "width_prune_ratio_requested": budget["prune_ratio_requested"],
+        "width_budget_total_affected_channels": budget["total_affected_channels"],
+        "width_budget_target_affected_channels": budget["target_affected_channels"],
+        "width_budget_target_group_count": budget["target_group_count"],
+        "width_budget_realized_group_count": len(selected.width_group_choice_ids),
+        "width_budget_realized_affected_channels": selected.affected_channel_count,
+        "width_budget_group_count_cap": budget["group_count_cap"],
+        "width_budget_cap_applied": bool(budget["cap_applied"]),
+        "width_budget_average_group_channels": budget["average_group_channels"],
+        "width_group_scores": selected.width_group_scores,
+        "width_group_score_ranks": selected.width_group_score_ranks,
+        "width_group_choice_ids": selected.width_group_choice_ids,
+    }
+
+
+def _categorical_width_recipe_context_key(target_choices: Sequence[str], group_count: int) -> str:
+    targets = ",".join(sorted(str(target) for target in target_choices))
+    return f"targets={targets}|groups={int(group_count)}"
+
+
+def _categorical_width_recipe_contexts(
+    search_space: QwenMultiObjectiveSearchSpace,
+) -> tuple[tuple[tuple[str, ...], int], ...]:
+    if search_space.width_group_search_mode != WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES:
+        return ()
+    contexts: dict[str, tuple[tuple[str, ...], int]] = {}
+    if search_space.width_keep_ratios_by_target:
+        target_sets = tuple((target,) for target in _structured_width_target_choices(search_space))
+        ratio_sets = {
+            target_set: _width_keep_ratio_choices_for_target(search_space, target_set[0])
+            for target_set in target_sets
+        }
+    else:
+        target_sets = (_structured_width_target_choices(search_space),)
+        ratio_sets = {target_sets[0]: tuple(float(ratio) for ratio in search_space.width_keep_ratios)}
+    for target_set, ratios in ratio_sets.items():
+        if not target_set:
+            continue
+        available_choices = _structured_width_available_choices(search_space, target_set)
+        if not available_choices:
+            continue
+        max_groups = _width_group_max_groups_for_targets(search_space, target_set)
+        for ratio in ratios:
+            if float(ratio) >= 1.0:
+                continue
+            budget = _structured_width_budget(float(ratio), available_choices, max_groups)
+            group_count = int(budget["realized_group_count"])
+            if group_count <= 0:
+                continue
+            key = _categorical_width_recipe_context_key(target_set, group_count)
+            contexts[key] = (tuple(str(target) for target in target_set), group_count)
+    return tuple(contexts[key] for key in sorted(contexts))
+
+
+def _eligible_categorical_width_recipe_bundles(
+    search_space: QwenMultiObjectiveSearchSpace,
+    bundles: Sequence[QwenCategoricalWidthRecipeBundle],
+    target_choices: Sequence[str],
+    group_count: int,
+    *,
+    choices_by_id: Mapping[str, QwenStructuredWidthGroupChoice] | None = None,
+) -> tuple[QwenCategoricalWidthRecipeBundle, ...]:
+    if choices_by_id is None:
+        choices_by_id = _width_recipe_choice_index(search_space)
+    return tuple(
+        bundle
+        for bundle in bundles
+        if _categorical_bundle_is_eligible(
+            bundle,
+            target_choices,
+            group_count,
+            search_space,
+            choices_by_id=choices_by_id,
+        )
+    )
+
+
+def _validate_categorical_width_recipe_contexts(search_space: QwenMultiObjectiveSearchSpace) -> None:
+    if search_space.width_group_search_mode != WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES:
+        return
+    if not search_space.width_group_choices:
+        return
+    bundles = search_space.width_recipe_bundles or _categorical_width_recipe_bundle_catalog(search_space)
+    if not bundles and any(float(ratio) < 1.0 for ratio in _all_width_keep_ratios(search_space)):
+        raise ValueError("categorical width recipe sampling has no prefiltered bundles")
+    for target_choices, group_count in _categorical_width_recipe_contexts(search_space):
+        eligible = _eligible_categorical_width_recipe_bundles(search_space, bundles, target_choices, group_count)
+        if not eligible:
+            context = _categorical_width_recipe_context_key(target_choices, group_count)
+            raise ValueError(f"categorical width recipe catalog has no valid bundles for {context}")
+
+
+def _categorical_bundle_is_eligible(
+    bundle: QwenCategoricalWidthRecipeBundle,
+    target_choices: Sequence[str],
+    group_count: int,
+    search_space: QwenMultiObjectiveSearchSpace,
+    *,
+    choices_by_id: Mapping[str, QwenStructuredWidthGroupChoice] | None = None,
+) -> bool:
+    if len(bundle.width_group_choice_ids) != int(group_count):
+        return False
+    target_set = set(str(target) for target in target_choices)
+    choices = _width_recipe_bundle_choices(search_space, bundle, choices_by_id=choices_by_id)
+    bundle_targets = {choice.target for choice in choices}
+    if not bundle_targets or not bundle_targets.issubset(target_set):
+        return False
+    return _width_recipe_bundle_respects_target_caps(search_space, choices)
+
+
+def _categorical_width_recipe_bundle_catalog(
+    search_space: QwenMultiObjectiveSearchSpace,
+) -> tuple[QwenCategoricalWidthRecipeBundle, ...]:
+    target_choices = _structured_width_target_choices(search_space)
+    choices = _structured_width_available_choices(search_space, target_choices)
+    if not choices:
+        return ()
+    layer_buckets = _width_recipe_layer_bucket_map(choices)
+    candidates = _ranked_width_recipe_catalog_candidates(search_space, choices)
+    max_groups = min(
+        max(1, _width_group_max_groups_for_targets(search_space, target_choices)),
+        len(candidates),
+    )
+    hard_cap = max(1, int(search_space.width_recipe_bundle_catalog_hard_cap))
+    target_count = min(max(1, int(search_space.width_recipe_bundle_catalog_target)), hard_cap)
+    seen: set[tuple[str, ...]] = set()
+    bundles: list[QwenCategoricalWidthRecipeBundle] = []
+    for group_count in range(1, max_groups + 1):
+        for selected in itertools.combinations(candidates, group_count):
+            if len(bundles) >= target_count:
+                break
+            if not _width_recipe_bundle_respects_target_caps(search_space, selected):
+                continue
+            if not _width_recipe_bundle_is_non_overlapping(selected):
+                continue
+            key = tuple(sorted(choice.group_id for choice in selected))
+            if key in seen:
+                continue
+            seen.add(key)
+            bundles.append(_width_recipe_bundle_from_choices(search_space, selected, layer_buckets=layer_buckets))
+        if len(bundles) >= target_count:
+            break
+    return tuple(bundles)
+
+
+def _ranked_width_recipe_catalog_candidates(
+    search_space: QwenMultiObjectiveSearchSpace,
+    choices: Sequence[QwenStructuredWidthGroupChoice],
+) -> tuple[QwenStructuredWidthGroupChoice, ...]:
+    strata: dict[str, list[QwenStructuredWidthGroupChoice]] = {}
+    layer_buckets = _width_recipe_layer_bucket_map(choices)
+    trait_keys = {
+        choice.group_id: _width_recipe_choice_trait_key(choice, choices, layer_buckets=layer_buckets)
+        for choice in choices
+    }
+    for choice in choices:
+        strata.setdefault(trait_keys[choice.group_id], []).append(choice)
+    selected: list[QwenStructuredWidthGroupChoice] = []
+    per_stratum = max(1, int(search_space.width_recipe_bundle_per_stratum_limit))
+    for trait_key in sorted(strata):
+        bucket = strata[trait_key]
+        bucket = sorted(
+            bucket,
+            key=lambda choice: _width_recipe_catalog_rank_key(search_space, trait_key, choice),
+        )
+        selected.extend(bucket[:per_stratum])
+    return tuple(
+        sorted(
+            selected,
+            key=lambda choice: _width_recipe_catalog_rank_key(
+                search_space,
+                trait_keys[choice.group_id],
+                choice,
+            ),
+        )
+    )
+
+
+def _width_recipe_catalog_rank_key(
+    search_space: QwenMultiObjectiveSearchSpace,
+    trait_key: str,
+    choice: QwenStructuredWidthGroupChoice,
+) -> tuple[object, ...]:
+    if search_space.width_recipe_bundle_ranked_selection_enabled and (
+        choice.score_rank is not None or choice.score is not None
+    ):
+        score_rank = int(choice.score_rank) if choice.score_rank is not None else 10**9
+        score = -float(choice.score) if choice.score is not None else 0.0
+        return (score_rank, score, choice.ordinal, choice.group_id)
+    return (_stable_hash_int(f"{search_space.width_recipe_bundle_catalog_seed}:{trait_key}:{choice.group_id}"), choice.group_id)
+
+
+def _width_recipe_bundle_from_choices(
+    search_space: QwenMultiObjectiveSearchSpace,
+    selected: Sequence[QwenStructuredWidthGroupChoice],
+    *,
+    layer_buckets: Mapping[int, str] | None = None,
+) -> QwenCategoricalWidthRecipeBundle:
+    ordered = tuple(sorted(selected, key=lambda choice: choice.ordinal))
+    target_family = _width_recipe_bundle_target_family(ordered)
+    layer_indices = tuple(sorted({int(choice.layer_index) for choice in ordered}))
+    trait_parts = {
+        "target": target_family,
+        "layer": _width_recipe_bundle_layer_bucket(search_space, ordered, layer_buckets=layer_buckets),
+        "attention": _width_recipe_bundle_attention_mode(ordered),
+        "score": _width_recipe_bundle_score_bucket(ordered),
+        "channels": _width_recipe_bundle_affected_channel_bucket(ordered),
+    }
+    trait_key = "|".join(f"{key}={value}" for key, value in trait_parts.items())
+    choice_ids = tuple(choice.group_id for choice in ordered)
+    width_group_ids = _expanded_structured_width_group_ids(ordered)
+    recipe_id = f"width_bundle:{_stable_short_token('|'.join(choice_ids))}"
+    return QwenCategoricalWidthRecipeBundle(
+        recipe_id=recipe_id,
+        trait_key=trait_key,
+        target_family=target_family,
+        layer_bucket=trait_parts["layer"],
+        layer_indices=layer_indices,
+        attention_mode=trait_parts["attention"],
+        score_bucket=trait_parts["score"],
+        affected_channel_bucket=trait_parts["channels"],
+        width_group_choice_ids=choice_ids,
+        width_group_ids=width_group_ids,
+        affected_channel_count=sum(_structured_width_choice_channel_count(choice) for choice in ordered),
+        width_group_scores=tuple(choice.score for choice in ordered),
+        width_group_score_ranks=tuple(choice.score_rank for choice in ordered),
+    )
+
+
+def _width_recipe_choice_trait_key(
+    choice: QwenStructuredWidthGroupChoice,
+    all_choices: Sequence[QwenStructuredWidthGroupChoice],
+    *,
+    layer_buckets: Mapping[int, str] | None = None,
+) -> str:
+    metadata = dict(choice.metadata)
+    if layer_buckets is None:
+        layer_bucket = _width_recipe_layer_bucket(choice.layer_index, all_choices)
+    else:
+        layer_bucket = _width_recipe_layer_bucket_from_map(choice.layer_index, layer_buckets)
+    return "|".join(
+        (
+            f"target={choice.target}",
+            f"layer={layer_bucket}",
+            f"attention={_width_recipe_choice_attention_mode(choice)}",
+            f"score={_width_recipe_choice_score_bucket(choice)}",
+            f"channels={_width_recipe_affected_channel_bucket(_structured_width_choice_channel_count(choice))}",
+            f"mode={metadata.get('attention_choice_mode', '')}",
+        )
+    )
+
+
+def _width_recipe_bundle_choices(
+    search_space: QwenMultiObjectiveSearchSpace,
+    bundle: QwenCategoricalWidthRecipeBundle,
+    *,
+    choices_by_id: Mapping[str, QwenStructuredWidthGroupChoice] | None = None,
+) -> tuple[QwenStructuredWidthGroupChoice, ...]:
+    by_id = choices_by_id if choices_by_id is not None else _width_recipe_choice_index(search_space)
+    return tuple(by_id[group_id] for group_id in bundle.width_group_choice_ids if group_id in by_id)
+
+
+def _width_recipe_choice_index(
+    search_space: QwenMultiObjectiveSearchSpace,
+) -> dict[str, QwenStructuredWidthGroupChoice]:
+    return {choice.group_id: choice for choice in search_space.width_group_choices}
+
+
+def _width_recipe_bundle_target_family(choices: Sequence[QwenStructuredWidthGroupChoice]) -> str:
+    targets = sorted({choice.target for choice in choices})
+    return targets[0] if len(targets) == 1 else "multiple"
+
+
+def _width_recipe_bundle_layer_bucket(
+    search_space: QwenMultiObjectiveSearchSpace,
+    choices: Sequence[QwenStructuredWidthGroupChoice],
+    *,
+    layer_buckets: Mapping[int, str] | None = None,
+) -> str:
+    if layer_buckets is None:
+        layer_buckets = _width_recipe_layer_bucket_map(search_space.width_group_choices)
+    buckets = sorted({_width_recipe_layer_bucket_from_map(choice.layer_index, layer_buckets) for choice in choices})
+    return buckets[0] if len(buckets) == 1 else "mixed"
+
+
+def _width_recipe_layer_bucket_map(
+    all_choices: Sequence[QwenStructuredWidthGroupChoice],
+) -> dict[int, str]:
+    layers = sorted({int(choice.layer_index) for choice in all_choices if int(choice.layer_index) >= 0})
+    if not layers:
+        return {}
+    last_position = max(1, len(layers) - 1)
+    buckets: dict[int, str] = {}
+    for position, layer in enumerate(layers):
+        ratio = position / last_position
+        if ratio < 1 / 3:
+            buckets[layer] = "early"
+        elif ratio < 2 / 3:
+            buckets[layer] = "middle"
+        else:
+            buckets[layer] = "late"
+    return buckets
+
+
+def _width_recipe_layer_bucket_from_map(
+    layer_index: int,
+    layer_buckets: Mapping[int, str],
+) -> str:
+    layer = int(layer_index)
+    if layer < 0:
+        return "global"
+    return str(layer_buckets.get(layer, "unknown"))
+
+
+def _width_recipe_layer_bucket(
+    layer_index: int,
+    all_choices: Sequence[QwenStructuredWidthGroupChoice],
+) -> str:
+    if int(layer_index) < 0:
+        return "global"
+    layers = sorted({int(choice.layer_index) for choice in all_choices if int(choice.layer_index) >= 0})
+    if not layers:
+        return "unknown"
+    position = layers.index(int(layer_index)) if int(layer_index) in layers else 0
+    ratio = position / max(1, len(layers) - 1)
+    if ratio < 1 / 3:
+        return "early"
+    if ratio < 2 / 3:
+        return "middle"
+    return "late"
+
+
+def _width_recipe_bundle_attention_mode(choices: Sequence[QwenStructuredWidthGroupChoice]) -> str:
+    modes = sorted({_width_recipe_choice_attention_mode(choice) for choice in choices})
+    return modes[0] if len(modes) == 1 else "mixed"
+
+
+def _width_recipe_choice_attention_mode(choice: QwenStructuredWidthGroupChoice) -> str:
+    metadata = dict(choice.metadata)
+    if bool(metadata.get("uniform_attention")):
+        return "uniform_all_layer_attention"
+    if bool(metadata.get("layer_local_attention")):
+        return "gqa_layer_local_attention"
+    if choice.target == "self_attn":
+        return "raw_attention"
+    return "none"
+
+
+def _width_recipe_bundle_score_bucket(choices: Sequence[QwenStructuredWidthGroupChoice]) -> str:
+    buckets = sorted({_width_recipe_choice_score_bucket(choice) for choice in choices})
+    return buckets[0] if len(buckets) == 1 else "mixed"
+
+
+def _width_recipe_choice_score_bucket(choice: QwenStructuredWidthGroupChoice) -> str:
+    if choice.score_rank is None:
+        return "unranked"
+    rank = int(choice.score_rank)
+    if rank <= 8:
+        return "top"
+    if rank <= 32:
+        return "middle"
+    return "tail"
+
+
+def _width_recipe_bundle_affected_channel_bucket(choices: Sequence[QwenStructuredWidthGroupChoice]) -> str:
+    return _width_recipe_affected_channel_bucket(sum(_structured_width_choice_channel_count(choice) for choice in choices))
+
+
+def _width_recipe_affected_channel_bucket(channel_count: int) -> str:
+    count = int(channel_count)
+    if count <= 1:
+        return "single"
+    if count <= 8:
+        return "small"
+    if count <= 64:
+        return "medium"
+    return "large"
+
+
+def _width_recipe_bundle_respects_target_caps(
+    search_space: QwenMultiObjectiveSearchSpace,
+    choices: Sequence[QwenStructuredWidthGroupChoice],
+) -> bool:
+    counts: dict[str, int] = {}
+    for choice in choices:
+        counts[choice.target] = counts.get(choice.target, 0) + 1
+    return all(count <= _width_group_max_groups_for_target(search_space, target) for target, count in counts.items())
+
+
+def _width_recipe_bundle_is_non_overlapping(choices: Sequence[QwenStructuredWidthGroupChoice]) -> bool:
+    selected: set[str] = set()
+    for choice in choices:
+        group_ids = set(_structured_width_choice_group_ids(choice))
+        if selected & group_ids:
+            return False
+        selected.update(group_ids)
+    return True
+
+
+def _width_recipe_bundle_catalog_summary(search_space: QwenMultiObjectiveSearchSpace) -> dict[str, object]:
+    enabled = search_space.width_group_search_mode == WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES
+    bundles = search_space.width_recipe_bundles or (
+        _categorical_width_recipe_bundle_catalog(search_space)
+        if enabled
+        else ()
+    )
+    target_choices = _structured_width_target_choices(search_space) if enabled else ()
+    raw_choices = _structured_width_available_choices(search_space, target_choices) if target_choices else ()
+    candidates = _ranked_width_recipe_catalog_candidates(search_space, raw_choices) if raw_choices else ()
+    contexts = _categorical_width_recipe_contexts(search_space) if enabled else ()
+    by_trait: dict[str, int] = {}
+    by_target: dict[str, int] = {}
+    raw_strata: dict[str, int] = {}
+    raw_layer_buckets = _width_recipe_layer_bucket_map(raw_choices)
+    for bundle in bundles:
+        by_trait[bundle.trait_key] = by_trait.get(bundle.trait_key, 0) + 1
+        by_target[bundle.target_family] = by_target.get(bundle.target_family, 0) + 1
+    for choice in raw_choices:
+        trait_key = _width_recipe_choice_trait_key(choice, raw_choices, layer_buckets=raw_layer_buckets)
+        raw_strata[trait_key] = raw_strata.get(trait_key, 0) + 1
+    choices_by_id = _width_recipe_choice_index(search_space) if enabled else {}
+    context_counts = {
+        _categorical_width_recipe_context_key(targets, group_count): len(
+            _eligible_categorical_width_recipe_bundles(
+                search_space,
+                bundles,
+                targets,
+                group_count,
+                choices_by_id=choices_by_id,
+            )
+        )
+        for targets, group_count in contexts
+    }
+    target_count = min(
+        max(1, int(search_space.width_recipe_bundle_catalog_target)),
+        max(1, int(search_space.width_recipe_bundle_catalog_hard_cap)),
+    )
+    target_reached = bool(enabled and len(bundles) >= target_count)
+    if target_reached:
+        warnings.warn(
+            "categorical width recipe bundle catalog reached its configured target; "
+            "NSGA-II may undersample the bounded nominal space unless the target/per-stratum limits are tuned",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    return {
+        "enabled": enabled,
+        "mode": search_space.width_group_search_mode,
+        "seed": int(search_space.width_recipe_bundle_catalog_seed),
+        "target": int(search_space.width_recipe_bundle_catalog_target),
+        "hard_cap": int(search_space.width_recipe_bundle_catalog_hard_cap),
+        "per_stratum_limit": int(search_space.width_recipe_bundle_per_stratum_limit),
+        "ranked_selection_enabled": bool(search_space.width_recipe_bundle_ranked_selection_enabled),
+        "discovered_choice_count": len(raw_choices),
+        "post_stratum_candidate_count": len(candidates),
+        "bundle_count": len(bundles),
+        "trait_count": len(by_trait),
+        "context_count": len(contexts),
+        "catalog_target_reached": target_reached,
+        "catalog_hard_cap_reached": bool(
+            enabled and len(bundles) >= int(search_space.width_recipe_bundle_catalog_hard_cap)
+        ),
+        "bundle_count_by_target": by_target,
+        "bundle_count_by_context": context_counts,
+        "largest_strata": [
+            {"trait_key": trait_key, "choice_count": count}
+            for trait_key, count in sorted(raw_strata.items(), key=lambda item: (-item[1], item[0]))[:20]
+        ],
+        "top_traits": [
+            {"trait_key": trait_key, "bundle_count": count}
+            for trait_key, count in sorted(by_trait.items(), key=lambda item: (-item[1], item[0]))[:20]
+        ],
+    }
+
+
+def _width_recipe_bundle_catalog_payload(
+    search_space: QwenMultiObjectiveSearchSpace,
+) -> tuple[Mapping[str, object], ...]:
+    if search_space.width_group_search_mode != WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES:
+        return ()
+    bundles = search_space.width_recipe_bundles or _categorical_width_recipe_bundle_catalog(search_space)
+    return tuple(bundle.to_dict() for bundle in bundles)
+
+
+def _stable_short_token(value: str, length: int = 12) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:length]
+
+
+def _stable_hash_int(value: str) -> int:
+    return int(hashlib.sha256(value.encode("utf-8")).hexdigest()[:16], 16)
 
 
 def _duplicate_slot_pruned_params(
@@ -5144,6 +5883,58 @@ def _search_space_size(search_space: QwenMultiObjectiveSearchSpace) -> int:
         return len(_candidate_param_space(search_space))
     depth_layer_count = search_space.depth_layer_max - search_space.depth_layer_min + 1
     depth_choice_count = sum(_contiguous_depth_window_count(depth_layer_count, int(count)) for count in set(search_space.depth_layer_counts))
+    if search_space.width_group_search_mode == WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES:
+        bundles = search_space.width_recipe_bundles or _categorical_width_recipe_bundle_catalog(search_space)
+        choices_by_id = _width_recipe_choice_index(search_space)
+        width_choice_count = 0
+        if search_space.width_keep_ratios_by_target:
+            for target in _structured_width_target_choices(search_space):
+                target_choices = (target,)
+                choices = _structured_width_available_choices(search_space, target_choices)
+                for ratio in _width_keep_ratio_choices_for_target(search_space, target):
+                    if float(ratio) >= 1.0:
+                        width_choice_count += 1
+                        continue
+                    budget = _structured_width_budget(
+                        float(ratio),
+                        choices,
+                        _width_group_max_groups_for_target(search_space, target),
+                    )
+                    width_choice_count += sum(
+                        1
+                        for bundle in bundles
+                        if _categorical_bundle_is_eligible(
+                            bundle,
+                            target_choices,
+                            int(budget["realized_group_count"]),
+                            search_space,
+                            choices_by_id=choices_by_id,
+                        )
+                    )
+            return depth_choice_count * width_choice_count
+        targets = _structured_width_target_choices(search_space)
+        choices = _structured_width_available_choices(search_space, targets)
+        for ratio in search_space.width_keep_ratios:
+            if float(ratio) >= 1.0:
+                width_choice_count += 1
+                continue
+            budget = _structured_width_budget(
+                float(ratio),
+                choices,
+                _width_group_max_groups_for_targets(search_space, targets),
+            )
+            width_choice_count += sum(
+                1
+                for bundle in bundles
+                if _categorical_bundle_is_eligible(
+                    bundle,
+                    targets,
+                    int(budget["realized_group_count"]),
+                    search_space,
+                    choices_by_id=choices_by_id,
+                )
+            )
+        return depth_choice_count * width_choice_count
     width_choice_count = 0
     if search_space.width_keep_ratios_by_target:
         for target in _structured_width_target_choices(search_space):
@@ -5309,6 +6100,15 @@ def _architecture_descriptor(
         "width_selection_strategy": _width_selection_strategy(params),
         "width_mask_seed": int(width_mask_seed),
         "width_structured": bool(params.get("width_structured", False)),
+        "width_group_search_mode": str(params.get("width_group_search_mode", "")),
+        "width_recipe_bundle_id": _optional_string(params.get("width_recipe_bundle_id")),
+        "width_recipe_trait_key": _optional_string(params.get("width_recipe_trait_key")),
+        "width_recipe_context": _optional_string(params.get("width_recipe_context")),
+        "width_recipe_target_family": _optional_string(params.get("width_recipe_target_family")),
+        "width_recipe_layer_bucket": _optional_string(params.get("width_recipe_layer_bucket")),
+        "width_recipe_attention_mode": _optional_string(params.get("width_recipe_attention_mode")),
+        "width_recipe_score_bucket": _optional_string(params.get("width_recipe_score_bucket")),
+        "width_recipe_affected_channel_bucket": _optional_string(params.get("width_recipe_affected_channel_bucket")),
         "width_group_slots_enabled": bool(params.get("width_group_slots_enabled", False)),
         "width_group_slot_count": _optional_int(params.get("width_group_slot_count")),
         "width_group_slots": _width_group_slots_payload(params.get("width_group_slots", ())),
@@ -5340,6 +6140,8 @@ def _width_mask_seed_descriptor(params: Mapping[str, object], config: QwenMultiO
 
 def _width_selection_strategy(params: Mapping[str, object]) -> str:
     if params.get("width_group_ids"):
+        if params.get("width_group_search_mode") == WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES:
+            return "prefiltered_categorical_bundles"
         if params.get("width_group_slots_enabled"):
             return "structured_group_slots"
         return "structured_groups" if params.get("width_structured") else "explicit_groups"
@@ -6405,6 +7207,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--benchmark-iterations", type=int, default=3)
     parser.add_argument("--benchmark-max-new-tokens", type=int, default=16)
     parser.add_argument(
+        "--benchmark-torch-dtype",
+        choices=BENCHMARK_TORCH_DTYPES,
+        default=os.environ.get("SLM_QWEN_BENCHMARK_TORCH_DTYPE", "auto"),
+        help="Torch dtype for baseline and deployment benchmark model loading. Default: auto.",
+    )
+    parser.add_argument(
         "--baseline-gpu-devices",
         default=os.environ.get("SLM_QWEN_BASELINE_GPU_DEVICES", ""),
         help="Optional comma-separated GPU identifiers for parallel baseline accuracy and latency benchmarking.",
@@ -6607,6 +7415,22 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=_parse_optional_int_env("SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET"),
     )
+    parser.add_argument(
+        "--width-group-discovery-cache-mode",
+        choices=DISCOVERY_CACHE_MODES,
+        default=os.environ.get("SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_MODE", "auto"),
+        help="Persistent width-group discovery cache mode. Default: auto.",
+    )
+    parser.add_argument(
+        "--width-group-discovery-order",
+        default=os.environ.get("SLM_QWEN_WIDTH_GROUP_DISCOVERY_ORDER", ",".join(DISCOVERY_CACHE_DEFAULT_ORDER)),
+        help="Comma-separated discovery priority order using cache,cuda,cpu. Default: cache,cuda,cpu.",
+    )
+    parser.add_argument(
+        "--width-group-discovery-cache-dir",
+        default=os.environ.get("SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_DIR"),
+        help="Optional persistent width-group discovery cache directory override.",
+    )
     parser.add_argument("--width-group-layer-min", type=int)
     parser.add_argument("--width-group-layer-max", type=int)
     parser.add_argument(
@@ -6655,6 +7479,45 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         default=os.environ.get("SLM_QWEN_WIDTH_GROUP_SLOTS_ENABLED", "0") == "1",
         help="Enable multi-slot structured width-group selection across target families and layers.",
+    )
+    parser.add_argument(
+        "--width-group-search-mode",
+        choices=WIDTH_GROUP_SEARCH_MODES,
+        default=os.environ.get("SLM_QWEN_WIDTH_GROUP_SEARCH_MODE", WIDTH_GROUP_SEARCH_MODE_STRUCTURED),
+        help=(
+            "Structured width search mode. Use prefiltered_categorical_bundles to expose bounded, "
+            "materializable width bundles as native Optuna categoricals. Default: structured."
+        ),
+    )
+    parser.add_argument(
+        "--width-recipe-bundle-catalog-seed",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_SEED", "1347")),
+        help="Deterministic seed for prefiltered categorical width bundle catalog generation. Default: 1347.",
+    )
+    parser.add_argument(
+        "--width-recipe-bundle-catalog-target",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_TARGET", "5000")),
+        help="Target number of prefiltered categorical width bundles. Default: 5000.",
+    )
+    parser.add_argument(
+        "--width-recipe-bundle-catalog-hard-cap",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_HARD_CAP", "50000")),
+        help="Hard maximum number of prefiltered categorical width bundles. Default: 50000.",
+    )
+    parser.add_argument(
+        "--width-recipe-bundle-per-stratum-limit",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_WIDTH_RECIPE_BUNDLE_PER_STRATUM_LIMIT", "32")),
+        help="Maximum width choices retained per recipe-catalog stratum before bundling. Default: 32.",
+    )
+    parser.add_argument(
+        "--disable-width-recipe-bundle-ranked-selection",
+        action="store_true",
+        default=os.environ.get("SLM_QWEN_WIDTH_RECIPE_BUNDLE_RANKED_SELECTION_ENABLED", "1") == "0",
+        help="Disable score-rank ordering inside recipe-bundle strata and use seeded catalog ordering only.",
     )
     parser.add_argument(
         "--depth-layer-min",
@@ -6765,12 +7628,19 @@ def main(argv: list[str] | None = None) -> int:
                     args.width_group_max_groups_per_trial_by_target
                 ),
                 width_group_slots_enabled=args.enable_width_group_slots,
+                width_group_search_mode=args.width_group_search_mode,
+                width_recipe_bundle_catalog_seed=args.width_recipe_bundle_catalog_seed,
+                width_recipe_bundle_catalog_target=args.width_recipe_bundle_catalog_target,
+                width_recipe_bundle_catalog_hard_cap=args.width_recipe_bundle_catalog_hard_cap,
+                width_recipe_bundle_per_stratum_limit=args.width_recipe_bundle_per_stratum_limit,
+                width_recipe_bundle_ranked_selection_enabled=not args.disable_width_recipe_bundle_ranked_selection,
             ),
             tinybenchmarks_tasks=tuple(task.strip() for task in args.tinybenchmarks_tasks.split(",") if task.strip()),
             tinybenchmarks_limit=args.tinybenchmarks_limit,
             tinybenchmarks_generation_max_tokens=args.tinybenchmarks_generation_max_tokens,
             benchmark_iterations=args.benchmark_iterations,
             benchmark_max_new_tokens=args.benchmark_max_new_tokens,
+            benchmark_torch_dtype=args.benchmark_torch_dtype,
             baseline_gpu_devices=_parse_baseline_gpu_devices(args.baseline_gpu_devices),
             baseline_max_parallelism=args.baseline_max_parallelism,
             search_gpu_devices=_parse_search_gpu_devices(args.search_gpu_devices),
@@ -6809,6 +7679,9 @@ def main(argv: list[str] | None = None) -> int:
             width_group_discovery_enabled=not args.disable_width_group_discovery,
             width_group_discovery_max_workers=args.width_group_discovery_max_workers,
             width_group_include_weight_magnitude=args.width_group_include_weight_magnitude,
+            width_group_discovery_cache_mode=args.width_group_discovery_cache_mode,
+            width_group_discovery_order=_parse_discovery_order(args.width_group_discovery_order),
+            width_group_discovery_cache_dir=args.width_group_discovery_cache_dir,
             width_group_score_strategy=args.width_group_score_strategy,
             width_group_score_top_k_per_bucket=args.width_group_score_top_k_per_bucket,
             width_materialization_policy=args.width_materialization_policy,
@@ -7035,6 +7908,24 @@ def _parse_width_group_caps_by_target(value: str) -> dict[str, int]:
     return parsed
 
 
+def _parse_discovery_order(value: str | Sequence[str]) -> tuple[str, ...]:
+    raw_values = value.split(",") if isinstance(value, str) else list(value)
+    order: list[str] = []
+    for raw_source in raw_values:
+        source = str(raw_source).strip().lower()
+        if not source:
+            continue
+        if source == "gpu":
+            source = "cuda"
+        if source not in DISCOVERY_SOURCES:
+            raise ValueError(f"width_group_discovery_order entries must be one of {', '.join(DISCOVERY_SOURCES)}")
+        if source not in order:
+            order.append(source)
+    if not order:
+        raise ValueError("width_group_discovery_order cannot be empty")
+    return tuple(order)
+
+
 def _benchmark_report_failure_modes(benchmark_report: object) -> tuple[str, ...]:
     candidates = tuple(getattr(benchmark_report, "candidates", ()) or ())
     if not candidates:
@@ -7144,6 +8035,7 @@ def _log_trial_to_mlflow(
                 "kd.torch_dtype": config.kd_torch_dtype,
                 "kd.allow_high_memory": str(config.kd_allow_high_memory).lower(),
                 "kd.mlflow_log_interval": str(config.kd_mlflow_log_interval),
+                "benchmark.torch_dtype": config.benchmark_torch_dtype,
                 "finalist_top_k": str(config.finalist_top_k),
                 "checkpoint_materialization_enabled": str(config.checkpoint_materialization_enabled).lower(),
                 "checkpoint.selection_mode": config.checkpoint_selection_mode,
@@ -7238,6 +8130,7 @@ def _log_baseline_to_mlflow(config: QwenMultiObjectiveConfig, metrics: Mapping[s
                 "tinybenchmarks.tasks": ",".join(config.tinybenchmarks_tasks),
                 "benchmark_iterations": str(config.benchmark_iterations),
                 "benchmark_max_new_tokens": str(config.benchmark_max_new_tokens),
+                "benchmark_torch_dtype": config.benchmark_torch_dtype,
             }
         )
         mlflow.log_metrics(dict(metrics))
@@ -7319,6 +8212,8 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
     width_filter_summary = dict(report.width_search_parameters.get("width_materialization_filter_summary", {}) or {})
     uniform_summary = dict(width_filter_summary.get("uniform_attention_summary", {}) or {})
     layer_local_summary = dict(width_filter_summary.get("layer_local_attention_summary", {}) or {})
+    bundle_summary = dict(report.width_search_parameters.get("width_recipe_bundle_catalog_summary", {}) or {})
+    discovery_metadata = dict(report.width_search_parameters.get("width_group_discovery_metadata", {}) or {})
     params = {
         "schema.version": "qwen-multi-objective-summary-v1",
         "optimizer.run_id": report.run_id,
@@ -7333,6 +8228,7 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "baseline_max_parallelism": str(report.baseline_max_parallelism),
         "benchmark_gpu_devices": ",".join(report.benchmark_gpu_devices),
         "benchmark_max_parallelism": str(report.benchmark_max_parallelism),
+        "benchmark_torch_dtype": str(report.run_parameters.get("benchmark_torch_dtype", "")),
         "pareto_finalist_top_k": "" if report.pareto_finalist_top_k is None else str(report.pareto_finalist_top_k),
         "kd_mode": report.kd_mode,
         "kd_epochs": str(report.kd_epochs),
@@ -7368,6 +8264,29 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "width_pruning_group_map_path": report.width_pruning_group_map_path or "",
         "width_pruning_group_map_hash": report.width_pruning_group_map_hash or "",
         "width_materialization_policy": str(report.width_search_parameters.get("width_materialization_policy", "")),
+        "width_group_search_mode": str(report.width_search_parameters.get("width_group_search_mode", "")),
+        "width_group_discovery_cache_mode": str(
+            report.width_search_parameters.get("width_group_discovery_cache_mode", "")
+        ),
+        "width_group_discovery_order": _mlflow_param_value(
+            report.width_search_parameters.get("width_group_discovery_order", ())
+        ),
+        "width_group_discovery_cache_dir": str(
+            report.width_search_parameters.get("width_group_discovery_cache_dir", "")
+        ),
+        "width_group_discovery_source": str(discovery_metadata.get("source", "")),
+        "width_group_discovery_cache_status": str(discovery_metadata.get("cache_status", "")),
+        "width_group_discovery_cache_path": str(discovery_metadata.get("cache_path", "")),
+        "width_group_discovery_scoring_device": str(discovery_metadata.get("scoring_device", "")),
+        "width_group_discovery_metadata": _mlflow_param_value(discovery_metadata),
+        "width_recipe_bundle_catalog_seed": str(bundle_summary.get("seed", "")),
+        "width_recipe_bundle_catalog_target": str(bundle_summary.get("target", "")),
+        "width_recipe_bundle_catalog_hard_cap": str(bundle_summary.get("hard_cap", "")),
+        "width_recipe_bundle_per_stratum_limit": str(bundle_summary.get("per_stratum_limit", "")),
+        "width_recipe_bundle_ranked_selection_enabled": str(
+            bundle_summary.get("ranked_selection_enabled", "")
+        ).lower(),
+        "width_recipe_bundle_catalog_summary": _mlflow_param_value(bundle_summary),
         "allow_width_dense_fallback": str(report.run_parameters.get("allow_width_dense_fallback", "")).lower(),
         "width_group_max_groups_per_trial_by_target": _mlflow_param_value(
             report.width_search_parameters.get("width_group_max_groups_per_trial_by_target", {})
@@ -7428,6 +8347,7 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
     kd_timing = _kd_timing_summary(report.trials)
     exit_decision = dict(report.exit_decision) or _optimizer_exit_decision(report).to_dict()
     width_filter_summary = dict(report.width_search_parameters.get("width_materialization_filter_summary", {}) or {})
+    bundle_summary = dict(report.width_search_parameters.get("width_recipe_bundle_catalog_summary", {}) or {})
     uniform_summary = dict(width_filter_summary.get("uniform_attention_summary", {}) or {})
     layer_local_summary = dict(width_filter_summary.get("layer_local_attention_summary", {}) or {})
     layer_local_totals = _attention_width_mode_summary_totals(report, "layer_local_structural_attention")
@@ -7448,6 +8368,22 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
         "summary.finalist_count": float(sum(1 for trial in report.trials if trial.finalist_candidate)),
         "summary.width_group_choice_count": float(
             report.width_search_parameters.get("width_group_choice_count", 0) or 0
+        ),
+        "summary.width_recipe_bundle_catalog_enabled": float(bool(bundle_summary.get("enabled", False))),
+        "summary.width_recipe_bundle_discovered_choice_count": float(
+            bundle_summary.get("discovered_choice_count", 0) or 0
+        ),
+        "summary.width_recipe_bundle_post_stratum_candidate_count": float(
+            bundle_summary.get("post_stratum_candidate_count", 0) or 0
+        ),
+        "summary.width_recipe_bundle_count": float(bundle_summary.get("bundle_count", 0) or 0),
+        "summary.width_recipe_bundle_trait_count": float(bundle_summary.get("trait_count", 0) or 0),
+        "summary.width_recipe_bundle_context_count": float(bundle_summary.get("context_count", 0) or 0),
+        "summary.width_recipe_bundle_catalog_target_reached": float(
+            bool(bundle_summary.get("catalog_target_reached", False))
+        ),
+        "summary.width_recipe_bundle_catalog_hard_cap_reached": float(
+            bool(bundle_summary.get("catalog_hard_cap_reached", False))
         ),
         "summary.width_group_choice_count_raw": float(
             dict(report.width_search_parameters.get("width_materialization_filter_summary", {}) or {}).get(
@@ -7581,9 +8517,23 @@ def _baseline_performance_summary(baseline_metrics: Mapping[str, float]) -> dict
         "tinybenchmarks_composite_score": _optional_float(baseline_metrics.get("baseline.tinybenchmarks.composite_score")),
         "deployment_latency_p95_seconds": _optional_float(baseline_metrics.get("baseline.latency_p95_seconds")),
         "throughput_tokens_per_second": _optional_float(baseline_metrics.get("baseline.tokens_per_second")),
+        "gpu_memory_allocated_mb": _optional_float(baseline_metrics.get("baseline.gpu_memory_allocated_mb")),
+        "gpu_memory_generation_peak_mb": _optional_float(baseline_metrics.get("baseline.gpu_memory_peak_mb")),
+        "gpu_memory_model_loaded_mb": _optional_float(baseline_metrics.get("baseline.gpu_memory_model_loaded_mb")),
+        "gpu_memory_model_load_delta_mb": _optional_float(baseline_metrics.get("baseline.gpu_memory_model_load_delta_mb")),
+        "gpu_memory_generation_peak_delta_mb": _optional_float(
+            baseline_metrics.get("baseline.gpu_memory_generation_peak_delta_mb")
+        ),
+        "gpu_memory_reserved_mb": _optional_float(baseline_metrics.get("baseline.gpu_memory_reserved_mb")),
         "heldout_loss": _optional_float(baseline_metrics.get("baseline.heldout_loss")),
         "perplexity": _optional_float(baseline_metrics.get("baseline.perplexity")),
     }
+
+
+def _finalist_quality_value(trial: QwenMultiObjectiveTrialResult, metrics: Mapping[str, object]) -> float | None:
+    if _optional_float(metrics.get("tinybenchmarks.skipped")) == 1.0:
+        return None
+    return _optional_float(metrics.get("tinybenchmarks.composite_score", trial.benchmark_score))
 
 
 def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
@@ -7602,7 +8552,11 @@ def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict
         if not _successful_finalized_candidate(trial):
             continue
         metrics = dict(trial.metrics)
-        accuracy = _optional_float(metrics.get("tinybenchmarks.composite_score", trial.benchmark_score))
+        accuracy = _finalist_quality_value(trial, metrics)
+        quality_validated = (
+            _optional_float(metrics.get("tinybenchmarks.skipped")) != 1.0
+            and "tinybenchmarks.composite_score" in metrics
+        )
         latency = _optional_float(metrics.get("deployment.latency_p95_seconds", trial.latency_p95_seconds))
         throughput = _optional_float(metrics.get("benchmark.tokens_per_second"))
         accuracy_proportion = _ratio(accuracy, baseline_score)
@@ -7622,6 +8576,7 @@ def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict
                 ),
                 "accuracy": accuracy,
                 "accuracy_proportion_of_baseline": accuracy_proportion,
+                "quality_validated": quality_validated,
                 "latency_p95_seconds": latency,
                 "latency_semantics": "generation_complete",
                 "generation_max_tokens": _generation_max_tokens(report),
@@ -7641,6 +8596,16 @@ def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict
                 "deployment_latency_p50_seconds": _optional_float(metrics.get("deployment.latency_p50_seconds")),
                 "deployment_latency_p95_seconds": _optional_float(metrics.get("deployment.latency_p95_seconds")),
                 "deployment_gpu_memory_peak_mb": _optional_float(metrics.get("deployment.gpu_memory_peak_mb")),
+                "deployment_gpu_memory_model_loaded_mb": _optional_float(
+                    metrics.get("deployment.gpu_memory_model_loaded_mb")
+                ),
+                "deployment_gpu_memory_model_load_delta_mb": _optional_float(
+                    metrics.get("deployment.gpu_memory_model_load_delta_mb")
+                ),
+                "deployment_gpu_memory_generation_peak_delta_mb": _optional_float(
+                    metrics.get("deployment.gpu_memory_generation_peak_delta_mb")
+                ),
+                "deployment_gpu_memory_reserved_mb": _optional_float(metrics.get("deployment.gpu_memory_reserved_mb")),
                 "deployment_load_time_seconds": _optional_float(metrics.get("deployment.load_time_seconds")),
                 "latency_calibration_error_seconds": _optional_float(
                     metrics.get("latency.calibration.search_to_deployment_error_seconds")
@@ -7677,6 +8642,16 @@ def _structural_materialization_validation_summary(report: QwenMultiObjectiveRep
                 "deployment_latency_p95_seconds": _optional_float(metrics.get("deployment.latency_p95_seconds")),
                 "deployment_tokens_per_second": _optional_float(metrics.get("deployment.tokens_per_second")),
                 "deployment_gpu_memory_peak_mb": _optional_float(metrics.get("deployment.gpu_memory_peak_mb")),
+                "deployment_gpu_memory_model_loaded_mb": _optional_float(
+                    metrics.get("deployment.gpu_memory_model_loaded_mb")
+                ),
+                "deployment_gpu_memory_model_load_delta_mb": _optional_float(
+                    metrics.get("deployment.gpu_memory_model_load_delta_mb")
+                ),
+                "deployment_gpu_memory_generation_peak_delta_mb": _optional_float(
+                    metrics.get("deployment.gpu_memory_generation_peak_delta_mb")
+                ),
+                "deployment_gpu_memory_reserved_mb": _optional_float(metrics.get("deployment.gpu_memory_reserved_mb")),
                 "deployment_load_time_seconds": _optional_float(metrics.get("deployment.load_time_seconds")),
                 "latency_calibration_error_seconds": _optional_float(
                     metrics.get("latency.calibration.search_to_deployment_error_seconds")
@@ -7776,6 +8751,12 @@ def _quality_assessment_summary(report: QwenMultiObjectiveReport) -> dict[str, o
         }
     if failed_finalists:
         notes.append(f"{len(failed_finalists)} finalist candidate(s) failed finalization and were excluded.")
+    unvalidated_rows = [row for row in rows if not row.get("quality_validated")]
+    if unvalidated_rows:
+        notes.append(
+            f"{len(unvalidated_rows)} finalized finalist candidate(s) lack validated finalist tinyBenchmarks; "
+            "accuracy ratios are omitted or should be treated as unvalidated."
+        )
 
     duplicates = sorted(
         {
@@ -7796,11 +8777,16 @@ def _quality_assessment_summary(report: QwenMultiObjectiveReport) -> dict[str, o
                     f"{row['candidate_id']} width pruning did not improve p95 latency enough to justify quality loss."
                 )
 
-    best_quality = max(rows, key=lambda row: float(row.get("accuracy_proportion_of_baseline") or -1.0))
+    validated_rows = [row for row in rows if row.get("quality_validated")]
+    best_quality = (
+        max(validated_rows, key=lambda row: float(row.get("accuracy_proportion_of_baseline") or -1.0))
+        if validated_rows
+        else None
+    )
     best_latency = min(rows, key=lambda row: float(row.get("latency_p95_seconds") or float("inf")))
-    best_balanced = max(rows, key=_balanced_quality_latency_score)
+    best_balanced = max(validated_rows or rows, key=_balanced_quality_latency_score)
     return {
-        "best_quality_retention_candidate_id": best_quality["candidate_id"],
+        "best_quality_retention_candidate_id": best_quality["candidate_id"] if best_quality else None,
         "best_latency_candidate_id": best_latency["candidate_id"],
         "best_balanced_candidate_id": best_balanced["candidate_id"],
         "notes": notes,
@@ -8071,9 +9057,15 @@ def _width_search_parameters(config: QwenMultiObjectiveConfig) -> dict[str, obje
             for target, count in sorted(space.width_group_max_groups_per_trial_by_target.items())
         },
         "width_group_slots_enabled": space.width_group_slots_enabled,
+        "width_group_search_mode": space.width_group_search_mode,
+        "width_recipe_bundle_catalog_summary": _width_recipe_bundle_catalog_summary(space),
         "width_group_choice_count": len(space.width_group_choices),
         "width_group_score_strategy": config.width_group_score_strategy,
         "width_group_score_top_k_per_bucket": config.width_group_score_top_k_per_bucket,
+        "width_group_discovery_cache_mode": config.width_group_discovery_cache_mode,
+        "width_group_discovery_order": list(config.width_group_discovery_order),
+        "width_group_discovery_cache_dir": config.width_group_discovery_cache_dir or "",
+        "width_group_discovery_metadata": dict(config.width_group_discovery_metadata),
         "width_materialization_policy": config.width_materialization_policy,
         "width_materialization_filter_summary": dict(config.width_materialization_filter_summary),
         "uniform_attention_width_pruning_enabled": config.uniform_attention_width_pruning_enabled,
@@ -8128,6 +9120,8 @@ def _adaptive_search_scope_payload(config: QwenMultiObjectiveConfig) -> dict[str
             for target, count in sorted(space.width_group_max_groups_per_trial_by_target.items())
         },
         "width_group_slots_enabled": bool(space.width_group_slots_enabled),
+        "width_group_search_mode": space.width_group_search_mode,
+        "width_recipe_bundle_catalog_summary": _width_recipe_bundle_catalog_summary(space),
         "width_materialization_policy": config.width_materialization_policy,
         "uniform_attention_width_pruning_enabled": bool(config.uniform_attention_width_pruning_enabled),
         "uniform_attention_heads_removed_per_layer": [int(count) for count in config.uniform_attention_heads_removed_per_layer],
@@ -8149,6 +9143,12 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "latency_calibration_count": config.latency_calibration_count,
         "latency_calibration_pct_gap_threshold": config.latency_calibration_pct_gap_threshold,
         "width_materialization_policy": config.width_materialization_policy,
+        "width_group_search_mode": config.search_space.width_group_search_mode,
+        "width_recipe_bundle_catalog_summary": _width_recipe_bundle_catalog_summary(config.search_space),
+        "width_group_discovery_cache_mode": config.width_group_discovery_cache_mode,
+        "width_group_discovery_order": list(config.width_group_discovery_order),
+        "width_group_discovery_cache_dir": config.width_group_discovery_cache_dir or "",
+        "width_group_discovery_metadata": dict(config.width_group_discovery_metadata),
         "allow_width_dense_fallback": config.allow_width_dense_fallback,
         "uniform_attention_width_pruning_enabled": config.uniform_attention_width_pruning_enabled,
         "uniform_attention_heads_removed_per_layer": list(config.uniform_attention_heads_removed_per_layer),
@@ -8166,6 +9166,7 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "baseline_max_parallelism": config.baseline_max_parallelism,
         "benchmark_iterations": config.benchmark_iterations,
         "benchmark_max_new_tokens": config.benchmark_max_new_tokens,
+        "benchmark_torch_dtype": config.benchmark_torch_dtype,
         "benchmark_gpu_devices": list(config.benchmark_gpu_devices),
         "benchmark_max_parallelism": config.benchmark_max_parallelism,
         "tinybenchmarks_tasks": list(config.tinybenchmarks_tasks),
@@ -8207,6 +9208,77 @@ def _trial_kd_timing(metrics: Mapping[str, float]) -> dict[str, float]:
 
 def _generation_latency_summary(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
     return _generation_latency_rows(report)
+
+
+def _generation_memory_rows(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
+    max_tokens = _generation_max_tokens(report)
+    default_iterations = _generation_benchmark_iterations(report)
+    rows: list[dict[str, object]] = []
+    baseline_iterations = _optional_int(report.baseline_metrics.get("baseline.benchmark_iterations")) or default_iterations
+    for scope, metric_key in (
+        ("allocator_current", "baseline.gpu_memory_allocated_mb"),
+        ("generation_allocator_peak_after_reset", "baseline.gpu_memory_peak_mb"),
+        ("model_loaded_allocator_current", "baseline.gpu_memory_model_loaded_mb"),
+        ("model_load_allocator_delta", "baseline.gpu_memory_model_load_delta_mb"),
+        ("generation_allocator_peak_delta", "baseline.gpu_memory_generation_peak_delta_mb"),
+        ("allocator_reserved", "baseline.gpu_memory_reserved_mb"),
+    ):
+        memory_mb = _optional_float(report.baseline_metrics.get(metric_key))
+        if memory_mb is not None:
+            rows.append(
+                _generation_memory_row(
+                    latency_source="baseline",
+                    memory_scope=scope,
+                    memory_megabytes=memory_mb,
+                    max_tokens=max_tokens,
+                    benchmark_iterations=baseline_iterations,
+                )
+            )
+    for trial in report.trials:
+        deployment_iterations = _optional_int(trial.metrics.get("benchmark.iterations")) or default_iterations
+        for scope, metric_key in (
+            ("allocator_current", "deployment.gpu_memory_allocated_mb"),
+            ("generation_allocator_peak_after_reset", "deployment.gpu_memory_peak_mb"),
+            ("model_loaded_allocator_current", "deployment.gpu_memory_model_loaded_mb"),
+            ("model_load_allocator_delta", "deployment.gpu_memory_model_load_delta_mb"),
+            ("generation_allocator_peak_delta", "deployment.gpu_memory_generation_peak_delta_mb"),
+            ("allocator_reserved", "deployment.gpu_memory_reserved_mb"),
+        ):
+            memory_mb = _optional_float(trial.metrics.get(metric_key))
+            if memory_mb is not None:
+                rows.append(
+                    _generation_memory_row(
+                        latency_source="deployment",
+                        memory_scope=scope,
+                        memory_megabytes=memory_mb,
+                        max_tokens=max_tokens,
+                        benchmark_iterations=deployment_iterations,
+                        trial=trial,
+                    )
+                )
+    return rows
+
+
+def _generation_memory_row(
+    *,
+    latency_source: str,
+    memory_scope: str,
+    memory_megabytes: float,
+    max_tokens: int | None,
+    benchmark_iterations: int | None,
+    trial: QwenMultiObjectiveTrialResult | None = None,
+) -> dict[str, object]:
+    return {
+        "latency_source": latency_source,
+        "memory_scope": memory_scope,
+        "memory_megabytes": memory_megabytes,
+        "max_tokens": max_tokens,
+        "benchmark_iterations": benchmark_iterations,
+        "trial_number": trial.trial_number if trial else None,
+        "candidate_id": trial.candidate_id if trial else "",
+        "finalist_candidate": bool(trial.finalist_candidate) if trial else False,
+        "calibration_candidate": bool(trial and "deployment.latency_p95_seconds" in trial.metrics),
+    }
 
 
 def _generation_latency_rows(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
@@ -8327,6 +9399,49 @@ def _kd_timing_summary(trials: Sequence[QwenMultiObjectiveTrialResult]) -> dict[
     }
 
 
+def _write_width_recipe_bundle_catalog_artifact(output_dir: Path, report: QwenMultiObjectiveReport) -> None:
+    summary = dict(report.width_search_parameters.get("width_recipe_bundle_catalog_summary", {}) or {})
+    if not summary.get("enabled"):
+        return
+    bundles: dict[str, dict[str, object]] = {}
+    for trial in report.trials:
+        bundle_id = str(trial.params.get("width_recipe_bundle_id", "") or "")
+        if not bundle_id or bundle_id in bundles:
+            continue
+        bundles[bundle_id] = {
+            "recipe_id": bundle_id,
+            "trait_key": str(trial.params.get("width_recipe_trait_key", "")),
+            "context": str(trial.params.get("width_recipe_context", "")),
+            "target_family": str(trial.params.get("width_recipe_target_family", "")),
+            "layer_bucket": str(trial.params.get("width_recipe_layer_bucket", "")),
+            "attention_mode": str(trial.params.get("width_recipe_attention_mode", "")),
+            "score_bucket": str(trial.params.get("width_recipe_score_bucket", "")),
+            "affected_channel_bucket": str(trial.params.get("width_recipe_affected_channel_bucket", "")),
+            "width_group_choice_ids": list(trial.params.get("width_group_choice_ids", ()) or ()),
+            "width_group_ids": list(trial.params.get("width_group_ids", ()) or ()),
+            "width_group_slot_count": _optional_int(trial.params.get("width_group_slot_count")),
+            "width_budget_realized_affected_channels": _optional_int(
+                trial.params.get("width_budget_realized_affected_channels")
+            ),
+            "sampled_trial_numbers": [
+                int(sample.trial_number)
+                for sample in report.trials
+                if str(sample.params.get("width_recipe_bundle_id", "") or "") == bundle_id
+            ],
+        }
+    payload = {
+        "schema_version": "qwen-width-recipe-bundle-catalog-v1",
+        "summary": summary,
+        "note": "Contains the deterministic prefiltered catalog plus sampled bundle details observed during this run.",
+        "bundles": [dict(bundle) for bundle in report.width_recipe_bundle_catalog],
+        "sampled_bundles": list(bundles.values()),
+    }
+    (output_dir / "qwen-width-recipe-bundle-catalog.json").write_text(
+        json.dumps(payload, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+
+
 def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_front: Sequence[object]) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     if not report.exit_decision:
@@ -8340,6 +9455,7 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
         json.dumps([point.__dict__ for point in pareto_front], indent=2, sort_keys=True),
         encoding="utf-8",
     )
+    _write_width_recipe_bundle_catalog_artifact(output_dir, report)
     with (output_dir / "qwen-multi-objective-trials.csv").open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(
             handle,
@@ -8364,6 +9480,15 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "width_keep_ratio_source",
                 "width_keep_ratio_target_family",
                 "width_prune_ratio_requested",
+                "width_group_search_mode",
+                "width_recipe_bundle_id",
+                "width_recipe_trait_key",
+                "width_recipe_context",
+                "width_recipe_target_family",
+                "width_recipe_layer_bucket",
+                "width_recipe_attention_mode",
+                "width_recipe_score_bucket",
+                "width_recipe_affected_channel_bucket",
                 "width_group_slot_count",
                 "width_budget_target_affected_channels",
                 "width_budget_target_group_count",
@@ -8385,6 +9510,10 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "deployment_latency_p95_seconds",
                 "deployment_tokens_per_second",
                 "deployment_gpu_memory_peak_mb",
+                "deployment_gpu_memory_model_loaded_mb",
+                "deployment_gpu_memory_model_load_delta_mb",
+                "deployment_gpu_memory_generation_peak_delta_mb",
+                "deployment_gpu_memory_reserved_mb",
                 "deployment_load_time_seconds",
                 "width_materialization",
                 "latency_claim_ready",
@@ -8426,6 +9555,15 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "width_keep_ratio_source": trial.params.get("width_keep_ratio_source", ""),
                     "width_keep_ratio_target_family": trial.params.get("width_keep_ratio_target_family", ""),
                     "width_prune_ratio_requested": trial.params.get("width_prune_ratio_requested", ""),
+                    "width_group_search_mode": trial.params.get("width_group_search_mode", ""),
+                    "width_recipe_bundle_id": trial.params.get("width_recipe_bundle_id", ""),
+                    "width_recipe_trait_key": trial.params.get("width_recipe_trait_key", ""),
+                    "width_recipe_context": trial.params.get("width_recipe_context", ""),
+                    "width_recipe_target_family": trial.params.get("width_recipe_target_family", ""),
+                    "width_recipe_layer_bucket": trial.params.get("width_recipe_layer_bucket", ""),
+                    "width_recipe_attention_mode": trial.params.get("width_recipe_attention_mode", ""),
+                    "width_recipe_score_bucket": trial.params.get("width_recipe_score_bucket", ""),
+                    "width_recipe_affected_channel_bucket": trial.params.get("width_recipe_affected_channel_bucket", ""),
                     "width_group_slot_count": trial.params.get("width_group_slot_count", ""),
                     "width_budget_target_affected_channels": trial.params.get("width_budget_target_affected_channels", ""),
                     "width_budget_target_group_count": trial.params.get("width_budget_target_group_count", ""),
@@ -8449,6 +9587,16 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "deployment_latency_p95_seconds": trial.metrics.get("deployment.latency_p95_seconds", ""),
                     "deployment_tokens_per_second": trial.metrics.get("deployment.tokens_per_second", ""),
                     "deployment_gpu_memory_peak_mb": trial.metrics.get("deployment.gpu_memory_peak_mb", ""),
+                    "deployment_gpu_memory_model_loaded_mb": trial.metrics.get(
+                        "deployment.gpu_memory_model_loaded_mb", ""
+                    ),
+                    "deployment_gpu_memory_model_load_delta_mb": trial.metrics.get(
+                        "deployment.gpu_memory_model_load_delta_mb", ""
+                    ),
+                    "deployment_gpu_memory_generation_peak_delta_mb": trial.metrics.get(
+                        "deployment.gpu_memory_generation_peak_delta_mb", ""
+                    ),
+                    "deployment_gpu_memory_reserved_mb": trial.metrics.get("deployment.gpu_memory_reserved_mb", ""),
                     "deployment_load_time_seconds": trial.metrics.get("deployment.load_time_seconds", ""),
                     "width_materialization": _width_materialization_label(trial.metrics),
                     "latency_claim_ready": trial.metrics.get("materialization.latency_claim_ready", ""),
@@ -8492,6 +9640,15 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
             "width_keep_ratio_target_family": trial.params.get("width_keep_ratio_target_family"),
             "width_keep_ratio_by_target": dict(trial.params.get("width_keep_ratio_by_target", {})),
             "width_prune_ratio_requested": trial.params.get("width_prune_ratio_requested"),
+            "width_group_search_mode": trial.params.get("width_group_search_mode"),
+            "width_recipe_bundle_id": trial.params.get("width_recipe_bundle_id"),
+            "width_recipe_trait_key": trial.params.get("width_recipe_trait_key"),
+            "width_recipe_context": trial.params.get("width_recipe_context"),
+            "width_recipe_target_family": trial.params.get("width_recipe_target_family"),
+            "width_recipe_layer_bucket": trial.params.get("width_recipe_layer_bucket"),
+            "width_recipe_attention_mode": trial.params.get("width_recipe_attention_mode"),
+            "width_recipe_score_bucket": trial.params.get("width_recipe_score_bucket"),
+            "width_recipe_affected_channel_bucket": trial.params.get("width_recipe_affected_channel_bucket"),
             "width_group_slot_count": trial.params.get("width_group_slot_count"),
             "width_group_slots": _width_group_slots_payload(trial.params.get("width_group_slots", ())),
             "width_budget_target_affected_channels": trial.params.get("width_budget_target_affected_channels"),
@@ -9617,6 +10774,7 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
     width_filter_summary = dict(report.width_search_parameters.get("width_materialization_filter_summary", {}) or {})
     uniform_attention_summary = dict(width_filter_summary.get("uniform_attention_summary", {}) or {})
     layer_local_attention_summary = dict(width_filter_summary.get("layer_local_attention_summary", {}) or {})
+    bundle_summary = dict(report.width_search_parameters.get("width_recipe_bundle_catalog_summary", {}) or {})
     lines = [
         "# Qwen Optimization Summary",
         "",
@@ -9629,22 +10787,29 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
         f"| latency semantics | generation_complete |",
         f"| generation max tokens | {_format_report_value(_generation_max_tokens(report))} |",
         f"| benchmark iterations | {_format_report_value(_generation_benchmark_iterations(report))} |",
+        f"| benchmark torch dtype policy | {_format_report_value(report.run_parameters.get('benchmark_torch_dtype'))} |",
         f"| throughput tokens/sec | {_format_report_value(baseline['throughput_tokens_per_second'])} |",
+        f"| GPU memory model loaded MB | {_format_report_value(baseline['gpu_memory_model_loaded_mb'])} |",
+        f"| GPU memory model load delta MB | {_format_report_value(baseline['gpu_memory_model_load_delta_mb'])} |",
+        f"| GPU memory generation peak delta MB | {_format_report_value(baseline['gpu_memory_generation_peak_delta_mb'])} |",
+        f"| GPU memory allocator peak MB | {_format_report_value(baseline['gpu_memory_generation_peak_mb'])} |",
+        f"| GPU memory reserved MB | {_format_report_value(baseline['gpu_memory_reserved_mb'])} |",
         f"| heldout loss | {_format_report_value(baseline['heldout_loss'])} |",
         f"| perplexity | {_format_report_value(baseline['perplexity'])} |",
         "",
         "## Finalists",
         "",
-        "| Trial | Candidate | Set | Intervention | Accuracy | Accuracy/base | Latency p95 | Max tokens | Iterations | Latency/base | Throughput | Throughput/base | KD recovery | KD loss initial | KD loss final |",
-        "| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Trial | Candidate | Set | Intervention | Quality validated | Accuracy | Accuracy/base | Latency p95 | Max tokens | Iterations | Latency/base | Throughput | Throughput/base | KD recovery | KD loss initial | KD loss final |",
+        "| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in finalists:
         lines.append(
-            "| {trial_number} | {candidate_id} | {membership} | {pruning_intervention} | {accuracy} | {accuracy_base} | {latency} | {max_tokens} | {iterations} | {latency_base} | {throughput} | {throughput_base} | {kd_recovery} | {kd_initial} | {kd_final} |".format(
+            "| {trial_number} | {candidate_id} | {membership} | {pruning_intervention} | {quality_validated} | {accuracy} | {accuracy_base} | {latency} | {max_tokens} | {iterations} | {latency_base} | {throughput} | {throughput_base} | {kd_recovery} | {kd_initial} | {kd_final} |".format(
                 trial_number=row["trial_number"],
                 candidate_id=row["candidate_id"],
                 membership=row["membership"],
                 pruning_intervention=row["pruning_intervention"],
+                quality_validated=_format_report_value(row["quality_validated"]),
                 accuracy=_format_report_value(row["accuracy"]),
                 accuracy_base=_format_report_value(row["accuracy_proportion_of_baseline"]),
                 latency=_format_report_value(row["latency_p95_seconds"]),
@@ -9659,19 +10824,19 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             )
         )
     if not finalists:
-        lines.append("| | | | No finalized finalists selected | | | | | | | | | | | | |")
+        lines.append("| | | | No finalized finalists selected | | | | | | | | | | | | | |")
     lines.extend(
         [
             "",
             "## Structural Materialization Validation",
             "",
-            "| Trial | Candidate | Materialization | Latency claim ready | Max tokens | Iterations | Search p95 | Deployment p50 | Deployment p95 | Throughput | GPU memory MB | Load seconds | Calibration error |",
-            "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| Trial | Candidate | Materialization | Latency claim ready | Max tokens | Iterations | Search p95 | Deployment p50 | Deployment p95 | Throughput | Model loaded MB | Generation peak delta MB | Allocator peak MB | Load seconds | Calibration error |",
+            "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
     )
     for row in structural_validation:
         lines.append(
-            "| {trial_number} | {candidate_id} | {width_materialization} | {latency_claim_ready} | {max_tokens} | {iterations} | {search_p95} | {deployment_p50} | {deployment_p95} | {throughput} | {gpu_memory} | {load_time} | {calibration_error} |".format(
+            "| {trial_number} | {candidate_id} | {width_materialization} | {latency_claim_ready} | {max_tokens} | {iterations} | {search_p95} | {deployment_p50} | {deployment_p95} | {throughput} | {model_loaded_memory} | {generation_peak_delta} | {gpu_memory} | {load_time} | {calibration_error} |".format(
                 trial_number=row["trial_number"],
                 candidate_id=row["candidate_id"],
                 width_materialization=row["width_materialization"],
@@ -9682,13 +10847,15 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
                 deployment_p50=_format_report_value(row["deployment_latency_p50_seconds"]),
                 deployment_p95=_format_report_value(row["deployment_latency_p95_seconds"]),
                 throughput=_format_report_value(row["deployment_tokens_per_second"]),
+                model_loaded_memory=_format_report_value(row["deployment_gpu_memory_model_loaded_mb"]),
+                generation_peak_delta=_format_report_value(row["deployment_gpu_memory_generation_peak_delta_mb"]),
                 gpu_memory=_format_report_value(row["deployment_gpu_memory_peak_mb"]),
                 load_time=_format_report_value(row["deployment_load_time_seconds"]),
                 calibration_error=_format_report_value(row["latency_calibration_error_percent"]),
             )
         )
     if not structural_validation:
-        lines.append("| | | No finalized materialized candidates | | | | | | | | | | |")
+        lines.append("| | | No finalized materialized candidates | | | | | | | | | | | | |")
     lines.extend(
         [
             "",
@@ -9853,6 +11020,16 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             "| --- | --- |",
             f"| policy | {_format_report_value(report.width_search_parameters.get('width_materialization_policy'))} |",
             f"| dense fallback allowed | {_format_report_value(report.run_parameters.get('allow_width_dense_fallback'))} |",
+            f"| width search mode | {_format_report_value(report.width_search_parameters.get('width_group_search_mode'))} |",
+            f"| recipe bundle catalog size | {_format_report_value(bundle_summary.get('bundle_count'))} |",
+            f"| recipe bundle trait count | {_format_report_value(bundle_summary.get('trait_count'))} |",
+            f"| recipe bundle context count | {_format_report_value(bundle_summary.get('context_count'))} |",
+            f"| recipe bundle discovered / post-stratum choices | {_format_report_value(bundle_summary.get('discovered_choice_count'))}/{_format_report_value(bundle_summary.get('post_stratum_candidate_count'))} |",
+            f"| recipe bundle seed | {_format_report_value(bundle_summary.get('seed'))} |",
+            f"| recipe bundle target / hard cap | {_format_report_value(bundle_summary.get('target'))}/{_format_report_value(bundle_summary.get('hard_cap'))} |",
+            f"| recipe bundle target reached | {_format_report_value(bundle_summary.get('catalog_target_reached'))} |",
+            f"| recipe bundle per-stratum limit | {_format_report_value(bundle_summary.get('per_stratum_limit'))} |",
+            f"| recipe bundle ranked selection | {_format_report_value(bundle_summary.get('ranked_selection_enabled'))} |",
             f"| uniform attention enabled | {_format_report_value(report.width_search_parameters.get('uniform_attention_width_pruning_enabled'))} |",
             f"| uniform attention heads removed per layer | {_format_report_value(report.width_search_parameters.get('uniform_attention_heads_removed_per_layer'))} |",
             f"| uniform attention mode | {_format_report_value(uniform_attention_summary.get('attention_width_mode'))} |",
@@ -9949,6 +11126,8 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("tinybenchmarks_tasks cannot be empty")
     if config.benchmark_iterations <= 0:
         raise ValueError("benchmark_iterations must be positive")
+    if config.benchmark_torch_dtype not in BENCHMARK_TORCH_DTYPES:
+        raise ValueError(f"benchmark_torch_dtype must be one of {', '.join(BENCHMARK_TORCH_DTYPES)}")
     if config.search_parallelism <= 0:
         raise ValueError("search_parallelism must be positive")
     if config.baseline_max_parallelism <= 0:
@@ -9966,6 +11145,8 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("latency_calibration_pct_gap_threshold cannot be negative")
     if config.width_materialization_policy not in WIDTH_MATERIALIZATION_POLICIES:
         raise ValueError(f"width_materialization_policy must be one of {', '.join(WIDTH_MATERIALIZATION_POLICIES)}")
+    if config.search_space.width_group_search_mode not in WIDTH_GROUP_SEARCH_MODES:
+        raise ValueError(f"width_group_search_mode must be one of {', '.join(WIDTH_GROUP_SEARCH_MODES)}")
     if any(count <= 0 for count in config.uniform_attention_heads_removed_per_layer):
         raise ValueError("uniform_attention_heads_removed_per_layer must be positive")
     if config.checkpoint_interval_trials < 0:
@@ -10032,6 +11213,16 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError(f"width_keep_ratios_by_target contains unknown width targets: {unknown_ratio_targets}")
     if config.search_space.width_group_max_groups_per_trial <= 0:
         raise ValueError("width_group_max_groups_per_trial must be positive")
+    if config.search_space.width_recipe_bundle_catalog_seed < 0:
+        raise ValueError("width_recipe_bundle_catalog_seed cannot be negative")
+    if config.search_space.width_recipe_bundle_catalog_target <= 0:
+        raise ValueError("width_recipe_bundle_catalog_target must be positive")
+    if config.search_space.width_recipe_bundle_catalog_hard_cap <= 0:
+        raise ValueError("width_recipe_bundle_catalog_hard_cap must be positive")
+    if config.search_space.width_recipe_bundle_catalog_target > config.search_space.width_recipe_bundle_catalog_hard_cap:
+        raise ValueError("width_recipe_bundle_catalog_target cannot exceed width_recipe_bundle_catalog_hard_cap")
+    if config.search_space.width_recipe_bundle_per_stratum_limit <= 0:
+        raise ValueError("width_recipe_bundle_per_stratum_limit must be positive")
     unknown_cap_targets = sorted(
         set(config.search_space.width_group_max_groups_per_trial_by_target) - set(config.search_space.width_targets)
     )
@@ -10043,6 +11234,9 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("width_group_score_strategy must be one of none, weight_magnitude")
     if config.width_group_score_top_k_per_bucket is not None and config.width_group_score_top_k_per_bucket <= 0:
         raise ValueError("width_group_score_top_k_per_bucket must be positive when set")
+    if config.width_group_discovery_cache_mode not in DISCOVERY_CACHE_MODES:
+        raise ValueError(f"width_group_discovery_cache_mode must be one of {', '.join(DISCOVERY_CACHE_MODES)}")
+    _parse_discovery_order(config.width_group_discovery_order)
     if (
         config.search_space.width_group_layer_min is not None
         and config.search_space.width_group_layer_max is not None
@@ -10059,6 +11253,7 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
             raise ValueError("structured width group sampling has no enabled target families")
         if _search_space_size(config.search_space) <= 0:
             raise ValueError("structured width group search space is empty")
+        _validate_categorical_width_recipe_contexts(config.search_space)
     if config.materialization_policy not in MATERIALIZATION_POLICIES:
         raise ValueError(f"materialization_policy must be one of {', '.join(MATERIALIZATION_POLICIES)}")
     if config.kd_mode not in KD_MODES:
@@ -10302,6 +11497,15 @@ def _candidate_recipe(
             "width_keep_ratio_by_target": dict(params.get("width_keep_ratio_by_target", {})),
             "width_targets": [str(target) for target in params["width_targets"]],
             "width_structured": bool(params.get("width_structured", False)),
+            "width_group_search_mode": str(params.get("width_group_search_mode", "")),
+            "width_recipe_bundle_id": params.get("width_recipe_bundle_id"),
+            "width_recipe_trait_key": params.get("width_recipe_trait_key"),
+            "width_recipe_context": params.get("width_recipe_context"),
+            "width_recipe_target_family": params.get("width_recipe_target_family"),
+            "width_recipe_layer_bucket": params.get("width_recipe_layer_bucket"),
+            "width_recipe_attention_mode": params.get("width_recipe_attention_mode"),
+            "width_recipe_score_bucket": params.get("width_recipe_score_bucket"),
+            "width_recipe_affected_channel_bucket": params.get("width_recipe_affected_channel_bucket"),
             "width_group_slots_enabled": bool(params.get("width_group_slots_enabled", False)),
             "width_group_slot_count": _optional_int(params.get("width_group_slot_count")),
             "width_group_slots": _width_group_slots_payload(params.get("width_group_slots", ())),
@@ -10786,6 +11990,8 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# TYPE slm_qwen_optimizer_generation_latency_seconds gauge",
         "# HELP slm_qwen_optimizer_generation_throughput_tokens_per_second Generation throughput by source and token budget.",
         "# TYPE slm_qwen_optimizer_generation_throughput_tokens_per_second gauge",
+        "# HELP slm_qwen_optimizer_generation_gpu_memory_megabytes Generation benchmark GPU memory by source, scope, and token budget.",
+        "# TYPE slm_qwen_optimizer_generation_gpu_memory_megabytes gauge",
         "# HELP slm_qwen_optimizer_generation_latency_context Generation latency context marker with max-token and iteration labels.",
         "# TYPE slm_qwen_optimizer_generation_latency_context gauge",
     ]
@@ -10888,6 +12094,22 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
             )
         context_value = float(row["max_tokens"]) if row["max_tokens"] is not None else 0.0
         lines.append(f"slm_qwen_optimizer_generation_latency_context{{{context_labels}}} {context_value}")
+    for row in _generation_memory_rows(report):
+        trial_number = "" if row["trial_number"] is None else str(row["trial_number"])
+        max_tokens = "" if row["max_tokens"] is None else str(row["max_tokens"])
+        iterations = "" if row["benchmark_iterations"] is None else str(row["benchmark_iterations"])
+        labels = (
+            f'latency_source="{_prometheus_label_value(str(row["latency_source"]))}",'
+            f'memory_scope="{_prometheus_label_value(str(row["memory_scope"]))}",'
+            f'max_tokens="{_prometheus_label_value(max_tokens)}",'
+            f'benchmark_iterations="{_prometheus_label_value(iterations)}",'
+            f'candidate_id="{_prometheus_label_value(str(row["candidate_id"]))}",'
+            f'trial_number="{_prometheus_label_value(trial_number)}"'
+        )
+        lines.append(
+            f"slm_qwen_optimizer_generation_gpu_memory_megabytes{{{labels}}} "
+            f"{float(row['memory_megabytes'])}"
+        )
     for trial in report.trials:
         failure_classification = str(trial.failure_details.get("classification", ""))
         failure_category = str(trial.failure_details.get("category", ""))

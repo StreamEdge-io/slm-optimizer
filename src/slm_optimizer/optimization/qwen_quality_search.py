@@ -15,8 +15,11 @@ from typing import Any, Mapping, Sequence
 
 from .qwen_candidate_benchmark import DEFAULT_BENCHMARK_PROMPTS, _percentile, _run_generate_benchmark
 from .qwen_width_pruning import (
+    DISCOVERY_CACHE_DEFAULT_ORDER,
+    DISCOVERY_CACHE_MODES,
+    DISCOVERY_SOURCES,
     QwenWidthPruningGroupMap,
-    discover_qwen_width_pruning_groups,
+    discover_qwen_width_pruning_groups_with_cache,
     load_qwen_width_group_map,
     qwen_width_group_map_to_json,
 )
@@ -77,9 +80,13 @@ class QwenQualitySearchConfig:
     benchmark_warmup_iterations: int = 1
     benchmark_iterations: int = 3
     benchmark_max_new_tokens: int = 16
+    reject_latency_sample_rate: float = 0.0
     width_group_discovery_enabled: bool = True
     width_group_discovery_max_workers: int | None = None
     width_group_include_weight_magnitude: bool = False
+    width_group_discovery_cache_mode: str = "auto"
+    width_group_discovery_order: tuple[str, ...] = DISCOVERY_CACHE_DEFAULT_ORDER
+    width_group_discovery_cache_dir: str | None = None
     width_pruning_group_map_path: str | None = None
     candidates: tuple[QwenPruningMaskSpec, ...] = (
         QwenPruningMaskSpec(candidate_id="depth0-width995", depth_layers=(), width_keep_ratio=0.995),
@@ -113,6 +120,8 @@ class QwenCandidateQualityResult:
     search_benchmark_iterations: int
     search_benchmark_warmup_iterations: int
     search_generated_tokens: int = 0
+    search_latency_skipped: bool = False
+    search_latency_skip_reason: str = ""
     width_group_ids: tuple[str, ...] = ()
     width_mask_metadata: Mapping[str, object] = field(default_factory=dict)
     mlflow: Mapping[str, object] = field(default_factory=dict)
@@ -136,6 +145,8 @@ class QwenCandidateQualityResult:
             "search_benchmark_iterations": self.search_benchmark_iterations,
             "search_benchmark_warmup_iterations": self.search_benchmark_warmup_iterations,
             "search_generated_tokens": self.search_generated_tokens,
+            "search_latency_skipped": self.search_latency_skipped,
+            "search_latency_skip_reason": self.search_latency_skip_reason,
             "width_mask_metadata": dict(self.width_mask_metadata),
             "mlflow": dict(self.mlflow),
         }
@@ -271,16 +282,28 @@ class QwenResidentQualityEvaluator:
                     config.heldout_prompts,
                     self.device,
                 )
-                search_latencies, search_generated_tokens = _masked_generation_latency(
-                    self.torch,
-                    self.model,
-                    self.tokenizer,
-                    config,
-                    self.device,
-                )
                 candidate_perplexity = _perplexity(candidate_loss)
                 loss_regression = (candidate_loss - self.base_loss) / self.base_loss if self.base_loss else math.inf
                 accepted = candidate_loss <= max_loss
+                search_latency_skipped = False
+                search_latency_skip_reason = ""
+                if accepted or _should_benchmark_rejected_candidate(config, candidate):
+                    search_latencies, search_generated_tokens = _masked_generation_latency(
+                        self.torch,
+                        self.model,
+                        self.tokenizer,
+                        config,
+                        self.device,
+                    )
+                    search_benchmark_iterations = config.benchmark_iterations
+                    search_benchmark_warmup_iterations = config.benchmark_warmup_iterations
+                else:
+                    search_latencies = []
+                    search_generated_tokens = 0
+                    search_benchmark_iterations = 0
+                    search_benchmark_warmup_iterations = 0
+                    search_latency_skipped = True
+                    search_latency_skip_reason = "quality_gate_rejected"
                 mlflow_payload: Mapping[str, object] = {}
                 if accepted:
                     mlflow_payload = _log_candidate_to_mlflow(
@@ -311,9 +334,11 @@ class QwenResidentQualityEvaluator:
                     search_latency_p50_seconds=round(_percentile(search_latencies, 50), 6),
                     search_latency_p95_seconds=round(_percentile(search_latencies, 95), 6),
                     search_tokens_per_second=round(_tokens_per_second(search_generated_tokens, search_latencies), 6),
-                    search_benchmark_iterations=config.benchmark_iterations,
-                    search_benchmark_warmup_iterations=config.benchmark_warmup_iterations,
+                    search_benchmark_iterations=search_benchmark_iterations,
+                    search_benchmark_warmup_iterations=search_benchmark_warmup_iterations,
                     search_generated_tokens=int(search_generated_tokens),
+                    search_latency_skipped=search_latency_skipped,
+                    search_latency_skip_reason=search_latency_skip_reason,
                     width_mask_metadata=masks.width_mask_metadata,
                     mlflow=mlflow_payload,
                 )
@@ -426,6 +451,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-loss-regression", type=float, default=0.05)
     parser.add_argument("--benchmark-iterations", type=int, default=3)
     parser.add_argument("--benchmark-max-new-tokens", type=int, default=16)
+    parser.add_argument("--reject-latency-sample-rate", type=float, default=0.0)
     parser.add_argument("--mlflow-tracking-uri")
     parser.add_argument("--mlflow-experiment-name", default="qwen-quality-search")
     args = parser.parse_args(argv)
@@ -439,6 +465,7 @@ def main(argv: list[str] | None = None) -> int:
             max_loss_regression=args.max_loss_regression,
             benchmark_iterations=args.benchmark_iterations,
             benchmark_max_new_tokens=args.benchmark_max_new_tokens,
+            reject_latency_sample_rate=args.reject_latency_sample_rate,
             mlflow_tracking_uri=args.mlflow_tracking_uri,
             mlflow_experiment_name=args.mlflow_experiment_name,
         )
@@ -476,7 +503,10 @@ def _masked_generation_latency(
     if hasattr(tokenizer, "padding_side"):
         tokenizer.padding_side = "left"
     try:
-        return _run_generate_benchmark(torch, model, tokenizer, benchmark_config, device)
+        latencies, generated_tokens, _generation_start_allocated = _run_generate_benchmark(
+            torch, model, tokenizer, benchmark_config, device
+        )
+        return latencies, generated_tokens
     finally:
         if original_padding_side is not None:
             tokenizer.padding_side = original_padding_side
@@ -500,6 +530,17 @@ class _SearchLatencyBenchmarkConfig:
 def _tokens_per_second(generated_tokens: int, latencies: Sequence[float]) -> float:
     total_latency = sum(latencies)
     return generated_tokens / total_latency if total_latency else 0.0
+
+
+def _should_benchmark_rejected_candidate(config: QwenQualitySearchConfig, candidate: QwenPruningMaskSpec) -> bool:
+    sample_rate = float(config.reject_latency_sample_rate)
+    if sample_rate <= 0.0:
+        return False
+    if sample_rate >= 1.0:
+        return True
+    digest = hashlib.sha256(f"{config.run_id}:{candidate.candidate_id}".encode("utf-8")).hexdigest()
+    bucket = int(digest[:8], 16) / float(0xFFFFFFFF)
+    return bucket < sample_rate
 
 
 def _log_candidate_to_mlflow(
@@ -805,13 +846,17 @@ def _discover_width_group_map(config: QwenQualitySearchConfig, model: Any) -> Qw
         return None
 
     width_targets = tuple(sorted({target for candidate in config.candidates for target in candidate.width_targets}))
-    group_map = discover_qwen_width_pruning_groups(
+    discovery = discover_qwen_width_pruning_groups_with_cache(
         model,
         model_id=config.model_id,
         width_targets=width_targets,
         max_workers=config.width_group_discovery_max_workers,
         include_weight_magnitude=config.width_group_include_weight_magnitude,
+        cache_mode=config.width_group_discovery_cache_mode,
+        discovery_order=config.width_group_discovery_order,
+        cache_dir=config.width_group_discovery_cache_dir,
     )
+    group_map = discovery.group_map
     path = config.output_dir / "qwen-width-pruning-group-map.json"
     path.write_text(qwen_width_group_map_to_json(group_map), encoding="utf-8")
     return group_map
@@ -826,6 +871,16 @@ def _validate_quality_config(config: QwenQualitySearchConfig) -> None:
         raise ValueError("benchmark_max_new_tokens must be positive")
     if not config.benchmark_prompts:
         raise ValueError("benchmark_prompts cannot be empty")
+    if not 0.0 <= float(config.reject_latency_sample_rate) <= 1.0:
+        raise ValueError("reject_latency_sample_rate must be in [0.0, 1.0]")
+    if config.width_group_discovery_cache_mode not in DISCOVERY_CACHE_MODES:
+        raise ValueError(f"width_group_discovery_cache_mode must be one of {', '.join(DISCOVERY_CACHE_MODES)}")
+    for source in config.width_group_discovery_order:
+        normalized = str(source).strip().lower()
+        if normalized == "gpu":
+            normalized = "cuda"
+        if normalized not in DISCOVERY_SOURCES:
+            raise ValueError(f"width_group_discovery_order entries must be one of {', '.join(DISCOVERY_SOURCES)}")
     if config.mlflow_logging_mode not in MLFLOW_LOGGING_MODES:
         raise ValueError(f"mlflow_logging_mode must be one of {', '.join(MLFLOW_LOGGING_MODES)}")
 

@@ -129,6 +129,9 @@ from .qwen_tinybenchmarks import (
     run_tinybenchmarks,
 )
 from .qwen_multi_objective import (
+    WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES,
+    WIDTH_GROUP_SEARCH_MODE_STRUCTURED,
+    QwenCategoricalWidthRecipeBundle,
     QwenMultiObjectiveConfig,
     QwenMultiObjectiveReport,
     QwenMultiObjectiveSearchSpace,
@@ -177,6 +180,7 @@ __all__ = [
     "PruningConfig",
     "PruningMetadata",
     "PruningPlan",
+    "QwenCategoricalWidthRecipeBundle",
     "QwenCandidateQualityResult",
     "QwenCandidateArtifactManifest",
     "QwenCandidateBenchmarkConfig",
@@ -204,6 +208,8 @@ __all__ = [
     "TinyBenchmarksTaskScore",
     "TrialState",
     "VLLMBenchmarkMetrics",
+    "WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES",
+    "WIDTH_GROUP_SEARCH_MODE_STRUCTURED",
     "apply_pruning",
     "apply_qwen_pruning_masks",
     "build_artifact_uri",
