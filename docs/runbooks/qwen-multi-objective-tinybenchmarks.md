@@ -354,6 +354,8 @@ Set `SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION=1` for long lean soaks that shou
 Set `SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS` for short soaks to bound `generate_until` tasks such as `tinyGSM8k`. Leave it unset when preserving the tinyBenchmarks task defaults is more important than predictable soak duration.
 `SLM_QWEN_MIN_FREE_DISK_GB` controls the minimum free disk guard. The default is `50` GiB.
 
+Resident search workers cache the tokenized heldout prompts and left-padded search benchmark prompts when the evaluator is created. Repeated candidate evaluations reuse those device-resident tensors when prompt text is unchanged, which removes repeated tokenization and host-to-device transfer from the search hot path without changing candidate masks, Optuna suggestions, quality-gate semantics, or report lineage. If a caller changes heldout or benchmark prompts for a later evaluator call, the evaluator prepares a matching one-off batch for that call and reports the cache miss in the quality-search report `prompt_cache` field.
+
 ## Width-pruning group discovery
 
 Width-pruning group discovery is enabled by default and is skipped when all configured width keep ratios are `1.0`. When enabled, it runs once before Optuna or deterministic trial search and produces:

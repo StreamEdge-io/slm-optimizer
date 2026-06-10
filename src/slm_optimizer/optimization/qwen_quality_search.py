@@ -166,6 +166,7 @@ class QwenQualitySearchReport:
     wall_clock_seconds: float
     candidates: tuple[QwenCandidateQualityResult, ...]
     width_pruning_group_map: Mapping[str, object] | None = None
+    prompt_cache: Mapping[str, object] = field(default_factory=dict)
     failure_modes: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
@@ -182,6 +183,7 @@ class QwenQualitySearchReport:
             "wall_clock_seconds": self.wall_clock_seconds,
             "candidates": [candidate.to_dict() for candidate in self.candidates],
             "width_pruning_group_map": dict(self.width_pruning_group_map) if self.width_pruning_group_map else None,
+            "prompt_cache": dict(self.prompt_cache),
             "failure_modes": list(self.failure_modes),
         }
 
@@ -211,6 +213,14 @@ class AppliedQwenMasks:
 
 
 @dataclass
+class _ResidentPromptBatch:
+    prompts: tuple[str, ...]
+    padding_side: str | None
+    batch: Mapping[str, Any]
+    labels: Any | None = None
+
+
+@dataclass
 class QwenResidentQualityEvaluator:
     """Long-lived Qwen runtime for lean search across many masked candidates."""
 
@@ -221,6 +231,8 @@ class QwenResidentQualityEvaluator:
     device: str
     base_loss: float
     base_perplexity: float
+    heldout_batch: _ResidentPromptBatch
+    benchmark_batch: _ResidentPromptBatch
     width_group_map: QwenWidthPruningGroupMap | None = None
 
     @classmethod
@@ -246,7 +258,29 @@ class QwenResidentQualityEvaluator:
         model.to(device)
         model.eval()
         width_group_map = _discover_width_group_map(config, model)
-        base_loss = _heldout_next_token_loss(torch, model, tokenizer, config.heldout_prompts, device)
+        heldout_batch = _prepare_prompt_batch(
+            torch,
+            tokenizer,
+            config.heldout_prompts,
+            device,
+            include_labels=True,
+        )
+        benchmark_batch = _prepare_prompt_batch(
+            torch,
+            tokenizer,
+            config.benchmark_prompts,
+            device,
+            padding_side="left",
+            include_labels=False,
+        )
+        base_loss = _heldout_next_token_loss(
+            torch,
+            model,
+            tokenizer,
+            config.heldout_prompts,
+            device,
+            prompt_batch=heldout_batch,
+        )
         return cls(
             config=config,
             torch=torch,
@@ -255,6 +289,8 @@ class QwenResidentQualityEvaluator:
             device=device,
             base_loss=base_loss,
             base_perplexity=_perplexity(base_loss),
+            heldout_batch=heldout_batch,
+            benchmark_batch=benchmark_batch,
             width_group_map=width_group_map,
         )
 
@@ -266,6 +302,8 @@ class QwenResidentQualityEvaluator:
             candidate.validate()
 
         max_loss = self.base_loss * config.max_candidate_loss
+        heldout_batch = self._heldout_batch_for(config)
+        benchmark_batch = self._benchmark_batch_for(config)
         results: list[QwenCandidateQualityResult] = []
         for candidate in config.candidates:
             with apply_qwen_pruning_masks(
@@ -281,6 +319,7 @@ class QwenResidentQualityEvaluator:
                     self.tokenizer,
                     config.heldout_prompts,
                     self.device,
+                    prompt_batch=heldout_batch,
                 )
                 candidate_perplexity = _perplexity(candidate_loss)
                 loss_regression = (candidate_loss - self.base_loss) / self.base_loss if self.base_loss else math.inf
@@ -294,6 +333,7 @@ class QwenResidentQualityEvaluator:
                         self.tokenizer,
                         config,
                         self.device,
+                        prompt_batch=benchmark_batch,
                     )
                     search_benchmark_iterations = config.benchmark_iterations
                     search_benchmark_warmup_iterations = config.benchmark_warmup_iterations
@@ -357,9 +397,38 @@ class QwenResidentQualityEvaluator:
             wall_clock_seconds=round(time.monotonic() - start, 6),
             candidates=tuple(results),
             width_pruning_group_map=_group_map_report_payload(self.width_group_map),
+            prompt_cache={
+                "heldout_prompts_reused": heldout_batch is self.heldout_batch,
+                "benchmark_prompts_reused": benchmark_batch is self.benchmark_batch,
+                "heldout_prompt_count": len(config.heldout_prompts),
+                "benchmark_prompt_count": len(config.benchmark_prompts),
+            },
         )
         _write_report(config.output_dir, report)
         return report
+
+    def _heldout_batch_for(self, config: QwenQualitySearchConfig) -> _ResidentPromptBatch:
+        if tuple(config.heldout_prompts) == self.heldout_batch.prompts:
+            return self.heldout_batch
+        return _prepare_prompt_batch(
+            self.torch,
+            self.tokenizer,
+            config.heldout_prompts,
+            self.device,
+            include_labels=True,
+        )
+
+    def _benchmark_batch_for(self, config: QwenQualitySearchConfig) -> _ResidentPromptBatch:
+        if tuple(config.benchmark_prompts) == self.benchmark_batch.prompts:
+            return self.benchmark_batch
+        return _prepare_prompt_batch(
+            self.torch,
+            self.tokenizer,
+            config.benchmark_prompts,
+            self.device,
+            padding_side="left",
+            include_labels=False,
+        )
 
 
 def run_qwen_quality_search(config: QwenQualitySearchConfig | None = None) -> QwenQualitySearchReport:
@@ -474,13 +543,52 @@ def main(argv: list[str] | None = None) -> int:
     return 0 if not report.failure_modes else 1
 
 
-def _heldout_next_token_loss(torch: Any, model: Any, tokenizer: Any, prompts: Sequence[str], device: str) -> float:
-    batch = tokenizer(tuple(prompts), return_tensors="pt", padding=True)
+def _prepare_prompt_batch(
+    torch: Any,
+    tokenizer: Any,
+    prompts: Sequence[str],
+    device: str,
+    *,
+    padding_side: str | None = None,
+    include_labels: bool = False,
+) -> _ResidentPromptBatch:
+    has_padding_side = hasattr(tokenizer, "padding_side")
+    original_padding_side = getattr(tokenizer, "padding_side", None)
+    if padding_side is not None and has_padding_side:
+        tokenizer.padding_side = padding_side
+    try:
+        batch = tokenizer(tuple(prompts), return_tensors="pt", padding=True)
+    finally:
+        if padding_side is not None and has_padding_side:
+            tokenizer.padding_side = original_padding_side
     batch = {key: value.to(device) for key, value in batch.items()}
-    labels = batch["input_ids"].clone()
-    pad_token_id = getattr(tokenizer, "pad_token_id", None)
-    if pad_token_id is not None:
-        labels[labels == pad_token_id] = -100
+    labels = None
+    if include_labels:
+        labels = batch["input_ids"].clone()
+        pad_token_id = getattr(tokenizer, "pad_token_id", None)
+        if pad_token_id is not None:
+            labels[labels == pad_token_id] = -100
+    return _ResidentPromptBatch(
+        prompts=tuple(prompts),
+        padding_side=padding_side,
+        batch=batch,
+        labels=labels,
+    )
+
+
+def _heldout_next_token_loss(
+    torch: Any,
+    model: Any,
+    tokenizer: Any,
+    prompts: Sequence[str],
+    device: str,
+    *,
+    prompt_batch: _ResidentPromptBatch | None = None,
+) -> float:
+    if prompt_batch is None:
+        prompt_batch = _prepare_prompt_batch(torch, tokenizer, prompts, device, include_labels=True)
+    batch = dict(prompt_batch.batch)
+    labels = prompt_batch.labels.clone() if prompt_batch.labels is not None else batch["input_ids"].clone()
     with torch.no_grad():
         outputs = model(**batch, labels=labels)
     return float(outputs.loss.detach().cpu().item())
@@ -492,6 +600,8 @@ def _masked_generation_latency(
     tokenizer: Any,
     config: QwenQualitySearchConfig,
     device: str,
+    *,
+    prompt_batch: _ResidentPromptBatch | None = None,
 ) -> tuple[list[float], int]:
     benchmark_config = _SearchLatencyBenchmarkConfig(
         prompts=config.benchmark_prompts,
@@ -504,7 +614,12 @@ def _masked_generation_latency(
         tokenizer.padding_side = "left"
     try:
         latencies, generated_tokens, _generation_start_allocated = _run_generate_benchmark(
-            torch, model, tokenizer, benchmark_config, device
+            torch,
+            model,
+            tokenizer,
+            benchmark_config,
+            device,
+            prepared_batch=None if prompt_batch is None else prompt_batch.batch,
         )
         return latencies, generated_tokens
     finally:
