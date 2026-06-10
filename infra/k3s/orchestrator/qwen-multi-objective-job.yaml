@@ -119,6 +119,8 @@ spec:
                 --width-recipe-bundle-catalog-target "$SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_TARGET"
                 --width-recipe-bundle-catalog-hard-cap "$SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_HARD_CAP"
                 --width-recipe-bundle-per-stratum-limit "$SLM_QWEN_WIDTH_RECIPE_BUNDLE_PER_STRATUM_LIMIT"
+                --width-group-discovery-cache-mode "$SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_MODE"
+                --width-group-discovery-order "$SLM_QWEN_WIDTH_GROUP_DISCOVERY_ORDER"
               )
               if [[ "${SLM_QWEN_WIDTH_RECIPE_BUNDLE_RANKED_SELECTION_ENABLED:-1}" == "0" ]]; then
                 width_group_args+=(--disable-width-recipe-bundle-ranked-selection)
@@ -128,6 +130,9 @@ spec:
               fi
               if [[ -n "${SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET:-}" ]]; then
                 width_group_args+=(--width-group-score-top-k-per-bucket "$SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET")
+              fi
+              if [[ -n "${SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_DIR:-}" ]]; then
+                width_group_args+=(--width-group-discovery-cache-dir "$SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_DIR")
               fi
               if [[ "${SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED:-0}" == "1" ]]; then
                 width_group_args+=(--enable-uniform-attention-width-pruning)
@@ -313,6 +318,12 @@ spec:
               value: "__WIDTH_GROUP_SCORE_STRATEGY__"
             - name: SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET
               value: "__WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET__"
+            - name: SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_MODE
+              value: "__WIDTH_GROUP_DISCOVERY_CACHE_MODE__"
+            - name: SLM_QWEN_WIDTH_GROUP_DISCOVERY_ORDER
+              value: "__WIDTH_GROUP_DISCOVERY_ORDER__"
+            - name: SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_DIR
+              value: "__WIDTH_GROUP_DISCOVERY_CACHE_DIR__"
             - name: SLM_QWEN_WIDTH_MATERIALIZATION_POLICY
               value: "__WIDTH_MATERIALIZATION_POLICY__"
             - name: SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED

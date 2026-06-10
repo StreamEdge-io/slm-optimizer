@@ -4,6 +4,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -12,7 +13,9 @@ import torch
 from slm_optimizer.optimization.qwen_width_pruning import (
     QwenWidthPruningGroup,
     QwenWidthPruningGroupMap,
+    _default_discovery_cache_dir,
     discover_qwen_width_pruning_groups,
+    discover_qwen_width_pruning_groups_with_cache,
     load_qwen_width_group_map,
     qwen_width_group_map_to_json,
     validate_qwen_width_pruning_group_map,
@@ -66,6 +69,9 @@ class TinyQwen(torch.nn.Module):
 
 
 class QwenWidthPruningGroupDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(1347)
+
     def test_discovers_attention_and_mlp_groups_with_stable_ids(self):
         group_map = discover_qwen_width_pruning_groups(
             TinyQwen(),
@@ -228,6 +234,157 @@ class QwenWidthPruningGroupDiscoveryTests(unittest.TestCase):
         self.assertEqual(head1.module_channel_indices["model.layers.0.self_attn.o_proj"], (2, 3))
         self.assertEqual(head1.module_channel_indices["model.layers.0.self_attn.k_proj"], (0, 1))
         self.assertEqual(head1.module_channel_indices["model.layers.0.self_attn.v_proj"], (0, 1))
+
+    def test_weight_magnitude_scores_match_scalar_reference(self):
+        model = TinyQwen()
+        group_map = discover_qwen_width_pruning_groups(
+            model,
+            model_id="tiny-qwen",
+            width_targets=("mlp",),
+            max_workers=1,
+            include_weight_magnitude=True,
+        )
+
+        group = next(group for group in group_map.groups if group.group_id == "layer0.mlp.channel2")
+        modules = (
+            model.model.layers[0].mlp.gate_proj,
+            model.model.layers[0].mlp.up_proj,
+            model.model.layers[0].mlp.down_proj,
+        )
+        expected = _scalar_group_score(modules, (2,))
+
+        self.assertEqual(group.score, expected)
+
+    def test_discovery_cache_writes_and_reuses_model_local_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache_dir = Path(directory) / "cache"
+            first = discover_qwen_width_pruning_groups_with_cache(
+                TinyQwen(),
+                model_id="tiny-qwen",
+                width_targets=("mlp",),
+                max_workers=1,
+                include_weight_magnitude=True,
+                cache_mode="auto",
+                discovery_order=("cache", "cpu"),
+                cache_dir=cache_dir,
+            )
+            second = discover_qwen_width_pruning_groups_with_cache(
+                TinyQwen(),
+                model_id="tiny-qwen",
+                width_targets=("mlp",),
+                max_workers=1,
+                include_weight_magnitude=True,
+                cache_mode="auto",
+                discovery_order=("cache", "cpu"),
+                cache_dir=cache_dir,
+            )
+
+            self.assertEqual(first.source, "cpu")
+            self.assertEqual(first.cache_status, "written")
+            self.assertEqual(second.source, "cache")
+            self.assertEqual(second.cache_status, "hit")
+            self.assertEqual(second.group_map.artifact_hash, first.group_map.artifact_hash)
+            self.assertEqual(len(list(cache_dir.glob("qwen-width-pruning-group-map.*.json"))), 1)
+
+    def test_discovery_cache_disabled_and_overwrite_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache_dir = Path(directory) / "cache"
+            disabled = discover_qwen_width_pruning_groups_with_cache(
+                TinyQwen(),
+                model_id="tiny-qwen",
+                width_targets=("mlp",),
+                max_workers=1,
+                include_weight_magnitude=True,
+                cache_mode="disabled",
+                discovery_order=("cache", "cpu"),
+                cache_dir=cache_dir,
+            )
+            self.assertEqual(disabled.cache_status, "disabled")
+            self.assertEqual(disabled.cache_path, None)
+            self.assertFalse(cache_dir.exists())
+
+            written = discover_qwen_width_pruning_groups_with_cache(
+                TinyQwen(),
+                model_id="tiny-qwen",
+                width_targets=("mlp",),
+                max_workers=1,
+                include_weight_magnitude=True,
+                cache_mode="auto",
+                discovery_order=("cache", "cpu"),
+                cache_dir=cache_dir,
+            )
+            overwritten = discover_qwen_width_pruning_groups_with_cache(
+                TinyQwen(),
+                model_id="tiny-qwen",
+                width_targets=("mlp",),
+                max_workers=1,
+                include_weight_magnitude=True,
+                cache_mode="overwrite",
+                discovery_order=("cache", "cpu"),
+                cache_dir=cache_dir,
+            )
+
+            self.assertEqual(written.cache_status, "written")
+            self.assertEqual(overwritten.cache_status, "overwritten")
+            self.assertEqual(overwritten.source, "cpu")
+
+    def test_discovery_cache_invalidates_when_targets_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache_dir = Path(directory) / "cache"
+            mlp = discover_qwen_width_pruning_groups_with_cache(
+                TinyQwen(),
+                model_id="tiny-qwen",
+                width_targets=("mlp",),
+                max_workers=1,
+                cache_mode="auto",
+                discovery_order=("cache", "cpu"),
+                cache_dir=cache_dir,
+            )
+            attention = discover_qwen_width_pruning_groups_with_cache(
+                TinyQwen(),
+                model_id="tiny-qwen",
+                width_targets=("self_attn",),
+                max_workers=1,
+                cache_mode="auto",
+                discovery_order=("cache", "cpu"),
+                cache_dir=cache_dir,
+            )
+
+            self.assertEqual(mlp.source, "cpu")
+            self.assertEqual(attention.source, "cpu")
+            self.assertNotEqual(mlp.cache_path, attention.cache_path)
+            self.assertEqual(len(list(cache_dir.glob("qwen-width-pruning-group-map.*.json"))), 2)
+
+    def test_default_discovery_cache_dir_prefers_standard_hf_hub_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = {
+                "HF_HUB_CACHE": str(root / "standard-hub-cache"),
+                "HUGGINGFACE_HUB_CACHE": str(root / "deprecated-hub-cache"),
+                "HF_HOME": str(root / "hf-home"),
+            }
+            with mock.patch.dict("os.environ", env, clear=False):
+                cache_dir = _default_discovery_cache_dir("Qwen/Qwen2-1.5B")
+
+            self.assertEqual(
+                cache_dir,
+                root / "standard-hub-cache" / "models--Qwen--Qwen2-1.5B" / "slm-optimizer" / "width-discovery",
+            )
+
+def _scalar_group_score(modules, channel_indices):
+    values = []
+    for module in modules:
+        magnitudes = module.weight.detach().abs()
+        max_requested = max(channel_indices)
+        axis = 0
+        if max_requested >= magnitudes.shape[0] and magnitudes.ndim >= 2 and max_requested < magnitudes.shape[1]:
+            axis = 1
+        max_index = magnitudes.shape[axis] - 1
+        safe_indices = [index for index in channel_indices if 0 <= index <= max_index]
+        if safe_indices:
+            selected = magnitudes[safe_indices] if axis == 0 else magnitudes[:, safe_indices]
+            values.append(float(selected.mean().cpu().item()))
+    return round(sum(values) / len(values), 8)
 
 
 if __name__ == "__main__":

@@ -599,6 +599,12 @@ Set `SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY=weight_magnitude` to score groups by th
 
 Set `SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET=N` with `weight_magnitude` to retain only the top N scored groups within each `(target_family, layer_index)` bucket. Leave it empty to rank all discovered groups without filtering.
 
+Set `SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_MODE` to control persistent discovery caching. The default `auto` reads a valid model-local cache first, computes discovery on cache miss, and writes the computed group map back to cache. `disabled` bypasses persistent cache reads and writes. `overwrite` recomputes discovery and atomically replaces an existing cache entry.
+
+Set `SLM_QWEN_WIDTH_GROUP_DISCOVERY_ORDER` to control source priority. The default `cache,cuda,cpu` uses a valid cache when available, otherwise attempts CUDA vectorized scoring before CPU vectorized scoring. Use `cache,cpu` to keep discovery scoring off the GPU.
+
+Set `SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_DIR` only when the default model-local cache directory is not appropriate. By default, remote Hugging Face model IDs cache under the local model cache, such as `<HF_HOME>/hub/models--Qwen--Qwen2-1.5B/slm-optimizer/width-discovery/`; local model paths cache under `<model_path>/slm-optimizer/width-discovery/`.
+
 Selected trial metadata includes `width_group_scores` and `width_group_score_ranks` in the candidate recipe, architecture descriptor, `qwen-multi-objective-trials.csv`, and `qwen-ranked-tradeoff-table.json`. Use these fields to compare scored selection against the structured baseline and to confirm whether selected groups came from the highest-ranked groups in their target/layer bucket.
 
 
