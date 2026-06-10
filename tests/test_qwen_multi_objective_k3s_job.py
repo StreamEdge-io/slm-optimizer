@@ -322,7 +322,7 @@ class QwenMultiObjectiveK3sJobTests(unittest.TestCase):
         self.assertIn("SLM_QWEN_SEARCH_GPU_DEVICES=0,1", runbook)
         self.assertIn("SLM_QWEN_SEARCH_PARALLELISM=2", runbook)
         self.assertIn("SLM_QWEN_SEARCH_WORKERS_PER_GPU", runbook)
-        self.assertIn("0,0,1,1", runbook)
+        self.assertIn("0,1,0,1", runbook)
         self.assertIn("SLM_QWEN_WIDTH_KEEP_RATIOS_BY_TARGET", runbook)
         self.assertIn("SLM_QWEN_BASELINE_GPU_DEVICES=0,1", runbook)
         self.assertIn("SLM_QWEN_BASELINE_MAX_PARALLELISM=2", runbook)

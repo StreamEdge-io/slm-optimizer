@@ -1993,8 +1993,8 @@ def _search_worker_gpu_assignments(config: QwenMultiObjectiveConfig, trial_count
     workers_per_gpu = max(1, int(config.search_workers_per_gpu))
     assignments = tuple(
         device
+        for _slot_index in range(workers_per_gpu)
         for device in config.search_gpu_devices
-        for _ in range(workers_per_gpu)
     )
     requested = max(1, min(int(config.search_parallelism), len(assignments)))
     if trial_count is not None:
