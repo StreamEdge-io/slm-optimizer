@@ -238,6 +238,9 @@ class QwenMultiObjectiveConfig:
     benchmark_iterations: int = 3
     benchmark_max_new_tokens: int = 16
     benchmark_torch_dtype: str = "auto"
+    search_benchmark_iterations: int | None = None
+    search_benchmark_warmup_iterations: int | None = None
+    search_benchmark_max_new_tokens: int | None = None
     baseline_gpu_devices: tuple[str, ...] = ()
     baseline_max_parallelism: int = 1
     search_gpu_devices: tuple[str, ...] = ()
@@ -1454,8 +1457,9 @@ def _resident_quality_evaluator_for_lean(config: QwenMultiObjectiveConfig) -> Qw
         local_files_only=config.local_files_only,
         device=config.device,
         max_loss_regression=config.max_loss_regression,
-        benchmark_iterations=config.benchmark_iterations,
-        benchmark_max_new_tokens=config.benchmark_max_new_tokens,
+        benchmark_iterations=_effective_search_benchmark_iterations(config),
+        benchmark_warmup_iterations=_effective_search_benchmark_warmup_iterations(config),
+        benchmark_max_new_tokens=_effective_search_benchmark_max_new_tokens(config),
         candidates=(
             QwenPruningMaskSpec(
                 candidate_id="resident-width-discovery",
@@ -1487,6 +1491,20 @@ def _all_width_keep_ratios(search_space: QwenMultiObjectiveSearchSpace) -> tuple
 
 def _width_pruning_requested(search_space: QwenMultiObjectiveSearchSpace) -> bool:
     return any(float(ratio) < 1.0 for ratio in _all_width_keep_ratios(search_space))
+
+
+def _effective_search_benchmark_iterations(config: QwenMultiObjectiveConfig) -> int:
+    return int(config.search_benchmark_iterations or config.benchmark_iterations)
+
+
+def _effective_search_benchmark_warmup_iterations(config: QwenMultiObjectiveConfig) -> int:
+    if config.search_benchmark_warmup_iterations is not None:
+        return int(config.search_benchmark_warmup_iterations)
+    return QwenQualitySearchConfig().benchmark_warmup_iterations
+
+
+def _effective_search_benchmark_max_new_tokens(config: QwenMultiObjectiveConfig) -> int:
+    return int(config.search_benchmark_max_new_tokens or config.benchmark_max_new_tokens)
 
 
 def _with_resident_width_pruning_group_map(
@@ -1620,8 +1638,9 @@ def run_qwen_multi_objective_trial(
             local_files_only=config.local_files_only,
             device=config.device,
             max_loss_regression=config.max_loss_regression,
-            benchmark_iterations=config.benchmark_iterations,
-            benchmark_max_new_tokens=config.benchmark_max_new_tokens,
+            benchmark_iterations=_effective_search_benchmark_iterations(config),
+            benchmark_warmup_iterations=_effective_search_benchmark_warmup_iterations(config),
+            benchmark_max_new_tokens=_effective_search_benchmark_max_new_tokens(config),
             candidates=(
                 QwenPruningMaskSpec(
                     candidate_id=candidate_id,
@@ -7286,6 +7305,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--benchmark-iterations", type=int, default=3)
     parser.add_argument("--benchmark-max-new-tokens", type=int, default=16)
     parser.add_argument(
+        "--search-benchmark-iterations",
+        type=int,
+        default=_parse_optional_int_env("SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS"),
+        help="Search proxy latency benchmark iterations. Defaults to --benchmark-iterations when unset.",
+    )
+    parser.add_argument(
+        "--search-benchmark-warmup-iterations",
+        type=int,
+        default=_parse_optional_int_env("SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS"),
+        help="Search proxy latency warmup iterations. Defaults to quality-search warmup when unset.",
+    )
+    parser.add_argument(
+        "--search-benchmark-max-new-tokens",
+        type=int,
+        default=_parse_optional_int_env("SLM_QWEN_SEARCH_BENCHMARK_MAX_NEW_TOKENS"),
+        help="Search proxy latency max_new_tokens. Defaults to --benchmark-max-new-tokens when unset.",
+    )
+    parser.add_argument(
         "--benchmark-torch-dtype",
         choices=BENCHMARK_TORCH_DTYPES,
         default=os.environ.get("SLM_QWEN_BENCHMARK_TORCH_DTYPE", "auto"),
@@ -7726,6 +7763,9 @@ def main(argv: list[str] | None = None) -> int:
             benchmark_iterations=args.benchmark_iterations,
             benchmark_max_new_tokens=args.benchmark_max_new_tokens,
             benchmark_torch_dtype=args.benchmark_torch_dtype,
+            search_benchmark_iterations=args.search_benchmark_iterations,
+            search_benchmark_warmup_iterations=args.search_benchmark_warmup_iterations,
+            search_benchmark_max_new_tokens=args.search_benchmark_max_new_tokens,
             baseline_gpu_devices=_parse_baseline_gpu_devices(args.baseline_gpu_devices),
             baseline_max_parallelism=args.baseline_max_parallelism,
             search_gpu_devices=_parse_search_gpu_devices(args.search_gpu_devices),
@@ -8709,6 +8749,7 @@ def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict
                 "latency_semantics": "generation_complete",
                 "generation_max_tokens": _generation_max_tokens(report),
                 "generation_benchmark_iterations": _generation_benchmark_iterations(report),
+                "generation_benchmark_warmup_iterations": _generation_benchmark_warmup_iterations(report),
                 "latency_proportion_of_baseline": latency_proportion,
                 "throughput_tokens_per_second": throughput,
                 "throughput_proportion_of_baseline": throughput_proportion,
@@ -8720,6 +8761,7 @@ def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict
                 "latency_semantics": "generation_complete",
                 "generation_max_tokens": _generation_max_tokens(report),
                 "generation_benchmark_iterations": _generation_benchmark_iterations(report),
+                "generation_benchmark_warmup_iterations": _generation_benchmark_warmup_iterations(report),
                 "search_latency_p95_seconds": _optional_float(metrics.get("search.latency_p95_seconds")),
                 "deployment_latency_p50_seconds": _optional_float(metrics.get("deployment.latency_p50_seconds")),
                 "deployment_latency_p95_seconds": _optional_float(metrics.get("deployment.latency_p95_seconds")),
@@ -8765,6 +8807,7 @@ def _structural_materialization_validation_summary(report: QwenMultiObjectiveRep
                 "latency_semantics": "generation_complete",
                 "generation_max_tokens": _generation_max_tokens(report),
                 "generation_benchmark_iterations": _generation_benchmark_iterations(report),
+                "generation_benchmark_warmup_iterations": _generation_benchmark_warmup_iterations(report),
                 "search_latency_p95_seconds": _optional_float(metrics.get("search.latency_p95_seconds")),
                 "deployment_latency_p50_seconds": _optional_float(metrics.get("deployment.latency_p50_seconds")),
                 "deployment_latency_p95_seconds": _optional_float(metrics.get("deployment.latency_p95_seconds")),
@@ -9311,6 +9354,9 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "benchmark_iterations": config.benchmark_iterations,
         "benchmark_max_new_tokens": config.benchmark_max_new_tokens,
         "benchmark_torch_dtype": config.benchmark_torch_dtype,
+        "search_benchmark_iterations": _effective_search_benchmark_iterations(config),
+        "search_benchmark_warmup_iterations": _effective_search_benchmark_warmup_iterations(config),
+        "search_benchmark_max_new_tokens": _effective_search_benchmark_max_new_tokens(config),
         "benchmark_gpu_devices": list(config.benchmark_gpu_devices),
         "benchmark_max_parallelism": config.benchmark_max_parallelism,
         "tinybenchmarks_tasks": list(config.tinybenchmarks_tasks),
@@ -9357,8 +9403,13 @@ def _generation_latency_summary(report: QwenMultiObjectiveReport) -> list[dict[s
 def _generation_memory_rows(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
     max_tokens = _generation_max_tokens(report)
     default_iterations = _generation_benchmark_iterations(report)
+    default_warmup_iterations = _generation_benchmark_warmup_iterations(report)
     rows: list[dict[str, object]] = []
     baseline_iterations = _optional_int(report.baseline_metrics.get("baseline.benchmark_iterations")) or default_iterations
+    baseline_warmup_iterations = _first_optional_int(
+        report.baseline_metrics.get("baseline.benchmark_warmup_iterations"),
+        default_warmup_iterations,
+    )
     for scope, metric_key in (
         ("allocator_current", "baseline.gpu_memory_allocated_mb"),
         ("generation_allocator_peak_after_reset", "baseline.gpu_memory_peak_mb"),
@@ -9376,10 +9427,15 @@ def _generation_memory_rows(report: QwenMultiObjectiveReport) -> list[dict[str, 
                     memory_megabytes=memory_mb,
                     max_tokens=max_tokens,
                     benchmark_iterations=baseline_iterations,
+                    benchmark_warmup_iterations=baseline_warmup_iterations,
                 )
             )
     for trial in report.trials:
         deployment_iterations = _optional_int(trial.metrics.get("benchmark.iterations")) or default_iterations
+        deployment_warmup_iterations = _first_optional_int(
+            trial.metrics.get("benchmark.warmup_iterations"),
+            default_warmup_iterations,
+        )
         for scope, metric_key in (
             ("allocator_current", "deployment.gpu_memory_allocated_mb"),
             ("generation_allocator_peak_after_reset", "deployment.gpu_memory_peak_mb"),
@@ -9397,6 +9453,7 @@ def _generation_memory_rows(report: QwenMultiObjectiveReport) -> list[dict[str, 
                         memory_megabytes=memory_mb,
                         max_tokens=max_tokens,
                         benchmark_iterations=deployment_iterations,
+                        benchmark_warmup_iterations=deployment_warmup_iterations,
                         trial=trial,
                     )
                 )
@@ -9410,6 +9467,7 @@ def _generation_memory_row(
     memory_megabytes: float,
     max_tokens: int | None,
     benchmark_iterations: int | None,
+    benchmark_warmup_iterations: int | None,
     trial: QwenMultiObjectiveTrialResult | None = None,
 ) -> dict[str, object]:
     return {
@@ -9418,6 +9476,7 @@ def _generation_memory_row(
         "memory_megabytes": memory_megabytes,
         "max_tokens": max_tokens,
         "benchmark_iterations": benchmark_iterations,
+        "benchmark_warmup_iterations": benchmark_warmup_iterations,
         "trial_number": trial.trial_number if trial else None,
         "candidate_id": trial.candidate_id if trial else "",
         "finalist_candidate": bool(trial.finalist_candidate) if trial else False,
@@ -9427,9 +9486,17 @@ def _generation_memory_row(
 
 def _generation_latency_rows(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
     max_tokens = _generation_max_tokens(report)
+    search_max_tokens = _search_generation_max_tokens(report)
     default_iterations = _generation_benchmark_iterations(report)
+    default_search_iterations = _search_generation_benchmark_iterations(report) or default_iterations
+    default_warmup_iterations = _generation_benchmark_warmup_iterations(report)
+    default_search_warmup_iterations = _search_generation_benchmark_warmup_iterations(report)
     rows: list[dict[str, object]] = []
     baseline_iterations = _optional_int(report.baseline_metrics.get("baseline.benchmark_iterations")) or default_iterations
+    baseline_warmup_iterations = _first_optional_int(
+        report.baseline_metrics.get("baseline.benchmark_warmup_iterations"),
+        default_warmup_iterations,
+    )
     for quantile, metric_key in (("0.50", "baseline.latency_p50_seconds"), ("0.95", "baseline.latency_p95_seconds")):
         latency = _optional_float(report.baseline_metrics.get(metric_key))
         if latency is not None:
@@ -9440,11 +9507,16 @@ def _generation_latency_rows(report: QwenMultiObjectiveReport) -> list[dict[str,
                     latency_seconds=latency,
                     max_tokens=max_tokens,
                     benchmark_iterations=baseline_iterations,
+                    benchmark_warmup_iterations=baseline_warmup_iterations,
                     tokens_per_second=_optional_float(report.baseline_metrics.get("baseline.tokens_per_second")),
                 )
             )
     for trial in report.trials:
-        search_iterations = _optional_int(trial.metrics.get("search.benchmark_iterations")) or default_iterations
+        search_iterations = _optional_int(trial.metrics.get("search.benchmark_iterations")) or default_search_iterations
+        search_warmup_iterations = _first_optional_int(
+            trial.metrics.get("search.benchmark_warmup_iterations"),
+            default_search_warmup_iterations,
+        )
         for quantile, metric_key in (("0.50", "search.latency_p50_seconds"), ("0.95", "search.latency_p95_seconds")):
             latency = _optional_float(trial.metrics.get(metric_key))
             if latency is not None:
@@ -9453,14 +9525,19 @@ def _generation_latency_rows(report: QwenMultiObjectiveReport) -> list[dict[str,
                         latency_source="search",
                         quantile=quantile,
                         latency_seconds=latency,
-                        max_tokens=max_tokens,
+                        max_tokens=search_max_tokens,
                         benchmark_iterations=search_iterations,
+                        benchmark_warmup_iterations=search_warmup_iterations,
                         generated_tokens=_optional_int(trial.metrics.get("search.generated_tokens")),
                         tokens_per_second=_optional_float(trial.metrics.get("search.tokens_per_second")),
                         trial=trial,
                     )
                 )
         deployment_iterations = _optional_int(trial.metrics.get("benchmark.iterations")) or default_iterations
+        deployment_warmup_iterations = _first_optional_int(
+            trial.metrics.get("benchmark.warmup_iterations"),
+            default_warmup_iterations,
+        )
         for quantile, metric_key in (("0.50", "deployment.latency_p50_seconds"), ("0.95", "deployment.latency_p95_seconds")):
             latency = _optional_float(trial.metrics.get(metric_key))
             if latency is not None:
@@ -9471,6 +9548,7 @@ def _generation_latency_rows(report: QwenMultiObjectiveReport) -> list[dict[str,
                         latency_seconds=latency,
                         max_tokens=max_tokens,
                         benchmark_iterations=deployment_iterations,
+                        benchmark_warmup_iterations=deployment_warmup_iterations,
                         generated_tokens=_optional_int(
                             trial.metrics.get("deployment.generated_tokens", trial.metrics.get("benchmark.generated_tokens"))
                         ),
@@ -9490,6 +9568,7 @@ def _generation_latency_row(
     latency_seconds: float,
     max_tokens: int | None,
     benchmark_iterations: int | None,
+    benchmark_warmup_iterations: int | None,
     tokens_per_second: float | None,
     generated_tokens: int | None = None,
     trial: QwenMultiObjectiveTrialResult | None = None,
@@ -9501,6 +9580,7 @@ def _generation_latency_row(
         "generation_latency_seconds": latency_seconds,
         "max_tokens": max_tokens,
         "benchmark_iterations": benchmark_iterations,
+        "benchmark_warmup_iterations": benchmark_warmup_iterations,
         "generated_tokens": generated_tokens,
         "tokens_per_second": tokens_per_second,
         "trial_number": trial.trial_number if trial else None,
@@ -9518,11 +9598,41 @@ def _generation_benchmark_iterations(report: QwenMultiObjectiveReport) -> int | 
     return _optional_int(report.run_parameters.get("benchmark_iterations"))
 
 
+def _generation_benchmark_warmup_iterations(report: QwenMultiObjectiveReport) -> int | None:
+    configured = _optional_int(report.run_parameters.get("benchmark_warmup_iterations"))
+    if configured is not None:
+        return configured
+    return int(QwenCandidateBenchmarkConfig.__dataclass_fields__["warmup_iterations"].default)
+
+
+def _search_generation_max_tokens(report: QwenMultiObjectiveReport) -> int | None:
+    return _optional_int(report.run_parameters.get("search_benchmark_max_new_tokens")) or _generation_max_tokens(report)
+
+
+def _search_generation_benchmark_iterations(report: QwenMultiObjectiveReport) -> int | None:
+    return _optional_int(report.run_parameters.get("search_benchmark_iterations")) or _generation_benchmark_iterations(report)
+
+
+def _search_generation_benchmark_warmup_iterations(report: QwenMultiObjectiveReport) -> int | None:
+    configured = _optional_int(report.run_parameters.get("search_benchmark_warmup_iterations"))
+    if configured is not None:
+        return configured
+    return _generation_benchmark_warmup_iterations(report)
+
+
 def _optional_int(value: object) -> int | None:
     parsed = _optional_float(value)
     if parsed is None:
         return None
     return int(parsed)
+
+
+def _first_optional_int(*values: object) -> int | None:
+    for value in values:
+        parsed = _optional_int(value)
+        if parsed is not None:
+            return parsed
+    return None
 
 
 def _kd_timing_summary(trials: Sequence[QwenMultiObjectiveTrialResult]) -> dict[str, float]:
@@ -9649,6 +9759,13 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "latency_semantics",
                 "generation_max_tokens",
                 "generation_benchmark_iterations",
+                "generation_benchmark_warmup_iterations",
+                "search_generation_max_tokens",
+                "search_generation_benchmark_iterations",
+                "search_generation_benchmark_warmup_iterations",
+                "deployment_generation_max_tokens",
+                "deployment_generation_benchmark_iterations",
+                "deployment_generation_benchmark_warmup_iterations",
                 "search_latency_p95_seconds",
                 "deployment_latency_p50_seconds",
                 "deployment_latency_p95_seconds",
@@ -9726,6 +9843,19 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "latency_semantics": "generation_complete",
                     "generation_max_tokens": _generation_max_tokens(report) or "",
                     "generation_benchmark_iterations": _generation_benchmark_iterations(report) or "",
+                    "generation_benchmark_warmup_iterations": _csv_optional_value(
+                        _generation_benchmark_warmup_iterations(report)
+                    ),
+                    "search_generation_max_tokens": _search_generation_max_tokens(report) or "",
+                    "search_generation_benchmark_iterations": _search_generation_benchmark_iterations(report) or "",
+                    "search_generation_benchmark_warmup_iterations": _csv_optional_value(
+                        _search_generation_benchmark_warmup_iterations(report)
+                    ),
+                    "deployment_generation_max_tokens": _generation_max_tokens(report) or "",
+                    "deployment_generation_benchmark_iterations": _generation_benchmark_iterations(report) or "",
+                    "deployment_generation_benchmark_warmup_iterations": _csv_optional_value(
+                        _generation_benchmark_warmup_iterations(report)
+                    ),
                     "search_latency_p95_seconds": trial.metrics.get("search.latency_p95_seconds", ""),
                     "deployment_latency_p50_seconds": trial.metrics.get("deployment.latency_p50_seconds", ""),
                     "deployment_latency_p95_seconds": trial.metrics.get("deployment.latency_p95_seconds", ""),
@@ -9810,6 +9940,13 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
             "latency_semantics": "generation_complete",
             "generation_max_tokens": _generation_max_tokens(report),
             "generation_benchmark_iterations": _generation_benchmark_iterations(report),
+            "generation_benchmark_warmup_iterations": _generation_benchmark_warmup_iterations(report),
+            "search_generation_max_tokens": _search_generation_max_tokens(report),
+            "search_generation_benchmark_iterations": _search_generation_benchmark_iterations(report),
+            "search_generation_benchmark_warmup_iterations": _search_generation_benchmark_warmup_iterations(report),
+            "deployment_generation_max_tokens": _generation_max_tokens(report),
+            "deployment_generation_benchmark_iterations": _generation_benchmark_iterations(report),
+            "deployment_generation_benchmark_warmup_iterations": _generation_benchmark_warmup_iterations(report),
             "search_latency_p95_seconds": trial.metrics.get("search.latency_p95_seconds"),
             "deployment_latency_p50_seconds": trial.metrics.get("deployment.latency_p50_seconds"),
             "deployment_latency_p95_seconds": trial.metrics.get("deployment.latency_p95_seconds"),
@@ -10666,6 +10803,10 @@ def _finalist_tradeoff_rows(report: QwenMultiObjectiveReport) -> list[dict[str, 
     return rows
 
 
+def _csv_optional_value(value: object) -> object:
+    return "" if value is None else value
+
+
 def _write_csv(path: Path, rows: Sequence[Mapping[str, object]]) -> None:
     fieldnames = sorted({key for row in rows for key in row.keys()})
     with path.open("w", encoding="utf-8", newline="") as handle:
@@ -10938,8 +11079,12 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
         f"| tinyBenchmarks composite accuracy | {_format_report_value(baseline['tinybenchmarks_composite_score'])} |",
         f"| p95 deployment latency seconds | {_format_report_value(baseline['deployment_latency_p95_seconds'])} |",
         f"| latency semantics | generation_complete |",
-        f"| generation max tokens | {_format_report_value(_generation_max_tokens(report))} |",
-        f"| benchmark iterations | {_format_report_value(_generation_benchmark_iterations(report))} |",
+        f"| deployment generation max tokens | {_format_report_value(_generation_max_tokens(report))} |",
+        f"| deployment benchmark iterations | {_format_report_value(_generation_benchmark_iterations(report))} |",
+        f"| deployment benchmark warmup iterations | {_format_report_value(_generation_benchmark_warmup_iterations(report))} |",
+        f"| search proxy generation max tokens | {_format_report_value(_search_generation_max_tokens(report))} |",
+        f"| search proxy benchmark iterations | {_format_report_value(_search_generation_benchmark_iterations(report))} |",
+        f"| search proxy benchmark warmup iterations | {_format_report_value(_search_generation_benchmark_warmup_iterations(report))} |",
         f"| benchmark torch dtype policy | {_format_report_value(report.run_parameters.get('benchmark_torch_dtype'))} |",
         f"| throughput tokens/sec | {_format_report_value(baseline['throughput_tokens_per_second'])} |",
         f"| GPU memory model loaded MB | {_format_report_value(baseline['gpu_memory_model_loaded_mb'])} |",
@@ -10952,12 +11097,12 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
         "",
         "## Finalists",
         "",
-        "| Trial | Candidate | Set | Intervention | Quality validated | Accuracy | Accuracy/base | Latency p95 | Max tokens | Iterations | Latency/base | Throughput | Throughput/base | KD recovery | KD loss initial | KD loss final |",
-        "| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Trial | Candidate | Set | Intervention | Quality validated | Accuracy | Accuracy/base | Latency p95 | Max tokens | Iterations | Warmup | Latency/base | Throughput | Throughput/base | KD recovery | KD loss initial | KD loss final |",
+        "| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in finalists:
         lines.append(
-            "| {trial_number} | {candidate_id} | {membership} | {pruning_intervention} | {quality_validated} | {accuracy} | {accuracy_base} | {latency} | {max_tokens} | {iterations} | {latency_base} | {throughput} | {throughput_base} | {kd_recovery} | {kd_initial} | {kd_final} |".format(
+            "| {trial_number} | {candidate_id} | {membership} | {pruning_intervention} | {quality_validated} | {accuracy} | {accuracy_base} | {latency} | {max_tokens} | {iterations} | {warmup_iterations} | {latency_base} | {throughput} | {throughput_base} | {kd_recovery} | {kd_initial} | {kd_final} |".format(
                 trial_number=row["trial_number"],
                 candidate_id=row["candidate_id"],
                 membership=row["membership"],
@@ -10968,6 +11113,7 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
                 latency=_format_report_value(row["latency_p95_seconds"]),
                 max_tokens=_format_report_value(row["generation_max_tokens"]),
                 iterations=_format_report_value(row["generation_benchmark_iterations"]),
+                warmup_iterations=_format_report_value(row["generation_benchmark_warmup_iterations"]),
                 latency_base=_format_report_value(row["latency_proportion_of_baseline"]),
                 throughput=_format_report_value(row["throughput_tokens_per_second"]),
                 throughput_base=_format_report_value(row["throughput_proportion_of_baseline"]),
@@ -10977,25 +11123,26 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             )
         )
     if not finalists:
-        lines.append("| | | | No finalized finalists selected | | | | | | | | | | | | | |")
+        lines.append("| | | | No finalized finalists selected | | | | | | | | | | | | | | |")
     lines.extend(
         [
             "",
             "## Structural Materialization Validation",
             "",
-            "| Trial | Candidate | Materialization | Latency claim ready | Max tokens | Iterations | Search p95 | Deployment p50 | Deployment p95 | Throughput | Model loaded MB | Generation peak delta MB | Allocator peak MB | Load seconds | Calibration error |",
-            "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| Trial | Candidate | Materialization | Latency claim ready | Max tokens | Iterations | Warmup | Search p95 | Deployment p50 | Deployment p95 | Throughput | Model loaded MB | Generation peak delta MB | Allocator peak MB | Load seconds | Calibration error |",
+            "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
     )
     for row in structural_validation:
         lines.append(
-            "| {trial_number} | {candidate_id} | {width_materialization} | {latency_claim_ready} | {max_tokens} | {iterations} | {search_p95} | {deployment_p50} | {deployment_p95} | {throughput} | {model_loaded_memory} | {generation_peak_delta} | {gpu_memory} | {load_time} | {calibration_error} |".format(
+            "| {trial_number} | {candidate_id} | {width_materialization} | {latency_claim_ready} | {max_tokens} | {iterations} | {warmup_iterations} | {search_p95} | {deployment_p50} | {deployment_p95} | {throughput} | {model_loaded_memory} | {generation_peak_delta} | {gpu_memory} | {load_time} | {calibration_error} |".format(
                 trial_number=row["trial_number"],
                 candidate_id=row["candidate_id"],
                 width_materialization=row["width_materialization"],
                 latency_claim_ready=row["latency_claim_ready"],
                 max_tokens=_format_report_value(row["generation_max_tokens"]),
                 iterations=_format_report_value(row["generation_benchmark_iterations"]),
+                warmup_iterations=_format_report_value(row["generation_benchmark_warmup_iterations"]),
                 search_p95=_format_report_value(row["search_latency_p95_seconds"]),
                 deployment_p50=_format_report_value(row["deployment_latency_p50_seconds"]),
                 deployment_p95=_format_report_value(row["deployment_latency_p95_seconds"]),
@@ -11282,6 +11429,14 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("tinybenchmarks_tasks cannot be empty")
     if config.benchmark_iterations <= 0:
         raise ValueError("benchmark_iterations must be positive")
+    if config.benchmark_max_new_tokens <= 0:
+        raise ValueError("benchmark_max_new_tokens must be positive")
+    if config.search_benchmark_iterations is not None and config.search_benchmark_iterations <= 0:
+        raise ValueError("search_benchmark_iterations must be positive")
+    if config.search_benchmark_warmup_iterations is not None and config.search_benchmark_warmup_iterations < 0:
+        raise ValueError("search_benchmark_warmup_iterations must be non-negative")
+    if config.search_benchmark_max_new_tokens is not None and config.search_benchmark_max_new_tokens <= 0:
+        raise ValueError("search_benchmark_max_new_tokens must be positive")
     if config.benchmark_torch_dtype not in BENCHMARK_TORCH_DTYPES:
         raise ValueError(f"benchmark_torch_dtype must be one of {', '.join(BENCHMARK_TORCH_DTYPES)}")
     if config.search_parallelism <= 0:
@@ -12177,7 +12332,7 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# TYPE slm_qwen_optimizer_generation_throughput_tokens_per_second gauge",
         "# HELP slm_qwen_optimizer_generation_gpu_memory_megabytes Generation benchmark GPU memory by source, scope, and token budget.",
         "# TYPE slm_qwen_optimizer_generation_gpu_memory_megabytes gauge",
-        "# HELP slm_qwen_optimizer_generation_latency_context Generation latency context marker with max-token and iteration labels.",
+        "# HELP slm_qwen_optimizer_generation_latency_context Generation latency context marker with max-token, benchmark iteration, and warmup iteration labels.",
         "# TYPE slm_qwen_optimizer_generation_latency_context gauge",
     ]
     uniform_skipped_reasons = dict(uniform_attention_summary.get("skipped", {}) or {})
@@ -12249,12 +12404,16 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         trial_number = "" if row["trial_number"] is None else str(row["trial_number"])
         max_tokens = "" if row["max_tokens"] is None else str(row["max_tokens"])
         iterations = "" if row["benchmark_iterations"] is None else str(row["benchmark_iterations"])
+        warmup_iterations = (
+            "" if row["benchmark_warmup_iterations"] is None else str(row["benchmark_warmup_iterations"])
+        )
         generated_tokens = "" if row["generated_tokens"] is None else str(row["generated_tokens"])
         labels = (
             f'latency_source="{_prometheus_label_value(str(row["latency_source"]))}",'
             f'quantile="{_prometheus_label_value(str(row["quantile"]))}",'
             f'max_tokens="{_prometheus_label_value(max_tokens)}",'
             f'benchmark_iterations="{_prometheus_label_value(iterations)}",'
+            f'benchmark_warmup_iterations="{_prometheus_label_value(warmup_iterations)}",'
             f'generated_tokens="{_prometheus_label_value(generated_tokens)}",'
             f'candidate_id="{_prometheus_label_value(str(row["candidate_id"]))}",'
             f'trial_number="{_prometheus_label_value(trial_number)}"'
@@ -12264,6 +12423,7 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
             f'quantile="{_prometheus_label_value(str(row["quantile"]))}",'
             f'max_tokens="{_prometheus_label_value(max_tokens)}",'
             f'benchmark_iterations="{_prometheus_label_value(iterations)}",'
+            f'benchmark_warmup_iterations="{_prometheus_label_value(warmup_iterations)}",'
             f'generated_tokens="{_prometheus_label_value(generated_tokens)}",'
             f'candidate_id="{_prometheus_label_value(str(row["candidate_id"]))}",'
             f'trial_number="{_prometheus_label_value(trial_number)}"'
@@ -12283,11 +12443,15 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         trial_number = "" if row["trial_number"] is None else str(row["trial_number"])
         max_tokens = "" if row["max_tokens"] is None else str(row["max_tokens"])
         iterations = "" if row["benchmark_iterations"] is None else str(row["benchmark_iterations"])
+        warmup_iterations = (
+            "" if row["benchmark_warmup_iterations"] is None else str(row["benchmark_warmup_iterations"])
+        )
         labels = (
             f'latency_source="{_prometheus_label_value(str(row["latency_source"]))}",'
             f'memory_scope="{_prometheus_label_value(str(row["memory_scope"]))}",'
             f'max_tokens="{_prometheus_label_value(max_tokens)}",'
             f'benchmark_iterations="{_prometheus_label_value(iterations)}",'
+            f'benchmark_warmup_iterations="{_prometheus_label_value(warmup_iterations)}",'
             f'candidate_id="{_prometheus_label_value(str(row["candidate_id"]))}",'
             f'trial_number="{_prometheus_label_value(trial_number)}"'
         )

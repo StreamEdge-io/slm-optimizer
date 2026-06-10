@@ -210,6 +210,9 @@ spec:
                 --width-materialization-policy "$SLM_QWEN_WIDTH_MATERIALIZATION_POLICY" \
                 --uniform-attention-heads-removed-per-layer "$SLM_QWEN_UNIFORM_ATTENTION_HEADS_REMOVED_PER_LAYER" \
                 --search-parallelism "$SLM_QWEN_SEARCH_PARALLELISM" \
+                --search-benchmark-iterations "$SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS" \
+                --search-benchmark-warmup-iterations "$SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS" \
+                --search-benchmark-max-new-tokens "$SLM_QWEN_SEARCH_BENCHMARK_MAX_NEW_TOKENS" \
                 --search-workers-per-gpu "$SLM_QWEN_SEARCH_WORKERS_PER_GPU" \
                 --benchmark-iterations "$SLM_QWEN_BENCHMARK_ITERATIONS" \
                 --benchmark-max-new-tokens "$SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS" \
@@ -391,6 +394,12 @@ spec:
               value: "__BENCHMARK_MAX_NEW_TOKENS__"
             - name: SLM_QWEN_BENCHMARK_TORCH_DTYPE
               value: "__BENCHMARK_TORCH_DTYPE__"
+            - name: SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS
+              value: "__SEARCH_BENCHMARK_ITERATIONS__"
+            - name: SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS
+              value: "__SEARCH_BENCHMARK_WARMUP_ITERATIONS__"
+            - name: SLM_QWEN_SEARCH_BENCHMARK_MAX_NEW_TOKENS
+              value: "__SEARCH_BENCHMARK_MAX_NEW_TOKENS__"
             - name: SLM_QWEN_SEARCH_GPU_DEVICES
               value: "__SEARCH_GPU_DEVICES__"
             - name: SLM_QWEN_SEARCH_PARALLELISM

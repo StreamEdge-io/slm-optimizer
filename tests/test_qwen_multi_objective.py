@@ -5729,6 +5729,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "SLM_QWEN_BENCHMARK_GPU_DEVICES": "1,2",
                 "SLM_QWEN_BENCHMARK_MAX_PARALLELISM": "2",
                 "SLM_QWEN_BENCHMARK_TORCH_DTYPE": "bfloat16",
+                "SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS": "2",
+                "SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS": "0",
+                "SLM_QWEN_SEARCH_BENCHMARK_MAX_NEW_TOKENS": "8",
             },
         ), mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
             run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
@@ -5741,6 +5744,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.benchmark_gpu_devices, ("1", "2"))
         self.assertEqual(config.benchmark_max_parallelism, 2)
         self.assertEqual(config.benchmark_torch_dtype, "bfloat16")
+        self.assertEqual(config.search_benchmark_iterations, 2)
+        self.assertEqual(config.search_benchmark_warmup_iterations, 0)
+        self.assertEqual(config.search_benchmark_max_new_tokens, 8)
 
     def test_cli_accepts_parallel_search_settings_from_environment(self):
         with mock.patch.dict(
@@ -7303,7 +7309,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "search.latency_p50_seconds": 0.08,
                 "search.latency_p95_seconds": 0.1,
                 "search.tokens_per_second": 100.0,
-                "search.benchmark_iterations": 10.0,
+                "search.benchmark_iterations": 2.0,
+                "search.benchmark_warmup_iterations": 0.0,
                 "search.generated_tokens": 640.0,
                 "deployment.latency_p50_seconds": 0.2,
                 "deployment.latency_p95_seconds": 0.25,
@@ -7361,7 +7368,14 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             latency_calibration_enabled=True,
             latency_calibration_count=3,
             min_free_disk_gb=50.0,
-            run_parameters={"benchmark_iterations": 10, "benchmark_max_new_tokens": 64, "benchmark_torch_dtype": "auto"},
+            run_parameters={
+                "benchmark_iterations": 10,
+                "benchmark_max_new_tokens": 64,
+                "benchmark_torch_dtype": "auto",
+                "search_benchmark_iterations": 2,
+                "search_benchmark_warmup_iterations": 0,
+                "search_benchmark_max_new_tokens": 16,
+            },
             trials=(trial,),
         )
         fake_run = mock.MagicMock()
@@ -7437,8 +7451,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(payload["search_worker_gpu_density"], {"0": 1})
         self.assertIn("slm_qwen_optimizer_search_workers_per_gpu 2.0", prometheus)
         self.assertIn('slm_qwen_optimizer_search_worker_gpu_assignment{worker_index="0",gpu_device="0"} 1.0', prometheus)
-        self.assertEqual(payload["generation_latency_summary"][0]["max_tokens"], 64)
-        self.assertEqual(payload["generation_latency_summary"][0]["benchmark_iterations"], 10)
+        self.assertEqual(payload["generation_latency_summary"][0]["max_tokens"], 16)
+        self.assertEqual(payload["generation_latency_summary"][0]["benchmark_iterations"], 2)
+        self.assertEqual(payload["generation_latency_summary"][0]["benchmark_warmup_iterations"], 0)
         self.assertEqual(payload["generation_latency_summary"][0]["generated_tokens"], 640)
         self.assertTrue(
             any(
@@ -7457,8 +7472,16 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(metrics["summary.pruning_runtime_exception_count"], 1.0)
         self.assertEqual(metrics["summary.quality_gate_rejection_count"], 0.0)
         self.assertIn("slm_qwen_optimizer_generation_latency_seconds", prometheus)
-        self.assertIn('latency_source="search",quantile="0.95",max_tokens="64",benchmark_iterations="10"', prometheus)
-        self.assertIn('latency_source="deployment",quantile="0.95",max_tokens="64",benchmark_iterations="10"', prometheus)
+        self.assertIn(
+            'latency_source="search",quantile="0.95",max_tokens="16",benchmark_iterations="2",'
+            'benchmark_warmup_iterations="0"',
+            prometheus,
+        )
+        self.assertIn(
+            'latency_source="deployment",quantile="0.95",max_tokens="64",benchmark_iterations="10",'
+            'benchmark_warmup_iterations="1"',
+            prometheus,
+        )
         self.assertIn('generated_tokens="512"', prometheus)
         self.assertIn("slm_qwen_optimizer_generation_throughput_tokens_per_second", prometheus)
         self.assertIn("slm_qwen_optimizer_generation_latency_context", prometheus)
@@ -7643,7 +7666,14 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             mlflow_experiment_name="qwen-summary",
             image_reference="slm-optimizer:test",
             width_search_parameters={"width_keep_ratios": [0.9, 0.95], "width_targets": ["self_attn", "mlp"]},
-            run_parameters={"benchmark_iterations": 10, "benchmark_max_new_tokens": 64, "benchmark_torch_dtype": "auto"},
+            run_parameters={
+                "benchmark_iterations": 10,
+                "benchmark_max_new_tokens": 64,
+                "benchmark_torch_dtype": "auto",
+                "search_benchmark_iterations": 2,
+                "search_benchmark_warmup_iterations": 0,
+                "search_benchmark_max_new_tokens": 16,
+            },
             trials=(pareto_trial, topk_trial, failed_finalist),
         )
 
@@ -7667,6 +7697,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(row["latency_semantics"], "generation_complete")
         self.assertEqual(row["generation_max_tokens"], 64)
         self.assertEqual(row["generation_benchmark_iterations"], 10)
+        self.assertEqual(row["generation_benchmark_warmup_iterations"], 1)
         self.assertEqual(row["throughput_proportion_of_baseline"], 0.8)
         self.assertEqual(row["kd_knowledge_recovery_proportion"], 0.9)
         self.assertEqual(row["width_materialization"], "structural_tensor_surgery")
@@ -7683,17 +7714,33 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(validation_row["latency_semantics"], "generation_complete")
         self.assertEqual(validation_row["generation_max_tokens"], 64)
         self.assertEqual(validation_row["generation_benchmark_iterations"], 10)
+        self.assertEqual(validation_row["generation_benchmark_warmup_iterations"], 1)
         self.assertEqual(validation_row["search_latency_p95_seconds"], 0.31)
         self.assertEqual(validation_row["deployment_latency_p95_seconds"], 0.25)
         self.assertEqual(validation_row["width_surgery_group_count"], 1.0)
         self.assertEqual(csv_rows[0]["latency_semantics"], "generation_complete")
         self.assertEqual(csv_rows[0]["generation_max_tokens"], "64")
         self.assertEqual(csv_rows[0]["generation_benchmark_iterations"], "10")
+        self.assertEqual(csv_rows[0]["generation_benchmark_warmup_iterations"], "1")
+        self.assertEqual(csv_rows[0]["search_generation_max_tokens"], "16")
+        self.assertEqual(csv_rows[0]["search_generation_benchmark_iterations"], "2")
+        self.assertEqual(csv_rows[0]["search_generation_benchmark_warmup_iterations"], "0")
+        self.assertEqual(csv_rows[0]["deployment_generation_max_tokens"], "64")
+        self.assertEqual(csv_rows[0]["deployment_generation_benchmark_iterations"], "10")
+        self.assertEqual(csv_rows[0]["deployment_generation_benchmark_warmup_iterations"], "1")
         self.assertEqual(csv_rows[0]["deployment_gpu_memory_model_loaded_mb"], "3900.0")
         self.assertEqual(tradeoff[0]["width_materialization"], "structural_tensor_surgery")
         self.assertTrue(tradeoff[0]["latency_claim_ready"])
         self.assertEqual(tradeoff[0]["latency_semantics"], "generation_complete")
         self.assertEqual(tradeoff[0]["generation_max_tokens"], 64)
+        self.assertEqual(tradeoff[0]["generation_benchmark_iterations"], 10)
+        self.assertEqual(tradeoff[0]["generation_benchmark_warmup_iterations"], 1)
+        self.assertEqual(tradeoff[0]["search_generation_max_tokens"], 16)
+        self.assertEqual(tradeoff[0]["search_generation_benchmark_iterations"], 2)
+        self.assertEqual(tradeoff[0]["search_generation_benchmark_warmup_iterations"], 0)
+        self.assertEqual(tradeoff[0]["deployment_generation_max_tokens"], 64)
+        self.assertEqual(tradeoff[0]["deployment_generation_benchmark_iterations"], 10)
+        self.assertEqual(tradeoff[0]["deployment_generation_benchmark_warmup_iterations"], 1)
         self.assertEqual(tradeoff[0]["latency_calibration_error_percent"], -19.354839)
         self.assertTrue(
             any(
@@ -7701,6 +7748,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 and item["quantile"] == "0.95"
                 and item["max_tokens"] == 64
                 and item["benchmark_iterations"] == 10
+                and item["benchmark_warmup_iterations"] == 1
                 for item in generation_rows
             )
         )
@@ -7716,6 +7764,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             "completed_with_classified_candidate_failures",
         )
         self.assertEqual(payload["operational_summary"]["run_parameters"]["benchmark_iterations"], 10)
+        self.assertEqual(payload["operational_summary"]["run_parameters"]["search_benchmark_iterations"], 2)
+        self.assertEqual(payload["operational_summary"]["run_parameters"]["search_benchmark_warmup_iterations"], 0)
+        self.assertEqual(payload["operational_summary"]["run_parameters"]["search_benchmark_max_new_tokens"], 16)
         self.assertEqual(payload["stage_timing_summary"]["kd_seconds"]["total_seconds"], 22.0)
         self.assertTrue(
             any("failed finalization" in note for note in payload["quality_assessment_summary"]["notes"])
@@ -7724,6 +7775,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("topk-mlp", markdown)
         self.assertIn("Structural Materialization Validation", markdown)
         self.assertIn("generation_complete", markdown)
+        self.assertIn("deployment benchmark warmup iterations", markdown)
+        self.assertIn("search proxy benchmark warmup iterations", markdown)
         self.assertIn("benchmark torch dtype policy", markdown)
         self.assertIn("Model loaded MB", markdown)
         self.assertIn("Max tokens", markdown)

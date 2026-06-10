@@ -80,6 +80,9 @@ disable_latency_calibration="${SLM_QWEN_DISABLE_LATENCY_CALIBRATION:-0}"
 benchmark_iterations="${SLM_QWEN_BENCHMARK_ITERATIONS:-2}"
 benchmark_max_new_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
 benchmark_torch_dtype="${SLM_QWEN_BENCHMARK_TORCH_DTYPE:-auto}"
+search_benchmark_iterations="${SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS:-$benchmark_iterations}"
+search_benchmark_warmup_iterations="${SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS:-1}"
+search_benchmark_max_new_tokens="${SLM_QWEN_SEARCH_BENCHMARK_MAX_NEW_TOKENS:-$benchmark_max_new_tokens}"
 search_gpu_devices="${SLM_QWEN_SEARCH_GPU_DEVICES:-}"
 search_parallelism="${SLM_QWEN_SEARCH_PARALLELISM:-}"
 search_workers_per_gpu="${SLM_QWEN_SEARCH_WORKERS_PER_GPU:-1}"
@@ -225,6 +228,9 @@ Environment:
   SLM_QWEN_BENCHMARK_GPU_DEVICES       Optional comma-separated in-pod CUDA ordinals for parallel finalist benchmarking.
   SLM_QWEN_BENCHMARK_TORCH_DTYPE       Baseline/deployment benchmark model dtype: auto, default, float16, bfloat16, or float32. Default: auto
   SLM_QWEN_BENCHMARK_MAX_PARALLELISM   Max concurrent benchmark workers. Default: requested GPU count
+  SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS Search proxy latency iterations. Default: SLM_QWEN_BENCHMARK_ITERATIONS
+  SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS Search proxy latency warmup iterations. Default: 1
+  SLM_QWEN_SEARCH_BENCHMARK_MAX_NEW_TOKENS Search proxy latency max_new_tokens. Default: SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS
   SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION Set to 1 for periodic checkpoint finalist materialization.
   SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS  Completed-trial interval for checkpoints. Default: 0
   SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS Wall-clock interval for checkpoints. Default: 0
@@ -445,6 +451,9 @@ sed \
   -e "s|__BENCHMARK_ITERATIONS__|$benchmark_iterations|g" \
   -e "s|__BENCHMARK_MAX_NEW_TOKENS__|$benchmark_max_new_tokens|g" \
   -e "s|__BENCHMARK_TORCH_DTYPE__|$benchmark_torch_dtype|g" \
+  -e "s|__SEARCH_BENCHMARK_ITERATIONS__|$search_benchmark_iterations|g" \
+  -e "s|__SEARCH_BENCHMARK_WARMUP_ITERATIONS__|$search_benchmark_warmup_iterations|g" \
+  -e "s|__SEARCH_BENCHMARK_MAX_NEW_TOKENS__|$search_benchmark_max_new_tokens|g" \
   -e "s|__SEARCH_GPU_DEVICES__|$search_gpu_devices|g" \
   -e "s|__SEARCH_PARALLELISM__|$search_parallelism|g" \
   -e "s|__SEARCH_WORKERS_PER_GPU__|$search_workers_per_gpu|g" \
