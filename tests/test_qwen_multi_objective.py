@@ -7547,6 +7547,41 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(summary["completed_trial_throughput_per_minute"], 24.0)
         self.assertEqual(summary["worker_utilization_ratio"], 1.0)
 
+    def test_search_throughput_treats_duration_only_trials_as_serial_capacity(self):
+        trials = (
+            QwenMultiObjectiveTrialResult(
+                trial_number=0,
+                candidate_id="trial-0",
+                params={},
+                benchmark_score=0.8,
+                latency_p95_seconds=0.2,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                metrics={"search.wall_clock_seconds": 2.0},
+            ),
+            QwenMultiObjectiveTrialResult(
+                trial_number=1,
+                candidate_id="trial-1",
+                params={},
+                benchmark_score=0.7,
+                latency_p95_seconds=0.3,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                metrics={"search.wall_clock_seconds": 3.0},
+            ),
+        )
+        summary = _search_throughput_summary(
+            qwen_report_with_trials(trials, search_gpu_devices=("0", "1"), search_parallelism=2)
+        )
+
+        self.assertEqual(summary["search_parallelism"], 2)
+        self.assertEqual(summary["active_worker_count"], 0)
+        self.assertEqual(summary["search_wall_clock_seconds"], 5.0)
+        self.assertEqual(summary["worker_wall_clock_total_seconds"], 5.0)
+        self.assertEqual(summary["worker_utilization_ratio"], 1.0)
+
     def test_search_throughput_uses_workers_per_gpu_in_utilization_denominator(self):
         trials = tuple(
             QwenMultiObjectiveTrialResult(
