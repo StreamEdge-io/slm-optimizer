@@ -19,6 +19,7 @@ import sys
 import time
 import traceback
 import warnings
+from collections import Counter
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -241,6 +242,7 @@ class QwenMultiObjectiveConfig:
     baseline_max_parallelism: int = 1
     search_gpu_devices: tuple[str, ...] = ()
     search_parallelism: int = 1
+    search_workers_per_gpu: int = 1
     benchmark_gpu_devices: tuple[str, ...] = ()
     benchmark_max_parallelism: int = 1
     finalist_top_k: int = 3
@@ -492,6 +494,7 @@ class QwenMultiObjectiveReport:
     latency_calibration_enabled: bool
     latency_calibration_count: int
     latency_calibration_pct_gap_threshold: float = 2.0
+    search_workers_per_gpu: int = 1
     checkpoint_materialization_enabled: bool = False
     checkpoint_interval_trials: int = 0
     checkpoint_interval_seconds: float = 0.0
@@ -558,6 +561,27 @@ class QwenMultiObjectiveReport:
             "finalist_top_k": self.finalist_top_k,
             "search_gpu_devices": list(self.search_gpu_devices),
             "search_parallelism": self.search_parallelism,
+            "search_workers_per_gpu": self.search_workers_per_gpu,
+            "search_worker_gpu_assignments": list(
+                _search_worker_gpu_assignments(
+                    QwenMultiObjectiveConfig(
+                        search_gpu_devices=self.search_gpu_devices,
+                        search_parallelism=self.search_parallelism,
+                        search_workers_per_gpu=self.search_workers_per_gpu,
+                    ),
+                    self.trial_count,
+                )
+            ),
+            "search_worker_gpu_density": _search_worker_gpu_density(
+                _search_worker_gpu_assignments(
+                    QwenMultiObjectiveConfig(
+                        search_gpu_devices=self.search_gpu_devices,
+                        search_parallelism=self.search_parallelism,
+                        search_workers_per_gpu=self.search_workers_per_gpu,
+                    ),
+                    self.trial_count,
+                )
+            ),
             "baseline_gpu_devices": list(self.baseline_gpu_devices),
             "baseline_max_parallelism": self.baseline_max_parallelism,
             "benchmark_gpu_devices": list(self.benchmark_gpu_devices),
@@ -778,6 +802,7 @@ def run_qwen_multi_objective_optimization(
         finalist_top_k=run_config.finalist_top_k,
         search_gpu_devices=run_config.search_gpu_devices,
         search_parallelism=run_config.search_parallelism,
+        search_workers_per_gpu=run_config.search_workers_per_gpu,
         baseline_gpu_devices=run_config.baseline_gpu_devices,
         baseline_max_parallelism=run_config.baseline_max_parallelism,
         benchmark_gpu_devices=run_config.benchmark_gpu_devices,
@@ -1976,7 +2001,36 @@ def _effective_search_parallelism(config: QwenMultiObjectiveConfig, trial_count:
         return 0
     if not config.search_gpu_devices:
         return 1
-    return max(1, min(config.search_parallelism, len(config.search_gpu_devices), trial_count))
+    return max(1, len(_search_worker_gpu_assignments(config, trial_count)))
+
+
+def _search_worker_gpu_assignments(config: QwenMultiObjectiveConfig, trial_count: int | None = None) -> tuple[str, ...]:
+    if not config.search_gpu_devices:
+        return ()
+    workers_per_gpu = max(1, int(config.search_workers_per_gpu))
+    assignments = tuple(
+        device
+        for _slot_index in range(workers_per_gpu)
+        for device in config.search_gpu_devices
+    )
+    requested = max(1, min(int(config.search_parallelism), len(assignments)))
+    if trial_count is not None:
+        requested = min(requested, max(0, int(trial_count)))
+    return assignments[:requested]
+
+
+def _search_worker_gpu_density(assignments: Sequence[str]) -> dict[str, int]:
+    return dict(Counter(str(device) for device in assignments))
+
+
+def _search_worker_slot_indexes(assignments: Sequence[str]) -> tuple[int, ...]:
+    seen: Counter[str] = Counter()
+    slots: list[int] = []
+    for device in assignments:
+        key = str(device)
+        slots.append(seen[key])
+        seen[key] += 1
+    return tuple(slots)
 
 
 def _kd_requires_multi_device_visibility(config: QwenMultiObjectiveConfig) -> bool:
@@ -6455,8 +6509,10 @@ def _run_optuna_trials_parallel(
     adaptive_reject_state: _AdaptiveRejectLearningState,
     adaptive_search_state: "_AdaptiveSearchWeightState",
 ) -> tuple[int, bool]:
-    worker_count = _effective_search_parallelism(config, config.trial_count)
-    devices = config.search_gpu_devices[:worker_count]
+    devices = _search_worker_gpu_assignments(config, config.trial_count)
+    worker_count = len(devices)
+    worker_density = _search_worker_gpu_density(devices)
+    worker_slots = _search_worker_slot_indexes(devices)
     ctx = multiprocessing.get_context("spawn")
     task_queues = [ctx.Queue() for _ in devices]
     result_queue = ctx.Queue()
@@ -6563,6 +6619,9 @@ def _run_optuna_trials_parallel(
             except queue.Empty:
                 _mark_dead_search_workers(
                     config,
+                    devices,
+                    worker_density,
+                    worker_slots,
                     workers,
                     in_flight,
                     trial_results,
@@ -6592,6 +6651,8 @@ def _run_optuna_trials_parallel(
                 gpu_device=str(message.get("gpu_device", devices[worker_index])),
                 started_at=started_at,
                 finished_at=finished_at,
+                gpu_worker_count=worker_density.get(devices[worker_index], 1),
+                gpu_worker_slot_index=worker_slots[worker_index],
             )
             result = _annotate_search_space_metrics(result, deduped)
             _log_search_worker_assignment_to_mlflow(config, result)
@@ -6677,6 +6738,9 @@ def _qwen_search_worker_main(
 
 def _mark_dead_search_workers(
     config: QwenMultiObjectiveConfig,
+    devices: Sequence[str],
+    worker_density: Mapping[str, int],
+    worker_slots: Sequence[int],
     workers: Sequence[object],
     in_flight: dict[int, tuple[object, _RecipeRecord, int, float, Mapping[str, object], _AdaptiveRejectDecision]],
     trial_results: list[QwenMultiObjectiveTrialResult],
@@ -6698,16 +6762,23 @@ def _mark_dead_search_workers(
             config,
             trial_number,
             params,
-            RuntimeError(f"search_worker_exit_code:{getattr(workers[worker_index], 'exitcode', 'unknown')}"),
+            RuntimeError(
+                "search_worker_exit_code:"
+                f"{getattr(workers[worker_index], 'exitcode', 'unknown')}:"
+                f"worker_index={worker_index}:gpu_device={devices[worker_index]}:"
+                f"gpu_worker_density={worker_density.get(devices[worker_index], 1)}"
+            ),
             adaptive_reject_decision=decision,
         )
         finished_at = time.time()
         result = _annotate_search_worker_metrics(
             result,
             worker_index=worker_index,
-            gpu_device=config.search_gpu_devices[worker_index],
+            gpu_device=devices[worker_index],
             started_at=started_at,
             finished_at=finished_at,
+            gpu_worker_count=worker_density.get(devices[worker_index], 1),
+            gpu_worker_slot_index=worker_slots[worker_index],
         )
         result = _annotate_search_space_metrics(result, deduped)
         _log_search_worker_assignment_to_mlflow(config, result)
@@ -6801,9 +6872,13 @@ def _annotate_search_worker_metrics(
     gpu_device: str,
     started_at: float,
     finished_at: float,
+    gpu_worker_count: int = 1,
+    gpu_worker_slot_index: int = 0,
 ) -> QwenMultiObjectiveTrialResult:
     metrics = dict(result.metrics)
     metrics["search.worker_index"] = float(worker_index)
+    metrics["search.worker_gpu_density"] = float(gpu_worker_count)
+    metrics["search.worker_gpu_slot_index"] = float(gpu_worker_slot_index)
     metrics["search.started_at"] = float(started_at)
     metrics["search.finished_at"] = float(finished_at)
     metrics["search.worker_wall_clock_seconds"] = max(0.0, float(finished_at) - float(started_at))
@@ -6841,6 +6916,8 @@ def _log_search_worker_assignment_to_mlflow(
                 "search.worker_index": ""
                 if result.search_worker_index is None
                 else str(result.search_worker_index),
+                "search.worker_gpu_density": str(int(result.metrics.get("search.worker_gpu_density", 1.0))),
+                "search.worker_gpu_slot_index": str(int(result.metrics.get("search.worker_gpu_slot_index", 0.0))),
             }
         )
         if metrics:
@@ -6851,6 +6928,8 @@ def _log_search_worker_assignment_to_mlflow(
                 "slm.search.worker_index": ""
                 if result.search_worker_index is None
                 else str(result.search_worker_index),
+                "slm.search.worker_gpu_density": str(int(result.metrics.get("search.worker_gpu_density", 1.0))),
+                "slm.search.worker_gpu_slot_index": str(int(result.metrics.get("search.worker_gpu_slot_index", 0.0))),
             }
         )
 
@@ -7243,6 +7322,12 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=int(os.environ.get("SLM_QWEN_SEARCH_PARALLELISM", "1")),
         help="Maximum concurrent optimization search workers. Default: 1",
+    )
+    parser.add_argument(
+        "--search-workers-per-gpu",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_SEARCH_WORKERS_PER_GPU", "1")),
+        help="Maximum optimization search workers assigned to each configured search GPU. Default: 1",
     )
     parser.add_argument("--finalist-top-k", type=int, default=int(os.environ.get("SLM_QWEN_FINALIST_TOP_K", "3")))
     parser.add_argument(
@@ -7645,6 +7730,7 @@ def main(argv: list[str] | None = None) -> int:
             baseline_max_parallelism=args.baseline_max_parallelism,
             search_gpu_devices=_parse_search_gpu_devices(args.search_gpu_devices),
             search_parallelism=args.search_parallelism,
+            search_workers_per_gpu=args.search_workers_per_gpu,
             benchmark_gpu_devices=_parse_benchmark_gpu_devices(args.benchmark_gpu_devices),
             benchmark_max_parallelism=args.benchmark_max_parallelism,
             finalist_top_k=args.finalist_top_k,
@@ -8214,6 +8300,15 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
     layer_local_summary = dict(width_filter_summary.get("layer_local_attention_summary", {}) or {})
     bundle_summary = dict(report.width_search_parameters.get("width_recipe_bundle_catalog_summary", {}) or {})
     discovery_metadata = dict(report.width_search_parameters.get("width_group_discovery_metadata", {}) or {})
+    search_assignments = _search_worker_gpu_assignments(
+        QwenMultiObjectiveConfig(
+            search_gpu_devices=report.search_gpu_devices,
+            search_parallelism=report.search_parallelism,
+            search_workers_per_gpu=report.search_workers_per_gpu,
+        ),
+        report.trial_count,
+    )
+    search_density = _search_worker_gpu_density(search_assignments)
     params = {
         "schema.version": "qwen-multi-objective-summary-v1",
         "optimizer.run_id": report.run_id,
@@ -8224,6 +8319,9 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "finalist_top_k": str(report.finalist_top_k),
         "search_gpu_devices": ",".join(report.search_gpu_devices),
         "search_parallelism": str(report.search_parallelism),
+        "search_workers_per_gpu": str(report.search_workers_per_gpu),
+        "search_worker_gpu_assignments": _mlflow_param_value(search_assignments),
+        "search_worker_gpu_density": _mlflow_param_value(search_density),
         "baseline_gpu_devices": ",".join(report.baseline_gpu_devices),
         "baseline_max_parallelism": str(report.baseline_max_parallelism),
         "benchmark_gpu_devices": ",".join(report.benchmark_gpu_devices),
@@ -8439,8 +8537,38 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
                 QwenMultiObjectiveConfig(
                     search_gpu_devices=report.search_gpu_devices,
                     search_parallelism=report.search_parallelism,
+                    search_workers_per_gpu=report.search_workers_per_gpu,
                 ),
                 report.trial_count,
+            )
+        ),
+        "summary.search_workers_per_gpu": float(report.search_workers_per_gpu),
+        "summary.search_worker_gpu_count": float(len(report.search_gpu_devices)),
+        "summary.search_worker_assignment_count": float(
+            len(
+                _search_worker_gpu_assignments(
+                    QwenMultiObjectiveConfig(
+                        search_gpu_devices=report.search_gpu_devices,
+                        search_parallelism=report.search_parallelism,
+                        search_workers_per_gpu=report.search_workers_per_gpu,
+                    ),
+                    report.trial_count,
+                )
+            )
+        ),
+        "summary.search_worker_gpu_density_max": float(
+            max(
+                _search_worker_gpu_density(
+                    _search_worker_gpu_assignments(
+                        QwenMultiObjectiveConfig(
+                            search_gpu_devices=report.search_gpu_devices,
+                            search_parallelism=report.search_parallelism,
+                            search_workers_per_gpu=report.search_workers_per_gpu,
+                        ),
+                        report.trial_count,
+                    )
+                ).values(),
+                default=0,
             )
         ),
         "summary.baseline_parallelism": float(
@@ -8812,6 +8940,17 @@ def _operational_summary(report: QwenMultiObjectiveReport) -> dict[str, object]:
         "kd_epochs": report.kd_epochs,
         "search_gpu_devices": list(report.search_gpu_devices),
         "search_parallelism": report.search_parallelism,
+        "search_workers_per_gpu": report.search_workers_per_gpu,
+        "search_worker_gpu_assignments": list(
+            _search_worker_gpu_assignments(
+                QwenMultiObjectiveConfig(
+                    search_gpu_devices=report.search_gpu_devices,
+                    search_parallelism=report.search_parallelism,
+                    search_workers_per_gpu=report.search_workers_per_gpu,
+                ),
+                report.trial_count,
+            )
+        ),
         "benchmark_gpu_devices": list(report.benchmark_gpu_devices),
         "benchmark_max_parallelism": report.benchmark_max_parallelism,
         "width_search_parameters": dict(report.width_search_parameters),
@@ -9162,6 +9301,11 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "kd_mlflow_log_interval": config.kd_mlflow_log_interval,
         "search_gpu_devices": list(config.search_gpu_devices),
         "search_parallelism": config.search_parallelism,
+        "search_workers_per_gpu": config.search_workers_per_gpu,
+        "search_worker_gpu_assignments": list(_search_worker_gpu_assignments(config, config.trial_count)),
+        "search_worker_gpu_density": _search_worker_gpu_density(
+            _search_worker_gpu_assignments(config, config.trial_count)
+        ),
         "baseline_gpu_devices": list(config.baseline_gpu_devices),
         "baseline_max_parallelism": config.baseline_max_parallelism,
         "benchmark_iterations": config.benchmark_iterations,
@@ -10771,6 +10915,15 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
     operational = _operational_summary(report)
     timing = _stage_timing_summary(report)
     exit_decision = dict(report.exit_decision) or _optimizer_exit_decision(report).to_dict()
+    search_assignments = _search_worker_gpu_assignments(
+        QwenMultiObjectiveConfig(
+            search_gpu_devices=report.search_gpu_devices,
+            search_parallelism=report.search_parallelism,
+            search_workers_per_gpu=report.search_workers_per_gpu,
+        ),
+        report.trial_count,
+    )
+    search_density = _search_worker_gpu_density(search_assignments)
     width_filter_summary = dict(report.width_search_parameters.get("width_materialization_filter_summary", {}) or {})
     uniform_attention_summary = dict(width_filter_summary.get("uniform_attention_summary", {}) or {})
     layer_local_attention_summary = dict(width_filter_summary.get("layer_local_attention_summary", {}) or {})
@@ -11011,6 +11164,9 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             f"| finalist top-k / Pareto cap | {report.finalist_top_k}/{_format_report_value(report.pareto_finalist_top_k)} |",
             f"| KD mode / epochs | {report.kd_mode}/{report.kd_epochs} |",
             f"| search GPUs / parallelism | {','.join(report.search_gpu_devices)}/{report.search_parallelism} |",
+            f"| search workers per GPU | {report.search_workers_per_gpu} |",
+            f"| effective search worker assignments | {_format_report_value(list(search_assignments))} |",
+            f"| search worker GPU density | {_format_report_value(search_density)} |",
             f"| baseline GPUs / parallelism | {','.join(report.baseline_gpu_devices)}/{report.baseline_max_parallelism} |",
             f"| benchmark GPUs / parallelism | {','.join(report.benchmark_gpu_devices)}/{report.benchmark_max_parallelism} |",
             "",
@@ -11130,6 +11286,8 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError(f"benchmark_torch_dtype must be one of {', '.join(BENCHMARK_TORCH_DTYPES)}")
     if config.search_parallelism <= 0:
         raise ValueError("search_parallelism must be positive")
+    if config.search_workers_per_gpu <= 0:
+        raise ValueError("search_workers_per_gpu must be positive")
     if config.baseline_max_parallelism <= 0:
         raise ValueError("baseline_max_parallelism must be positive")
     if config.benchmark_max_parallelism <= 0:
@@ -11821,6 +11979,15 @@ def _average_ranks(values: Sequence[float]) -> list[float]:
 
 def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> str:
     summary_metrics = _mlflow_summary_metrics(output_dir, report)
+    search_assignments = _search_worker_gpu_assignments(
+        QwenMultiObjectiveConfig(
+            search_gpu_devices=report.search_gpu_devices,
+            search_parallelism=report.search_parallelism,
+            search_workers_per_gpu=report.search_workers_per_gpu,
+        ),
+        report.trial_count,
+    )
+    search_density = _search_worker_gpu_density(search_assignments)
     width_filter_summary = dict(report.width_search_parameters.get("width_materialization_filter_summary", {}) or {})
     uniform_attention_summary = dict(width_filter_summary.get("uniform_attention_summary", {}) or {})
     layer_local_attention_summary = dict(width_filter_summary.get("layer_local_attention_summary", {}) or {})
@@ -11863,6 +12030,24 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_benchmark_worker_failed Qwen optimizer benchmark worker failures.",
         "# TYPE slm_qwen_optimizer_benchmark_worker_failed gauge",
         f"slm_qwen_optimizer_benchmark_worker_failed {summary_metrics['summary.benchmark_worker_failed_count']}",
+        "# HELP slm_qwen_optimizer_search_parallelism Effective Qwen optimizer concurrent search workers.",
+        "# TYPE slm_qwen_optimizer_search_parallelism gauge",
+        f"slm_qwen_optimizer_search_parallelism {summary_metrics['summary.search_parallelism']}",
+        "# HELP slm_qwen_optimizer_search_workers_per_gpu Configured Qwen optimizer search workers per GPU.",
+        "# TYPE slm_qwen_optimizer_search_workers_per_gpu gauge",
+        f"slm_qwen_optimizer_search_workers_per_gpu {summary_metrics['summary.search_workers_per_gpu']}",
+        "# HELP slm_qwen_optimizer_search_worker_gpu_density Effective Qwen optimizer search workers assigned per GPU.",
+        "# TYPE slm_qwen_optimizer_search_worker_gpu_density gauge",
+        *[
+            f'slm_qwen_optimizer_search_worker_gpu_density{{gpu_device="{_prometheus_label_value(device)}"}} {count}'
+            for device, count in sorted(search_density.items())
+        ],
+        "# HELP slm_qwen_optimizer_search_worker_gpu_assignment Qwen optimizer search worker to GPU assignment.",
+        "# TYPE slm_qwen_optimizer_search_worker_gpu_assignment gauge",
+        *[
+            f'slm_qwen_optimizer_search_worker_gpu_assignment{{worker_index="{index}",gpu_device="{_prometheus_label_value(device)}"}} 1.0'
+            for index, device in enumerate(search_assignments)
+        ],
         "# HELP slm_qwen_optimizer_quality_gate_rejections Qwen optimizer quality-gate rejections.",
         "# TYPE slm_qwen_optimizer_quality_gate_rejections gauge",
         f"slm_qwen_optimizer_quality_gate_rejections {summary_metrics['summary.quality_gate_rejection_count']}",

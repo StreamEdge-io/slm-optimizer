@@ -106,6 +106,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _structured_width_group_choices_from_map,
     _search_space_size,
     _select_finalist_trial_numbers,
+    _search_worker_gpu_assignments,
     _use_parallel_benchmarking,
     _use_parallel_baseline,
     _use_parallel_search,
@@ -5235,6 +5236,20 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(_effective_search_parallelism(config, 10), 2)
         self.assertEqual(_effective_search_parallelism(config, 1), 1)
         self.assertEqual(_effective_search_parallelism(QwenMultiObjectiveConfig(), 10), 1)
+        dense_config = QwenMultiObjectiveConfig(
+            search_gpu_devices=("0", "1"),
+            search_parallelism=4,
+            search_workers_per_gpu=2,
+        )
+        self.assertEqual(_search_worker_gpu_assignments(dense_config, 10), ("0", "1", "0", "1"))
+        self.assertEqual(_effective_search_parallelism(dense_config, 10), 4)
+        self.assertEqual(_effective_search_parallelism(dense_config, 3), 3)
+        partial_density_config = QwenMultiObjectiveConfig(
+            search_gpu_devices=("0", "1"),
+            search_parallelism=2,
+            search_workers_per_gpu=2,
+        )
+        self.assertEqual(_search_worker_gpu_assignments(partial_density_config, 10), ("0", "1"))
         self.assertTrue(_use_parallel_search(config, run_tinybenchmarks))
         self.assertFalse(_use_parallel_search(config, lambda _config: None))
 
@@ -5733,6 +5748,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             {
                 "SLM_QWEN_SEARCH_GPU_DEVICES": "0,1",
                 "SLM_QWEN_SEARCH_PARALLELISM": "2",
+                "SLM_QWEN_SEARCH_WORKERS_PER_GPU": "2",
             },
         ), mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
             run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
@@ -5742,6 +5758,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         config = run_mock.call_args.args[0]
         self.assertEqual(config.search_gpu_devices, ("0", "1"))
         self.assertEqual(config.search_parallelism, 2)
+        self.assertEqual(config.search_workers_per_gpu, 2)
 
     def test_cli_accepts_prefiltered_categorical_bundle_settings_from_environment(self):
         with mock.patch.dict(
@@ -7330,6 +7347,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             finalist_top_k=3,
             search_gpu_devices=("0", "1"),
             search_parallelism=2,
+            search_workers_per_gpu=2,
             baseline_gpu_devices=("0", "1"),
             baseline_max_parallelism=2,
             benchmark_gpu_devices=("1", "2"),
@@ -7386,6 +7404,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertNotIn("trial.0.failure_evidence_path", params)
         self.assertEqual(params["search_gpu_devices"], "0,1")
         self.assertEqual(params["search_parallelism"], "2")
+        self.assertEqual(params["search_workers_per_gpu"], "2")
+        self.assertEqual(params["search_worker_gpu_assignments"], '["0"]')
+        self.assertEqual(params["search_worker_gpu_density"], '{"0":1}')
         self.assertEqual(params["baseline_gpu_devices"], "0,1")
         self.assertEqual(params["baseline_max_parallelism"], "2")
         self.assertEqual(params["benchmark_gpu_devices"], "1,2")
@@ -7398,6 +7419,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(metrics["summary.exit_classified_failure_count"], 0.0)
         self.assertEqual(metrics["summary.exit_unclassified_failure_count"], 0.0)
         self.assertEqual(metrics["summary.search_parallelism"], 1.0)
+        self.assertEqual(metrics["summary.search_workers_per_gpu"], 2.0)
+        self.assertEqual(metrics["summary.search_worker_assignment_count"], 1.0)
+        self.assertEqual(metrics["summary.search_worker_gpu_density_max"], 1.0)
         self.assertEqual(metrics["summary.baseline_parallelism"], 2.0)
         self.assertEqual(metrics["summary.benchmark_parallelism"], 1.0)
         self.assertEqual(metrics["summary.pareto_retained_count"], 1.0)
@@ -7408,6 +7432,11 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(payload["kd_timing_summary"]["wall_clock_total_seconds"], 12.5)
         self.assertEqual(payload["trials"][0]["kd_timing"]["kd.wall_clock_seconds"], 12.5)
         self.assertEqual(payload["generation_latency_summary"][0]["latency_semantics"], "generation_complete")
+        self.assertEqual(payload["search_workers_per_gpu"], 2)
+        self.assertEqual(payload["search_worker_gpu_assignments"], ["0"])
+        self.assertEqual(payload["search_worker_gpu_density"], {"0": 1})
+        self.assertIn("slm_qwen_optimizer_search_workers_per_gpu 2.0", prometheus)
+        self.assertIn('slm_qwen_optimizer_search_worker_gpu_assignment{worker_index="0",gpu_device="0"} 1.0', prometheus)
         self.assertEqual(payload["generation_latency_summary"][0]["max_tokens"], 64)
         self.assertEqual(payload["generation_latency_summary"][0]["benchmark_iterations"], 10)
         self.assertEqual(payload["generation_latency_summary"][0]["generated_tokens"], 640)
