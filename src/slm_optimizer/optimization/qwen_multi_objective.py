@@ -9063,6 +9063,7 @@ def _search_throughput_summary(report: QwenMultiObjectiveReport) -> dict[str, ob
         QwenMultiObjectiveConfig(
             search_gpu_devices=report.search_gpu_devices,
             search_parallelism=report.search_parallelism,
+            search_workers_per_gpu=report.search_workers_per_gpu,
         ),
         report.trial_count,
     )
