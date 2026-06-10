@@ -105,6 +105,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _with_structured_width_group_choices,
     _structured_width_group_choices_from_map,
     _search_space_size,
+    _search_throughput_summary,
     _select_finalist_trial_numbers,
     _search_worker_gpu_assignments,
     _use_parallel_benchmarking,
@@ -7298,6 +7299,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             finalist_candidate=True,
             search_gpu_device="0",
             search_worker_index=1,
+            search_started_at=100.0,
+            search_finished_at=160.0,
             benchmark_gpu_device="1",
             benchmark_started_at=10.0,
             benchmark_finished_at=20.0,
@@ -7433,6 +7436,16 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(metrics["summary.exit_classified_failure_count"], 0.0)
         self.assertEqual(metrics["summary.exit_unclassified_failure_count"], 0.0)
         self.assertEqual(metrics["summary.search_parallelism"], 1.0)
+        self.assertEqual(metrics["summary.search_timed_trial_count"], 1.0)
+        self.assertEqual(metrics["summary.search_trial_throughput_per_minute"], 1.0)
+        self.assertEqual(metrics["summary.search_completed_trial_throughput_per_minute"], 1.0)
+        self.assertEqual(metrics["summary.search_worker_wall_clock_total_seconds"], 60.0)
+        self.assertEqual(metrics["summary.search_worker_wall_clock_mean_seconds"], 60.0)
+        self.assertEqual(metrics["summary.search_worker_utilization_ratio"], 1.0)
+        self.assertEqual(metrics["summary.search_latency_skipped_count"], 0.0)
+        self.assertEqual(metrics["summary.search_active_worker_count"], 1.0)
+        self.assertEqual(metrics["summary.search_active_gpu_count"], 1.0)
+        self.assertEqual(metrics["summary.search_max_workers_per_gpu"], 1.0)
         self.assertEqual(metrics["summary.search_workers_per_gpu"], 2.0)
         self.assertEqual(metrics["summary.search_worker_assignment_count"], 1.0)
         self.assertEqual(metrics["summary.search_worker_gpu_density_max"], 1.0)
@@ -7444,6 +7457,12 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(metrics["summary.kd.timed_finalist_count"], 1.0)
         self.assertEqual(metrics["summary.kd.wall_clock_total_seconds"], 12.5)
         self.assertEqual(payload["kd_timing_summary"]["wall_clock_total_seconds"], 12.5)
+        self.assertEqual(payload["search_throughput_summary"]["trial_throughput_per_minute"], 1.0)
+        self.assertEqual(payload["search_throughput_summary"]["active_worker_count"], 1)
+        self.assertEqual(payload["search_worker_density_summary"][0]["gpu_device"], "0")
+        self.assertEqual(payload["search_worker_density_summary"][0]["worker_count"], 1)
+        self.assertEqual(payload["search_worker_utilization_summary"][0]["worker_index"], 1)
+        self.assertEqual(payload["search_worker_utilization_summary"][0]["worker_wall_clock_seconds"], 60.0)
         self.assertEqual(payload["trials"][0]["kd_timing"]["kd.wall_clock_seconds"], 12.5)
         self.assertEqual(payload["generation_latency_summary"][0]["latency_semantics"], "generation_complete")
         self.assertEqual(payload["search_workers_per_gpu"], 2)
@@ -7489,6 +7508,16 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("slm_qwen_optimizer_generation_gpu_memory_megabytes", prometheus)
         self.assertIn('latency_source="deployment",memory_scope="model_loaded_allocator_current"', prometheus)
         self.assertIn("} 64.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_search_trial_throughput_per_minute 1.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_search_completed_trial_throughput_per_minute 1.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_search_worker_utilization_ratio 1.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_search_latency_skipped_total 0.0", prometheus)
+        self.assertIn('slm_qwen_optimizer_search_gpu_worker_density{gpu_device="0"} 1.0', prometheus)
+        self.assertIn('slm_qwen_optimizer_search_worker_trials{worker_index="1",gpu_device="0"} 1.0', prometheus)
+        self.assertIn(
+            'slm_qwen_optimizer_search_worker_wall_clock_seconds{worker_index="1",gpu_device="0"} 60.0',
+            prometheus,
+        )
         self.assertNotIn("slm_qwen_optimizer_trial_search_latency_p95_seconds", prometheus)
         self.assertNotIn("slm_qwen_optimizer_trial_deployment_latency_p95_seconds", prometheus)
         self.assertIn("slm_qwen_optimizer_benchmark_worker_failed 1.0", prometheus)
@@ -7502,6 +7531,144 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             prometheus,
         )
         self.assertIn("slm_qwen_optimizer_disk_free_gb", prometheus)
+
+    def test_search_throughput_uses_duration_fallback_without_timestamps(self):
+        trials = (
+            QwenMultiObjectiveTrialResult(
+                trial_number=0,
+                candidate_id="trial-0",
+                params={},
+                benchmark_score=0.8,
+                latency_p95_seconds=0.2,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                search_gpu_device="0",
+                search_worker_index=0,
+                metrics={"search.wall_clock_seconds": 2.0},
+            ),
+            QwenMultiObjectiveTrialResult(
+                trial_number=1,
+                candidate_id="trial-1",
+                params={},
+                benchmark_score=0.7,
+                latency_p95_seconds=0.3,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                search_gpu_device="0",
+                search_worker_index=0,
+                metrics={"search.wall_clock_seconds": 3.0},
+            ),
+        )
+        summary = _search_throughput_summary(qwen_report_with_trials(trials, search_gpu_devices=("0",)))
+
+        self.assertEqual(summary["timed_trial_count"], 2)
+        self.assertEqual(summary["search_wall_clock_seconds"], 5.0)
+        self.assertEqual(summary["worker_wall_clock_total_seconds"], 5.0)
+        self.assertEqual(summary["trial_throughput_per_minute"], 24.0)
+        self.assertEqual(summary["completed_trial_throughput_per_minute"], 24.0)
+        self.assertEqual(summary["worker_utilization_ratio"], 1.0)
+
+    def test_search_throughput_treats_duration_only_trials_as_serial_capacity(self):
+        trials = (
+            QwenMultiObjectiveTrialResult(
+                trial_number=0,
+                candidate_id="trial-0",
+                params={},
+                benchmark_score=0.8,
+                latency_p95_seconds=0.2,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                metrics={"search.wall_clock_seconds": 2.0},
+            ),
+            QwenMultiObjectiveTrialResult(
+                trial_number=1,
+                candidate_id="trial-1",
+                params={},
+                benchmark_score=0.7,
+                latency_p95_seconds=0.3,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                metrics={"search.wall_clock_seconds": 3.0},
+            ),
+        )
+        summary = _search_throughput_summary(
+            qwen_report_with_trials(trials, search_gpu_devices=("0", "1"), search_parallelism=2)
+        )
+
+        self.assertEqual(summary["search_parallelism"], 2)
+        self.assertEqual(summary["active_worker_count"], 0)
+        self.assertEqual(summary["search_wall_clock_seconds"], 5.0)
+        self.assertEqual(summary["worker_wall_clock_total_seconds"], 5.0)
+        self.assertEqual(summary["worker_utilization_ratio"], 1.0)
+
+    def test_search_throughput_treats_duration_only_worker_index_trials_as_serial_capacity(self):
+        trials = tuple(
+            QwenMultiObjectiveTrialResult(
+                trial_number=index,
+                candidate_id=f"trial-{index}",
+                params={},
+                benchmark_score=0.8,
+                latency_p95_seconds=0.2,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                search_gpu_device=str(index),
+                search_worker_index=index,
+                metrics={"search.wall_clock_seconds": 5.0},
+            )
+            for index in range(2)
+        )
+        summary = _search_throughput_summary(
+            qwen_report_with_trials(trials, search_gpu_devices=("0", "1"), search_parallelism=2)
+        )
+
+        self.assertEqual(summary["search_parallelism"], 2)
+        self.assertEqual(summary["active_worker_count"], 2)
+        self.assertEqual(summary["active_gpu_count"], 2)
+        self.assertEqual(summary["search_wall_clock_seconds"], 10.0)
+        self.assertEqual(summary["worker_wall_clock_total_seconds"], 10.0)
+        self.assertEqual(summary["worker_utilization_ratio"], 1.0)
+
+    def test_search_throughput_uses_workers_per_gpu_in_utilization_denominator(self):
+        trials = tuple(
+            QwenMultiObjectiveTrialResult(
+                trial_number=index,
+                candidate_id=f"trial-{index}",
+                params={},
+                benchmark_score=0.8,
+                latency_p95_seconds=0.2,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                search_gpu_device=str(index // 2),
+                search_worker_index=index,
+                search_started_at=0.0,
+                search_finished_at=10.0,
+                metrics={"search.wall_clock_seconds": 10.0},
+            )
+            for index in range(4)
+        )
+        summary = _search_throughput_summary(
+            qwen_report_with_trials(
+                trials,
+                search_gpu_devices=("0", "1"),
+                search_parallelism=4,
+                search_workers_per_gpu=2,
+            )
+        )
+
+        self.assertEqual(summary["timed_trial_count"], 4)
+        self.assertEqual(summary["search_parallelism"], 4)
+        self.assertEqual(summary["active_worker_count"], 4)
+        self.assertEqual(summary["active_gpu_count"], 2)
+        self.assertEqual(summary["max_workers_per_gpu"], 2)
+        self.assertEqual(summary["search_wall_clock_seconds"], 10.0)
+        self.assertEqual(summary["worker_wall_clock_total_seconds"], 40.0)
+        self.assertEqual(summary["worker_utilization_ratio"], 1.0)
 
     def test_final_report_summary_sections_include_performance_operational_and_markdown(self):
         baseline_metrics = {
@@ -7531,6 +7698,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             finalist_candidate=True,
             pareto_finalist_retained=True,
             materialized=True,
+            search_gpu_device="0",
+            search_worker_index=0,
+            search_started_at=10.0,
+            search_finished_at=11.0,
             metrics={
                 "tinybenchmarks.composite_score": 0.9,
                 "search.latency_p95_seconds": 0.31,
@@ -7577,6 +7748,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             finalist_candidate=True,
             extra_quality_finalist=True,
             materialized=True,
+            search_gpu_device="1",
+            search_worker_index=1,
+            search_started_at=11.0,
+            search_finished_at=13.0,
             metrics={
                 "tinybenchmarks.composite_score": 0.85,
                 "search.latency_p95_seconds": 0.24,
@@ -7623,9 +7798,13 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             finalist_candidate=True,
             pareto_finalist_retained=True,
             materialized=False,
+            search_gpu_device="1",
+            search_worker_index=1,
+            search_started_at=13.0,
+            search_finished_at=16.0,
             failure_modes=("finalist_materialization_failed",),
             failure_details={"classification": "materialization_failure", "category": "materialization"},
-            metrics={"search.wall_clock_seconds": 3.0},
+            metrics={"search.wall_clock_seconds": 3.0, "search.latency_skipped": 1.0},
             architecture_hash="failed-profile",
         )
         report = QwenMultiObjectiveReport(
@@ -7768,12 +7947,21 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(payload["operational_summary"]["run_parameters"]["search_benchmark_warmup_iterations"], 0)
         self.assertEqual(payload["operational_summary"]["run_parameters"]["search_benchmark_max_new_tokens"], 16)
         self.assertEqual(payload["stage_timing_summary"]["kd_seconds"]["total_seconds"], 22.0)
+        self.assertEqual(payload["search_throughput_summary"]["timed_trial_count"], 3)
+        self.assertEqual(payload["search_throughput_summary"]["latency_skipped_count"], 1)
+        self.assertEqual(payload["search_throughput_summary"]["active_worker_count"], 2)
+        self.assertEqual(payload["search_throughput_summary"]["active_gpu_count"], 2)
+        self.assertEqual(payload["search_throughput_summary"]["max_workers_per_gpu"], 1)
+        self.assertEqual(payload["search_worker_density_summary"][1]["gpu_device"], "1")
+        self.assertEqual(payload["search_worker_density_summary"][1]["trial_count"], 2)
         self.assertTrue(
             any("failed finalization" in note for note in payload["quality_assessment_summary"]["notes"])
         )
         self.assertIn("attn", markdown)
         self.assertIn("topk-mlp", markdown)
         self.assertIn("Structural Materialization Validation", markdown)
+        self.assertIn("Search Throughput Diagnostics", markdown)
+        self.assertIn("skipped search latency benchmarks", markdown)
         self.assertIn("generation_complete", markdown)
         self.assertIn("deployment benchmark warmup iterations", markdown)
         self.assertIn("search proxy benchmark warmup iterations", markdown)

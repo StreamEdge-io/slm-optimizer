@@ -60,6 +60,11 @@ class QwenOptimizationDashboardTests(unittest.TestCase):
         self.assertIn("Generation Max Tokens Context", titles)
         self.assertIn("Generation Throughput", titles)
         self.assertIn("Generation Latency By Token Budget", titles)
+        self.assertIn("Search Throughput", titles)
+        self.assertIn("Search Worker Utilization", titles)
+        self.assertIn("Skipped Reject Latency", titles)
+        self.assertIn("Search Stage Timing", titles)
+        self.assertIn("Search Worker Density By GPU", titles)
         self.assertIn("Trial Failure Classifications", titles)
         self.assertIn("Search Exit Health", titles)
         self.assertIn("Disk Guardrails", titles)
@@ -127,6 +132,13 @@ class QwenOptimizationDashboardTests(unittest.TestCase):
             "slm_qwen_optimizer_generation_throughput_tokens_per_second",
             "slm_qwen_optimizer_generation_latency_context",
             "slm_qwen_optimizer_generation_gpu_memory_megabytes",
+            "slm_qwen_optimizer_search_trial_throughput_per_minute",
+            "slm_qwen_optimizer_search_completed_trial_throughput_per_minute",
+            "slm_qwen_optimizer_search_worker_wall_clock_seconds",
+            "slm_qwen_optimizer_search_worker_utilization_ratio",
+            "slm_qwen_optimizer_search_latency_skipped_total",
+            "slm_qwen_optimizer_search_gpu_worker_density",
+            "slm_qwen_optimizer_search_gpu_trials",
             "slm_qwen_optimizer_actual_duration_seconds",
             "slm_qwen_optimizer_exit_code",
             "slm_qwen_optimizer_exit_classified_failures",
