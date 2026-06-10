@@ -599,6 +599,9 @@ class QwenMultiObjectiveReport:
             "operational_summary": _operational_summary(self),
             "adaptive_search_scope_identity": dict(self.adaptive_search_scope_identity),
             "generation_latency_summary": _generation_latency_summary(self),
+            "search_throughput_summary": _search_throughput_summary(self),
+            "search_worker_utilization_summary": _search_worker_utilization_rows(self),
+            "search_worker_density_summary": _search_worker_density_rows(self),
             "stage_timing_summary": _stage_timing_summary(self),
             "kd_timing_summary": _kd_timing_summary(self.trials),
             "convergence_artifacts": _convergence_artifact_references(),
@@ -8345,6 +8348,7 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
 
 def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> dict[str, float]:
     kd_timing = _kd_timing_summary(report.trials)
+    search_throughput = _search_throughput_summary(report)
     exit_decision = dict(report.exit_decision) or _optimizer_exit_decision(report).to_dict()
     width_filter_summary = dict(report.width_search_parameters.get("width_materialization_filter_summary", {}) or {})
     bundle_summary = dict(report.width_search_parameters.get("width_recipe_bundle_catalog_summary", {}) or {})
@@ -8460,6 +8464,18 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
                 sum(1 for trial in report.trials if trial.benchmark_started_at is not None),
             )
         ),
+        "summary.search_timed_trial_count": float(search_throughput["timed_trial_count"]),
+        "summary.search_trial_throughput_per_minute": float(search_throughput["trial_throughput_per_minute"]),
+        "summary.search_completed_trial_throughput_per_minute": float(
+            search_throughput["completed_trial_throughput_per_minute"]
+        ),
+        "summary.search_worker_wall_clock_total_seconds": float(search_throughput["worker_wall_clock_total_seconds"]),
+        "summary.search_worker_wall_clock_mean_seconds": float(search_throughput["worker_wall_clock_mean_seconds"]),
+        "summary.search_worker_utilization_ratio": float(search_throughput["worker_utilization_ratio"]),
+        "summary.search_latency_skipped_count": float(search_throughput["latency_skipped_count"]),
+        "summary.search_active_worker_count": float(search_throughput["active_worker_count"]),
+        "summary.search_active_gpu_count": float(search_throughput["active_gpu_count"]),
+        "summary.search_max_workers_per_gpu": float(search_throughput["max_workers_per_gpu"]),
         "summary.pareto_count": float(report.pareto_count),
         "summary.pareto_retained_count": float(report.pareto_retained_count),
         "summary.pareto_skipped_count": float(report.pareto_skipped_count),
@@ -8862,6 +8878,151 @@ def _stage_timing_summary(report: QwenMultiObjectiveReport) -> dict[str, object]
         "finalist_tinybenchmarks_seconds": _duration_stats(tinybench_durations),
         "total_wall_clock_seconds": report.wall_clock_seconds,
     }
+
+
+def _search_trial_duration(trial: QwenMultiObjectiveTrialResult) -> float | None:
+    if trial.search_started_at is not None and trial.search_finished_at is not None:
+        duration = float(trial.search_finished_at) - float(trial.search_started_at)
+        if duration >= 0:
+            return duration
+    if "search.wall_clock_seconds" in trial.metrics:
+        duration = _optional_float(trial.metrics.get("search.wall_clock_seconds"))
+        if duration is not None and duration >= 0:
+            return duration
+    return None
+
+
+def _search_trial_start(trial: QwenMultiObjectiveTrialResult) -> float | None:
+    if trial.search_started_at is not None:
+        return float(trial.search_started_at)
+    return None
+
+
+def _search_trial_finish(trial: QwenMultiObjectiveTrialResult) -> float | None:
+    if trial.search_finished_at is not None:
+        return float(trial.search_finished_at)
+    return None
+
+
+def _search_throughput_summary(report: QwenMultiObjectiveReport) -> dict[str, object]:
+    timed_trials = [
+        trial
+        for trial in report.trials
+        if _search_trial_duration(trial) is not None
+    ]
+    starts = [_search_trial_start(trial) for trial in timed_trials]
+    finishes = [_search_trial_finish(trial) for trial in timed_trials]
+    starts = [value for value in starts if value is not None]
+    finishes = [value for value in finishes if value is not None]
+    wall_clock_seconds = max(finishes) - min(starts) if starts and finishes and max(finishes) >= min(starts) else 0.0
+    worker_wall_clock_total_seconds = sum(float(_search_trial_duration(trial) or 0.0) for trial in timed_trials)
+    search_parallelism = _effective_search_parallelism(
+        QwenMultiObjectiveConfig(
+            search_gpu_devices=report.search_gpu_devices,
+            search_parallelism=report.search_parallelism,
+        ),
+        report.trial_count,
+    )
+    active_workers = {
+        int(trial.search_worker_index)
+        for trial in timed_trials
+        if trial.search_worker_index is not None
+    }
+    active_gpus = {
+        str(trial.search_gpu_device)
+        for trial in timed_trials
+        if trial.search_gpu_device
+    }
+    latency_skipped_count = sum(1 for trial in report.trials if trial.metrics.get("search.latency_skipped") == 1.0)
+    worker_density_rows = _search_worker_density_rows(report)
+    return {
+        "timed_trial_count": len(timed_trials),
+        "completed_count": sum(1 for trial in timed_trials if trial.state == "COMPLETE"),
+        "failed_count": sum(1 for trial in timed_trials if trial.state == "FAIL"),
+        "quality_gate_rejection_count": sum(
+            1
+            for trial in report.trials
+            if trial.failure_details.get("classification") == "quality_gate_rejection"
+        ),
+        "latency_skipped_count": latency_skipped_count,
+        "search_wall_clock_seconds": wall_clock_seconds,
+        "worker_wall_clock_total_seconds": worker_wall_clock_total_seconds,
+        "worker_wall_clock_mean_seconds": worker_wall_clock_total_seconds / len(timed_trials) if timed_trials else 0.0,
+        "trial_throughput_per_minute": (len(timed_trials) / wall_clock_seconds * 60.0) if wall_clock_seconds else 0.0,
+        "completed_trial_throughput_per_minute": (
+            sum(1 for trial in timed_trials if trial.state == "COMPLETE") / wall_clock_seconds * 60.0
+        )
+        if wall_clock_seconds
+        else 0.0,
+        "worker_utilization_ratio": (
+            worker_wall_clock_total_seconds / (wall_clock_seconds * search_parallelism)
+        )
+        if wall_clock_seconds and search_parallelism
+        else 0.0,
+        "search_parallelism": search_parallelism,
+        "active_worker_count": len(active_workers),
+        "active_gpu_count": len(active_gpus),
+        "max_workers_per_gpu": max((int(row["worker_count"]) for row in worker_density_rows), default=0),
+    }
+
+
+def _search_worker_utilization_rows(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
+    grouped: dict[tuple[int, str], list[QwenMultiObjectiveTrialResult]] = {}
+    for trial in report.trials:
+        if trial.search_worker_index is None:
+            continue
+        key = (int(trial.search_worker_index), str(trial.search_gpu_device or ""))
+        grouped.setdefault(key, []).append(trial)
+    rows: list[dict[str, object]] = []
+    for (worker_index, gpu_device), trials in sorted(grouped.items()):
+        durations = [float(_search_trial_duration(trial) or 0.0) for trial in trials if _search_trial_duration(trial) is not None]
+        starts = [_search_trial_start(trial) for trial in trials]
+        finishes = [_search_trial_finish(trial) for trial in trials]
+        starts = [value for value in starts if value is not None]
+        finishes = [value for value in finishes if value is not None]
+        wall_clock_seconds = max(finishes) - min(starts) if starts and finishes and max(finishes) >= min(starts) else sum(durations)
+        worker_wall_clock_seconds = sum(durations)
+        rows.append(
+            {
+                "worker_index": worker_index,
+                "gpu_device": gpu_device,
+                "trial_count": len(trials),
+                "completed_count": sum(1 for trial in trials if trial.state == "COMPLETE"),
+                "failed_count": sum(1 for trial in trials if trial.state == "FAIL"),
+                "latency_skipped_count": sum(1 for trial in trials if trial.metrics.get("search.latency_skipped") == 1.0),
+                "wall_clock_seconds": wall_clock_seconds,
+                "worker_wall_clock_seconds": worker_wall_clock_seconds,
+                "throughput_per_minute": (len(trials) / wall_clock_seconds * 60.0) if wall_clock_seconds else 0.0,
+            }
+        )
+    return rows
+
+
+def _search_worker_density_rows(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
+    grouped: dict[str, list[QwenMultiObjectiveTrialResult]] = {}
+    for trial in report.trials:
+        if not trial.search_gpu_device:
+            continue
+        grouped.setdefault(str(trial.search_gpu_device), []).append(trial)
+    rows: list[dict[str, object]] = []
+    for gpu_device, trials in sorted(grouped.items()):
+        workers = {
+            int(trial.search_worker_index)
+            for trial in trials
+            if trial.search_worker_index is not None
+        }
+        rows.append(
+            {
+                "gpu_device": gpu_device,
+                "worker_count": len(workers),
+                "trial_count": len(trials),
+                "completed_count": sum(1 for trial in trials if trial.state == "COMPLETE"),
+                "failed_count": sum(1 for trial in trials if trial.state == "FAIL"),
+                "latency_skipped_count": sum(1 for trial in trials if trial.metrics.get("search.latency_skipped") == 1.0),
+                "worker_density": float(len(workers)),
+            }
+        )
+    return rows
 
 
 def _optional_float(value: object) -> float | None:
@@ -10769,6 +10930,9 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
     failed_finalists = _finalist_failure_summary(report)
     assessment = _quality_assessment_summary(report)
     operational = _operational_summary(report)
+    search_throughput = _search_throughput_summary(report)
+    search_worker_density = _search_worker_density_rows(report)
+    search_worker_utilization = _search_worker_utilization_rows(report)
     timing = _stage_timing_summary(report)
     exit_decision = dict(report.exit_decision) or _optimizer_exit_decision(report).to_dict()
     width_filter_summary = dict(report.width_search_parameters.get("width_materialization_filter_summary", {}) or {})
@@ -10856,6 +11020,65 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
         )
     if not structural_validation:
         lines.append("| | | No finalized materialized candidates | | | | | | | | | | | | |")
+    lines.extend(
+        [
+            "",
+            "## Search Throughput Diagnostics",
+            "",
+            "| Metric | Value |",
+            "| --- | ---: |",
+            f"| timed search trials | {_format_report_value(search_throughput['timed_trial_count'])} |",
+            f"| completed search trials | {_format_report_value(search_throughput['completed_count'])} |",
+            f"| failed search trials | {_format_report_value(search_throughput['failed_count'])} |",
+            f"| quality-gate rejects | {_format_report_value(search_throughput['quality_gate_rejection_count'])} |",
+            f"| skipped search latency benchmarks | {_format_report_value(search_throughput['latency_skipped_count'])} |",
+            f"| search wall-clock seconds | {_format_report_value(search_throughput['search_wall_clock_seconds'])} |",
+            f"| worker active seconds | {_format_report_value(search_throughput['worker_wall_clock_total_seconds'])} |",
+            f"| trial throughput per minute | {_format_report_value(search_throughput['trial_throughput_per_minute'])} |",
+            f"| completed trial throughput per minute | {_format_report_value(search_throughput['completed_trial_throughput_per_minute'])} |",
+            f"| worker utilization ratio | {_format_report_value(search_throughput['worker_utilization_ratio'])} |",
+            f"| configured search parallelism | {_format_report_value(search_throughput['search_parallelism'])} |",
+            f"| active workers | {_format_report_value(search_throughput['active_worker_count'])} |",
+            f"| active GPUs | {_format_report_value(search_throughput['active_gpu_count'])} |",
+            f"| max workers per GPU | {_format_report_value(search_throughput['max_workers_per_gpu'])} |",
+            "",
+            "| GPU | Workers | Trials | Completed | Failed | Skipped latency |",
+            "| --- | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for row in search_worker_density:
+        lines.append(
+            "| {gpu} | {workers} | {trials} | {completed} | {failed} | {skipped} |".format(
+                gpu=row["gpu_device"],
+                workers=_format_report_value(row["worker_count"]),
+                trials=_format_report_value(row["trial_count"]),
+                completed=_format_report_value(row["completed_count"]),
+                failed=_format_report_value(row["failed_count"]),
+                skipped=_format_report_value(row["latency_skipped_count"]),
+            )
+        )
+    if not search_worker_density:
+        lines.append("| | 0 | 0 | 0 | 0 | 0 |")
+    lines.extend(
+        [
+            "",
+            "| Worker | GPU | Trials | Active seconds | Throughput/min | Skipped latency |",
+            "| ---: | --- | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for row in search_worker_utilization:
+        lines.append(
+            "| {worker} | {gpu} | {trials} | {active} | {throughput} | {skipped} |".format(
+                worker=row["worker_index"],
+                gpu=row["gpu_device"],
+                trials=_format_report_value(row["trial_count"]),
+                active=_format_report_value(row["worker_wall_clock_seconds"]),
+                throughput=_format_report_value(row["throughput_per_minute"]),
+                skipped=_format_report_value(row["latency_skipped_count"]),
+            )
+        )
+    if not search_worker_utilization:
+        lines.append("| | | 0 | 0 | 0 | 0 |")
     lines.extend(
         [
             "",
@@ -11866,6 +12089,35 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_quality_gate_rejections Qwen optimizer quality-gate rejections.",
         "# TYPE slm_qwen_optimizer_quality_gate_rejections gauge",
         f"slm_qwen_optimizer_quality_gate_rejections {summary_metrics['summary.quality_gate_rejection_count']}",
+        "# HELP slm_qwen_optimizer_search_trial_throughput_per_minute Search trials evaluated per minute across active workers.",
+        "# TYPE slm_qwen_optimizer_search_trial_throughput_per_minute gauge",
+        f"slm_qwen_optimizer_search_trial_throughput_per_minute {summary_metrics['summary.search_trial_throughput_per_minute']}",
+        "# HELP slm_qwen_optimizer_search_completed_trial_throughput_per_minute Completed search trials per minute across active workers.",
+        "# TYPE slm_qwen_optimizer_search_completed_trial_throughput_per_minute gauge",
+        f"slm_qwen_optimizer_search_completed_trial_throughput_per_minute {summary_metrics['summary.search_completed_trial_throughput_per_minute']}",
+        "# HELP slm_qwen_optimizer_search_worker_wall_clock_seconds Search worker active wall-clock seconds.",
+        "# TYPE slm_qwen_optimizer_search_worker_wall_clock_seconds gauge",
+        f"slm_qwen_optimizer_search_worker_wall_clock_seconds {summary_metrics['summary.search_worker_wall_clock_total_seconds']}",
+        "# HELP slm_qwen_optimizer_search_worker_utilization_ratio Search worker active time divided by available worker time.",
+        "# TYPE slm_qwen_optimizer_search_worker_utilization_ratio gauge",
+        f"slm_qwen_optimizer_search_worker_utilization_ratio {summary_metrics['summary.search_worker_utilization_ratio']}",
+        "# HELP slm_qwen_optimizer_search_latency_skipped_total Search candidates whose latency benchmark was intentionally skipped.",
+        "# TYPE slm_qwen_optimizer_search_latency_skipped_total gauge",
+        f"slm_qwen_optimizer_search_latency_skipped_total {summary_metrics['summary.search_latency_skipped_count']}",
+        "# HELP slm_qwen_optimizer_search_active_workers Search workers that processed at least one timed trial.",
+        "# TYPE slm_qwen_optimizer_search_active_workers gauge",
+        f"slm_qwen_optimizer_search_active_workers {summary_metrics['summary.search_active_worker_count']}",
+        "# HELP slm_qwen_optimizer_search_active_gpus Search GPUs that processed at least one timed trial.",
+        "# TYPE slm_qwen_optimizer_search_active_gpus gauge",
+        f"slm_qwen_optimizer_search_active_gpus {summary_metrics['summary.search_active_gpu_count']}",
+        "# HELP slm_qwen_optimizer_search_gpu_worker_density Search worker count assigned per GPU.",
+        "# TYPE slm_qwen_optimizer_search_gpu_worker_density gauge",
+        "# HELP slm_qwen_optimizer_search_gpu_trials Search trial count by GPU.",
+        "# TYPE slm_qwen_optimizer_search_gpu_trials gauge",
+        "# HELP slm_qwen_optimizer_search_worker_trials Search trial count by worker and GPU.",
+        "# TYPE slm_qwen_optimizer_search_worker_trials gauge",
+        "# HELP slm_qwen_optimizer_search_worker_throughput_per_minute Search trial throughput by worker and GPU.",
+        "# TYPE slm_qwen_optimizer_search_worker_throughput_per_minute gauge",
         "# HELP slm_qwen_optimizer_uniform_attention_generated_choices Uniform all-layer attention width choices generated.",
         "# TYPE slm_qwen_optimizer_uniform_attention_generated_choices gauge",
         f"slm_qwen_optimizer_uniform_attention_generated_choices {summary_metrics['summary.uniform_attention_generated_choice_count']}",
@@ -12045,6 +12297,26 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
                 f"slm_qwen_optimizer_adaptive_search_region_pass_rate{{{labels}}} {float(row['pass_rate'])}",
                 f"slm_qwen_optimizer_adaptive_search_region_best_reward{{{labels}}} {float(row['best_reward'])}",
                 f"slm_qwen_optimizer_adaptive_search_region_action{{{action_labels}}} 1.0",
+            ]
+        )
+    for row in _search_worker_density_rows(report):
+        labels = f'gpu_device="{_prometheus_label_value(str(row["gpu_device"]))}"'
+        lines.extend(
+            [
+                f"slm_qwen_optimizer_search_gpu_worker_density{{{labels}}} {float(row['worker_density'])}",
+                f"slm_qwen_optimizer_search_gpu_trials{{{labels}}} {float(row['trial_count'])}",
+            ]
+        )
+    for row in _search_worker_utilization_rows(report):
+        labels = (
+            f'worker_index="{_prometheus_label_value(str(row["worker_index"]))}",'
+            f'gpu_device="{_prometheus_label_value(str(row["gpu_device"]))}"'
+        )
+        lines.extend(
+            [
+                f"slm_qwen_optimizer_search_worker_trials{{{labels}}} {float(row['trial_count'])}",
+                f"slm_qwen_optimizer_search_worker_wall_clock_seconds{{{labels}}} {float(row['worker_wall_clock_seconds'])}",
+                f"slm_qwen_optimizer_search_worker_throughput_per_minute{{{labels}}} {float(row['throughput_per_minute'])}",
             ]
         )
     classification_counts: dict[tuple[str, str], int] = {}

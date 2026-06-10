@@ -1281,6 +1281,144 @@ data:
           ],
           "title": "Generation Latency By Token Budget",
           "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 8,
+            "x": 0,
+            "y": 162
+          },
+          "id": 46,
+          "targets": [
+            {
+              "expr": "slm_qwen_optimizer_search_trial_throughput_per_minute",
+              "legendFormat": "all trials/min",
+              "refId": "A"
+            },
+            {
+              "expr": "slm_qwen_optimizer_search_completed_trial_throughput_per_minute",
+              "legendFormat": "completed trials/min",
+              "refId": "B"
+            }
+          ],
+          "title": "Search Throughput",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 8,
+            "x": 8,
+            "y": 162
+          },
+          "id": 47,
+          "targets": [
+            {
+              "expr": "slm_qwen_optimizer_search_worker_utilization_ratio",
+              "legendFormat": "worker utilization",
+              "refId": "A"
+            }
+          ],
+          "title": "Search Worker Utilization",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 8,
+            "x": 16,
+            "y": 162
+          },
+          "id": 51,
+          "targets": [
+            {
+              "expr": "slm_qwen_optimizer_search_latency_skipped_total",
+              "legendFormat": "skipped latency benchmarks",
+              "refId": "A"
+            }
+          ],
+          "title": "Skipped Reject Latency",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 0,
+            "y": 168
+          },
+          "id": 49,
+          "targets": [
+            {
+              "expr": "slm_qwen_optimizer_search_worker_wall_clock_seconds",
+              "legendFormat": "search worker active seconds",
+              "refId": "A"
+            }
+          ],
+          "title": "Search Stage Timing",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 12,
+            "y": 168
+          },
+          "id": 50,
+          "targets": [
+            {
+              "expr": "slm_qwen_optimizer_search_gpu_worker_density",
+              "legendFormat": "GPU {{gpu_device}} workers",
+              "refId": "A"
+            },
+            {
+              "expr": "slm_qwen_optimizer_search_gpu_trials",
+              "legendFormat": "GPU {{gpu_device}} trials",
+              "refId": "B"
+            }
+          ],
+          "title": "Search Worker Density By GPU",
+          "type": "timeseries"
         }
       ],
       "refresh": "30s",

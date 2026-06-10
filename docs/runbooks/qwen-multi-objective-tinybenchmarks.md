@@ -1038,6 +1038,17 @@ The `qwen-optimizer-metrics.prom` artifact can be copied or mounted into a Prome
 - `slm_qwen_optimizer_failed`
 - `slm_qwen_optimizer_benchmark_worker_failed`
 - `slm_qwen_optimizer_quality_gate_rejections`
+- `slm_qwen_optimizer_search_trial_throughput_per_minute`
+- `slm_qwen_optimizer_search_completed_trial_throughput_per_minute`
+- `slm_qwen_optimizer_search_worker_wall_clock_seconds`
+- `slm_qwen_optimizer_search_worker_utilization_ratio`
+- `slm_qwen_optimizer_search_latency_skipped_total`
+- `slm_qwen_optimizer_search_active_workers`
+- `slm_qwen_optimizer_search_active_gpus`
+- `slm_qwen_optimizer_search_gpu_worker_density{gpu_device="<gpu>"}`
+- `slm_qwen_optimizer_search_gpu_trials{gpu_device="<gpu>"}`
+- `slm_qwen_optimizer_search_worker_trials{worker_index="<worker>",gpu_device="<gpu>"}`
+- `slm_qwen_optimizer_search_worker_throughput_per_minute{worker_index="<worker>",gpu_device="<gpu>"}`
 - `slm_qwen_optimizer_adaptive_reject_learning_enabled`
 - `slm_qwen_optimizer_adaptive_reject_pruning_enabled`
 - `slm_qwen_optimizer_adaptive_reject_quality_gate_rejections`
