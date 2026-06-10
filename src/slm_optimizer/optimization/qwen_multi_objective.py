@@ -9054,11 +9054,8 @@ def _search_throughput_summary(report: QwenMultiObjectiveReport) -> dict[str, ob
     starts = [value for value in starts if value is not None]
     finishes = [value for value in finishes if value is not None]
     worker_wall_clock_total_seconds = sum(float(_search_trial_duration(trial) or 0.0) for trial in timed_trials)
-    wall_clock_seconds = (
-        max(finishes) - min(starts)
-        if starts and finishes and max(finishes) >= min(starts)
-        else worker_wall_clock_total_seconds
-    )
+    has_wall_clock_envelope = bool(starts and finishes and max(finishes) >= min(starts))
+    wall_clock_seconds = max(finishes) - min(starts) if has_wall_clock_envelope else worker_wall_clock_total_seconds
     search_parallelism = _effective_search_parallelism(
         QwenMultiObjectiveConfig(
             search_gpu_devices=report.search_gpu_devices,
@@ -9078,9 +9075,9 @@ def _search_throughput_summary(report: QwenMultiObjectiveReport) -> dict[str, ob
         if trial.search_gpu_device
     }
     utilization_parallelism = (
-        min(search_parallelism, len(active_workers))
-        if active_workers
-        else (search_parallelism if starts and finishes else 1)
+        (min(search_parallelism, len(active_workers)) if active_workers else search_parallelism)
+        if has_wall_clock_envelope
+        else 1
     )
     latency_skipped_count = sum(1 for trial in report.trials if trial.metrics.get("search.latency_skipped") == 1.0)
     worker_density_rows = _search_worker_density_rows(report)
