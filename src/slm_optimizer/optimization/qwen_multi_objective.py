@@ -1621,6 +1621,23 @@ def run_qwen_multi_objective_trial(
         if quality_report.failure_modes:
             raise RuntimeError(";".join(quality_report.failure_modes))
         if quality_report.accepted_count == 0:
+            rejected_candidate = next((candidate for candidate in quality_report.candidates if not candidate.accepted), None)
+            if rejected_candidate is not None:
+                metrics.update(
+                    {
+                        "quality.loss_regression": float(rejected_candidate.loss_regression),
+                        "quality.heldout_loss": float(rejected_candidate.heldout_loss),
+                        "quality.perplexity": float(rejected_candidate.perplexity),
+                        "search.wall_clock_seconds": float(getattr(quality_report, "wall_clock_seconds", 0.0)),
+                        "search.latency_skipped": 1.0
+                        if bool(getattr(rejected_candidate, "search_latency_skipped", False))
+                        else 0.0,
+                        "search.latency_skip_reason.quality_gate_rejected": 1.0
+                        if str(getattr(rejected_candidate, "search_latency_skip_reason", ""))
+                        == "quality_gate_rejected"
+                        else 0.0,
+                    }
+                )
             raise RuntimeError("quality_gate_rejected")
 
         accepted_candidate = next((candidate for candidate in quality_report.candidates if candidate.accepted), None)

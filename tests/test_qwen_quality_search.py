@@ -141,7 +141,13 @@ class QwenQualitySearchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, mock.patch(
             "slm_optimizer.optimization.qwen_quality_search._require_hf_runtime",
             return_value=(torch, TinyTokenizer, TinyQwen),
-        ):
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_quality_search._run_generate_benchmark",
+            wraps=__import__(
+                "slm_optimizer.optimization.qwen_quality_search",
+                fromlist=["_run_generate_benchmark"],
+            )._run_generate_benchmark,
+        ) as benchmark_mock:
             report = run_qwen_quality_search(
                 QwenQualitySearchConfig(
                     run_id="quality-search",
@@ -174,7 +180,13 @@ class QwenQualitySearchTests(unittest.TestCase):
         self.assertEqual(payload["prompt_cache"]["benchmark_prompts_reused"], True)
         self.assertEqual(payload["candidates"][0]["search_benchmark_iterations"], 3)
         self.assertGreater(payload["candidates"][0]["search_generated_tokens"], 0)
+        self.assertFalse(payload["candidates"][0]["search_latency_skipped"])
         self.assertIn("search_latency_p95_seconds", payload["candidates"][0])
+        self.assertEqual(payload["candidates"][1]["search_benchmark_iterations"], 0)
+        self.assertEqual(payload["candidates"][1]["search_generated_tokens"], 0)
+        self.assertTrue(payload["candidates"][1]["search_latency_skipped"])
+        self.assertEqual(payload["candidates"][1]["search_latency_skip_reason"], "quality_gate_rejected")
+        self.assertEqual(benchmark_mock.call_count, 1)
         self.assertEqual(TinyTokenizer.call_count, 2)
         self.assertEqual(TinyTokenizer.padding_sides, ["right", "left"])
 
@@ -209,6 +221,39 @@ class QwenQualitySearchTests(unittest.TestCase):
         self.assertTrue(report.prompt_cache["heldout_prompts_reused"])
         self.assertTrue(report.prompt_cache["benchmark_prompts_reused"])
         self.assertEqual(len(report.candidates), 2)
+
+    def test_reject_latency_sampling_can_benchmark_rejected_candidates(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_quality_search._require_hf_runtime",
+            return_value=(torch, TinyTokenizer, TinyQwen),
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_quality_search._run_generate_benchmark",
+            wraps=__import__(
+                "slm_optimizer.optimization.qwen_quality_search",
+                fromlist=["_run_generate_benchmark"],
+            )._run_generate_benchmark,
+        ) as benchmark_mock:
+            report = run_qwen_quality_search(
+                QwenQualitySearchConfig(
+                    run_id="quality-search-reject-sampling",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    local_files_only=True,
+                    max_loss_regression=0.05,
+                    reject_latency_sample_rate=1.0,
+                    candidates=(
+                        QwenPruningMaskSpec(candidate_id="accepted", width_keep_ratio=0.95),
+                        QwenPruningMaskSpec(candidate_id="rejected", width_keep_ratio=0.50),
+                    ),
+                )
+            )
+
+        self.assertEqual(report.accepted_count, 1)
+        self.assertEqual(report.rejected_count, 1)
+        self.assertEqual(benchmark_mock.call_count, 2)
+        self.assertFalse(report.candidates[1].search_latency_skipped)
+        self.assertEqual(report.candidates[1].search_benchmark_iterations, 3)
+        self.assertGreater(report.candidates[1].search_generated_tokens, 0)
 
     def test_accepted_candidate_creates_mlflow_run_when_tracking_is_configured(self):
         mlflow = mock.MagicMock()
