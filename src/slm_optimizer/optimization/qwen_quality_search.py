@@ -15,8 +15,11 @@ from typing import Any, Mapping, Sequence
 
 from .qwen_candidate_benchmark import DEFAULT_BENCHMARK_PROMPTS, _percentile, _run_generate_benchmark
 from .qwen_width_pruning import (
+    DISCOVERY_CACHE_DEFAULT_ORDER,
+    DISCOVERY_CACHE_MODES,
+    DISCOVERY_SOURCES,
     QwenWidthPruningGroupMap,
-    discover_qwen_width_pruning_groups,
+    discover_qwen_width_pruning_groups_with_cache,
     load_qwen_width_group_map,
     qwen_width_group_map_to_json,
 )
@@ -80,6 +83,9 @@ class QwenQualitySearchConfig:
     width_group_discovery_enabled: bool = True
     width_group_discovery_max_workers: int | None = None
     width_group_include_weight_magnitude: bool = False
+    width_group_discovery_cache_mode: str = "auto"
+    width_group_discovery_order: tuple[str, ...] = DISCOVERY_CACHE_DEFAULT_ORDER
+    width_group_discovery_cache_dir: str | None = None
     width_pruning_group_map_path: str | None = None
     candidates: tuple[QwenPruningMaskSpec, ...] = (
         QwenPruningMaskSpec(candidate_id="depth0-width995", depth_layers=(), width_keep_ratio=0.995),
@@ -808,13 +814,17 @@ def _discover_width_group_map(config: QwenQualitySearchConfig, model: Any) -> Qw
         return None
 
     width_targets = tuple(sorted({target for candidate in config.candidates for target in candidate.width_targets}))
-    group_map = discover_qwen_width_pruning_groups(
+    discovery = discover_qwen_width_pruning_groups_with_cache(
         model,
         model_id=config.model_id,
         width_targets=width_targets,
         max_workers=config.width_group_discovery_max_workers,
         include_weight_magnitude=config.width_group_include_weight_magnitude,
+        cache_mode=config.width_group_discovery_cache_mode,
+        discovery_order=config.width_group_discovery_order,
+        cache_dir=config.width_group_discovery_cache_dir,
     )
+    group_map = discovery.group_map
     path = config.output_dir / "qwen-width-pruning-group-map.json"
     path.write_text(qwen_width_group_map_to_json(group_map), encoding="utf-8")
     return group_map
@@ -829,6 +839,14 @@ def _validate_quality_config(config: QwenQualitySearchConfig) -> None:
         raise ValueError("benchmark_max_new_tokens must be positive")
     if not config.benchmark_prompts:
         raise ValueError("benchmark_prompts cannot be empty")
+    if config.width_group_discovery_cache_mode not in DISCOVERY_CACHE_MODES:
+        raise ValueError(f"width_group_discovery_cache_mode must be one of {', '.join(DISCOVERY_CACHE_MODES)}")
+    for source in config.width_group_discovery_order:
+        normalized = str(source).strip().lower()
+        if normalized == "gpu":
+            normalized = "cuda"
+        if normalized not in DISCOVERY_SOURCES:
+            raise ValueError(f"width_group_discovery_order entries must be one of {', '.join(DISCOVERY_SOURCES)}")
     if config.mlflow_logging_mode not in MLFLOW_LOGGING_MODES:
         raise ValueError(f"mlflow_logging_mode must be one of {', '.join(MLFLOW_LOGGING_MODES)}")
 

@@ -44,6 +44,9 @@ width_recipe_bundle_per_stratum_limit="${SLM_QWEN_WIDTH_RECIPE_BUNDLE_PER_STRATU
 width_recipe_bundle_ranked_selection_enabled="${SLM_QWEN_WIDTH_RECIPE_BUNDLE_RANKED_SELECTION_ENABLED:-1}"
 width_group_score_strategy="${SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY:-none}"
 width_group_score_top_k_per_bucket="${SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET:-}"
+width_group_discovery_cache_mode="${SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_MODE:-auto}"
+width_group_discovery_order="${SLM_QWEN_WIDTH_GROUP_DISCOVERY_ORDER:-cache,cuda,cpu}"
+width_group_discovery_cache_dir="${SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_DIR:-}"
 width_materialization_policy="${SLM_QWEN_WIDTH_MATERIALIZATION_POLICY:-hf_structural}"
 uniform_attention_width_pruning_enabled="${SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED:-0}"
 uniform_attention_heads_removed_per_layer="${SLM_QWEN_UNIFORM_ATTENTION_HEADS_REMOVED_PER_LAYER:-1}"
@@ -246,6 +249,9 @@ Environment:
   SLM_QWEN_WIDTH_RECIPE_BUNDLE_RANKED_SELECTION_ENABLED Set to 0 to disable score-rank ordering in catalog strata.
   SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY  Width-group scoring strategy: none or weight_magnitude. Default: none
   SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET Optional top-k scored groups retained per target/layer bucket.
+  SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_MODE auto, disabled, or overwrite. Default: auto
+  SLM_QWEN_WIDTH_GROUP_DISCOVERY_ORDER Discovery priority order. Default: cache,cuda,cpu
+  SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_DIR Optional persistent discovery cache directory override.
   SLM_QWEN_WIDTH_MATERIALIZATION_POLICY hf_structural or search_safe. Default: hf_structural
   SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED Set to 1 to expose uniform all-layer attention-head pruning. Default: 0
   SLM_QWEN_UNIFORM_ATTENTION_HEADS_REMOVED_PER_LAYER Comma-separated uniform head counts. Default: 1
@@ -401,6 +407,9 @@ sed \
   -e "s|__WIDTH_RECIPE_BUNDLE_RANKED_SELECTION_ENABLED__|$width_recipe_bundle_ranked_selection_enabled|g" \
   -e "s|__WIDTH_GROUP_SCORE_STRATEGY__|$width_group_score_strategy|g" \
   -e "s|__WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET__|$width_group_score_top_k_per_bucket|g" \
+  -e "s|__WIDTH_GROUP_DISCOVERY_CACHE_MODE__|$width_group_discovery_cache_mode|g" \
+  -e "s|__WIDTH_GROUP_DISCOVERY_ORDER__|$width_group_discovery_order|g" \
+  -e "s|__WIDTH_GROUP_DISCOVERY_CACHE_DIR__|$width_group_discovery_cache_dir|g" \
   -e "s|__WIDTH_MATERIALIZATION_POLICY__|$width_materialization_policy|g" \
   -e "s|__UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED__|$uniform_attention_width_pruning_enabled|g" \
   -e "s|__UNIFORM_ATTENTION_HEADS_REMOVED_PER_LAYER__|$uniform_attention_heads_removed_per_layer|g" \

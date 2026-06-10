@@ -64,9 +64,12 @@ from .qwen_tinybenchmarks import (
     run_tinybenchmarks,
 )
 from .qwen_width_pruning import (
+    DISCOVERY_CACHE_DEFAULT_ORDER,
+    DISCOVERY_CACHE_MODES,
+    DISCOVERY_SOURCES,
     QwenWidthPruningGroup,
     QwenWidthPruningGroupMap,
-    discover_qwen_width_pruning_groups,
+    discover_qwen_width_pruning_groups_with_cache,
     load_qwen_width_group_map,
     qwen_width_group_map_to_json,
 )
@@ -273,6 +276,10 @@ class QwenMultiObjectiveConfig:
     width_group_discovery_enabled: bool = True
     width_group_discovery_max_workers: int | None = None
     width_group_include_weight_magnitude: bool = False
+    width_group_discovery_cache_mode: str = "auto"
+    width_group_discovery_order: tuple[str, ...] = DISCOVERY_CACHE_DEFAULT_ORDER
+    width_group_discovery_cache_dir: str | None = None
+    width_group_discovery_metadata: Mapping[str, object] = field(default_factory=dict)
     width_group_score_strategy: str = "none"
     width_group_score_top_k_per_bucket: int | None = None
     width_materialization_policy: str = WIDTH_MATERIALIZATION_POLICY_HF_STRUCTURAL
@@ -854,7 +861,17 @@ def _with_width_pruning_group_preflight(config: QwenMultiObjectiveConfig) -> Qwe
         return config
     if config.width_pruning_group_map_path:
         group_map = load_qwen_width_group_map(config.width_pruning_group_map_path)
-        return _with_structured_width_group_choices(config, group_map)
+        return _with_structured_width_group_choices(
+            config,
+            group_map,
+            width_group_discovery_metadata={
+                "source": "explicit_map",
+                "cache_status": "",
+                "cache_path": "",
+                "scoring_device": str(group_map.config.get("scoring_device", "")),
+                "duration_seconds": 0.0,
+            },
+        )
     if not _width_pruning_requested(config.search_space):
         return config
 
@@ -866,19 +883,24 @@ def _with_width_pruning_group_preflight(config: QwenMultiObjectiveConfig) -> Qwe
         trust_remote_code=True,
         dtype=dtype,
     )
-    group_map = discover_qwen_width_pruning_groups(
+    discovery = discover_qwen_width_pruning_groups_with_cache(
         model,
         model_id=config.model_id,
         width_targets=config.search_space.width_targets,
         max_workers=config.width_group_discovery_max_workers,
         include_weight_magnitude=_width_group_requires_weight_magnitude(config),
+        cache_mode=config.width_group_discovery_cache_mode,
+        discovery_order=config.width_group_discovery_order,
+        cache_dir=config.width_group_discovery_cache_dir,
     )
+    group_map = discovery.group_map
     path = config.output_dir / "qwen-width-pruning-group-map.json"
     path.write_text(qwen_width_group_map_to_json(group_map), encoding="utf-8")
     return _with_structured_width_group_choices(
         config,
         group_map,
         width_pruning_group_map_path=str(path),
+        width_group_discovery_metadata=discovery.metadata(),
     )
 
 
@@ -887,6 +909,7 @@ def _with_structured_width_group_choices(
     group_map: QwenWidthPruningGroupMap,
     *,
     width_pruning_group_map_path: str | None = None,
+    width_group_discovery_metadata: Mapping[str, object] | None = None,
 ) -> QwenMultiObjectiveConfig:
     choices, filter_summary = _materialization_filtered_width_group_choices(config, group_map)
     updated_space = replace(
@@ -905,6 +928,11 @@ def _with_structured_width_group_choices(
         width_materialization_filter_summary=filter_summary,
         width_pruning_group_map_path=width_pruning_group_map_path or config.width_pruning_group_map_path,
         width_pruning_group_map_hash=group_map.artifact_hash,
+        width_group_discovery_metadata=(
+            dict(width_group_discovery_metadata)
+            if width_group_discovery_metadata is not None
+            else dict(config.width_group_discovery_metadata)
+        ),
     )
 
 
@@ -1417,6 +1445,9 @@ def _resident_quality_evaluator_for_lean(config: QwenMultiObjectiveConfig) -> Qw
         width_group_discovery_enabled=config.width_group_discovery_enabled,
         width_group_discovery_max_workers=config.width_group_discovery_max_workers,
         width_group_include_weight_magnitude=_width_group_requires_weight_magnitude(config),
+        width_group_discovery_cache_mode=config.width_group_discovery_cache_mode,
+        width_group_discovery_order=config.width_group_discovery_order,
+        width_group_discovery_cache_dir=config.width_group_discovery_cache_dir,
         width_pruning_group_map_path=config.width_pruning_group_map_path,
     )
     return QwenResidentQualityEvaluator.from_config(evaluator_config)
@@ -1448,7 +1479,18 @@ def _with_resident_width_pruning_group_map(
         config,
         evaluator.width_group_map,
         width_pruning_group_map_path=group_map_path,
+        width_group_discovery_metadata=_discovery_metadata_from_group_map(evaluator.width_group_map),
     )
+
+
+def _discovery_metadata_from_group_map(group_map: QwenWidthPruningGroupMap) -> dict[str, object]:
+    return {
+        "source": str(group_map.config.get("discovery_source", "")),
+        "cache_status": "",
+        "cache_path": "",
+        "scoring_device": str(group_map.config.get("scoring_device", "")),
+        "duration_seconds": 0.0,
+    }
 
 
 def _ensure_quality_report_width_group_map(config: QwenMultiObjectiveConfig, quality_dir: Path) -> None:
@@ -7356,6 +7398,22 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=_parse_optional_int_env("SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET"),
     )
+    parser.add_argument(
+        "--width-group-discovery-cache-mode",
+        choices=DISCOVERY_CACHE_MODES,
+        default=os.environ.get("SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_MODE", "auto"),
+        help="Persistent width-group discovery cache mode. Default: auto.",
+    )
+    parser.add_argument(
+        "--width-group-discovery-order",
+        default=os.environ.get("SLM_QWEN_WIDTH_GROUP_DISCOVERY_ORDER", ",".join(DISCOVERY_CACHE_DEFAULT_ORDER)),
+        help="Comma-separated discovery priority order using cache,cuda,cpu. Default: cache,cuda,cpu.",
+    )
+    parser.add_argument(
+        "--width-group-discovery-cache-dir",
+        default=os.environ.get("SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_DIR"),
+        help="Optional persistent width-group discovery cache directory override.",
+    )
     parser.add_argument("--width-group-layer-min", type=int)
     parser.add_argument("--width-group-layer-max", type=int)
     parser.add_argument(
@@ -7604,6 +7662,9 @@ def main(argv: list[str] | None = None) -> int:
             width_group_discovery_enabled=not args.disable_width_group_discovery,
             width_group_discovery_max_workers=args.width_group_discovery_max_workers,
             width_group_include_weight_magnitude=args.width_group_include_weight_magnitude,
+            width_group_discovery_cache_mode=args.width_group_discovery_cache_mode,
+            width_group_discovery_order=_parse_discovery_order(args.width_group_discovery_order),
+            width_group_discovery_cache_dir=args.width_group_discovery_cache_dir,
             width_group_score_strategy=args.width_group_score_strategy,
             width_group_score_top_k_per_bucket=args.width_group_score_top_k_per_bucket,
             width_materialization_policy=args.width_materialization_policy,
@@ -7828,6 +7889,24 @@ def _parse_width_group_caps_by_target(value: str) -> dict[str, int]:
             raise ValueError("width_group_max_groups_per_trial_by_target counts cannot be negative")
         parsed[target] = count
     return parsed
+
+
+def _parse_discovery_order(value: str | Sequence[str]) -> tuple[str, ...]:
+    raw_values = value.split(",") if isinstance(value, str) else list(value)
+    order: list[str] = []
+    for raw_source in raw_values:
+        source = str(raw_source).strip().lower()
+        if not source:
+            continue
+        if source == "gpu":
+            source = "cuda"
+        if source not in DISCOVERY_SOURCES:
+            raise ValueError(f"width_group_discovery_order entries must be one of {', '.join(DISCOVERY_SOURCES)}")
+        if source not in order:
+            order.append(source)
+    if not order:
+        raise ValueError("width_group_discovery_order cannot be empty")
+    return tuple(order)
 
 
 def _benchmark_report_failure_modes(benchmark_report: object) -> tuple[str, ...]:
@@ -8117,6 +8196,7 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
     uniform_summary = dict(width_filter_summary.get("uniform_attention_summary", {}) or {})
     layer_local_summary = dict(width_filter_summary.get("layer_local_attention_summary", {}) or {})
     bundle_summary = dict(report.width_search_parameters.get("width_recipe_bundle_catalog_summary", {}) or {})
+    discovery_metadata = dict(report.width_search_parameters.get("width_group_discovery_metadata", {}) or {})
     params = {
         "schema.version": "qwen-multi-objective-summary-v1",
         "optimizer.run_id": report.run_id,
@@ -8168,6 +8248,20 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "width_pruning_group_map_hash": report.width_pruning_group_map_hash or "",
         "width_materialization_policy": str(report.width_search_parameters.get("width_materialization_policy", "")),
         "width_group_search_mode": str(report.width_search_parameters.get("width_group_search_mode", "")),
+        "width_group_discovery_cache_mode": str(
+            report.width_search_parameters.get("width_group_discovery_cache_mode", "")
+        ),
+        "width_group_discovery_order": _mlflow_param_value(
+            report.width_search_parameters.get("width_group_discovery_order", ())
+        ),
+        "width_group_discovery_cache_dir": str(
+            report.width_search_parameters.get("width_group_discovery_cache_dir", "")
+        ),
+        "width_group_discovery_source": str(discovery_metadata.get("source", "")),
+        "width_group_discovery_cache_status": str(discovery_metadata.get("cache_status", "")),
+        "width_group_discovery_cache_path": str(discovery_metadata.get("cache_path", "")),
+        "width_group_discovery_scoring_device": str(discovery_metadata.get("scoring_device", "")),
+        "width_group_discovery_metadata": _mlflow_param_value(discovery_metadata),
         "width_recipe_bundle_catalog_seed": str(bundle_summary.get("seed", "")),
         "width_recipe_bundle_catalog_target": str(bundle_summary.get("target", "")),
         "width_recipe_bundle_catalog_hard_cap": str(bundle_summary.get("hard_cap", "")),
@@ -8951,6 +9045,10 @@ def _width_search_parameters(config: QwenMultiObjectiveConfig) -> dict[str, obje
         "width_group_choice_count": len(space.width_group_choices),
         "width_group_score_strategy": config.width_group_score_strategy,
         "width_group_score_top_k_per_bucket": config.width_group_score_top_k_per_bucket,
+        "width_group_discovery_cache_mode": config.width_group_discovery_cache_mode,
+        "width_group_discovery_order": list(config.width_group_discovery_order),
+        "width_group_discovery_cache_dir": config.width_group_discovery_cache_dir or "",
+        "width_group_discovery_metadata": dict(config.width_group_discovery_metadata),
         "width_materialization_policy": config.width_materialization_policy,
         "width_materialization_filter_summary": dict(config.width_materialization_filter_summary),
         "uniform_attention_width_pruning_enabled": config.uniform_attention_width_pruning_enabled,
@@ -9030,6 +9128,10 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "width_materialization_policy": config.width_materialization_policy,
         "width_group_search_mode": config.search_space.width_group_search_mode,
         "width_recipe_bundle_catalog_summary": _width_recipe_bundle_catalog_summary(config.search_space),
+        "width_group_discovery_cache_mode": config.width_group_discovery_cache_mode,
+        "width_group_discovery_order": list(config.width_group_discovery_order),
+        "width_group_discovery_cache_dir": config.width_group_discovery_cache_dir or "",
+        "width_group_discovery_metadata": dict(config.width_group_discovery_metadata),
         "allow_width_dense_fallback": config.allow_width_dense_fallback,
         "uniform_attention_width_pruning_enabled": config.uniform_attention_width_pruning_enabled,
         "uniform_attention_heads_removed_per_layer": list(config.uniform_attention_heads_removed_per_layer),
@@ -11115,6 +11217,9 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("width_group_score_strategy must be one of none, weight_magnitude")
     if config.width_group_score_top_k_per_bucket is not None and config.width_group_score_top_k_per_bucket <= 0:
         raise ValueError("width_group_score_top_k_per_bucket must be positive when set")
+    if config.width_group_discovery_cache_mode not in DISCOVERY_CACHE_MODES:
+        raise ValueError(f"width_group_discovery_cache_mode must be one of {', '.join(DISCOVERY_CACHE_MODES)}")
+    _parse_discovery_order(config.width_group_discovery_order)
     if (
         config.search_space.width_group_layer_min is not None
         and config.search_space.width_group_layer_max is not None

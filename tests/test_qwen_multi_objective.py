@@ -70,6 +70,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _mlflow_summary_params,
     _parse_benchmark_gpu_devices,
     _parse_baseline_gpu_devices,
+    _parse_discovery_order,
     _parse_search_gpu_devices,
     _parse_width_group_caps_by_target,
     _move_batch_to_device,
@@ -83,6 +84,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _optimizer_exit_code,
     _resolve_kd_devices,
     _release_kd_cuda_memory,
+    _run_parameters,
     _run_primitive_kd,
     _run_qwen_teacher_student_kd,
     _validate_kd_memory_mode,
@@ -95,6 +97,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _structured_width_budget,
     _categorical_width_recipe_bundle_catalog,
     _width_recipe_bundle_catalog_summary,
+    _width_search_parameters,
     _validate_categorical_width_recipe_contexts,
     _parse_optional_int_env,
     _parse_str_env,
@@ -5855,8 +5858,13 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(QwenMultiObjectiveConfig().width_materialization_policy, WIDTH_MATERIALIZATION_POLICY_HF_STRUCTURAL)
         self.assertFalse(QwenMultiObjectiveConfig().allow_width_dense_fallback)
         self.assertEqual(_parse_width_group_caps_by_target("mlp=2;self_attn=0"), {"mlp": 2, "self_attn": 0})
+        self.assertEqual(QwenMultiObjectiveConfig().width_group_discovery_cache_mode, "auto")
+        self.assertEqual(QwenMultiObjectiveConfig().width_group_discovery_order, ("cache", "cuda", "cpu"))
+        self.assertEqual(_parse_discovery_order("cache,gpu,cpu,cpu"), ("cache", "cuda", "cpu"))
         with self.assertRaisesRegex(ValueError, "counts cannot be negative"):
             _parse_width_group_caps_by_target("mlp=-1")
+        with self.assertRaisesRegex(ValueError, "width_group_discovery_order"):
+            _parse_discovery_order("cache,tpu")
 
     def test_cli_layer_local_attention_width_pruning_defaults_from_environment(self):
         with mock.patch.dict("os.environ", {"SLM_QWEN_LAYER_LOCAL_ATTENTION_WIDTH_PRUNING_ENABLED": "1"}), mock.patch(
@@ -5867,6 +5875,53 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         self.assertEqual(exit_code, 0)
         self.assertTrue(run_mock.call_args.args[0].layer_local_attention_width_pruning_enabled)
+
+    def test_cli_width_group_discovery_cache_controls_default_from_environment(self):
+        env = {
+            "SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_MODE": "overwrite",
+            "SLM_QWEN_WIDTH_GROUP_DISCOVERY_ORDER": "cache,cpu",
+            "SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_DIR": "/tmp/qwen-width-cache",
+        }
+        with mock.patch.dict("os.environ", env), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization"
+        ) as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(["--run-id", "width-cache-env", "--deterministic-smoke"])
+
+        config = run_mock.call_args.args[0]
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(config.width_group_discovery_cache_mode, "overwrite")
+        self.assertEqual(config.width_group_discovery_order, ("cache", "cpu"))
+        self.assertEqual(config.width_group_discovery_cache_dir, "/tmp/qwen-width-cache")
+
+    def test_width_group_discovery_cache_parameters_report_to_run_and_mlflow(self):
+        config = QwenMultiObjectiveConfig(
+            width_group_discovery_cache_mode="auto",
+            width_group_discovery_order=("cache", "cpu"),
+            width_group_discovery_cache_dir="/tmp/qwen-width-cache",
+            width_group_discovery_metadata={
+                "source": "cache",
+                "cache_status": "hit",
+                "cache_path": "/tmp/qwen-width-cache/group-map.json",
+                "scoring_device": "cpu",
+                "duration_seconds": 0.123,
+            },
+        )
+        width_params = _width_search_parameters(config)
+        run_params = _run_parameters(config)
+        report = qwen_report_with_trials(
+            (),
+            width_search_parameters=width_params,
+            run_parameters=run_params,
+        )
+        mlflow_params = _mlflow_summary_params(report)
+
+        self.assertEqual(width_params["width_group_discovery_cache_mode"], "auto")
+        self.assertEqual(width_params["width_group_discovery_order"], ["cache", "cpu"])
+        self.assertEqual(run_params["width_group_discovery_metadata"]["source"], "cache")
+        self.assertEqual(mlflow_params["width_group_discovery_source"], "cache")
+        self.assertEqual(mlflow_params["width_group_discovery_cache_status"], "hit")
+        self.assertEqual(mlflow_params["width_group_discovery_scoring_device"], "cpu")
 
     def test_width_materialization_policy_is_reported_to_json_markdown_and_mlflow(self):
         layer_local_trial = QwenMultiObjectiveTrialResult(

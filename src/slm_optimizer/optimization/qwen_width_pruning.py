@@ -4,15 +4,22 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 
 DISCOVERY_VERSION = "qwen-width-pruning-groups-v1"
+DISCOVERY_CACHE_SCHEMA_VERSION = "qwen-width-pruning-discovery-cache-v1"
+DISCOVERY_CACHE_FORMAT_VERSION = "qwen-width-pruning-discovery-cache-format-v1"
+DISCOVERY_CACHE_DEFAULT_ORDER = ("cache", "cuda", "cpu")
+DISCOVERY_CACHE_MODES = ("auto", "disabled", "overwrite")
+DISCOVERY_SOURCES = ("cache", "cuda", "cpu")
 
 
 @dataclass(frozen=True)
@@ -88,6 +95,27 @@ class QwenWidthPruningGroupMap:
         }
 
 
+@dataclass(frozen=True)
+class QwenWidthPruningDiscoveryResult:
+    """Discovery result plus cache/scoring lineage."""
+
+    group_map: QwenWidthPruningGroupMap
+    source: str
+    cache_status: str
+    cache_path: str | None = None
+    scoring_device: str | None = None
+    duration_seconds: float = 0.0
+
+    def metadata(self) -> dict[str, object]:
+        return {
+            "source": self.source,
+            "cache_status": self.cache_status,
+            "cache_path": self.cache_path or "",
+            "scoring_device": self.scoring_device or "",
+            "duration_seconds": round(float(self.duration_seconds), 6),
+        }
+
+
 def qwen_width_group_map_from_dict(payload: Mapping[str, object]) -> QwenWidthPruningGroupMap:
     groups = tuple(
         QwenWidthPruningGroup(
@@ -139,6 +167,7 @@ def discover_qwen_width_pruning_groups(
     width_targets: Sequence[str] = ("self_attn", "mlp"),
     max_workers: int | None = None,
     include_weight_magnitude: bool = False,
+    score_device: str = "cpu",
 ) -> QwenWidthPruningGroupMap:
     """Discover dependency-compatible width-pruning groups from a loaded Qwen-like model."""
 
@@ -163,10 +192,11 @@ def discover_qwen_width_pruning_groups(
         "num_key_value_heads": model_config.get("num_key_value_heads"),
         "hidden_size": model_config.get("hidden_size"),
         "intermediate_size": model_config.get("intermediate_size"),
+        "scoring_device": score_device if include_weight_magnitude else "",
     }
 
     jobs = [
-        (layer_index, tuple(module_names), modules, targets, model_config, include_weight_magnitude)
+        (layer_index, tuple(module_names), modules, targets, model_config, include_weight_magnitude, score_device)
         for layer_index, module_names in sorted(layer_modules.items())
     ]
     if max_workers == 1 or len(jobs) <= 1:
@@ -228,6 +258,108 @@ def qwen_width_group_map_to_json(group_map: QwenWidthPruningGroupMap) -> str:
     return json.dumps(group_map.to_dict(), indent=2, sort_keys=True)
 
 
+def discover_qwen_width_pruning_groups_with_cache(
+    model: Any,
+    *,
+    model_id: str,
+    width_targets: Sequence[str] = ("self_attn", "mlp"),
+    max_workers: int | None = None,
+    include_weight_magnitude: bool = False,
+    cache_mode: str = "auto",
+    discovery_order: Sequence[str] = DISCOVERY_CACHE_DEFAULT_ORDER,
+    cache_dir: str | Path | None = None,
+) -> QwenWidthPruningDiscoveryResult:
+    """Discover width-pruning groups with persistent model-local cache support."""
+
+    start = time.monotonic()
+    normalized_cache_mode = str(cache_mode).strip().lower()
+    if normalized_cache_mode not in DISCOVERY_CACHE_MODES:
+        raise ValueError(f"cache_mode must be one of {', '.join(DISCOVERY_CACHE_MODES)}")
+    normalized_order = _normalize_discovery_order(discovery_order, normalized_cache_mode)
+    model_config = _model_config(model)
+    cache_metadata = _discovery_cache_metadata(
+        model,
+        model_id=model_id,
+        width_targets=width_targets,
+        include_weight_magnitude=include_weight_magnitude,
+        model_config=model_config,
+    )
+    resolved_cache_path = _discovery_cache_path(model_id, cache_metadata, cache_dir)
+
+    cache_status = "disabled" if normalized_cache_mode == "disabled" else "miss"
+    if normalized_cache_mode != "disabled" and normalized_cache_mode != "overwrite" and "cache" in normalized_order:
+        cached = _load_cached_discovery(resolved_cache_path, cache_metadata)
+        if cached is not None:
+            duration = time.monotonic() - start
+            _emit_discovery_log(
+                "cache_hit",
+                model_id=model_id,
+                cache_path=str(resolved_cache_path),
+                artifact_hash=cached.artifact_hash,
+                duration_seconds=round(duration, 6),
+            )
+            return QwenWidthPruningDiscoveryResult(
+                group_map=cached,
+                source="cache",
+                cache_status="hit",
+                cache_path=str(resolved_cache_path),
+                scoring_device=str(cached.config.get("scoring_device", "")),
+                duration_seconds=duration,
+            )
+        cache_status = "stale_or_missing" if resolved_cache_path.exists() else "miss"
+    elif normalized_cache_mode == "overwrite":
+        cache_status = "overwrite"
+
+    last_error: Exception | None = None
+    for source in normalized_order:
+        if source == "cache":
+            continue
+        try:
+            group_map = discover_qwen_width_pruning_groups(
+                model,
+                model_id=model_id,
+                width_targets=width_targets,
+                max_workers=max_workers if source != "cuda" else 1,
+                include_weight_magnitude=include_weight_magnitude,
+                score_device=source,
+            )
+        except Exception as exc:
+            last_error = exc
+            _emit_discovery_log(
+                "compute_failed",
+                model_id=model_id,
+                source=source,
+                error=str(exc),
+            )
+            continue
+        group_map = _with_cache_metadata(group_map, cache_metadata, source)
+        if normalized_cache_mode != "disabled":
+            _write_cached_discovery(resolved_cache_path, group_map)
+            cache_status = "written" if normalized_cache_mode != "overwrite" else "overwritten"
+        duration = time.monotonic() - start
+        _emit_discovery_log(
+            "cache_complete",
+            model_id=model_id,
+            source=source,
+            cache_status=cache_status,
+            cache_path=str(resolved_cache_path) if normalized_cache_mode != "disabled" else "",
+            artifact_hash=group_map.artifact_hash,
+            duration_seconds=round(duration, 6),
+        )
+        return QwenWidthPruningDiscoveryResult(
+            group_map=group_map,
+            source=source,
+            cache_status=cache_status,
+            cache_path=str(resolved_cache_path) if normalized_cache_mode != "disabled" else None,
+            scoring_device=source if include_weight_magnitude else "",
+            duration_seconds=duration,
+        )
+
+    if last_error is not None:
+        raise RuntimeError("width-pruning discovery failed for all configured compute sources") from last_error
+    raise ValueError("width-pruning discovery order contains no compute source")
+
+
 def _collect_layer_module_names(modules: Mapping[str, Any]) -> dict[int, list[str]]:
     layer_pattern = re.compile(r"(?:^|\.)layers\.(\d+)\.")
     layer_modules: dict[int, list[str]] = {}
@@ -245,12 +377,15 @@ def _discover_layer_groups(
     width_targets: tuple[str, ...],
     model_config: Mapping[str, int | None],
     include_weight_magnitude: bool,
+    score_device: str,
 ) -> tuple[QwenWidthPruningGroup, ...]:
     groups: list[QwenWidthPruningGroup] = []
     if "self_attn" in width_targets:
-        groups.extend(_attention_groups(layer_index, module_names, modules, model_config, include_weight_magnitude))
+        groups.extend(
+            _attention_groups(layer_index, module_names, modules, model_config, include_weight_magnitude, score_device)
+        )
     if "mlp" in width_targets:
-        groups.extend(_mlp_groups(layer_index, module_names, modules, include_weight_magnitude))
+        groups.extend(_mlp_groups(layer_index, module_names, modules, include_weight_magnitude, score_device))
     return tuple(groups)
 
 
@@ -260,6 +395,7 @@ def _attention_groups(
     modules: Mapping[str, Any],
     model_config: Mapping[str, int | None],
     include_weight_magnitude: bool,
+    score_device: str,
 ) -> tuple[QwenWidthPruningGroup, ...]:
     projections = _projection_modules(module_names, modules, "self_attn", ("q_proj", "k_proj", "v_proj", "o_proj"))
     if set(projections) != {"q_proj", "k_proj", "v_proj", "o_proj"}:
@@ -286,7 +422,12 @@ def _attention_groups(
                 kind="attention_all_channels",
                 module_names=tuple(name for name, _ in projections.values()),
                 channel_indices=channel_indices,
-                score=_group_score((module for _, module in projections.values()), channel_indices, include_weight_magnitude),
+                score=_group_score(
+                    (module for _, module in projections.values()),
+                    channel_indices,
+                    include_weight_magnitude,
+                    score_device,
+                ),
             ),
         )
 
@@ -300,6 +441,10 @@ def _attention_groups(
     v_name, v_module = projections["v_proj"]
     o_name, o_module = projections["o_proj"]
     kv_groups_per_head = max(1, int(num_heads) // int(num_kv_heads))
+    q_scores = _module_channel_scores(q_module, q_out, include_weight_magnitude, score_device)
+    k_scores = _module_channel_scores(k_module, k_out, include_weight_magnitude, score_device)
+    v_scores = _module_channel_scores(v_module, v_out, include_weight_magnitude, score_device)
+    o_scores = _module_channel_scores(o_module, o_in, include_weight_magnitude, score_device)
     for head_index in range(int(num_heads)):
         start = head_index * head_dim
         indices = tuple(range(start, start + head_dim))
@@ -321,9 +466,11 @@ def _attention_groups(
                 module_names=tuple(name for name, _ in projections.values()),
                 channel_indices=indices,
                 module_channel_indices=module_channel_indices,
-                score=_group_score_by_module(
-                    ((q_module, indices), (k_module, kv_indices), (v_module, kv_indices), (o_module, indices)),
-                    include_weight_magnitude,
+                score=_mean_module_scores(
+                    (q_scores, indices),
+                    (k_scores, kv_indices),
+                    (v_scores, kv_indices),
+                    (o_scores, indices),
                 ),
             )
         )
@@ -335,6 +482,7 @@ def _mlp_groups(
     module_names: Sequence[str],
     modules: Mapping[str, Any],
     include_weight_magnitude: bool,
+    score_device: str,
 ) -> tuple[QwenWidthPruningGroup, ...]:
     projections = _projection_modules(module_names, modules, "mlp", ("gate_proj", "up_proj", "down_proj"))
     if set(projections) != {"gate_proj", "up_proj", "down_proj"}:
@@ -349,6 +497,7 @@ def _mlp_groups(
         raise ValueError(f"layer {layer_index} MLP projection dimensions are incompatible")
 
     modules_for_score = tuple(module for _, module in projections.values())
+    group_scores = _shared_channel_scores(modules_for_score, gate_out, include_weight_magnitude, score_device)
     groups: list[QwenWidthPruningGroup] = []
     for channel_index in range(gate_out):
         groups.append(
@@ -360,7 +509,7 @@ def _mlp_groups(
                 module_names=tuple(name for name, _ in projections.values()),
                 channel_indices=(channel_index,),
                 module_channel_indices={name: (channel_index,) for name, _ in projections.values()},
-                score=_group_score(modules_for_score, (channel_index,), include_weight_magnitude),
+                score=group_scores[channel_index] if group_scores is not None else None,
             )
         )
     return tuple(groups)
@@ -402,33 +551,262 @@ def _int_or_none(value: Any) -> int | None:
     return int(value) if value is not None else None
 
 
-def _group_score(modules: Sequence[Any], channel_indices: Sequence[int], enabled: bool) -> float | None:
-    return _group_score_by_module(((module, channel_indices) for module in modules), enabled)
+def _group_score(
+    modules: Sequence[Any],
+    channel_indices: Sequence[int],
+    enabled: bool,
+    score_device: str = "cpu",
+) -> float | None:
+    return _group_score_by_module(((module, channel_indices) for module in modules), enabled, score_device)
 
 
-def _group_score_by_module(module_indices: Iterable[tuple[Any, Sequence[int]]], enabled: bool) -> float | None:
+def _group_score_by_module(
+    module_indices: Iterable[tuple[Any, Sequence[int]]],
+    enabled: bool,
+    score_device: str = "cpu",
+) -> float | None:
     if not enabled:
         return None
     values: list[float] = []
     for module, channel_indices in module_indices:
-        weight = getattr(module, "weight", None)
-        if weight is None:
-            continue
-        try:
-            magnitudes = weight.detach().abs()
-            if magnitudes.ndim >= 1:
-                max_requested = max(channel_indices)
-                axis = 0
-                if max_requested >= magnitudes.shape[0] and magnitudes.ndim >= 2 and max_requested < magnitudes.shape[1]:
-                    axis = 1
-                max_index = magnitudes.shape[axis] - 1
-                safe_indices = [index for index in channel_indices if 0 <= index <= max_index]
-                if safe_indices:
-                    selected = magnitudes[safe_indices] if axis == 0 else magnitudes[:, safe_indices]
-                    values.append(float(selected.mean().cpu().item()))
-        except Exception:
-            continue
+        channel_scores = _module_channel_scores(module, max(channel_indices) + 1, enabled, score_device)
+        mean_score = _mean_channel_score(channel_scores, channel_indices)
+        if mean_score is not None:
+            values.append(mean_score)
     return round(sum(values) / len(values), 8) if values else None
+
+
+def _shared_channel_scores(
+    modules: Sequence[Any],
+    channel_count: int,
+    enabled: bool,
+    score_device: str,
+) -> tuple[float | None, ...] | None:
+    if not enabled:
+        return None
+    module_scores = [_module_channel_scores(module, channel_count, enabled, score_device) for module in modules]
+    scores: list[float | None] = []
+    for index in range(channel_count):
+        values = [
+            float(scores_by_channel[index])
+            for scores_by_channel in module_scores
+            if scores_by_channel[index] is not None
+        ]
+        scores.append(round(sum(values) / len(values), 8) if values else None)
+    return tuple(scores)
+
+
+def _module_channel_scores(
+    module: Any,
+    channel_count: int,
+    enabled: bool,
+    score_device: str,
+) -> tuple[float | None, ...]:
+    if not enabled:
+        return tuple(None for _ in range(channel_count))
+    weight = getattr(module, "weight", None)
+    if weight is None:
+        return tuple(None for _ in range(channel_count))
+    magnitudes = weight.detach()
+    device = _normalize_score_device(score_device)
+    if device == "cuda":
+        _require_cuda_available()
+        magnitudes = magnitudes.to("cuda")
+    else:
+        magnitudes = magnitudes.to("cpu")
+    magnitudes = magnitudes.abs()
+    if magnitudes.ndim < 1:
+        return tuple(None for _ in range(channel_count))
+    row_means = magnitudes.reshape(magnitudes.shape[0], -1).mean(dim=1)
+    col_means = None
+    if magnitudes.ndim >= 2:
+        col_means = magnitudes.reshape(magnitudes.shape[0], magnitudes.shape[1], -1).mean(dim=(0, 2))
+    scores: list[float | None] = []
+    for index in range(channel_count):
+        value = None
+        if 0 <= index < int(row_means.shape[0]):
+            value = row_means[index]
+        elif col_means is not None and 0 <= index < int(col_means.shape[0]):
+            value = col_means[index]
+        scores.append(float(value.detach().cpu().item()) if value is not None else None)
+    return tuple(scores)
+
+
+def _mean_module_scores(*module_indices: tuple[Sequence[float | None], Sequence[int]]) -> float | None:
+    values = [
+        mean_score
+        for scores, channel_indices in module_indices
+        if (mean_score := _mean_channel_score(scores, channel_indices)) is not None
+    ]
+    return round(sum(values) / len(values), 8) if values else None
+
+
+def _mean_channel_score(scores: Sequence[float | None], channel_indices: Sequence[int]) -> float | None:
+    values = [
+        float(scores[index])
+        for index in channel_indices
+        if 0 <= index < len(scores) and scores[index] is not None
+    ]
+    return sum(values) / len(values) if values else None
+
+
+def _normalize_score_device(score_device: str) -> str:
+    device = str(score_device or "cpu").strip().lower()
+    if device == "gpu":
+        device = "cuda"
+    if device not in ("cuda", "cpu"):
+        raise ValueError("score_device must be cuda or cpu")
+    return device
+
+
+def _require_cuda_available() -> None:
+    try:
+        import torch
+    except ModuleNotFoundError as exc:  # pragma: no cover - runtime dependency guard
+        raise RuntimeError("CUDA width-group scoring requires torch") from exc
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA width-group scoring requested but torch.cuda.is_available() is false")
+
+
+def _normalize_discovery_order(discovery_order: Sequence[str], cache_mode: str) -> tuple[str, ...]:
+    order: list[str] = []
+    for raw_source in discovery_order:
+        source = str(raw_source).strip().lower()
+        if not source:
+            continue
+        if source == "gpu":
+            source = "cuda"
+        if source not in DISCOVERY_SOURCES:
+            raise ValueError(f"discovery_order entries must be one of {', '.join(DISCOVERY_SOURCES)}")
+        if source == "cache" and cache_mode == "disabled":
+            continue
+        if source not in order:
+            order.append(source)
+    if cache_mode == "overwrite":
+        order = [source for source in order if source != "cache"]
+    if not order:
+        order.append("cpu")
+    if not any(source in ("cuda", "cpu") for source in order):
+        order.append("cpu")
+    return tuple(order)
+
+
+def _discovery_cache_metadata(
+    model: Any,
+    *,
+    model_id: str,
+    width_targets: Sequence[str],
+    include_weight_magnitude: bool,
+    model_config: Mapping[str, int | None],
+) -> dict[str, object]:
+    config = getattr(model, "config", None)
+    return {
+        "schema_version": DISCOVERY_CACHE_SCHEMA_VERSION,
+        "format_version": DISCOVERY_CACHE_FORMAT_VERSION,
+        "discovery_version": DISCOVERY_VERSION,
+        "model_id": str(model_id),
+        "resolved_revision": str(getattr(config, "_commit_hash", "") or ""),
+        "width_targets": sorted(str(target) for target in width_targets),
+        "include_weight_magnitude": bool(include_weight_magnitude),
+        "score_strategy": "weight_magnitude" if include_weight_magnitude else "none",
+        "model_config": {
+            "num_attention_heads": model_config.get("num_attention_heads"),
+            "num_key_value_heads": model_config.get("num_key_value_heads"),
+            "hidden_size": model_config.get("hidden_size"),
+            "intermediate_size": model_config.get("intermediate_size"),
+        },
+    }
+
+
+def _with_cache_metadata(
+    group_map: QwenWidthPruningGroupMap,
+    cache_metadata: Mapping[str, object],
+    source: str,
+) -> QwenWidthPruningGroupMap:
+    config = dict(group_map.config)
+    config["discovery_cache"] = dict(cache_metadata)
+    config["discovery_source"] = source
+    config["scoring_device"] = source if config.get("include_weight_magnitude") else ""
+    return QwenWidthPruningGroupMap(
+        model_id=group_map.model_id,
+        discovery_version=group_map.discovery_version,
+        width_targets=group_map.width_targets,
+        layers=group_map.layers,
+        groups=group_map.groups,
+        config=config,
+    )
+
+
+def _discovery_cache_path(
+    model_id: str,
+    cache_metadata: Mapping[str, object],
+    cache_dir: str | Path | None,
+) -> Path:
+    base = Path(cache_dir) if cache_dir else _default_discovery_cache_dir(model_id)
+    cache_key = _stable_hash(cache_metadata)
+    return base / f"qwen-width-pruning-group-map.{cache_key}.json"
+
+
+def _default_discovery_cache_dir(model_id: str) -> Path:
+    model_path = Path(str(model_id)).expanduser()
+    if model_path.exists():
+        return model_path / "slm-optimizer" / "width-discovery"
+    hub_cache = os.environ.get("HUGGINGFACE_HUB_CACHE")
+    if hub_cache:
+        hub_root = Path(hub_cache).expanduser()
+    else:
+        hf_home = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")).expanduser()
+        hub_root = hf_home / "hub"
+    model_cache_name = "models--" + str(model_id).replace("/", "--")
+    return hub_root / model_cache_name / "slm-optimizer" / "width-discovery"
+
+
+def _load_cached_discovery(path: Path, cache_metadata: Mapping[str, object]) -> QwenWidthPruningGroupMap | None:
+    if not path.exists():
+        return None
+    try:
+        group_map = load_qwen_width_group_map(str(path))
+    except Exception as exc:
+        _emit_discovery_log("cache_invalid", cache_path=str(path), error=str(exc))
+        return None
+    cached_metadata = dict(group_map.config.get("discovery_cache", {}) or {})
+    if _canonical_json_value(cached_metadata) != _canonical_json_value(dict(cache_metadata)):
+        _emit_discovery_log("cache_stale", cache_path=str(path))
+        return None
+    return group_map
+
+
+def _write_cached_discovery(path: Path, group_map: QwenWidthPruningGroupMap) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.parent / ".width-discovery.lock"
+    with open(lock_path, "a", encoding="utf-8") as lock_handle:
+        _lock_file(lock_handle)
+        tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        try:
+            tmp_path.write_text(qwen_width_group_map_to_json(group_map), encoding="utf-8")
+            os.replace(tmp_path, path)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink()
+            _unlock_file(lock_handle)
+
+
+def _lock_file(handle: Any) -> None:
+    try:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    except (ImportError, OSError):  # pragma: no cover - platform fallback
+        return
+
+
+def _unlock_file(handle: Any) -> None:
+    try:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except (ImportError, OSError):  # pragma: no cover - platform fallback
+        return
 
 
 def _stable_hash(payload: Mapping[str, object]) -> str:
