@@ -59,6 +59,7 @@ This repository uses GitHub Projects, issues, and draft PRs as the operating sys
 - Treat acceptance criteria as the definition of done.
 - Do not stop at implementation. Validate that each criterion is met or document the remaining gap clearly.
 - Store Architecture Decision Records in `docs/ADR`. ADR filenames must include `ADR`, the ADR number, and a few words that briefly describe the contents at a high level, for example `ADR-0002-triton-qwen-candidate-compatibility.md`.
+- Optimization architecture changes that affect Qwen search steps 1-8 must update `docs/architecture/qwen-optimization-search-architecture.md` and append a version-table entry in the same PR. Optimization concerns include search-space construction, legality filtering, stratification, scoring/ranking, candidate-pool selection, recipe-bundle catalog generation, Optuna/NSGA-II decision variables, adaptive search behavior, and search execution semantics.
 - Prefer live, end-to-end validation on the toaster k3s cluster for infrastructure, observability, GPU, orchestration, and storage issues.
 - For documentation-only changes, run available markdown, link, or static checks.
 - For Kubernetes and infrastructure changes, run the appropriate live or dry-run checks: manifest apply, kustomize/Helm rendering, rollout status, smoke jobs, Prometheus/Grafana/Loki checks, or service access checks.
