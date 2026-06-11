@@ -62,6 +62,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _effective_baseline_parallelism,
     _effective_search_parallelism,
     _ensure_quality_report_width_group_map,
+    _global_mlp_selection_metadata,
     _log_baseline_to_mlflow,
     _log_trial_to_mlflow,
     _log_report_summary_to_mlflow,
@@ -1259,6 +1260,53 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(summary["global_mlp_generated_choice_count"], 2)
         self.assertEqual(summary["global_mlp_summary"]["layer_count"], 2)
         self.assertEqual(summary["global_mlp_summary"]["rank_count"], 2)
+
+    def test_global_mlp_selection_metadata_sums_multi_pattern_channel_counts(self):
+        choices = (
+            QwenStructuredWidthGroupChoice(
+                group_id="global-mlp-rank1",
+                layer_index=-1,
+                target="mlp",
+                ordinal=0,
+                affected_channel_count=2,
+                expanded_group_ids=("layer0-mlp-channel0", "layer1-mlp-channel0"),
+                metadata={
+                    "global_mlp": True,
+                    "channels_removed_per_layer": 1,
+                    "layer_count": 2,
+                    "selection_strategy": "weight_magnitude",
+                },
+            ),
+            QwenStructuredWidthGroupChoice(
+                group_id="global-mlp-rank2",
+                layer_index=-1,
+                target="mlp",
+                ordinal=1,
+                affected_channel_count=2,
+                expanded_group_ids=("layer0-mlp-channel1", "layer1-mlp-channel1"),
+                metadata={
+                    "global_mlp": True,
+                    "channels_removed_per_layer": 1,
+                    "layer_count": 2,
+                    "selection_strategy": "weight_magnitude",
+                },
+            ),
+        )
+
+        metadata = _global_mlp_selection_metadata(choices)
+
+        self.assertEqual(metadata["channels_removed_per_layer"], 2)
+        self.assertEqual(metadata["pattern_channels_removed_per_layer"], (1, 1))
+        self.assertEqual(metadata["expanded_group_count"], 4)
+        self.assertEqual(
+            metadata["expanded_group_ids"],
+            (
+                "layer0-mlp-channel0",
+                "layer1-mlp-channel0",
+                "layer0-mlp-channel1",
+                "layer1-mlp-channel1",
+            ),
+        )
 
     def test_search_safe_width_policy_keeps_attention_groups(self):
         group_map = QwenWidthPruningGroupMap(

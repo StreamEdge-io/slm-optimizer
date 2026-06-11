@@ -5869,7 +5869,8 @@ def _global_mlp_selection_metadata(choices: Sequence[QwenStructuredWidthGroupCho
         "pattern_ids": tuple(choice.group_id for choice in global_mlp_choices),
         "expanded_group_count": len(expanded_ids),
         "expanded_group_ids": expanded_ids,
-        "channels_removed_per_layer": channels_per_layer[0] if len(set(channels_per_layer)) == 1 else channels_per_layer,
+        "channels_removed_per_layer": sum(channels_per_layer),
+        "pattern_channels_removed_per_layer": channels_per_layer,
         "layer_count": layer_counts[0] if len(set(layer_counts)) == 1 else layer_counts,
         "selection_strategy": ",".join(
             sorted({str(dict(choice.metadata).get("selection_strategy", "")) for choice in global_mlp_choices})
