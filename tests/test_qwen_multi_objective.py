@@ -1177,14 +1177,88 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         config = _with_structured_width_group_choices(QwenMultiObjectiveConfig(), group_map)
 
         self.assertEqual(config.width_materialization_policy, WIDTH_MATERIALIZATION_POLICY_HF_STRUCTURAL)
-        self.assertEqual([choice.group_id for choice in config.search_space.width_group_choices], ["mlp-channel"])
+        self.assertEqual(len(config.search_space.width_group_choices), 1)
+        self.assertTrue(config.search_space.width_group_choices[0].group_id.startswith("global-mlp-rank1"))
+        self.assertEqual(config.search_space.width_group_choices[0].expanded_group_ids, ("mlp-channel",))
         self.assertEqual(config.width_materialization_filter_summary["raw_choice_count"], 2)
         self.assertEqual(config.width_materialization_filter_summary["filtered_choice_count"], 1)
-        self.assertEqual(config.width_materialization_filter_summary["excluded_choice_count"], 1)
+        self.assertEqual(config.width_materialization_filter_summary["excluded_choice_count"], 2)
+        self.assertEqual(config.width_materialization_filter_summary["global_mlp_generated_choice_count"], 1)
         self.assertEqual(
             config.width_materialization_filter_summary["excluded_reasons"],
-            {"sparse_attention_requires_uniform_all_layer_primitive": 1},
+            {
+                "per_layer_mlp_requires_global_uniform_intermediate_size": 1,
+                "sparse_attention_requires_uniform_all_layer_primitive": 1,
+            },
         )
+
+    def test_hf_structural_policy_replaces_per_layer_mlp_with_global_choices(self):
+        group_map = QwenWidthPruningGroupMap(
+            model_id="tiny-qwen",
+            discovery_version=DISCOVERY_VERSION,
+            width_targets=("mlp",),
+            layers=(20, 21),
+            groups=(
+                QwenWidthPruningGroup(
+                    "layer20-mlp-channel0",
+                    20,
+                    "mlp",
+                    "mlp_intermediate_channel",
+                    ("model.layers.20.mlp.gate_proj",),
+                    (0,),
+                    score=0.8,
+                ),
+                QwenWidthPruningGroup(
+                    "layer20-mlp-channel1",
+                    20,
+                    "mlp",
+                    "mlp_intermediate_channel",
+                    ("model.layers.20.mlp.gate_proj",),
+                    (1,),
+                    score=0.4,
+                ),
+                QwenWidthPruningGroup(
+                    "layer21-mlp-channel2",
+                    21,
+                    "mlp",
+                    "mlp_intermediate_channel",
+                    ("model.layers.21.mlp.gate_proj",),
+                    (2,),
+                    score=0.7,
+                ),
+                QwenWidthPruningGroup(
+                    "layer21-mlp-channel3",
+                    21,
+                    "mlp",
+                    "mlp_intermediate_channel",
+                    ("model.layers.21.mlp.gate_proj",),
+                    (3,),
+                    score=0.3,
+                ),
+            ),
+        )
+
+        config = _with_structured_width_group_choices(
+            QwenMultiObjectiveConfig(width_group_score_strategy="weight_magnitude"),
+            group_map,
+        )
+
+        self.assertEqual(len(config.search_space.width_group_choices), 2)
+        first, second = config.search_space.width_group_choices
+        self.assertEqual(first.layer_index, -1)
+        self.assertEqual(first.target, "mlp")
+        self.assertEqual(first.expanded_group_ids, ("layer20-mlp-channel0", "layer21-mlp-channel2"))
+        self.assertEqual(first.metadata["global_mlp"], True)
+        self.assertEqual(first.metadata["channels_removed_per_layer"], 1)
+        self.assertEqual(second.expanded_group_ids, ("layer20-mlp-channel1", "layer21-mlp-channel3"))
+        summary = config.width_materialization_filter_summary
+        self.assertEqual(summary["raw_choice_count"], 4)
+        self.assertEqual(summary["filtered_choice_count"], 2)
+        self.assertEqual(summary["excluded_choice_count"], 4)
+        self.assertEqual(summary["excluded_reasons"], {"per_layer_mlp_requires_global_uniform_intermediate_size": 4})
+        self.assertEqual(summary["global_mlp_generated_choice_count"], 2)
+        self.assertEqual(summary["global_mlp_summary"]["layer_count"], 2)
+        self.assertEqual(summary["global_mlp_summary"]["rank_count"], 2)
 
     def test_search_safe_width_policy_keeps_attention_groups(self):
         group_map = QwenWidthPruningGroupMap(
@@ -1514,7 +1588,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             ),
             group_map,
         )
-        self.assertEqual([choice.group_id for choice in config.search_space.width_group_choices], ["layer20-mlp-channel0"])
+        self.assertEqual(len(config.search_space.width_group_choices), 1)
+        self.assertTrue(config.search_space.width_group_choices[0].group_id.startswith("global-mlp-rank1"))
+        self.assertEqual(config.search_space.width_group_choices[0].expanded_group_ids, ("layer20-mlp-channel0",))
         summary = config.width_materialization_filter_summary["layer_local_attention_summary"]
         self.assertEqual(summary["generated_choice_count"], 0)
         self.assertEqual(summary["attention_width_mode"], "mqa_unsupported")
