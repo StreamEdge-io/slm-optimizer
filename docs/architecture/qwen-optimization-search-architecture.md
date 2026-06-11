@@ -7,6 +7,7 @@ This document explains the Qwen optimization search process from structural widt
 | Version | Date | Issue/PR | Author or change source | Summary | Affected optimization steps |
 | --- | --- | --- | --- | --- | --- |
 | 0.1 | 2026-06-07 | Issue #365 / implementation PR | Codex implementation from issue requirements | Initial architecture document and maintenance contract for Qwen optimization search. | 1-8 |
+| 0.2 | 2026-06-11 | Issue #386 / implementation PR | Codex implementation from structural validation failure diagnosis | Documented global MLP structural recipes and the rejection of raw per-layer MLP choices under `hf_structural`. | 2-6 |
 
 ## Scope
 
@@ -69,7 +70,7 @@ Outputs:
 
 - Filtered optimizer-facing width choices.
 - `width_materialization_filter_summary` with raw, filtered, and excluded counts and skipped reasons.
-- Generated structural attention choices when enabled.
+- Generated globally balanced MLP choices and structural attention choices when enabled.
 
 Important runtime settings:
 
@@ -82,6 +83,7 @@ Important runtime settings:
 Failure modes:
 
 - `hf_structural` filters all requested width choices.
+- Per-layer MLP groups do not cover every layer with the same removed-channel count.
 - Sparse attention choices are present without a structural attention path.
 - GQA attention groups do not form complete materializable units.
 
@@ -91,6 +93,8 @@ Quality impact:
 - `search_safe` can keep broader exploratory choices, but results that require dense fallback are not deployment-latency evidence.
 
 Sparse attention heads are arbitrary subsets of attention heads within one or more layers. They are unsafe for structural GQA artifacts when they remove only part of a key/value sharing unit. Qwen uses grouped-query attention in the relevant configuration: multiple query heads share key/value projections. A materializable layer-local GQA attention choice must remove a complete KV-sharing unit so q, k, v, and o projection shapes remain consistent.
+
+Global MLP choices are generated from discovered per-layer MLP channel groups by rank. A generated MLP choice expands into one concrete group per layer and removes the same number of intermediate channels from each layer, preserving the global `intermediate_size` field required by Hugging Face Qwen configs.
 
 ## Step 3: Width-Group Stratification
 
@@ -233,12 +237,12 @@ Quality impact:
 
 Example valid bundles:
 
-- MLP single-layer bundle: `target=mlp`, `layer=middle`, `width_group_choice_ids=[layer20-mlp-channel0]`, `width_group_ids=[layer20-mlp-channel0]`.
+- Global MLP bundle: `target=mlp`, `layer=global`, `attention=global_mlp`, `width_group_choice_ids=[global-mlp-rank1-channels-per-layer-1-...]`, `width_group_ids=[layer0-mlp-channel0, ..., layerN-mlp-channel0]`.
 - GQA layer-local attention bundle: `target=self_attn`, `attention=gqa_layer_local_attention`, `width_group_choice_ids=[layer20.self_attn.gqa_kv_unit0]`, `width_group_ids=[layer20-attn-head0, layer20-attn-head1]`.
-- Mixed MLP bundle: `target=mlp`, `width_group_choice_ids=[layer20-mlp-channel0, layer21-mlp-channel0]`, valid only when MLP caps permit two groups.
 
 Example invalid bundles:
 
+- Per-layer MLP bundle that removes `layer20-mlp-channel0` without removing the same channel count from every other layer.
 - Sparse GQA bundle that removes only `layer20-attn-head0` when that head shares KV projections with another query head.
 - Mixed bundle with the same expanded raw group selected through both a uniform attention choice and a layer-local choice.
 - `self_attn` bundle when per-target cap is `self_attn=0`.

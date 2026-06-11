@@ -264,17 +264,29 @@ def _materialize_one_candidate(
             group_map = _load_width_group_map_for_quality_report(config, quality_report)
             width_group_map_hash = group_map.artifact_hash
             selected_groups = _selected_width_groups(group_map, width_group_ids)
-            if _structural_width_groups_are_config_compatible(model, selected_groups, group_map.groups, width_group_ids):
-                width_surgery = _apply_structural_width_surgery(model, group_map, width_group_ids)
+            surviving_layers = _surviving_layer_indices_after_depth(model, depth_layers)
+            if _structural_width_groups_are_config_compatible(
+                model,
+                selected_groups,
+                group_map.groups,
+                width_group_ids,
+                surviving_layer_indices=surviving_layers,
+            ):
+                width_surgery = _apply_structural_width_surgery(
+                    model,
+                    group_map,
+                    width_group_ids,
+                    surviving_layer_indices=surviving_layers,
+                )
                 width_materialization = "structural_tensor_surgery"
             elif config.allow_width_dense_fallback:
                 _apply_dense_width_fallback(model, width_keep_ratio, width_targets)
                 width_materialization = "dense_mask_fallback"
             else:
                 raise ValueError(
-                    "attention-head structural materialization requires complete KV-share units and valid remaining "
-                    "attention metadata; enable --allow-width-dense-fallback for smoke runs or restrict structural "
-                    "width groups to MLP/materializable attention choices"
+                    "structural width materialization requires globally uniform MLP intermediate-size choices, "
+                    "complete KV-share units for attention, and valid remaining attention metadata; enable "
+                    "--allow-width-dense-fallback for smoke runs or restrict search to materializable width choices"
                 )
         else:
             _apply_dense_width_fallback(model, width_keep_ratio, width_targets)
@@ -403,6 +415,8 @@ def _candidate_width_pruning_metadata(candidate: Mapping[str, object]) -> dict[s
         "width_budget_group_count_cap",
         "width_budget_cap_applied",
         "width_budget_average_group_channels",
+        "width_global_mlp_pruning",
+        "width_global_mlp",
     ):
         if key in candidate:
             metadata[key] = candidate[key]
@@ -538,8 +552,16 @@ def _structural_width_groups_are_config_compatible(
     selected_groups: Sequence[QwenWidthPruningGroup],
     all_groups: Sequence[QwenWidthPruningGroup],
     selected_group_ids: Sequence[str],
+    surviving_layer_indices: Sequence[int] | None = None,
 ) -> bool:
     attention_groups = tuple(group for group in selected_groups if group.kind == "attention_head")
+    mlp_groups = tuple(group for group in selected_groups if group.kind == "mlp_intermediate_channel")
+    if mlp_groups and not _selected_mlp_groups_are_global_uniform(
+        model,
+        mlp_groups,
+        surviving_layer_indices=surviving_layer_indices,
+    ):
+        return False
     if not attention_groups:
         return True
     layer_count = _qwen_layer_count(model)
@@ -559,6 +581,38 @@ def _structural_width_groups_are_config_compatible(
     )
 
 
+def _selected_mlp_groups_are_global_uniform(
+    model: Any,
+    selected_groups: Sequence[QwenWidthPruningGroup],
+    surviving_layer_indices: Sequence[int] | None = None,
+) -> bool:
+    surviving_layers = (
+        tuple(int(layer) for layer in surviving_layer_indices)
+        if surviving_layer_indices is not None
+        else tuple(range(_qwen_layer_count(model)))
+    )
+    if not surviving_layers:
+        return False
+    surviving_layer_set = set(surviving_layers)
+    removed_channels_by_layer = {layer: 0 for layer in surviving_layers}
+    for group in selected_groups:
+        if group.layer_index not in surviving_layer_set:
+            continue
+        if group.layer_index not in removed_channels_by_layer:
+            return False
+        removed_channels_by_layer[group.layer_index] += max(1, len(tuple(group.channel_indices)))
+    counts = set(removed_channels_by_layer.values())
+    return len(counts) == 1 and next(iter(counts)) > 0
+
+
+def _surviving_layer_indices_after_depth(model: Any, depth_layers: Sequence[int]) -> tuple[int, ...]:
+    layer_count = _qwen_layer_count(model)
+    if layer_count <= 0:
+        return ()
+    removed = {int(index) for index in depth_layers}
+    return tuple(index for index in range(layer_count) if index not in removed)
+
+
 def _qwen_layer_count(model: Any) -> int:
     config = getattr(model, "config", None)
     configured = getattr(config, "num_hidden_layers", None)
@@ -574,6 +628,7 @@ def _apply_structural_width_surgery(
     model: Any,
     group_map: QwenWidthPruningGroupMap,
     width_group_ids: Sequence[str],
+    surviving_layer_indices: Sequence[int] | None = None,
 ) -> dict[str, object]:
     groups_by_id = {group.group_id: group for group in group_map.groups}
     missing = tuple(group_id for group_id in width_group_ids if group_id not in groups_by_id)
@@ -604,7 +659,12 @@ def _apply_structural_width_surgery(
         else:
             raise ValueError(f"unsupported structural width axis {operation['axis']!r} for {module_name}")
     _update_attention_head_metadata(modules, selected_groups, prunable_kv_keys)
-    _update_config_for_structural_width_surgery(model, modules, module_changes)
+    _update_config_for_structural_width_surgery(
+        model,
+        modules,
+        module_changes,
+        surviving_layer_indices=surviving_layer_indices,
+    )
     changes = [
         _group_surgery_record(group, _module_changes_for_group(group, module_changes, prunable_kv_keys))
         for group in selected_groups
@@ -642,10 +702,14 @@ def prepare_qwen_candidate_model_for_structural_reload(model: Any, candidate_dir
 
     metadata = _read_candidate_pruning_metadata(Path(candidate_dir))
     pruning = dict(metadata.get("pruning", {}))
+    depth_layers = tuple(int(index) for index in pruning.get("depth_layers", ()) or ())
     width_surgery = pruning.get("width_surgery")
     if isinstance(width_surgery, Mapping) and pruning.get("width_materialization") == "structural_tensor_surgery":
-        _apply_manifest_structural_width_surgery(model, width_surgery)
-    depth_layers = tuple(int(index) for index in pruning.get("depth_layers", ()) or ())
+        _apply_manifest_structural_width_surgery(
+            model,
+            width_surgery,
+            surviving_layer_indices=_surviving_layer_indices_after_depth(model, depth_layers),
+        )
     if depth_layers:
         _apply_depth_materialization(model, depth_layers)
 
@@ -664,7 +728,11 @@ def _read_candidate_pruning_metadata(candidate_dir: Path) -> dict[str, object]:
     return {}
 
 
-def _apply_manifest_structural_width_surgery(model: Any, width_surgery: Mapping[str, object]) -> None:
+def _apply_manifest_structural_width_surgery(
+    model: Any,
+    width_surgery: Mapping[str, object],
+    surviving_layer_indices: Sequence[int] | None = None,
+) -> None:
     groups = tuple(group for group in width_surgery.get("groups", ()) if isinstance(group, Mapping))
     modules = dict(model.named_modules())
     module_operations: dict[str, dict[str, object]] = {}
@@ -689,7 +757,12 @@ def _apply_manifest_structural_width_surgery(model: Any, width_surgery: Mapping[
         elif operation["axis"] == "in_features":
             module_changes[module_name] = _prune_linear_in_features(module, module_name, removed_indices)
     _update_attention_head_metadata_from_surgery_manifest(modules, groups)
-    _update_config_for_structural_width_surgery(model, modules, module_changes)
+    _update_config_for_structural_width_surgery(
+        model,
+        modules,
+        module_changes,
+        surviving_layer_indices=surviving_layer_indices,
+    )
 
 
 def _update_attention_head_metadata_from_surgery_manifest(modules: Mapping[str, Any], groups: Sequence[Mapping[str, object]]) -> None:
@@ -963,15 +1036,28 @@ def _update_config_for_structural_width_surgery(
     model: Any,
     modules: Mapping[str, Any],
     module_changes: Mapping[str, Mapping[str, object]],
+    surviving_layer_indices: Sequence[int] | None = None,
 ) -> None:
     config = getattr(model, "config", None)
     if config is None:
         return
+    if any(".mlp." in module_name for module_name in module_changes):
+        intermediate_sizes = _mlp_intermediate_sizes_by_layer(
+            modules,
+            surviving_layer_indices=surviving_layer_indices,
+        )
+        unique_sizes = sorted(set(intermediate_sizes.values()))
+        if len(unique_sizes) > 1:
+            observed = ", ".join(
+                f"layer{layer}={size}" for layer, size in sorted(intermediate_sizes.items())[:16]
+            )
+            raise ValueError(
+                "structural MLP width surgery requires a uniform global intermediate_size across all layers; "
+                f"observed {observed}"
+            )
+        if unique_sizes and hasattr(config, "intermediate_size"):
+            setattr(config, "intermediate_size", int(unique_sizes[0]))
     for module_name in module_changes:
-        if module_name.endswith("mlp.gate_proj"):
-            module = modules.get(module_name)
-            if module is not None and hasattr(config, "intermediate_size"):
-                setattr(config, "intermediate_size", int(getattr(module, "out_features")))
         if module_name.endswith("self_attn.q_proj"):
             attention_module = modules.get(module_name.rsplit(".", 1)[0])
             for attr in ("num_attention_heads", "num_heads"):
@@ -982,6 +1068,54 @@ def _update_config_for_structural_width_surgery(
             attention_module = modules.get(module_name.rsplit(".", 1)[0])
             if attention_module is not None and hasattr(attention_module, "num_key_value_heads") and hasattr(config, "num_key_value_heads"):
                 setattr(config, "num_key_value_heads", max(1, int(getattr(attention_module, "num_key_value_heads"))))
+
+
+def _mlp_intermediate_sizes_by_layer(
+    modules: Mapping[str, Any],
+    surviving_layer_indices: Sequence[int] | None = None,
+) -> dict[int, int]:
+    surviving_layer_set = (
+        {int(layer) for layer in surviving_layer_indices}
+        if surviving_layer_indices is not None
+        else None
+    )
+    layer_sizes: dict[int, dict[str, int]] = {}
+    for module_name, module in modules.items():
+        if ".mlp." not in module_name:
+            continue
+        layer_index = _module_layer_index(module_name)
+        if layer_index is None:
+            continue
+        if surviving_layer_set is not None and layer_index not in surviving_layer_set:
+            continue
+        if module_name.endswith("mlp.gate_proj") and hasattr(module, "out_features"):
+            layer_sizes.setdefault(layer_index, {})["gate"] = int(getattr(module, "out_features"))
+        elif module_name.endswith("mlp.up_proj") and hasattr(module, "out_features"):
+            layer_sizes.setdefault(layer_index, {})["up"] = int(getattr(module, "out_features"))
+        elif module_name.endswith("mlp.down_proj") and hasattr(module, "in_features"):
+            layer_sizes.setdefault(layer_index, {})["down"] = int(getattr(module, "in_features"))
+    intermediate_sizes: dict[int, int] = {}
+    for layer_index, sizes in sorted(layer_sizes.items()):
+        present_sizes = set(sizes.values())
+        if len(present_sizes) > 1:
+            raise ValueError(
+                "structural MLP width surgery produced inconsistent MLP module shapes within "
+                f"layer {layer_index}: {sizes}"
+            )
+        if present_sizes:
+            intermediate_sizes[layer_index] = int(next(iter(present_sizes)))
+    return intermediate_sizes
+
+
+def _module_layer_index(module_name: str) -> int | None:
+    parts = module_name.split(".")
+    for index, part in enumerate(parts[:-1]):
+        if part == "layers" and index + 1 < len(parts):
+            try:
+                return int(parts[index + 1])
+            except ValueError:
+                return None
+    return None
 
 
 def _module_changes_for_group(
