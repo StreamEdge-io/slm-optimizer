@@ -27,10 +27,10 @@ The validation script confirmed:
 
 - DCGM Exporter service exists in namespace `gpu-operator`
 - DCGM Exporter endpoint exposes port `9400`
-- `/metrics` contains `DCGM_FI_DEV_GPU_UTIL` and `DCGM_FI_DEV_FB_USED`
+- `/metrics` contains `DCGM_FI_DEV_GPU_UTIL`, `DCGM_FI_DEV_FB_USED`, `DCGM_FI_DEV_GPU_TEMP`, and `DCGM_FI_DEV_POWER_USAGE`
 - Prometheus target for DCGM Exporter is `up`
-- Prometheus instant queries for `DCGM_FI_DEV_GPU_UTIL` and `DCGM_FI_DEV_FB_USED` return series with pod labels
+- Prometheus instant queries for utilization, framebuffer, temperature, and power return series with pod labels
 
 ## Grafana validation
 
-The committed Grafana dashboard ConfigMap is labeled for the kube-prometheus-stack sidecar and was discovered through the Grafana API as dashboard `Toaster DCGM GPU Metrics`. The panel legends use `namespace` and `pod` labels to expose pod-level GPU metric series.
+The committed Grafana dashboard ConfigMap is labeled for the kube-prometheus-stack sidecar and was discovered through the Grafana API as dashboard `Toaster DCGM GPU Metrics`. The panel legends use `namespace` and `pod` labels to expose pod-level GPU utilization, framebuffer, temperature, and wattage series.

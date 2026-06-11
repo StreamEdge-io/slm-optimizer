@@ -37,8 +37,8 @@ K3S_DCGM_EVIDENCE_DIR=/tmp/slm-optimizer-dcgm-evidence \
 Expected results:
 
 - DCGM Exporter service has endpoint `9400`
-- `/metrics` includes `DCGM_FI_DEV_GPU_UTIL` and `DCGM_FI_DEV_FB_USED`
+- `/metrics` includes `DCGM_FI_DEV_GPU_UTIL`, `DCGM_FI_DEV_FB_USED`, `DCGM_FI_DEV_GPU_TEMP`, and `DCGM_FI_DEV_POWER_USAGE`
 - Prometheus `serviceMonitorSelector.matchLabels.release` is `kube-prometheus-stack`
 - Prometheus target for DCGM Exporter is `up`
-- Prometheus queries for `DCGM_FI_DEV_GPU_UTIL` and `DCGM_FI_DEV_FB_USED` return series
-- Grafana discovers dashboard `Toaster DCGM GPU Metrics`, whose panels render GPU metrics by `namespace`/`pod` label
+- Prometheus queries for utilization, framebuffer, temperature, and power return series
+- Grafana discovers dashboard `Toaster DCGM GPU Metrics`, whose panels render utilization, framebuffer, temperature, and wattage by `namespace`/`pod` label

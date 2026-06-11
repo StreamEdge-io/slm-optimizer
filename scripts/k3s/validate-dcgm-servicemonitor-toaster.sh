@@ -62,6 +62,8 @@ prometheus_log="$(mktemp)"
 dcgm_metrics="$(mktemp)"
 gpu_util_query="$(mktemp)"
 fb_used_query="$(mktemp)"
+gpu_temp_query="$(mktemp)"
+power_usage_query="$(mktemp)"
 targets_json="$(mktemp)"
 grafana_json="$(mktemp)"
 
@@ -73,10 +75,10 @@ kubectl -n "$monitoring_namespace" port-forward svc/"$release"-prometheus 19090:
   >"$prometheus_log" 2>&1 &
 prometheus_pid="$!"
 
-trap 'kill "$dcgm_pid" "$prometheus_pid" >/dev/null 2>&1 || true; rm -f "$dcgm_log" "$prometheus_log" "$dcgm_metrics" "$gpu_util_query" "$fb_used_query" "$targets_json" "$grafana_json"' EXIT
+trap 'kill "$dcgm_pid" "$prometheus_pid" >/dev/null 2>&1 || true; rm -f "$dcgm_log" "$prometheus_log" "$dcgm_metrics" "$gpu_util_query" "$fb_used_query" "$gpu_temp_query" "$power_usage_query" "$targets_json" "$grafana_json"' EXIT
 
 wait_for_url "http://127.0.0.1:19400/metrics" "$dcgm_metrics" "$dcgm_log" "DCGM Exporter metrics"
-run grep -E '^(DCGM_FI_DEV_GPU_UTIL|DCGM_FI_DEV_FB_USED)' "$dcgm_metrics"
+run grep -E '^(DCGM_FI_DEV_GPU_UTIL|DCGM_FI_DEV_FB_USED|DCGM_FI_DEV_GPU_TEMP|DCGM_FI_DEV_POWER_USAGE)' "$dcgm_metrics"
 
 wait_for_ready "http://127.0.0.1:19090/-/ready" "$prometheus_log" "Prometheus readiness"
 
@@ -107,11 +109,23 @@ run curl -fsS -G -o "$gpu_util_query" \
 run curl -fsS -G -o "$fb_used_query" \
   --data-urlencode "query=DCGM_FI_DEV_FB_USED" \
   "http://127.0.0.1:19090/api/v1/query"
-run python3 - "$gpu_util_query" "$fb_used_query" <<'PY'
+run curl -fsS -G -o "$gpu_temp_query" \
+  --data-urlencode "query=DCGM_FI_DEV_GPU_TEMP" \
+  "http://127.0.0.1:19090/api/v1/query"
+run curl -fsS -G -o "$power_usage_query" \
+  --data-urlencode "query=DCGM_FI_DEV_POWER_USAGE" \
+  "http://127.0.0.1:19090/api/v1/query"
+run python3 - "$gpu_util_query" "$fb_used_query" "$gpu_temp_query" "$power_usage_query" <<'PY'
 import json
 import sys
 
-for path, metric in zip(sys.argv[1:], ["DCGM_FI_DEV_GPU_UTIL", "DCGM_FI_DEV_FB_USED"]):
+metrics = [
+    "DCGM_FI_DEV_GPU_UTIL",
+    "DCGM_FI_DEV_FB_USED",
+    "DCGM_FI_DEV_GPU_TEMP",
+    "DCGM_FI_DEV_POWER_USAGE",
+]
+for path, metric in zip(sys.argv[1:], metrics):
     with open(path, encoding="utf-8") as handle:
         result = json.load(handle)["data"]["result"]
     print(f"{metric} series: {len(result)}")
@@ -130,10 +144,10 @@ grafana_log="$(mktemp)"
 kubectl -n "$monitoring_namespace" port-forward svc/"$release"-grafana 13000:80 \
   >"$grafana_log" 2>&1 &
 grafana_pid="$!"
-trap 'kill "$dcgm_pid" "$prometheus_pid" "$grafana_pid" >/dev/null 2>&1 || true; rm -f "$dcgm_log" "$prometheus_log" "$grafana_log" "$dcgm_metrics" "$gpu_util_query" "$fb_used_query" "$targets_json" "$grafana_json"' EXIT
+trap 'kill "$dcgm_pid" "$prometheus_pid" "$grafana_pid" >/dev/null 2>&1 || true; rm -f "$dcgm_log" "$prometheus_log" "$grafana_log" "$dcgm_metrics" "$gpu_util_query" "$fb_used_query" "$gpu_temp_query" "$power_usage_query" "$targets_json" "$grafana_json"' EXIT
 
 grafana_health="$(mktemp)"
-trap 'kill "$dcgm_pid" "$prometheus_pid" "$grafana_pid" >/dev/null 2>&1 || true; rm -f "$dcgm_log" "$prometheus_log" "$grafana_log" "$dcgm_metrics" "$gpu_util_query" "$fb_used_query" "$targets_json" "$grafana_json" "$grafana_health"' EXIT
+trap 'kill "$dcgm_pid" "$prometheus_pid" "$grafana_pid" >/dev/null 2>&1 || true; rm -f "$dcgm_log" "$prometheus_log" "$grafana_log" "$dcgm_metrics" "$gpu_util_query" "$fb_used_query" "$gpu_temp_query" "$power_usage_query" "$targets_json" "$grafana_json" "$grafana_health"' EXIT
 wait_for_url "http://127.0.0.1:13000/api/health" "$grafana_health" "$grafana_log" "Grafana readiness"
 
 echo
