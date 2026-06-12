@@ -1354,7 +1354,7 @@ data:
             "x": 16,
             "y": 162
           },
-          "id": 51,
+          "id": 52,
           "targets": [
             {
               "expr": "slm_qwen_optimizer_search_latency_skipped_total",
@@ -1419,6 +1419,54 @@ data:
           ],
           "title": "Search Worker Density By GPU",
           "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 0,
+            "y": 174
+          },
+          "id": 51,
+          "targets": [
+            {
+              "expr": "slm_qwen_optimizer_benchmark_equivalence_equivalent",
+              "legendFormat": "equivalent",
+              "refId": "A"
+            },
+            {
+              "expr": "slm_qwen_optimizer_benchmark_equivalence_checked_candidates",
+              "legendFormat": "checked",
+              "refId": "B"
+            },
+            {
+              "expr": "slm_qwen_optimizer_benchmark_equivalence_mismatches",
+              "legendFormat": "mismatches",
+              "refId": "C"
+            },
+            {
+              "expr": "slm_qwen_optimizer_benchmark_equivalence_missing_contracts",
+              "legendFormat": "missing contracts",
+              "refId": "D"
+            },
+            {
+              "expr": "slm_qwen_optimizer_benchmark_equivalence_baseline_parallel_mismatches",
+              "legendFormat": "baseline worker mismatches",
+              "refId": "E"
+            }
+          ],
+          "title": "Benchmark Equivalence Contract",
+          "type": "stat"
         }
       ],
       "refresh": "30s",

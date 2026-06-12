@@ -238,6 +238,7 @@ class QwenMultiObjectiveConfig:
     benchmark_iterations: int = 3
     benchmark_max_new_tokens: int = 16
     benchmark_torch_dtype: str = "auto"
+    save_baseline_artifact: bool = False
     search_benchmark_iterations: int | None = None
     search_benchmark_warmup_iterations: int | None = None
     search_benchmark_max_new_tokens: int | None = None
@@ -393,6 +394,7 @@ class QwenMultiObjectiveTrialResult:
     mlflow_run_id: str | None = None
     recipe: Mapping[str, object] = field(default_factory=dict)
     metrics: Mapping[str, float] = field(default_factory=dict)
+    benchmark_contract: Mapping[str, object] = field(default_factory=dict)
     failure_modes: tuple[str, ...] = ()
     failure_details: Mapping[str, object] = field(default_factory=dict)
     architecture_hash: str = ""
@@ -425,6 +427,7 @@ class QwenMultiObjectiveTrialResult:
             "mlflow_run_id": self.mlflow_run_id,
             "recipe": dict(self.recipe),
             "metrics": dict(self.metrics),
+            "benchmark_contract": dict(self.benchmark_contract),
             "failure_modes": list(self.failure_modes),
             "failure_details": dict(self.failure_details),
             "architecture_hash": self.architecture_hash,
@@ -511,6 +514,7 @@ class QwenMultiObjectiveReport:
     width_pruning_group_map_hash: str | None = None
     checkpoint_materializations: tuple[QwenCheckpointMaterializationRecord, ...] = ()
     baseline_metrics: Mapping[str, float] = field(default_factory=dict)
+    baseline_benchmark_contract: Mapping[str, object] = field(default_factory=dict)
     model_id: str = ""
     mlflow_experiment_name: str = ""
     image_reference: str = ""
@@ -618,7 +622,9 @@ class QwenMultiObjectiveReport:
             "runtime_environment": dict(self.runtime_environment),
             "checkpoint_materializations": [checkpoint.to_dict() for checkpoint in self.checkpoint_materializations],
             "baseline_metrics": dict(self.baseline_metrics),
+            "baseline_benchmark_contract": dict(self.baseline_benchmark_contract),
             "baseline_performance_summary": _baseline_performance_summary(self.baseline_metrics),
+            "benchmark_equivalence_summary": _benchmark_equivalence_summary(self),
             "finalist_performance_summary": _finalist_performance_summary(self),
             "structural_materialization_validation_summary": _structural_materialization_validation_summary(self),
             "finalist_failure_summary": _finalist_failure_summary(self),
@@ -674,6 +680,7 @@ def run_qwen_multi_objective_optimization(
     _ensure_min_free_disk(run_config.output_dir, run_config.min_free_disk_gb)
     _emit_optimizer_stage("baseline_evaluation", "start", run_config)
     baseline_metrics = _run_baseline_evaluation(run_config, tinybenchmarks_runner)
+    baseline_benchmark_contract = _read_baseline_benchmark_contract(run_config.output_dir / "baseline")
     _emit_optimizer_stage("baseline_evaluation", "complete", run_config)
     _emit_optimizer_stage("width_group_discovery", "start", run_config)
     resident_quality_evaluator: QwenResidentQualityEvaluator | _ResidentQualityEvaluatorInitFailure | None = None
@@ -835,6 +842,7 @@ def run_qwen_multi_objective_optimization(
         width_pruning_group_map_hash=run_config.width_pruning_group_map_hash,
         checkpoint_materializations=tuple(checkpoint_state.records),
         baseline_metrics=baseline_metrics,
+        baseline_benchmark_contract=baseline_benchmark_contract,
         model_id=run_config.model_id,
         mlflow_experiment_name=run_config.mlflow_experiment_name,
         image_reference=_runtime_image_reference(),
@@ -864,6 +872,7 @@ def run_qwen_multi_objective_optimization(
         trials=ranked,
     )
     report = replace(report, exit_decision=_optimizer_exit_decision(report).to_dict())
+    _emit_benchmark_equivalence_events(run_config, _benchmark_equivalence_summary(report))
     _write_reports(run_config.output_dir, report, pareto_front)
     _log_report_summary_to_mlflow(run_config, report)
     _emit_optimizer_stage("reporting", "complete", run_config, completed_count=report.completed_count, failed_count=report.failed_count)
@@ -1979,6 +1988,7 @@ def run_qwen_multi_objective_trial(
             mlflow_run_id=mlflow_run_id,
             recipe=recipe,
             metrics=metrics,
+            benchmark_contract=dict(getattr(benchmark, "benchmark_contract", {}) or {}),
             architecture_hash=str(architecture["hash"]),
             architecture_hash_suffix=str(architecture["hash_suffix"]),
             architecture_descriptor=dict(architecture["descriptor"]),
@@ -2595,6 +2605,7 @@ def _run_baseline_worker(
     if benchmark_report.failed_count:
         raise RuntimeError(";".join(benchmark_report.candidates[0].failure_modes))
     benchmark = benchmark_report.candidates[0]
+    contract = dict(getattr(benchmark, "benchmark_contract", {}) or {})
     metrics.update(
         {
             "latency_p50_seconds": benchmark.latency_p50_seconds,
@@ -2607,6 +2618,9 @@ def _run_baseline_worker(
             "gpu_memory_generation_peak_delta_mb": benchmark.gpu_memory_generation_peak_delta_mb,
             "gpu_memory_reserved_mb": benchmark.gpu_memory_reserved_mb,
             "load_time_seconds": benchmark.load_time_seconds,
+            "benchmark_max_new_tokens": float(contract.get("max_new_tokens", 0.0) or 0.0),
+            "benchmark_iterations": float(contract.get("benchmark_iterations", 0.0) or 0.0),
+            "benchmark_warmup_iterations": float(contract.get("warmup_iterations", 0.0) or 0.0),
         }
     )
     metrics.update({key.removeprefix("baseline."): value for key, value in quality_metrics.items() if key.startswith("baseline.")})
@@ -2722,6 +2736,7 @@ def _trial_result_from_worker_payload(payload: Mapping[str, object]) -> QwenMult
             data["params"][key] = tuple(data["params"][key])
     data["recipe"] = dict(data.get("recipe", {}))
     data["metrics"] = {str(key): float(value) for key, value in dict(data.get("metrics", {})).items()}
+    data["benchmark_contract"] = dict(data.get("benchmark_contract", {}))
     data["failure_modes"] = tuple(data.get("failure_modes", ()))
     data["failure_details"] = dict(data.get("failure_details", {}))
     data["architecture_descriptor"] = dict(data.get("architecture_descriptor", {}))
@@ -3496,6 +3511,7 @@ def _benchmark_materialized_lean_calibration_candidate(
             artifact_uri=artifact_uri,
             mlflow_run_id=mlflow_run_id or result.mlflow_run_id,
             metrics=metrics,
+            benchmark_contract=dict(getattr(benchmark, "benchmark_contract", {}) or {}),
         )
     except Exception as exc:
         failure_modes.append(str(exc))
@@ -4105,12 +4121,18 @@ def _run_baseline_evaluation(
         metrics["baseline.quality.failed"] = 1.0
 
     baseline_materialization_report = baseline_dir / "baseline-materialization-report.json"
+    baseline_candidate_dir = config.model_id
+    baseline_artifact_saved = False
+    if config.save_baseline_artifact:
+        baseline_candidate_dir = str(_save_baseline_artifact(config, baseline_dir / "baseline-original-artifact"))
+        baseline_artifact_saved = True
     baseline_materialization_report.write_text(
         json.dumps(
             {
                 "schema_version": "qwen-baseline-materialization-report-v1",
                 "run_id": f"{config.run_id}-baseline",
                 "model_id": config.model_id,
+                "baseline_artifact_saved": baseline_artifact_saved,
                 "source_quality_run_id": f"{config.run_id}-baseline",
                 "materialized_count": 1,
                 "skipped_count": 0,
@@ -4118,8 +4140,8 @@ def _run_baseline_evaluation(
                 "candidates": [
                     {
                         "candidate_id": "baseline-original",
-                        "candidate_dir": config.model_id,
-                        "artifact_uri": config.model_id,
+                        "candidate_dir": baseline_candidate_dir,
+                        "artifact_uri": baseline_candidate_dir,
                         "quality": {
                             "heldout_loss": metrics.get("baseline.heldout_loss", 0.0),
                             "perplexity": metrics.get("baseline.perplexity", 0.0),
@@ -4185,6 +4207,7 @@ def _run_baseline_evaluation(
         if benchmark_report.failed_count:
             raise RuntimeError(";".join(benchmark_report.candidates[0].failure_modes))
         benchmark = benchmark_report.candidates[0]
+        contract = dict(getattr(benchmark, "benchmark_contract", {}) or {})
         metrics.update(
             {
                 "baseline.latency_p50_seconds": benchmark.latency_p50_seconds,
@@ -4197,6 +4220,9 @@ def _run_baseline_evaluation(
                 "baseline.gpu_memory_generation_peak_delta_mb": benchmark.gpu_memory_generation_peak_delta_mb,
                 "baseline.gpu_memory_reserved_mb": benchmark.gpu_memory_reserved_mb,
                 "baseline.load_time_seconds": benchmark.load_time_seconds,
+                "baseline.benchmark_max_new_tokens": float(contract.get("max_new_tokens", 0.0) or 0.0),
+                "baseline.benchmark_iterations": float(contract.get("benchmark_iterations", 0.0) or 0.0),
+                "baseline.benchmark_warmup_iterations": float(contract.get("warmup_iterations", 0.0) or 0.0),
             }
         )
     except Exception:
@@ -4205,6 +4231,27 @@ def _run_baseline_evaluation(
     _write_baseline_report(baseline_dir, metrics)
     _log_baseline_to_mlflow(config, metrics)
     return metrics
+
+
+def _save_baseline_artifact(config: QwenMultiObjectiveConfig, artifact_dir: Path) -> Path:
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    tokenizer_cls, model_cls, _torch = _require_hf_runtime()
+    tokenizer = tokenizer_cls.from_pretrained(
+        config.model_id,
+        local_files_only=config.local_files_only,
+        trust_remote_code=True,
+    )
+    try:
+        model = model_cls.from_pretrained(
+            config.model_id,
+            local_files_only=config.local_files_only,
+            trust_remote_code=True,
+        )
+    except TypeError:
+        model = model_cls.from_pretrained(config.model_id, local_files_only=config.local_files_only)
+    tokenizer.save_pretrained(artifact_dir)
+    model.save_pretrained(artifact_dir)
+    return artifact_dir
 
 
 def _run_parallel_baseline_workers(
@@ -4272,6 +4319,9 @@ def _merge_parallel_baseline_metrics(worker_metrics: Sequence[tuple[str, Mapping
     model_load_delta_memory: list[float] = []
     generation_peak_delta_memory: list[float] = []
     reserved_memory: list[float] = []
+    benchmark_max_new_tokens: list[float] = []
+    benchmark_iterations: list[float] = []
+    benchmark_warmup_iterations: list[float] = []
 
     for gpu_device, metrics in worker_metrics:
         token = _safe_metric_key(_safe_evidence_token(gpu_device))
@@ -4292,6 +4342,9 @@ def _merge_parallel_baseline_metrics(worker_metrics: Sequence[tuple[str, Mapping
         _append_positive(metrics.get("gpu_memory_model_load_delta_mb"), model_load_delta_memory)
         _append_positive(metrics.get("gpu_memory_generation_peak_delta_mb"), generation_peak_delta_memory)
         _append_positive(metrics.get("gpu_memory_reserved_mb"), reserved_memory)
+        _append_positive(metrics.get("benchmark_max_new_tokens"), benchmark_max_new_tokens)
+        _append_positive(metrics.get("benchmark_iterations"), benchmark_iterations)
+        _append_positive(metrics.get("benchmark_warmup_iterations"), benchmark_warmup_iterations)
 
     for key, values in tinybench_by_key.items():
         merged[f"baseline.{key}"] = round(sum(values) / len(values), 6)
@@ -4329,6 +4382,12 @@ def _merge_parallel_baseline_metrics(worker_metrics: Sequence[tuple[str, Mapping
         merged["baseline.gpu_memory_generation_peak_delta_mb"] = round(max(generation_peak_delta_memory), 6)
     if reserved_memory:
         merged["baseline.gpu_memory_reserved_mb"] = round(max(reserved_memory), 6)
+    if benchmark_max_new_tokens:
+        merged["baseline.benchmark_max_new_tokens"] = round(max(benchmark_max_new_tokens), 6)
+    if benchmark_iterations:
+        merged["baseline.benchmark_iterations"] = round(max(benchmark_iterations), 6)
+    if benchmark_warmup_iterations:
+        merged["baseline.benchmark_warmup_iterations"] = round(max(benchmark_warmup_iterations), 6)
     return merged
 
 
@@ -4346,6 +4405,141 @@ def _write_baseline_report(output_dir: Path, metrics: Mapping[str, float]) -> No
         json.dumps({"schema_version": "qwen-baseline-report-v1", "metrics": dict(metrics)}, indent=2, sort_keys=True),
         encoding="utf-8",
     )
+
+
+BENCHMARK_EQUIVALENCE_FIELDS = (
+    "prompt_hash",
+    "prompt_count",
+    "max_new_tokens",
+    "warmup_iterations",
+    "benchmark_iterations",
+    "requested_torch_dtype",
+    "resolved_torch_dtype",
+    "device",
+    "tokenizer_padding_side",
+    "generation_kwargs",
+    "latency_semantics",
+)
+
+
+def _read_baseline_benchmark_contract(baseline_dir: Path) -> dict[str, object]:
+    report_paths = sorted(baseline_dir.glob("benchmark*/qwen-candidate-benchmark-report.json"))
+    contracts: list[dict[str, object]] = []
+    for report_path in report_paths:
+        try:
+            payload = json.loads(report_path.read_text(encoding="utf-8"))
+            candidates = list(payload.get("candidates", ()))
+            if not candidates:
+                continue
+            contract = dict(candidates[0].get("benchmark_contract", {}) or {})
+            if contract:
+                contract["source_report_path"] = str(report_path)
+                contracts.append(contract)
+        except Exception:
+            continue
+    if not contracts:
+        return {}
+    baseline = dict(contracts[0])
+    mismatched_workers = sum(
+        1 for contract in contracts[1:] if _contract_mismatches(baseline, contract, BENCHMARK_EQUIVALENCE_FIELDS)
+    )
+    baseline["parallel_baseline_contract_count"] = len(contracts)
+    baseline["parallel_baseline_contract_mismatch_count"] = mismatched_workers
+    baseline["parallel_baseline_contract_sources"] = [str(contract.get("source_report_path", "")) for contract in contracts]
+    return baseline
+
+
+def _contract_mismatches(
+    expected: Mapping[str, object],
+    actual: Mapping[str, object],
+    fields: Sequence[str],
+) -> list[dict[str, object]]:
+    mismatches: list[dict[str, object]] = []
+    for field_name in fields:
+        expected_value = expected.get(field_name)
+        actual_value = actual.get(field_name)
+        if expected_value != actual_value:
+            mismatches.append({"field": field_name, "baseline": expected_value, "candidate": actual_value})
+    return mismatches
+
+
+def _trial_requires_benchmark_equivalence(trial: QwenMultiObjectiveTrialResult) -> bool:
+    return "deployment.latency_p95_seconds" in trial.metrics or bool(trial.benchmark_contract)
+
+
+def _benchmark_equivalence_summary(report: QwenMultiObjectiveReport) -> dict[str, object]:
+    baseline_contract = dict(getattr(report, "baseline_benchmark_contract", {}) or {})
+    rows: list[dict[str, object]] = []
+    mismatch_count = 0
+    missing_contract_count = 0
+    for trial in getattr(report, "trials", ()):
+        if not _trial_requires_benchmark_equivalence(trial):
+            continue
+        candidate_contract = dict(trial.benchmark_contract)
+        row: dict[str, object] = {
+            "trial_number": trial.trial_number,
+            "candidate_id": trial.candidate_id,
+            "state": trial.state,
+            "materialized": trial.materialized,
+            "equivalent": True,
+            "mismatches": [],
+        }
+        if not candidate_contract:
+            row["equivalent"] = False
+            row["reason"] = "missing_candidate_contract"
+            missing_contract_count += 1
+        elif not baseline_contract:
+            row["equivalent"] = False
+            row["reason"] = "missing_baseline_contract"
+            missing_contract_count += 1
+        else:
+            mismatches = _contract_mismatches(baseline_contract, candidate_contract, BENCHMARK_EQUIVALENCE_FIELDS)
+            if mismatches:
+                row["equivalent"] = False
+                row["reason"] = "contract_mismatch"
+                row["mismatches"] = mismatches
+                mismatch_count += 1
+        rows.append(row)
+    baseline_parallel_mismatch_count = int(baseline_contract.get("parallel_baseline_contract_mismatch_count", 0) or 0)
+    equivalent = bool(rows) and mismatch_count == 0 and missing_contract_count == 0 and baseline_parallel_mismatch_count == 0
+    if not rows:
+        equivalent = True
+    return {
+        "schema_version": "qwen-benchmark-equivalence-summary-v1",
+        "baseline_contract_available": bool(baseline_contract),
+        "checked_candidate_count": len(rows),
+        "equivalent_candidate_count": sum(1 for row in rows if row["equivalent"]),
+        "mismatch_count": mismatch_count,
+        "missing_contract_count": missing_contract_count,
+        "baseline_parallel_contract_mismatch_count": baseline_parallel_mismatch_count,
+        "equivalent": equivalent,
+        "compared_fields": list(BENCHMARK_EQUIVALENCE_FIELDS),
+        "fail_policy": "fail_on_mismatch_or_missing_deployment_contract",
+        "candidates": rows,
+    }
+
+
+def _emit_benchmark_equivalence_events(config: QwenMultiObjectiveConfig, summary: Mapping[str, object]) -> None:
+    payload = {
+        "event": "qwen_benchmark_equivalence_summary",
+        "run_id": config.run_id,
+        "equivalent": bool(summary.get("equivalent", True)),
+        "checked_candidate_count": int(summary.get("checked_candidate_count", 0) or 0),
+        "mismatch_count": int(summary.get("mismatch_count", 0) or 0),
+        "missing_contract_count": int(summary.get("missing_contract_count", 0) or 0),
+        "baseline_parallel_contract_mismatch_count": int(
+            summary.get("baseline_parallel_contract_mismatch_count", 0) or 0
+        ),
+    }
+    print(json.dumps(payload, sort_keys=True), file=sys.stderr, flush=True)
+    if payload["equivalent"]:
+        return
+    failure_payload = {
+        "event": "qwen_benchmark_equivalence_failure",
+        "run_id": config.run_id,
+        "summary": dict(summary),
+    }
+    print(json.dumps(failure_payload, sort_keys=True), file=sys.stderr, flush=True)
 
 
 def _metrics_with_baseline_deltas(
@@ -4394,6 +4588,7 @@ def _candidate_materialization_metrics(candidate_manifest: object) -> dict[str, 
 
 
 def _deployment_benchmark_metrics(benchmark: object) -> dict[str, float]:
+    contract = dict(getattr(benchmark, "benchmark_contract", {}) or {})
     return {
         "deployment.latency_p50_seconds": float(getattr(benchmark, "latency_p50_seconds", 0.0)),
         "deployment.latency_p95_seconds": float(getattr(benchmark, "latency_p95_seconds")),
@@ -4408,6 +4603,9 @@ def _deployment_benchmark_metrics(benchmark: object) -> dict[str, float]:
         ),
         "deployment.gpu_memory_reserved_mb": float(getattr(benchmark, "gpu_memory_reserved_mb", 0.0)),
         "deployment.load_time_seconds": float(getattr(benchmark, "load_time_seconds", 0.0)),
+        "deployment.max_new_tokens": float(contract.get("max_new_tokens", 0.0) or 0.0),
+        "deployment.benchmark_iterations": float(contract.get("benchmark_iterations", 0.0) or 0.0),
+        "deployment.benchmark_warmup_iterations": float(contract.get("warmup_iterations", 0.0) or 0.0),
         "benchmark.latency_p50_seconds": float(getattr(benchmark, "latency_p50_seconds", 0.0)),
         "benchmark.latency_p95_seconds": float(getattr(benchmark, "latency_p95_seconds")),
         "benchmark.tokens_per_second": float(getattr(benchmark, "tokens_per_second", 0.0)),
@@ -4421,6 +4619,9 @@ def _deployment_benchmark_metrics(benchmark: object) -> dict[str, float]:
         ),
         "benchmark.gpu_memory_reserved_mb": float(getattr(benchmark, "gpu_memory_reserved_mb", 0.0)),
         "benchmark.load_time_seconds": float(getattr(benchmark, "load_time_seconds", 0.0)),
+        "benchmark.max_new_tokens": float(contract.get("max_new_tokens", 0.0) or 0.0),
+        "benchmark.iterations": float(contract.get("benchmark_iterations", 0.0) or 0.0),
+        "benchmark.warmup_iterations": float(contract.get("warmup_iterations", 0.0) or 0.0),
     }
 
 
@@ -7473,6 +7674,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Torch dtype for baseline and deployment benchmark model loading. Default: auto.",
     )
     parser.add_argument(
+        "--save-baseline-artifact",
+        action="store_true",
+        default=os.environ.get("SLM_QWEN_SAVE_BASELINE_ARTIFACT", "0") == "1",
+        help="Persist a copy of the baseline model artifact before benchmarking. Default: disabled.",
+    )
+    parser.add_argument(
         "--baseline-gpu-devices",
         default=os.environ.get("SLM_QWEN_BASELINE_GPU_DEVICES", ""),
         help="Optional comma-separated GPU identifiers for parallel baseline accuracy and latency benchmarking.",
@@ -7907,6 +8114,7 @@ def main(argv: list[str] | None = None) -> int:
             benchmark_iterations=args.benchmark_iterations,
             benchmark_max_new_tokens=args.benchmark_max_new_tokens,
             benchmark_torch_dtype=args.benchmark_torch_dtype,
+            save_baseline_artifact=args.save_baseline_artifact,
             search_benchmark_iterations=args.search_benchmark_iterations,
             search_benchmark_warmup_iterations=args.search_benchmark_warmup_iterations,
             search_benchmark_max_new_tokens=args.search_benchmark_max_new_tokens,
@@ -8029,6 +8237,9 @@ def _optimizer_exit_decision(report: QwenMultiObjectiveReport) -> QwenOptimizerE
     elif unclassified_failure_count > 0:
         exit_code = 1
         reason = "unclassified_candidate_failures"
+    elif not bool(_benchmark_equivalence_summary(report).get("equivalent", True)):
+        exit_code = 1
+        reason = "benchmark_equivalence_failed"
     elif failed_count > 0:
         reason = "completed_with_classified_candidate_failures"
 
@@ -8401,6 +8612,7 @@ def _log_baseline_to_mlflow(config: QwenMultiObjectiveConfig, metrics: Mapping[s
                 "benchmark_iterations": str(config.benchmark_iterations),
                 "benchmark_max_new_tokens": str(config.benchmark_max_new_tokens),
                 "benchmark_torch_dtype": config.benchmark_torch_dtype,
+                "save_baseline_artifact": str(config.save_baseline_artifact).lower(),
             }
         )
         mlflow.log_metrics(dict(metrics))
@@ -8512,6 +8724,11 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "benchmark_gpu_devices": ",".join(report.benchmark_gpu_devices),
         "benchmark_max_parallelism": str(report.benchmark_max_parallelism),
         "benchmark_torch_dtype": str(report.run_parameters.get("benchmark_torch_dtype", "")),
+        "save_baseline_artifact": str(report.run_parameters.get("save_baseline_artifact", "")).lower(),
+        "baseline_benchmark_contract_prompt_hash": str(report.baseline_benchmark_contract.get("prompt_hash", "")),
+        "baseline_benchmark_contract_resolved_torch_dtype": str(
+            report.baseline_benchmark_contract.get("resolved_torch_dtype", "")
+        ),
         "pareto_finalist_top_k": "" if report.pareto_finalist_top_k is None else str(report.pareto_finalist_top_k),
         "kd_mode": report.kd_mode,
         "kd_epochs": str(report.kd_epochs),
@@ -8610,6 +8827,11 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         params["effective_duration_gate"] = report.effective_duration_gate
     if report.requested_duration_seconds is not None:
         params["requested_duration_seconds"] = str(report.requested_duration_seconds)
+    benchmark_equivalence = _benchmark_equivalence_summary(report)
+    params["benchmark_equivalence.equivalent"] = str(benchmark_equivalence.get("equivalent", True)).lower()
+    params["benchmark_equivalence.compared_fields"] = _mlflow_param_value(
+        benchmark_equivalence.get("compared_fields", ())
+    )
     for trial in report.trials:
         prefix = f"trial.{trial.trial_number}"
         params[f"{prefix}.candidate_id"] = trial.candidate_id
@@ -8624,6 +8846,9 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         params[f"{prefix}.materialized"] = str(trial.materialized).lower()
         params[f"{prefix}.recipe_only"] = str(not trial.materialized).lower()
         params[f"{prefix}.artifact_uri"] = trial.artifact_uri or ""
+        contract = dict(trial.benchmark_contract)
+        params[f"{prefix}.benchmark_contract_prompt_hash"] = str(contract.get("prompt_hash", ""))
+        params[f"{prefix}.benchmark_contract_resolved_torch_dtype"] = str(contract.get("resolved_torch_dtype", ""))
         failure_details = dict(trial.failure_details)
         params[f"{prefix}.failure_classification"] = str(failure_details.get("classification", ""))
     return params
@@ -8639,6 +8864,7 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
     global_mlp_summary = dict(width_filter_summary.get("global_mlp_summary", {}) or {})
     layer_local_summary = dict(width_filter_summary.get("layer_local_attention_summary", {}) or {})
     layer_local_totals = _attention_width_mode_summary_totals(report, "layer_local_structural_attention")
+    benchmark_equivalence = _benchmark_equivalence_summary(report)
     metrics = {
         "summary.trial_count": float(report.trial_count),
         "summary.completed_count": float(report.completed_count),
@@ -8646,6 +8872,17 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
         "summary.exit_code": float(exit_decision.get("exit_code", _optimizer_exit_code(report))),
         "summary.exit_classified_failure_count": float(exit_decision.get("classified_failure_count", 0.0)),
         "summary.exit_unclassified_failure_count": float(exit_decision.get("unclassified_failure_count", 0.0)),
+        "summary.benchmark_equivalence_equivalent": float(bool(benchmark_equivalence.get("equivalent", True))),
+        "summary.benchmark_equivalence_checked_candidate_count": float(
+            benchmark_equivalence.get("checked_candidate_count", 0) or 0
+        ),
+        "summary.benchmark_equivalence_mismatch_count": float(benchmark_equivalence.get("mismatch_count", 0) or 0),
+        "summary.benchmark_equivalence_missing_contract_count": float(
+            benchmark_equivalence.get("missing_contract_count", 0) or 0
+        ),
+        "summary.benchmark_equivalence_baseline_parallel_mismatch_count": float(
+            benchmark_equivalence.get("baseline_parallel_contract_mismatch_count", 0) or 0
+        ),
         "summary.fail_hard_on_candidate_failures": float(report.fail_hard_on_candidate_failures),
         "summary.pruned_count": float(report.pruned_count),
         "summary.unique_candidate_count": float(report.unique_candidate_count),
@@ -9674,6 +9911,7 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "benchmark_iterations": config.benchmark_iterations,
         "benchmark_max_new_tokens": config.benchmark_max_new_tokens,
         "benchmark_torch_dtype": config.benchmark_torch_dtype,
+        "save_baseline_artifact": config.save_baseline_artifact,
         "search_benchmark_iterations": _effective_search_benchmark_iterations(config),
         "search_benchmark_warmup_iterations": _effective_search_benchmark_warmup_iterations(config),
         "search_benchmark_max_new_tokens": _effective_search_benchmark_max_new_tokens(config),
@@ -10030,6 +10268,9 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
         encoding="utf-8",
     )
     _write_width_recipe_bundle_catalog_artifact(output_dir, report)
+    equivalence_by_trial = {
+        int(row["trial_number"]): dict(row) for row in _benchmark_equivalence_summary(report).get("candidates", ())
+    }
     with (output_dir / "qwen-multi-objective-trials.csv").open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(
             handle,
@@ -10096,6 +10337,10 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "deployment_gpu_memory_generation_peak_delta_mb",
                 "deployment_gpu_memory_reserved_mb",
                 "deployment_load_time_seconds",
+                "benchmark_contract_prompt_hash",
+                "benchmark_contract_resolved_torch_dtype",
+                "benchmark_equivalent",
+                "benchmark_equivalence_reason",
                 "width_materialization",
                 "latency_claim_ready",
                 "width_surgery_group_count",
@@ -10114,6 +10359,8 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
         )
         writer.writeheader()
         for trial in report.trials:
+            contract = dict(trial.benchmark_contract)
+            equivalence = equivalence_by_trial.get(trial.trial_number, {})
             writer.writerow(
                 {
                     "trial_number": trial.trial_number,
@@ -10192,6 +10439,10 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     ),
                     "deployment_gpu_memory_reserved_mb": trial.metrics.get("deployment.gpu_memory_reserved_mb", ""),
                     "deployment_load_time_seconds": trial.metrics.get("deployment.load_time_seconds", ""),
+                    "benchmark_contract_prompt_hash": contract.get("prompt_hash", ""),
+                    "benchmark_contract_resolved_torch_dtype": contract.get("resolved_torch_dtype", ""),
+                    "benchmark_equivalent": equivalence.get("equivalent", ""),
+                    "benchmark_equivalence_reason": equivalence.get("reason", ""),
                     "width_materialization": _width_materialization_label(trial.metrics),
                     "latency_claim_ready": trial.metrics.get("materialization.latency_claim_ready", ""),
                     "width_surgery_group_count": trial.metrics.get("materialization.width_surgery_group_count", ""),
@@ -11373,6 +11624,8 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
     adaptive_search = _adaptive_search_weights_summary(report)
     failed_finalists = _finalist_failure_summary(report)
     assessment = _quality_assessment_summary(report)
+    benchmark_equivalence = _benchmark_equivalence_summary(report)
+    baseline_contract = dict(report.baseline_benchmark_contract)
     operational = _operational_summary(report)
     search_throughput = _search_throughput_summary(report)
     search_worker_density = _search_worker_density_rows(report)
@@ -11410,6 +11663,9 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
         f"| search proxy benchmark iterations | {_format_report_value(_search_generation_benchmark_iterations(report))} |",
         f"| search proxy benchmark warmup iterations | {_format_report_value(_search_generation_benchmark_warmup_iterations(report))} |",
         f"| benchmark torch dtype policy | {_format_report_value(report.run_parameters.get('benchmark_torch_dtype'))} |",
+        f"| benchmark resolved torch dtype | {_format_report_value(baseline_contract.get('resolved_torch_dtype'))} |",
+        f"| benchmark prompt hash | {_format_report_value(baseline_contract.get('prompt_hash'))} |",
+        f"| save baseline artifact | {_format_report_value(report.run_parameters.get('save_baseline_artifact'))} |",
         f"| throughput tokens/sec | {_format_report_value(baseline['throughput_tokens_per_second'])} |",
         f"| GPU memory model loaded MB | {_format_report_value(baseline['gpu_memory_model_loaded_mb'])} |",
         f"| GPU memory model load delta MB | {_format_report_value(baseline['gpu_memory_model_load_delta_mb'])} |",
@@ -11418,6 +11674,18 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
         f"| GPU memory reserved MB | {_format_report_value(baseline['gpu_memory_reserved_mb'])} |",
         f"| heldout loss | {_format_report_value(baseline['heldout_loss'])} |",
         f"| perplexity | {_format_report_value(baseline['perplexity'])} |",
+        "",
+        "## Benchmark Equivalence",
+        "",
+        "| Field | Value |",
+        "| --- | --- |",
+        f"| equivalent | {_format_report_value(benchmark_equivalence.get('equivalent'))} |",
+        f"| checked candidates | {_format_report_value(benchmark_equivalence.get('checked_candidate_count'))} |",
+        f"| equivalent candidates | {_format_report_value(benchmark_equivalence.get('equivalent_candidate_count'))} |",
+        f"| contract mismatches | {_format_report_value(benchmark_equivalence.get('mismatch_count'))} |",
+        f"| missing contracts | {_format_report_value(benchmark_equivalence.get('missing_contract_count'))} |",
+        f"| parallel baseline contract mismatches | {_format_report_value(benchmark_equivalence.get('baseline_parallel_contract_mismatch_count'))} |",
+        f"| compared fields | {_format_report_value(benchmark_equivalence.get('compared_fields'))} |",
         "",
         "## Finalists",
         "",
@@ -12567,6 +12835,21 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_exit_unclassified_failures Unclassified failed candidates considered by the exit decision.",
         "# TYPE slm_qwen_optimizer_exit_unclassified_failures gauge",
         f"slm_qwen_optimizer_exit_unclassified_failures {summary_metrics['summary.exit_unclassified_failure_count']}",
+        "# HELP slm_qwen_optimizer_benchmark_equivalence_equivalent Baseline/finalist benchmark contract equivalence flag.",
+        "# TYPE slm_qwen_optimizer_benchmark_equivalence_equivalent gauge",
+        f"slm_qwen_optimizer_benchmark_equivalence_equivalent {summary_metrics['summary.benchmark_equivalence_equivalent']}",
+        "# HELP slm_qwen_optimizer_benchmark_equivalence_checked_candidates Finalist deployment benchmarks checked against the baseline contract.",
+        "# TYPE slm_qwen_optimizer_benchmark_equivalence_checked_candidates gauge",
+        f"slm_qwen_optimizer_benchmark_equivalence_checked_candidates {summary_metrics['summary.benchmark_equivalence_checked_candidate_count']}",
+        "# HELP slm_qwen_optimizer_benchmark_equivalence_mismatches Finalist deployment benchmark contract mismatches.",
+        "# TYPE slm_qwen_optimizer_benchmark_equivalence_mismatches gauge",
+        f"slm_qwen_optimizer_benchmark_equivalence_mismatches {summary_metrics['summary.benchmark_equivalence_mismatch_count']}",
+        "# HELP slm_qwen_optimizer_benchmark_equivalence_missing_contracts Missing baseline or finalist deployment benchmark contracts.",
+        "# TYPE slm_qwen_optimizer_benchmark_equivalence_missing_contracts gauge",
+        f"slm_qwen_optimizer_benchmark_equivalence_missing_contracts {summary_metrics['summary.benchmark_equivalence_missing_contract_count']}",
+        "# HELP slm_qwen_optimizer_benchmark_equivalence_baseline_parallel_mismatches Parallel baseline worker benchmark contract mismatches.",
+        "# TYPE slm_qwen_optimizer_benchmark_equivalence_baseline_parallel_mismatches gauge",
+        f"slm_qwen_optimizer_benchmark_equivalence_baseline_parallel_mismatches {summary_metrics['summary.benchmark_equivalence_baseline_parallel_mismatch_count']}",
         "# HELP slm_qwen_optimizer_pruned Qwen optimizer pruned trials.",
         "# TYPE slm_qwen_optimizer_pruned gauge",
         f"slm_qwen_optimizer_pruned {summary_metrics['summary.pruned_count']}",

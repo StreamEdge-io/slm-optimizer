@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import statistics
 import time
@@ -63,6 +64,7 @@ class QwenCandidateBenchmarkResult:
     quality: Mapping[str, object]
     rank: int | None = None
     mlflow: Mapping[str, object] = field(default_factory=dict)
+    benchmark_contract: Mapping[str, object] = field(default_factory=dict)
     failure_modes: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
@@ -90,6 +92,7 @@ class QwenCandidateBenchmarkResult:
             "quality": dict(self.quality),
             "rank": self.rank,
             "mlflow": dict(self.mlflow),
+            "benchmark_contract": dict(self.benchmark_contract),
             "failure_modes": list(self.failure_modes),
         }
 
@@ -241,6 +244,14 @@ def _benchmark_one_candidate(
         memory_allocated, memory_peak = _gpu_memory_mb(torch, device)
         memory_reserved = _gpu_memory_reserved_mb(torch, device)
         resolved_dtype = _model_parameter_dtype(model)
+        benchmark_contract = _benchmark_contract(
+            config,
+            tokenizer=tokenizer,
+            device=device,
+            requested_torch_dtype=requested_dtype,
+            resolved_torch_dtype=resolved_dtype,
+            generated_tokens=generated_tokens,
+        )
         result = QwenCandidateBenchmarkResult(
             candidate_id=candidate_id,
             candidate_dir=candidate_dir,
@@ -263,6 +274,7 @@ def _benchmark_one_candidate(
             resolved_torch_dtype=resolved_dtype,
             device=device,
             quality=quality,
+            benchmark_contract=benchmark_contract,
         )
     except Exception as exc:  # pragma: no cover - exercised with fake failure paths
         result = QwenCandidateBenchmarkResult(
@@ -287,6 +299,14 @@ def _benchmark_one_candidate(
             resolved_torch_dtype="unknown",
             device=config.device,
             quality=quality,
+            benchmark_contract=_benchmark_contract(
+                config,
+                tokenizer=None,
+                device=config.device,
+                requested_torch_dtype=config.torch_dtype,
+                resolved_torch_dtype="unknown",
+                generated_tokens=0,
+            ),
             failure_modes=(str(exc),),
         )
     mlflow_payload = _log_benchmark_metrics(config, result, candidate)
@@ -315,6 +335,7 @@ def _benchmark_one_candidate(
             quality=result.quality,
             rank=result.rank,
             mlflow=mlflow_payload,
+            benchmark_contract=result.benchmark_contract,
             failure_modes=result.failure_modes,
         )
     return result
@@ -371,6 +392,36 @@ def _generation_kwargs(tokenizer: Any) -> dict[str, int]:
     return {}
 
 
+def _benchmark_contract(
+    config: QwenCandidateBenchmarkConfig,
+    *,
+    tokenizer: Any | None,
+    device: str,
+    requested_torch_dtype: str,
+    resolved_torch_dtype: str,
+    generated_tokens: int,
+) -> dict[str, object]:
+    prompts = tuple(str(prompt) for prompt in config.prompts)
+    prompt_payload = json.dumps(list(prompts), sort_keys=True, separators=(",", ":"))
+    return {
+        "schema_version": "qwen-generation-benchmark-contract-v1",
+        "benchmark_helper": "qwen_candidate_benchmark",
+        "benchmark_report_schema_version": "qwen-candidate-benchmark-report-v1",
+        "prompt_hash": hashlib.sha256(prompt_payload.encode("utf-8")).hexdigest(),
+        "prompt_count": len(prompts),
+        "max_new_tokens": int(config.max_new_tokens),
+        "warmup_iterations": int(config.warmup_iterations),
+        "benchmark_iterations": int(config.benchmark_iterations),
+        "requested_torch_dtype": str(requested_torch_dtype),
+        "resolved_torch_dtype": str(resolved_torch_dtype),
+        "device": str(device),
+        "tokenizer_padding_side": str(getattr(tokenizer, "padding_side", "")) if tokenizer is not None else "",
+        "generation_kwargs": dict(_generation_kwargs(tokenizer)) if tokenizer is not None else {},
+        "generated_tokens": int(generated_tokens),
+        "latency_semantics": "generation_complete",
+    }
+
+
 def _eligible_candidates(report: Mapping[str, object]) -> tuple[list[Mapping[str, object]], list[Mapping[str, object]]]:
     candidates: list[Mapping[str, object]] = []
     skipped: list[Mapping[str, object]] = []
@@ -424,6 +475,7 @@ def _rank_candidates(results: Sequence[QwenCandidateBenchmarkResult]) -> list[Qw
                 quality=result.quality,
                 rank=rank,
                 mlflow=result.mlflow,
+                benchmark_contract=result.benchmark_contract,
                 failure_modes=result.failure_modes,
             )
         )
@@ -442,10 +494,12 @@ def _write_reports(output_dir: Path, report: QwenCandidateBenchmarkReport) -> No
         "tokens_per_second,generated_tokens,gpu_memory_peak_mb,gpu_memory_model_loaded_mb,"
         "gpu_memory_model_load_delta_mb,gpu_memory_generation_peak_delta_mb,gpu_memory_reserved_mb,"
         "gpu_memory_peak_scope,requested_torch_dtype,resolved_torch_dtype,device,load_time_seconds,"
-        "artifact_uri,benchmark_passed,failure_modes"
+        "benchmark_contract_prompt_hash,benchmark_contract_max_new_tokens,benchmark_contract_iterations,"
+        "benchmark_contract_warmup_iterations,artifact_uri,benchmark_passed,failure_modes"
     ]
     for candidate in report.candidates:
         quality = dict(candidate.quality)
+        contract = dict(candidate.benchmark_contract)
         rows.append(
             ",".join(
                 (
@@ -467,6 +521,10 @@ def _write_reports(output_dir: Path, report: QwenCandidateBenchmarkReport) -> No
                     candidate.resolved_torch_dtype,
                     candidate.device,
                     str(candidate.load_time_seconds),
+                    str(contract.get("prompt_hash", "")),
+                    str(contract.get("max_new_tokens", "")),
+                    str(contract.get("benchmark_iterations", "")),
+                    str(contract.get("warmup_iterations", "")),
                     candidate.artifact_uri,
                     str(candidate.benchmark_passed).lower(),
                     "|".join(candidate.failure_modes),
@@ -499,6 +557,7 @@ def _log_benchmark_metrics(
     except ImportError as exc:  # pragma: no cover - optional dependency surface
         raise RuntimeError("install tracking optional dependencies to log Qwen benchmark metrics") from exc
     candidate_run_id = dict(candidate.get("mlflow", {})).get("run_id")
+    contract = dict(result.benchmark_contract)
     mlflow.set_tracking_uri(config.mlflow_tracking_uri)
     mlflow.set_experiment(config.mlflow_experiment_name)
     with mlflow.start_run(run_id=candidate_run_id, run_name=f"{config.run_id}-{result.candidate_id}") as run:
@@ -531,6 +590,13 @@ def _log_benchmark_metrics(
                 "benchmark.resolved_torch_dtype": result.resolved_torch_dtype,
                 "benchmark.device": result.device,
                 "benchmark.gpu_memory_peak_scope": result.gpu_memory_peak_scope,
+                "benchmark.contract.schema_version": str(contract.get("schema_version", "")),
+                "benchmark.contract.prompt_hash": str(contract.get("prompt_hash", "")),
+                "benchmark.contract.prompt_count": str(contract.get("prompt_count", "")),
+                "benchmark.contract.max_new_tokens": str(contract.get("max_new_tokens", "")),
+                "benchmark.contract.iterations": str(contract.get("benchmark_iterations", "")),
+                "benchmark.contract.warmup_iterations": str(contract.get("warmup_iterations", "")),
+                "benchmark.contract.latency_semantics": str(contract.get("latency_semantics", "")),
             }
         )
         mlflow.set_tags(

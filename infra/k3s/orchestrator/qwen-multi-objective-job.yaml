@@ -76,6 +76,10 @@ spec:
               if [[ -n "${SLM_QWEN_BENCHMARK_GPU_DEVICES:-}" ]]; then
                 benchmark_gpu_args+=(--benchmark-gpu-devices "$SLM_QWEN_BENCHMARK_GPU_DEVICES")
               fi
+              baseline_artifact_args=()
+              if [[ "${SLM_QWEN_SAVE_BASELINE_ARTIFACT:-0}" == "1" ]]; then
+                baseline_artifact_args+=(--save-baseline-artifact)
+              fi
               search_gpu_args=()
               if [[ -n "${SLM_QWEN_SEARCH_GPU_DEVICES:-}" ]]; then
                 search_gpu_args+=(--search-gpu-devices "$SLM_QWEN_SEARCH_GPU_DEVICES")
@@ -240,6 +244,7 @@ spec:
                 "${search_gpu_args[@]}" \
                 "${baseline_gpu_args[@]}" \
                 "${benchmark_gpu_args[@]}" \
+                "${baseline_artifact_args[@]}" \
                 "${pareto_finalist_args[@]}" \
                 "${checkpoint_args[@]}" \
                 "${tinybench_args[@]}" \
@@ -394,6 +399,8 @@ spec:
               value: "__BENCHMARK_MAX_NEW_TOKENS__"
             - name: SLM_QWEN_BENCHMARK_TORCH_DTYPE
               value: "__BENCHMARK_TORCH_DTYPE__"
+            - name: SLM_QWEN_SAVE_BASELINE_ARTIFACT
+              value: "__SAVE_BASELINE_ARTIFACT__"
             - name: SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS
               value: "__SEARCH_BENCHMARK_ITERATIONS__"
             - name: SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS
