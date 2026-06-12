@@ -513,6 +513,7 @@ class QwenMultiObjectiveReport:
     width_pruning_group_map_path: str | None = None
     width_pruning_group_map_hash: str | None = None
     checkpoint_materializations: tuple[QwenCheckpointMaterializationRecord, ...] = ()
+    baseline_enabled: bool = True
     baseline_metrics: Mapping[str, float] = field(default_factory=dict)
     baseline_benchmark_contract: Mapping[str, object] = field(default_factory=dict)
     model_id: str = ""
@@ -621,6 +622,7 @@ class QwenMultiObjectiveReport:
             "resource_requests": dict(self.resource_requests),
             "runtime_environment": dict(self.runtime_environment),
             "checkpoint_materializations": [checkpoint.to_dict() for checkpoint in self.checkpoint_materializations],
+            "baseline_enabled": self.baseline_enabled,
             "baseline_metrics": dict(self.baseline_metrics),
             "baseline_benchmark_contract": dict(self.baseline_benchmark_contract),
             "baseline_performance_summary": _baseline_performance_summary(self.baseline_metrics),
@@ -841,6 +843,7 @@ def run_qwen_multi_objective_optimization(
         width_pruning_group_map_path=run_config.width_pruning_group_map_path,
         width_pruning_group_map_hash=run_config.width_pruning_group_map_hash,
         checkpoint_materializations=tuple(checkpoint_state.records),
+        baseline_enabled=run_config.baseline_enabled,
         baseline_metrics=baseline_metrics,
         baseline_benchmark_contract=baseline_benchmark_contract,
         model_id=run_config.model_id,
@@ -4469,6 +4472,24 @@ def _trial_requires_benchmark_equivalence(trial: QwenMultiObjectiveTrialResult) 
 
 def _benchmark_equivalence_summary(report: QwenMultiObjectiveReport) -> dict[str, object]:
     baseline_contract = dict(getattr(report, "baseline_benchmark_contract", {}) or {})
+    baseline_enabled = bool(getattr(report, "baseline_enabled", dict(getattr(report, "run_parameters", {}) or {}).get("baseline_enabled", True)))
+    if not baseline_enabled:
+        return {
+            "schema_version": "qwen-benchmark-equivalence-summary-v1",
+            "baseline_contract_available": bool(baseline_contract),
+            "baseline_enabled": False,
+            "checked_candidate_count": 0,
+            "equivalent_candidate_count": 0,
+            "mismatch_count": 0,
+            "missing_contract_count": 0,
+            "baseline_parallel_contract_mismatch_count": 0,
+            "equivalent": True,
+            "skipped": True,
+            "skip_reason": "baseline_disabled",
+            "compared_fields": list(BENCHMARK_EQUIVALENCE_FIELDS),
+            "fail_policy": "skipped_when_baseline_disabled",
+            "candidates": [],
+        }
     rows: list[dict[str, object]] = []
     mismatch_count = 0
     missing_contract_count = 0
@@ -4507,6 +4528,7 @@ def _benchmark_equivalence_summary(report: QwenMultiObjectiveReport) -> dict[str
     return {
         "schema_version": "qwen-benchmark-equivalence-summary-v1",
         "baseline_contract_available": bool(baseline_contract),
+        "baseline_enabled": True,
         "checked_candidate_count": len(rows),
         "equivalent_candidate_count": sum(1 for row in rows if row["equivalent"]),
         "mismatch_count": mismatch_count,
@@ -4515,6 +4537,7 @@ def _benchmark_equivalence_summary(report: QwenMultiObjectiveReport) -> dict[str
         "equivalent": equivalent,
         "compared_fields": list(BENCHMARK_EQUIVALENCE_FIELDS),
         "fail_policy": "fail_on_mismatch_or_missing_deployment_contract",
+        "skipped": False,
         "candidates": rows,
     }
 
@@ -8721,6 +8744,7 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "search_worker_gpu_density": _mlflow_param_value(search_density),
         "baseline_gpu_devices": ",".join(report.baseline_gpu_devices),
         "baseline_max_parallelism": str(report.baseline_max_parallelism),
+        "baseline_enabled": str(report.baseline_enabled).lower(),
         "benchmark_gpu_devices": ",".join(report.benchmark_gpu_devices),
         "benchmark_max_parallelism": str(report.benchmark_max_parallelism),
         "benchmark_torch_dtype": str(report.run_parameters.get("benchmark_torch_dtype", "")),
@@ -9908,6 +9932,7 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         ),
         "baseline_gpu_devices": list(config.baseline_gpu_devices),
         "baseline_max_parallelism": config.baseline_max_parallelism,
+        "baseline_enabled": config.baseline_enabled,
         "benchmark_iterations": config.benchmark_iterations,
         "benchmark_max_new_tokens": config.benchmark_max_new_tokens,
         "benchmark_torch_dtype": config.benchmark_torch_dtype,

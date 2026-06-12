@@ -5290,6 +5290,37 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(_optimizer_exit_code(report), 1)
         self.assertEqual(_optimizer_exit_decision(report).reason, "benchmark_equivalence_failed")
 
+    def test_optimizer_exit_code_skips_benchmark_equivalence_when_baseline_disabled(self):
+        trial = QwenMultiObjectiveTrialResult(
+            trial_number=8,
+            candidate_id="no-baseline-benchmark",
+            params={},
+            benchmark_score=1.0,
+            latency_p95_seconds=0.25,
+            state="COMPLETE",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            metrics={"deployment.latency_p95_seconds": 0.25},
+        )
+        report = replace(
+            self._report_for_exit_code(completed_count=0, failed_trials=()),
+            trial_count=1,
+            completed_count=1,
+            unique_candidate_count=1,
+            baseline_enabled=False,
+            baseline_benchmark_contract={},
+            trials=(trial,),
+        )
+
+        summary = _benchmark_equivalence_summary(report)
+
+        self.assertTrue(summary["equivalent"])
+        self.assertTrue(summary["skipped"])
+        self.assertEqual(summary["skip_reason"], "baseline_disabled")
+        self.assertEqual(summary["checked_candidate_count"], 0)
+        self.assertEqual(_optimizer_exit_code(report), 0)
+        self.assertEqual(_optimizer_exit_decision(report).reason, "completed_without_candidate_failures")
+
     def test_benchmark_gpu_devices_parse_and_parallelism(self):
         self.assertEqual(_parse_benchmark_gpu_devices("1, 2,GPU-abc:def"), ("1", "2", "GPU-abc:def"))
         self.assertEqual(_parse_benchmark_gpu_devices(""), ())
