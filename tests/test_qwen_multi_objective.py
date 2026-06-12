@@ -46,6 +46,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _adaptive_search_weight_rows,
     _adaptive_search_weights_summary,
     _benchmark_worker_failure_result,
+    _benchmark_equivalence_summary,
     _benchmark_report_failure_modes,
     _benchmark_worker_request_payload,
     _benchmark_worker_results_from_payload,
@@ -5246,6 +5247,80 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(_optimizer_exit_code(non_success_stop), 1)
         self.assertEqual(_optimizer_exit_decision(non_success_stop).reason, "non_success_stop_reason")
 
+    def test_optimizer_exit_code_fails_benchmark_equivalence_mismatch(self):
+        baseline_contract = {
+            "prompt_hash": "baseline",
+            "prompt_count": 2,
+            "max_new_tokens": 64,
+            "warmup_iterations": 1,
+            "benchmark_iterations": 10,
+            "requested_torch_dtype": "auto",
+            "resolved_torch_dtype": "float16",
+            "device": "cuda",
+            "tokenizer_padding_side": "left",
+            "generation_kwargs": {"pad_token_id": 151643},
+            "latency_semantics": "generation_complete",
+        }
+        candidate_contract = {**baseline_contract, "prompt_hash": "candidate"}
+        trial = QwenMultiObjectiveTrialResult(
+            trial_number=7,
+            candidate_id="mismatched-benchmark",
+            params={},
+            benchmark_score=1.0,
+            latency_p95_seconds=0.25,
+            state="COMPLETE",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            metrics={"deployment.latency_p95_seconds": 0.25},
+            benchmark_contract=candidate_contract,
+        )
+        report = replace(
+            self._report_for_exit_code(completed_count=0, failed_trials=()),
+            trial_count=1,
+            completed_count=1,
+            unique_candidate_count=1,
+            baseline_benchmark_contract=baseline_contract,
+            trials=(trial,),
+        )
+
+        summary = _benchmark_equivalence_summary(report)
+
+        self.assertFalse(summary["equivalent"])
+        self.assertEqual(summary["mismatch_count"], 1)
+        self.assertEqual(_optimizer_exit_code(report), 1)
+        self.assertEqual(_optimizer_exit_decision(report).reason, "benchmark_equivalence_failed")
+
+    def test_optimizer_exit_code_skips_benchmark_equivalence_when_baseline_disabled(self):
+        trial = QwenMultiObjectiveTrialResult(
+            trial_number=8,
+            candidate_id="no-baseline-benchmark",
+            params={},
+            benchmark_score=1.0,
+            latency_p95_seconds=0.25,
+            state="COMPLETE",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            metrics={"deployment.latency_p95_seconds": 0.25},
+        )
+        report = replace(
+            self._report_for_exit_code(completed_count=0, failed_trials=()),
+            trial_count=1,
+            completed_count=1,
+            unique_candidate_count=1,
+            baseline_enabled=False,
+            baseline_benchmark_contract={},
+            trials=(trial,),
+        )
+
+        summary = _benchmark_equivalence_summary(report)
+
+        self.assertTrue(summary["equivalent"])
+        self.assertTrue(summary["skipped"])
+        self.assertEqual(summary["skip_reason"], "baseline_disabled")
+        self.assertEqual(summary["checked_candidate_count"], 0)
+        self.assertEqual(_optimizer_exit_code(report), 0)
+        self.assertEqual(_optimizer_exit_decision(report).reason, "completed_without_candidate_failures")
+
     def test_benchmark_gpu_devices_parse_and_parallelism(self):
         self.assertEqual(_parse_benchmark_gpu_devices("1, 2,GPU-abc:def"), ("1", "2", "GPU-abc:def"))
         self.assertEqual(_parse_benchmark_gpu_devices(""), ())
@@ -7411,6 +7486,20 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(category, "model_optimization_runtime")
 
     def test_summary_mlflow_and_prometheus_metrics_include_lean_state(self):
+        benchmark_contract = {
+            "schema_version": "qwen-generation-benchmark-contract-v1",
+            "prompt_hash": "abc123",
+            "prompt_count": 2,
+            "max_new_tokens": 64,
+            "warmup_iterations": 1,
+            "benchmark_iterations": 10,
+            "requested_torch_dtype": "auto",
+            "resolved_torch_dtype": "float16",
+            "device": "cuda",
+            "tokenizer_padding_side": "left",
+            "generation_kwargs": {"pad_token_id": 151643},
+            "latency_semantics": "generation_complete",
+        }
         trial = QwenMultiObjectiveTrialResult(
             trial_number=0,
             candidate_id="trial-0",
@@ -7454,6 +7543,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "kd.finished_at": 112.5,
                 "kd.wall_clock_seconds": 12.5,
             },
+            benchmark_contract=benchmark_contract,
             failure_details={
                 "classification": "pruning_runtime_exception",
                 "category": "pruning_runtime",
@@ -7486,6 +7576,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             baseline_max_parallelism=2,
             benchmark_gpu_devices=("1", "2"),
             benchmark_max_parallelism=2,
+            baseline_benchmark_contract=benchmark_contract,
             pareto_finalist_top_k=1,
             kd_mode=KD_MODE_QWEN_TEACHER_STUDENT,
             kd_epochs=100,
@@ -7552,6 +7643,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(params["baseline_max_parallelism"], "2")
         self.assertEqual(params["benchmark_gpu_devices"], "1,2")
         self.assertEqual(params["benchmark_max_parallelism"], "2")
+        self.assertEqual(params["baseline_benchmark_contract_prompt_hash"], "abc123")
+        self.assertEqual(params["trial.0.benchmark_contract_prompt_hash"], "abc123")
+        self.assertEqual(params["benchmark_equivalence.equivalent"], "true")
         self.assertEqual(params["pareto_finalist_top_k"], "1")
         self.assertEqual(params["exit.reason"], "completed_without_candidate_failures")
         self.assertEqual(params["exit.success_stop_reason"], "true")
@@ -7559,6 +7653,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(metrics["summary.exit_code"], 0.0)
         self.assertEqual(metrics["summary.exit_classified_failure_count"], 0.0)
         self.assertEqual(metrics["summary.exit_unclassified_failure_count"], 0.0)
+        self.assertEqual(metrics["summary.benchmark_equivalence_equivalent"], 1.0)
+        self.assertEqual(metrics["summary.benchmark_equivalence_checked_candidate_count"], 1.0)
+        self.assertEqual(metrics["summary.benchmark_equivalence_mismatch_count"], 0.0)
         self.assertEqual(metrics["summary.search_parallelism"], 1.0)
         self.assertEqual(metrics["summary.search_timed_trial_count"], 1.0)
         self.assertEqual(metrics["summary.search_trial_throughput_per_minute"], 1.0)
@@ -7588,6 +7685,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(payload["search_worker_utilization_summary"][0]["worker_index"], 1)
         self.assertEqual(payload["search_worker_utilization_summary"][0]["worker_wall_clock_seconds"], 60.0)
         self.assertEqual(payload["trials"][0]["kd_timing"]["kd.wall_clock_seconds"], 12.5)
+        self.assertTrue(payload["benchmark_equivalence_summary"]["equivalent"])
+        self.assertEqual(payload["baseline_benchmark_contract"]["prompt_hash"], "abc123")
+        self.assertEqual(payload["trials"][0]["benchmark_contract"]["prompt_hash"], "abc123")
         self.assertEqual(payload["generation_latency_summary"][0]["latency_semantics"], "generation_complete")
         self.assertEqual(payload["search_workers_per_gpu"], 2)
         self.assertEqual(payload["search_worker_gpu_assignments"], ["0"])
@@ -7646,6 +7746,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertNotIn("slm_qwen_optimizer_trial_deployment_latency_p95_seconds", prometheus)
         self.assertIn("slm_qwen_optimizer_benchmark_worker_failed 1.0", prometheus)
         self.assertIn("slm_qwen_optimizer_exit_code 0.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_benchmark_equivalence_equivalent 1.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_benchmark_equivalence_mismatches 0.0", prometheus)
         self.assertIn("slm_qwen_optimizer_exit_classified_failures 0.0", prometheus)
         self.assertIn("slm_qwen_optimizer_exit_unclassified_failures 0.0", prometheus)
         self.assertIn("slm_qwen_optimizer_kd_wall_clock_total_seconds 12.5", prometheus)
@@ -7803,6 +7905,19 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             "baseline.perplexity": 3.4,
             "baseline.tinybenchmarks.wall_clock_seconds": 4.0,
         }
+        benchmark_contract = {
+            "prompt_hash": "summary-contract",
+            "prompt_count": 2,
+            "max_new_tokens": 64,
+            "warmup_iterations": 1,
+            "benchmark_iterations": 10,
+            "requested_torch_dtype": "auto",
+            "resolved_torch_dtype": "float16",
+            "device": "cuda",
+            "tokenizer_padding_side": "left",
+            "generation_kwargs": {"pad_token_id": 151643},
+            "latency_semantics": "generation_complete",
+        }
         pareto_trial = QwenMultiObjectiveTrialResult(
             trial_number=0,
             candidate_id="pareto-attn",
@@ -7851,6 +7966,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "benchmark.started_at": 100.0,
                 "benchmark.finished_at": 103.0,
             },
+            benchmark_contract=benchmark_contract,
             architecture_hash="duplicate-profile",
         )
         topk_trial = QwenMultiObjectiveTrialResult(
@@ -7901,6 +8017,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "benchmark.started_at": 110.0,
                 "benchmark.finished_at": 112.0,
             },
+            benchmark_contract=benchmark_contract,
             architecture_hash="duplicate-profile",
         )
         failed_finalist = QwenMultiObjectiveTrialResult(
@@ -7965,6 +8082,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             latency_calibration_enabled=True,
             latency_calibration_count=2,
             baseline_metrics=baseline_metrics,
+            baseline_benchmark_contract=benchmark_contract,
             model_id="Qwen/Qwen2-1.5B",
             mlflow_experiment_name="qwen-summary",
             image_reference="slm-optimizer:test",

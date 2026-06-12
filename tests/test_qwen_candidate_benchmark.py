@@ -172,10 +172,20 @@ class QwenCandidateBenchmarkTests(unittest.TestCase):
         self.assertEqual(payload["candidates"][0]["generated_tokens"], 24)
         self.assertEqual(payload["candidates"][0]["gpu_memory_peak_scope"], "generation_allocator_after_reset")
         self.assertEqual(payload["candidates"][0]["resolved_torch_dtype"], "float16")
+        contract = payload["candidates"][0]["benchmark_contract"]
+        self.assertEqual(contract["schema_version"], "qwen-generation-benchmark-contract-v1")
+        self.assertEqual(contract["max_new_tokens"], 16)
+        self.assertEqual(contract["benchmark_iterations"], 2)
+        self.assertEqual(contract["warmup_iterations"], 1)
+        self.assertEqual(contract["resolved_torch_dtype"], "float16")
+        self.assertEqual(contract["tokenizer_padding_side"], "left")
+        self.assertEqual(contract["generation_kwargs"], {"pad_token_id": 151643})
+        self.assertEqual(len(contract["prompt_hash"]), 64)
         self.assertIn("candidate_id", table)
         self.assertIn("generated_tokens", table)
         self.assertIn("gpu_memory_model_loaded_mb", table)
         self.assertIn("resolved_torch_dtype", table)
+        self.assertIn("benchmark_contract_prompt_hash", table)
         self.assertIn("fast", table)
         self.assertEqual(FakeModel.load_calls[-1], "/tmp/fast")
         self.assertEqual(FakeModel.load_kwargs[-1]["dtype"], "torch.float16")
@@ -234,6 +244,8 @@ class QwenCandidateBenchmarkTests(unittest.TestCase):
         logged_params = mlflow.log_params.call_args.args[0]
         self.assertEqual(logged_params["benchmark.requested_torch_dtype"], "float16")
         self.assertEqual(logged_params["benchmark.resolved_torch_dtype"], "float16")
+        self.assertEqual(logged_params["benchmark.contract.schema_version"], "qwen-generation-benchmark-contract-v1")
+        self.assertEqual(logged_params["benchmark.contract.max_new_tokens"], "16")
 
     def test_caller_owned_mlflow_mode_returns_metrics_without_stage_run(self):
         mlflow = mock.MagicMock()
