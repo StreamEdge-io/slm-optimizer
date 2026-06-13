@@ -224,6 +224,7 @@ spec:
                 --baseline-max-parallelism "$SLM_QWEN_BASELINE_MAX_PARALLELISM" \
                 --benchmark-max-parallelism "$SLM_QWEN_BENCHMARK_MAX_PARALLELISM" \
                 --materialization-policy "$SLM_QWEN_MATERIALIZATION_POLICY" \
+                --max-loss-regression "$SLM_QWEN_MAX_LOSS_REGRESSION" \
                 --kd-mode "$SLM_QWEN_KD_MODE" \
                 --kd-epochs "$SLM_QWEN_KD_EPOCHS" \
                 --kd-device-strategy "$SLM_QWEN_KD_DEVICE_STRATEGY" \
@@ -349,6 +350,8 @@ spec:
               value: "__DEPTH_LAYER_COUNTS__"
             - name: SLM_QWEN_MATERIALIZATION_POLICY
               value: "__MATERIALIZATION_POLICY__"
+            - name: SLM_QWEN_MAX_LOSS_REGRESSION
+              value: "__MAX_LOSS_REGRESSION__"
             - name: SLM_QWEN_KD_MODE
               value: "__KD_MODE__"
             - name: SLM_QWEN_KD_EPOCHS

@@ -55,6 +55,7 @@ depth_layer_min="${SLM_QWEN_DEPTH_LAYER_MIN:-20}"
 depth_layer_max="${SLM_QWEN_DEPTH_LAYER_MAX:-26}"
 depth_layer_counts="${SLM_QWEN_DEPTH_LAYER_COUNTS:-1,2}"
 materialization_policy="${SLM_QWEN_MATERIALIZATION_POLICY:-lean}"
+max_loss_regression="${SLM_QWEN_MAX_LOSS_REGRESSION:-0.05}"
 kd_mode="${SLM_QWEN_KD_MODE:-qwen-teacher-student}"
 kd_epochs="${SLM_QWEN_KD_EPOCHS:-100}"
 kd_device_strategy="${SLM_QWEN_KD_DEVICE_STRATEGY:-auto}"
@@ -212,6 +213,7 @@ Environment:
   SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNE_MIN_SAMPLES Samples required before hard pruning. Default: 200
   SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNE_REJECT_RATE Reject rate required before hard pruning. Default: 0.95
   SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_DIMENSIONS Comma-separated adaptive dimensions. Default: depth_removed_count,depth_bucket,depth_layer,width_keep_ratio,width_target_family,width_group_layer
+  SLM_QWEN_MAX_LOSS_REGRESSION        Max accepted search-time loss/perplexity regression. Default: 0.05
   SLM_QWEN_KD_MODE                     qwen-teacher-student, primitive, or disabled. Default: qwen-teacher-student
   SLM_QWEN_KD_EPOCHS                   KD epochs for materialized finalists. Default: 100
   SLM_QWEN_KD_DEVICE_STRATEGY          auto, single, or split. Default: auto
@@ -428,6 +430,7 @@ sed \
   -e "s|__DEPTH_LAYER_MAX__|$depth_layer_max|g" \
   -e "s|__DEPTH_LAYER_COUNTS__|$depth_layer_counts|g" \
   -e "s|__MATERIALIZATION_POLICY__|$materialization_policy|g" \
+  -e "s|__MAX_LOSS_REGRESSION__|$max_loss_regression|g" \
   -e "s|__KD_MODE__|$kd_mode|g" \
   -e "s|__KD_EPOCHS__|$kd_epochs|g" \
   -e "s|__KD_DEVICE_STRATEGY__|$kd_device_strategy|g" \

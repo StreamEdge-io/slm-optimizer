@@ -5965,6 +5965,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "SLM_QWEN_SEARCH_GPU_DEVICES": "0,1",
                 "SLM_QWEN_SEARCH_PARALLELISM": "2",
                 "SLM_QWEN_SEARCH_WORKERS_PER_GPU": "2",
+                "SLM_QWEN_MAX_LOSS_REGRESSION": "0.10",
             },
         ), mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
             run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
@@ -5975,6 +5976,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.search_gpu_devices, ("0", "1"))
         self.assertEqual(config.search_parallelism, 2)
         self.assertEqual(config.search_workers_per_gpu, 2)
+        self.assertEqual(config.max_loss_regression, 0.10)
 
     def test_cli_accepts_prefiltered_categorical_bundle_settings_from_environment(self):
         with mock.patch.dict(
@@ -6154,7 +6156,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         self.assertEqual(width_params["width_group_discovery_cache_mode"], "auto")
         self.assertEqual(width_params["width_group_discovery_order"], ["cache", "cpu"])
+        self.assertEqual(run_params["max_loss_regression"], 0.05)
         self.assertEqual(run_params["width_group_discovery_metadata"]["source"], "cache")
+        self.assertEqual(mlflow_params["max_loss_regression"], "0.05")
         self.assertEqual(mlflow_params["width_group_discovery_source"], "cache")
         self.assertEqual(mlflow_params["width_group_discovery_cache_status"], "hit")
         self.assertEqual(mlflow_params["width_group_discovery_scoring_device"], "cpu")
