@@ -66,6 +66,7 @@ kd_torch_dtype="${SLM_QWEN_KD_TORCH_DTYPE:-auto}"
 kd_allow_high_memory="${SLM_QWEN_KD_ALLOW_HIGH_MEMORY:-0}"
 kd_mlflow_log_interval="${SLM_QWEN_KD_MLFLOW_LOG_INTERVAL:-1}"
 finalist_top_k="${SLM_QWEN_FINALIST_TOP_K:-2}"
+finalist_selection_mode="${SLM_QWEN_FINALIST_SELECTION_MODE:-quality_first}"
 pareto_finalist_top_k="${SLM_QWEN_PARETO_FINALIST_TOP_K:-}"
 latency_calibration_count="${SLM_QWEN_LATENCY_CALIBRATION_COUNT:-2}"
 latency_calibration_pct_gap_threshold="${SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD:-2.0}"
@@ -214,6 +215,7 @@ Environment:
   SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_HARD_PRUNE_REJECT_RATE Reject rate required before hard pruning. Default: 0.95
   SLM_QWEN_ADAPTIVE_SEARCH_WEIGHT_DIMENSIONS Comma-separated adaptive dimensions. Default: depth_removed_count,depth_bucket,depth_layer,width_keep_ratio,width_target_family,width_group_layer
   SLM_QWEN_MAX_LOSS_REGRESSION        Max accepted search-time loss/perplexity regression. Default: 0.05
+  SLM_QWEN_FINALIST_SELECTION_MODE    Extra top-k finalist ranking: quality_first, latency_first, throughput_first, or balanced. Default: quality_first
   SLM_QWEN_KD_MODE                     qwen-teacher-student, primitive, or disabled. Default: qwen-teacher-student
   SLM_QWEN_KD_EPOCHS                   KD epochs for materialized finalists. Default: 100
   SLM_QWEN_KD_DEVICE_STRATEGY          auto, single, or split. Default: auto
@@ -441,6 +443,7 @@ sed \
   -e "s|__KD_ALLOW_HIGH_MEMORY__|$kd_allow_high_memory|g" \
   -e "s|__KD_MLFLOW_LOG_INTERVAL__|$kd_mlflow_log_interval|g" \
   -e "s|__FINALIST_TOP_K__|$finalist_top_k|g" \
+  -e "s|__FINALIST_SELECTION_MODE__|$finalist_selection_mode|g" \
   -e "s|__PARETO_FINALIST_TOP_K__|$pareto_finalist_top_k|g" \
   -e "s|__LATENCY_CALIBRATION_COUNT__|$latency_calibration_count|g" \
   -e "s|__LATENCY_CALIBRATION_PCT_GAP_THRESHOLD__|$latency_calibration_pct_gap_threshold|g" \
