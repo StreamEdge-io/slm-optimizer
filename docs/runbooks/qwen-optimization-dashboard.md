@@ -46,6 +46,7 @@ Use these panels to confirm whether the search is making forward progress:
 
 - `Search Volume Counts`: total trials, unique candidates, duplicate candidates, duplicate-pruned candidates, and pruned candidates.
 - `Search Candidate Outcomes`: finalists, materialized finalists, calibrated finalists, failed trials, quality-gate rejects, and benchmark worker failures.
+- `Search Space Efficiency`: unique candidate rate, duplicate-pruned rate, completed/unique rate, estimated effective recipe count, and the search-space efficiency warning flag.
 - `Generation-Complete Latency P95`: p95 full-generation latency by source and candidate, with legends such as `search p95 @ 64 max tokens`.
 - `Generation Max Tokens Context`: effective generated-output `max_tokens`, benchmark iteration count, and source context for latency samples.
 - `Generation Throughput`: tokens/sec by latency source and token budget.
@@ -54,6 +55,8 @@ Use these panels to confirm whether the search is making forward progress:
 - `Search Exit Health`: optimizer exit code plus classified and unclassified failures that contributed to the exit decision.
 - `Disk Guardrails`: free disk GB next to the configured minimum free disk GB.
 - `Trial Milestones And Checkpoints`: per-trial finalist/materialized/calibrated/checkpoint flags plus checkpoint attempts and retained checkpoints.
+
+For quality runs, a high `duplicate-pruned rate` means the configured trial count is consuming repeated recipes instead of evaluating new candidates. The optimizer also emits a search-space efficiency warning when duplicate-pruned rate is high, the recipe-bundle target was missed, or the estimated recipe capacity is low relative to the requested trial count.
 
 ## Adaptive Reject Learning Panels
 

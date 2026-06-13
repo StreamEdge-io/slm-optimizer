@@ -60,6 +60,9 @@ width_recipe_bundle_catalog_target="${SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_TARGE
 width_recipe_bundle_catalog_hard_cap="${SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_HARD_CAP:-50000}"
 width_recipe_bundle_per_stratum_limit="${SLM_QWEN_WIDTH_RECIPE_BUNDLE_PER_STRATUM_LIMIT:-32}"
 width_recipe_bundle_ranked_selection_enabled="${SLM_QWEN_WIDTH_RECIPE_BUNDLE_RANKED_SELECTION_ENABLED:-1}"
+strict_search_space_efficiency="${SLM_QWEN_STRICT_SEARCH_SPACE_EFFICIENCY:-0}"
+search_space_efficiency_duplicate_pruned_rate_warning="${SLM_QWEN_SEARCH_SPACE_EFFICIENCY_DUPLICATE_PRUNED_RATE_WARNING:-0.20}"
+search_space_efficiency_min_capacity_multiplier="${SLM_QWEN_SEARCH_SPACE_EFFICIENCY_MIN_CAPACITY_MULTIPLIER:-2.0}"
 width_group_score_strategy="${SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY:-none}"
 width_group_score_top_k_per_bucket="${SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET:-}"
 width_group_discovery_cache_mode="${SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_MODE:-auto}"
@@ -107,6 +110,9 @@ Environment:
   SLM_QWEN_WIDTH_RECIPE_BUNDLE_CATALOG_HARD_CAP Hard recipe-bundle catalog cap. Default: 50000
   SLM_QWEN_WIDTH_RECIPE_BUNDLE_PER_STRATUM_LIMIT Maximum retained choices per catalog stratum. Default: 32
   SLM_QWEN_WIDTH_RECIPE_BUNDLE_RANKED_SELECTION_ENABLED Set to 0 to disable score-rank ordering in catalog strata.
+  SLM_QWEN_STRICT_SEARCH_SPACE_EFFICIENCY Set to 1 to fail preflight on search-space efficiency warnings. Default: 0
+  SLM_QWEN_SEARCH_SPACE_EFFICIENCY_DUPLICATE_PRUNED_RATE_WARNING Duplicate-pruned warning threshold. Default: 0.20
+  SLM_QWEN_SEARCH_SPACE_EFFICIENCY_MIN_CAPACITY_MULTIPLIER Minimum estimated capacity multiple vs trial count. Default: 2.0
   SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY Width-group scoring strategy: none or weight_magnitude. Default: none
   SLM_QWEN_WIDTH_GROUP_SCORE_TOP_K_PER_BUCKET Optional top-k scored groups retained per target/layer bucket.
   SLM_QWEN_WIDTH_GROUP_DISCOVERY_CACHE_MODE auto, disabled, or overwrite. Default: auto
@@ -302,6 +308,8 @@ args=(
   --width-recipe-bundle-catalog-hard-cap "$width_recipe_bundle_catalog_hard_cap"
   --width-recipe-bundle-per-stratum-limit "$width_recipe_bundle_per_stratum_limit"
   --width-materialization-policy "$width_materialization_policy"
+  --search-space-efficiency-duplicate-pruned-rate-warning "$search_space_efficiency_duplicate_pruned_rate_warning"
+  --search-space-efficiency-min-capacity-multiplier "$search_space_efficiency_min_capacity_multiplier"
   --uniform-attention-heads-removed-per-layer "$uniform_attention_heads_removed_per_layer"
   --width-group-score-strategy "$width_group_score_strategy"
   --width-group-discovery-cache-mode "$width_group_discovery_cache_mode"
@@ -426,6 +434,10 @@ fi
 
 if [[ "$fail_hard_on_candidate_failures" == "1" ]]; then
   args+=(--fail-hard-on-candidate-failures)
+fi
+
+if [[ "$strict_search_space_efficiency" == "1" ]]; then
+  args+=(--strict-search-space-efficiency)
 fi
 
 if [[ -n "$optuna_storage_url" ]]; then

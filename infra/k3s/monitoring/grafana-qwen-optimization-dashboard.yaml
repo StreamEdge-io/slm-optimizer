@@ -1354,7 +1354,7 @@ data:
             "x": 16,
             "y": 162
           },
-          "id": 52,
+          "id": 53,
           "targets": [
             {
               "expr": "slm_qwen_optimizer_search_latency_skipped_total",
@@ -1466,6 +1466,64 @@ data:
             }
           ],
           "title": "Benchmark Equivalence Contract",
+          "type": "stat"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 12,
+            "y": 174
+          },
+          "id": 52,
+          "targets": [
+            {
+              "expr": "slm_qwen_optimizer_unique_candidate_rate",
+              "legendFormat": "unique rate",
+              "refId": "A"
+            },
+            {
+              "expr": "slm_qwen_optimizer_duplicate_candidate_rate",
+              "legendFormat": "duplicate rate",
+              "refId": "B"
+            },
+            {
+              "expr": "slm_qwen_optimizer_duplicate_pruned_rate",
+              "legendFormat": "duplicate-pruned rate",
+              "refId": "C"
+            },
+            {
+              "expr": "slm_qwen_optimizer_completed_unique_candidate_rate",
+              "legendFormat": "completed/unique",
+              "refId": "D"
+            },
+            {
+              "expr": "slm_qwen_optimizer_estimated_search_space_size",
+              "legendFormat": "estimated search space",
+              "refId": "E"
+            },
+            {
+              "expr": "slm_qwen_optimizer_search_space_efficiency_warning",
+              "legendFormat": "warning",
+              "refId": "F"
+            },
+            {
+              "expr": "slm_qwen_optimizer_search_space_efficiency_strict",
+              "legendFormat": "strict",
+              "refId": "G"
+            }
+          ],
+          "title": "Search Space Efficiency",
           "type": "stat"
         }
       ],
