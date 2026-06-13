@@ -1786,6 +1786,7 @@ def run_qwen_multi_objective_trial(
                 metrics.update(
                     {
                         "quality.loss_regression": float(rejected_candidate.loss_regression),
+                        "quality.max_loss_regression": float(config.max_loss_regression),
                         "quality.heldout_loss": float(rejected_candidate.heldout_loss),
                         "quality.perplexity": float(rejected_candidate.perplexity),
                         "search.wall_clock_seconds": float(getattr(quality_report, "wall_clock_seconds", 0.0)),
@@ -1813,6 +1814,7 @@ def run_qwen_multi_objective_trial(
                 if config.materialization_policy == MATERIALIZATION_POLICY_PER_TRIAL
                 else 0.0,
                 "quality.loss_regression": float(accepted_candidate.loss_regression),
+                "quality.max_loss_regression": float(config.max_loss_regression),
                 "quality.heldout_loss": float(accepted_candidate.heldout_loss),
                 "quality.perplexity": float(accepted_candidate.perplexity),
                 "search.wall_clock_seconds": float(getattr(quality_report, "wall_clock_seconds", 0.0)),
@@ -7648,6 +7650,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--study-name", default="qwen-multi-objective")
     parser.add_argument("--optuna-storage-url")
     parser.add_argument("--deterministic-smoke", action="store_true")
+    parser.add_argument(
+        "--max-loss-regression",
+        type=float,
+        default=float(os.environ.get("SLM_QWEN_MAX_LOSS_REGRESSION", "0.05")),
+        help="Maximum accepted heldout loss/perplexity regression for search-time quality gates. Default: 0.05",
+    )
     parser.add_argument("--tinybenchmarks-tasks", default=",".join(DEFAULT_TINYBENCHMARK_TASKS))
     parser.add_argument("--tinybenchmarks-limit", type=int)
     parser.add_argument("--tinybenchmarks-generation-max-tokens", type=int)
@@ -8109,6 +8117,7 @@ def main(argv: list[str] | None = None) -> int:
             study_name=args.study_name,
             optuna_storage_url=args.optuna_storage_url,
             use_optuna=not args.deterministic_smoke,
+            max_loss_regression=args.max_loss_regression,
             search_space=QwenMultiObjectiveSearchSpace(
                 depth_layer_min=args.depth_layer_min,
                 depth_layer_max=args.depth_layer_max,
@@ -8736,6 +8745,7 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "latency_calibration_enabled": str(report.latency_calibration_enabled).lower(),
         "latency_calibration_count": str(report.latency_calibration_count),
         "latency_calibration_pct_gap_threshold": str(report.latency_calibration_pct_gap_threshold),
+        "max_loss_regression": str(report.run_parameters.get("max_loss_regression", "")),
         "finalist_top_k": str(report.finalist_top_k),
         "search_gpu_devices": ",".join(report.search_gpu_devices),
         "search_parallelism": str(report.search_parallelism),
@@ -9900,6 +9910,7 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "min_duration_seconds": config.min_duration_seconds,
         "max_deadline_trials": config.max_deadline_trials,
         "materialization_policy": config.materialization_policy,
+        "max_loss_regression": config.max_loss_regression,
         "finalist_top_k": config.finalist_top_k,
         "pareto_finalist_top_k": config.pareto_finalist_top_k,
         "latency_calibration_enabled": config.latency_calibration_enabled,
@@ -11985,6 +11996,7 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             f"| trials completed/failed | {report.completed_count}/{report.failed_count} |",
             f"| unique/duplicate candidates | {report.unique_candidate_count}/{report.duplicate_candidate_count} |",
             f"| finalist top-k / Pareto cap | {report.finalist_top_k}/{_format_report_value(report.pareto_finalist_top_k)} |",
+            f"| max loss regression | {_format_report_value(report.run_parameters.get('max_loss_regression'))} |",
             f"| KD mode / epochs | {report.kd_mode}/{report.kd_epochs} |",
             f"| search GPUs / parallelism | {','.join(report.search_gpu_devices)}/{report.search_parallelism} |",
             f"| search workers per GPU | {report.search_workers_per_gpu} |",
@@ -12111,6 +12123,8 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("benchmark_iterations must be positive")
     if config.benchmark_max_new_tokens <= 0:
         raise ValueError("benchmark_max_new_tokens must be positive")
+    if config.max_loss_regression < 0.0:
+        raise ValueError("max_loss_regression must be non-negative")
     if config.search_benchmark_iterations is not None and config.search_benchmark_iterations <= 0:
         raise ValueError("search_benchmark_iterations must be positive")
     if config.search_benchmark_warmup_iterations is not None and config.search_benchmark_warmup_iterations < 0:
