@@ -30,6 +30,11 @@ kd_allow_high_memory="${SLM_QWEN_KD_ALLOW_HIGH_MEMORY:-0}"
 kd_mlflow_log_interval="${SLM_QWEN_KD_MLFLOW_LOG_INTERVAL:-1}"
 finalist_top_k="${SLM_QWEN_FINALIST_TOP_K:-3}"
 latency_calibration_count="${SLM_QWEN_LATENCY_CALIBRATION_COUNT:-3}"
+latency_calibration_pct_gap_threshold="${SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD:-2.0}"
+latency_calibration_min_relative_gap_aligned_rate="${SLM_QWEN_LATENCY_CALIBRATION_MIN_RELATIVE_GAP_ALIGNED_RATE:-0.5}"
+latency_calibration_min_directional_agreement_rate="${SLM_QWEN_LATENCY_CALIBRATION_MIN_DIRECTIONAL_AGREEMENT_RATE:-0.6}"
+latency_calibration_min_r_squared="${SLM_QWEN_LATENCY_CALIBRATION_MIN_R_SQUARED:-0.25}"
+enable_deployment_confirmed_finalist_ranking="${SLM_QWEN_ENABLE_DEPLOYMENT_CONFIRMED_FINALIST_RANKING:-0}"
 enable_checkpoint_materialization="${SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION:-0}"
 checkpoint_interval_trials="${SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS:-0}"
 checkpoint_interval_seconds="${SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS:-0}"
@@ -137,6 +142,11 @@ Environment:
   SLM_QWEN_KD_MLFLOW_LOG_INTERVAL    Log KD loss to MLflow every N epochs and always final epoch. Default: 1
   SLM_QWEN_FINALIST_TOP_K            Additional top quality finalists. Default: 3
   SLM_QWEN_LATENCY_CALIBRATION_COUNT Calibration sample count. Default: 3
+  SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD Relative calibration pair-gap threshold in percentage points. Default: 2.0
+  SLM_QWEN_LATENCY_CALIBRATION_MIN_RELATIVE_GAP_ALIGNED_RATE Minimum healthy relative-gap aligned rate. Default: 0.5
+  SLM_QWEN_LATENCY_CALIBRATION_MIN_DIRECTIONAL_AGREEMENT_RATE Minimum healthy directional agreement rate. Default: 0.6
+  SLM_QWEN_LATENCY_CALIBRATION_MIN_R_SQUARED Minimum healthy R-squared. Default: 0.25
+  SLM_QWEN_ENABLE_DEPLOYMENT_CONFIRMED_FINALIST_RANKING Set to 1 to reorder finalist report rows by deployment benchmarks when calibration is weak.
   SLM_QWEN_DISABLE_LATENCY_CALIBRATION Set to 1 to disable non-finalist calibration.
   SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION Set to 1 to enable periodic checkpoint materialization.
   SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS Completed-trial interval for checkpoints. Default: 0
@@ -322,6 +332,10 @@ args=(
   --kd-mlflow-log-interval "$kd_mlflow_log_interval"
   --finalist-top-k "$finalist_top_k"
   --latency-calibration-count "$latency_calibration_count"
+  --latency-calibration-pct-gap-threshold "$latency_calibration_pct_gap_threshold"
+  --latency-calibration-min-relative-gap-aligned-rate "$latency_calibration_min_relative_gap_aligned_rate"
+  --latency-calibration-min-directional-agreement-rate "$latency_calibration_min_directional_agreement_rate"
+  --latency-calibration-min-r-squared "$latency_calibration_min_r_squared"
   --checkpoint-interval-trials "$checkpoint_interval_trials"
   --checkpoint-interval-seconds "$checkpoint_interval_seconds"
   --checkpoint-top-k "$checkpoint_top_k"
@@ -347,6 +361,10 @@ fi
 
 if [[ "${SLM_QWEN_DISABLE_LATENCY_CALIBRATION:-0}" == "1" ]]; then
   args+=(--disable-latency-calibration)
+fi
+
+if [[ "$enable_deployment_confirmed_finalist_ranking" == "1" ]]; then
+  args+=(--enable-deployment-confirmed-finalist-ranking)
 fi
 
 if [[ -n "$baseline_gpu_devices" ]]; then

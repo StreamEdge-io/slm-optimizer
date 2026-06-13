@@ -68,6 +68,10 @@ spec:
               else
                 latency_calibration_args=()
               fi
+              deployment_confirmed_ranking_args=()
+              if [[ "${SLM_QWEN_ENABLE_DEPLOYMENT_CONFIRMED_FINALIST_RANKING:-0}" == "1" ]]; then
+                deployment_confirmed_ranking_args+=(--enable-deployment-confirmed-finalist-ranking)
+              fi
               baseline_gpu_args=()
               if [[ -n "${SLM_QWEN_BASELINE_GPU_DEVICES:-}" ]]; then
                 baseline_gpu_args+=(--baseline-gpu-devices "$SLM_QWEN_BASELINE_GPU_DEVICES")
@@ -235,6 +239,9 @@ spec:
                 --finalist-selection-mode "$SLM_QWEN_FINALIST_SELECTION_MODE" \
                 --latency-calibration-count "$SLM_QWEN_LATENCY_CALIBRATION_COUNT" \
                 --latency-calibration-pct-gap-threshold "$SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD" \
+                --latency-calibration-min-relative-gap-aligned-rate "$SLM_QWEN_LATENCY_CALIBRATION_MIN_RELATIVE_GAP_ALIGNED_RATE" \
+                --latency-calibration-min-directional-agreement-rate "$SLM_QWEN_LATENCY_CALIBRATION_MIN_DIRECTIONAL_AGREEMENT_RATE" \
+                --latency-calibration-min-r-squared "$SLM_QWEN_LATENCY_CALIBRATION_MIN_R_SQUARED" \
                 --min-free-disk-gb "$SLM_QWEN_MIN_FREE_DISK_GB" \
                 --max-deadline-trials "$SLM_QWEN_MAX_DEADLINE_TRIALS" \
                 --mlflow-tracking-uri "$MLFLOW_TRACKING_URI" \
@@ -243,6 +250,7 @@ spec:
                 "${kd_device_args[@]}" \
                 "${kd_memory_args[@]}" \
                 "${latency_calibration_args[@]}" \
+                "${deployment_confirmed_ranking_args[@]}" \
                 "${search_gpu_args[@]}" \
                 "${baseline_gpu_args[@]}" \
                 "${benchmark_gpu_args[@]}" \
@@ -381,6 +389,14 @@ spec:
               value: "__LATENCY_CALIBRATION_COUNT__"
             - name: SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD
               value: "__LATENCY_CALIBRATION_PCT_GAP_THRESHOLD__"
+            - name: SLM_QWEN_LATENCY_CALIBRATION_MIN_RELATIVE_GAP_ALIGNED_RATE
+              value: "__LATENCY_CALIBRATION_MIN_RELATIVE_GAP_ALIGNED_RATE__"
+            - name: SLM_QWEN_LATENCY_CALIBRATION_MIN_DIRECTIONAL_AGREEMENT_RATE
+              value: "__LATENCY_CALIBRATION_MIN_DIRECTIONAL_AGREEMENT_RATE__"
+            - name: SLM_QWEN_LATENCY_CALIBRATION_MIN_R_SQUARED
+              value: "__LATENCY_CALIBRATION_MIN_R_SQUARED__"
+            - name: SLM_QWEN_ENABLE_DEPLOYMENT_CONFIRMED_FINALIST_RANKING
+              value: "__ENABLE_DEPLOYMENT_CONFIRMED_FINALIST_RANKING__"
             - name: SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION
               value: "__ENABLE_CHECKPOINT_MATERIALIZATION__"
             - name: SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS

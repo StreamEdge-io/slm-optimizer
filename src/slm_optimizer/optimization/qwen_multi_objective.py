@@ -90,6 +90,9 @@ FINALIST_SELECTION_MODES = (
     FINALIST_SELECTION_THROUGHPUT_FIRST,
     FINALIST_SELECTION_BALANCED,
 )
+LATENCY_CALIBRATION_MIN_RELATIVE_GAP_ALIGNED_RATE = 0.5
+LATENCY_CALIBRATION_MIN_DIRECTIONAL_AGREEMENT_RATE = 0.6
+LATENCY_CALIBRATION_MIN_R_SQUARED = 0.25
 WIDTH_MATERIALIZATION_POLICY_HF_STRUCTURAL = "hf_structural"
 WIDTH_MATERIALIZATION_POLICY_SEARCH_SAFE = "search_safe"
 WIDTH_MATERIALIZATION_POLICIES = (
@@ -265,6 +268,10 @@ class QwenMultiObjectiveConfig:
     latency_calibration_enabled: bool = True
     latency_calibration_count: int = 3
     latency_calibration_pct_gap_threshold: float = 2.0
+    latency_calibration_min_relative_gap_aligned_rate: float = LATENCY_CALIBRATION_MIN_RELATIVE_GAP_ALIGNED_RATE
+    latency_calibration_min_directional_agreement_rate: float = LATENCY_CALIBRATION_MIN_DIRECTIONAL_AGREEMENT_RATE
+    latency_calibration_min_r_squared: float = LATENCY_CALIBRATION_MIN_R_SQUARED
+    deployment_confirmed_finalist_ranking_enabled: bool = False
     checkpoint_materialization_enabled: bool = False
     checkpoint_interval_trials: int = 0
     checkpoint_interval_seconds: float = 0.0
@@ -7824,6 +7831,45 @@ def main(argv: list[str] | None = None) -> int:
         help="Relative pair-gap tolerance in percentage points for practical latency calibration alignment. Default: 2.0",
     )
     parser.add_argument(
+        "--latency-calibration-min-relative-gap-aligned-rate",
+        type=float,
+        default=float(
+            os.environ.get(
+                "SLM_QWEN_LATENCY_CALIBRATION_MIN_RELATIVE_GAP_ALIGNED_RATE",
+                str(LATENCY_CALIBRATION_MIN_RELATIVE_GAP_ALIGNED_RATE),
+            )
+        ),
+        help="Minimum relative-gap aligned pair rate for healthy latency proxy calibration. Default: 0.5",
+    )
+    parser.add_argument(
+        "--latency-calibration-min-directional-agreement-rate",
+        type=float,
+        default=float(
+            os.environ.get(
+                "SLM_QWEN_LATENCY_CALIBRATION_MIN_DIRECTIONAL_AGREEMENT_RATE",
+                str(LATENCY_CALIBRATION_MIN_DIRECTIONAL_AGREEMENT_RATE),
+            )
+        ),
+        help="Minimum directional agreement rate for healthy latency proxy calibration. Default: 0.6",
+    )
+    parser.add_argument(
+        "--latency-calibration-min-r-squared",
+        type=float,
+        default=float(
+            os.environ.get(
+                "SLM_QWEN_LATENCY_CALIBRATION_MIN_R_SQUARED",
+                str(LATENCY_CALIBRATION_MIN_R_SQUARED),
+            )
+        ),
+        help="Minimum R-squared for healthy latency proxy calibration. Default: 0.25",
+    )
+    parser.add_argument(
+        "--enable-deployment-confirmed-finalist-ranking",
+        action="store_true",
+        default=os.environ.get("SLM_QWEN_ENABLE_DEPLOYMENT_CONFIRMED_FINALIST_RANKING", "0") == "1",
+        help="Order finalist report rows by deployment-confirmed throughput/latency when calibration is weak.",
+    )
+    parser.add_argument(
         "--enable-checkpoint-materialization",
         action="store_true",
         default=os.environ.get("SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION", "0") == "1",
@@ -8219,6 +8265,10 @@ def main(argv: list[str] | None = None) -> int:
             latency_calibration_enabled=not args.disable_latency_calibration,
             latency_calibration_count=args.latency_calibration_count,
             latency_calibration_pct_gap_threshold=args.latency_calibration_pct_gap_threshold,
+            latency_calibration_min_relative_gap_aligned_rate=args.latency_calibration_min_relative_gap_aligned_rate,
+            latency_calibration_min_directional_agreement_rate=args.latency_calibration_min_directional_agreement_rate,
+            latency_calibration_min_r_squared=args.latency_calibration_min_r_squared,
+            deployment_confirmed_finalist_ranking_enabled=args.enable_deployment_confirmed_finalist_ranking,
             checkpoint_materialization_enabled=args.enable_checkpoint_materialization,
             checkpoint_interval_trials=args.checkpoint_interval_trials,
             checkpoint_interval_seconds=args.checkpoint_interval_seconds,
@@ -8786,6 +8836,7 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
     global_mlp_summary = dict(width_filter_summary.get("global_mlp_summary", {}) or {})
     layer_local_summary = dict(width_filter_summary.get("layer_local_attention_summary", {}) or {})
     bundle_summary = dict(report.width_search_parameters.get("width_recipe_bundle_catalog_summary", {}) or {})
+    calibration_summary = dict(_latency_calibration_analysis(report)["summary"])
     discovery_metadata = dict(report.width_search_parameters.get("width_group_discovery_metadata", {}) or {})
     search_assignments = _search_worker_gpu_assignments(
         QwenMultiObjectiveConfig(
@@ -8803,6 +8854,13 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "latency_calibration_enabled": str(report.latency_calibration_enabled).lower(),
         "latency_calibration_count": str(report.latency_calibration_count),
         "latency_calibration_pct_gap_threshold": str(report.latency_calibration_pct_gap_threshold),
+        "latency_calibration_health_status": str(calibration_summary.get("calibration_health_status", "")),
+        "latency_calibration_health_reasons": _mlflow_param_value(
+            calibration_summary.get("calibration_health_reasons", ())
+        ),
+        "deployment_confirmed_finalist_ranking_enabled": str(
+            calibration_summary.get("deployment_confirmed_finalist_ranking_enabled", False)
+        ).lower(),
         "max_loss_regression": str(report.run_parameters.get("max_loss_regression", "")),
         "finalist_top_k": str(report.finalist_top_k),
         "finalist_selection_mode": report.finalist_selection_mode,
@@ -9211,6 +9269,9 @@ def _finalist_quality_value(trial: QwenMultiObjectiveTrialResult, metrics: Mappi
 
 def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
     baseline = report.baseline_metrics
+    calibration_summary = dict(_latency_calibration_analysis(report)["summary"])
+    deployment_ranking_enabled = bool(calibration_summary.get("deployment_confirmed_finalist_ranking_enabled", False))
+    deployment_reordered = deployment_ranking_enabled and calibration_summary.get("calibration_health_status") == "weak"
     baseline_score = _positive_float(baseline.get("baseline.tinybenchmarks.composite_score"))
     baseline_latency = _positive_float(baseline.get("baseline.latency_p95_seconds"))
     baseline_throughput = _positive_float(baseline.get("baseline.tokens_per_second"))
@@ -9241,6 +9302,11 @@ def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict
                 "trial_number": trial.trial_number,
                 "candidate_id": trial.candidate_id,
                 "membership": _finalist_membership(trial),
+                "selection_confirmation": _finalist_selection_confirmation(
+                    trial,
+                    deployment_reordered=deployment_reordered,
+                ),
+                "deployment_confirmed_rank": None,
                 "pareto_candidate": trial.pareto_candidate,
                 "top_k_candidate": trial.extra_quality_finalist,
                 "selection_mode": trial.finalist_selection_mode,
@@ -9296,7 +9362,33 @@ def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict
                 "equivalent_profile_count": architecture_counts.get(key, 1),
             }
         )
+    if deployment_reordered:
+        rows = sorted(rows, key=_deployment_confirmed_finalist_sort_key)
+    for index, row in enumerate(rows, start=1):
+        row["deployment_confirmed_rank"] = index if deployment_reordered else None
     return rows
+
+
+def _finalist_selection_confirmation(
+    trial: QwenMultiObjectiveTrialResult,
+    *,
+    deployment_reordered: bool,
+) -> str:
+    if deployment_reordered and _optional_float(trial.metrics.get("deployment.latency_p95_seconds")) is not None:
+        return "deployment_reordered"
+    if _optional_float(trial.metrics.get("deployment.latency_p95_seconds")) is not None:
+        return "deployment_confirmed"
+    return "proxy_selected"
+
+
+def _deployment_confirmed_finalist_sort_key(row: Mapping[str, object]) -> tuple[float, float, float, float]:
+    throughput = _optional_float(row.get("throughput_tokens_per_second")) or 0.0
+    latency = _optional_float(row.get("deployment_latency_p95_seconds"))
+    if latency is None:
+        latency = _optional_float(row.get("latency_p95_seconds"))
+    quality = _optional_float(row.get("accuracy")) or 0.0
+    trial_number = _optional_float(row.get("trial_number")) or 0.0
+    return (-throughput, latency if latency is not None else float("inf"), -quality, trial_number)
 
 
 def _structural_materialization_validation_summary(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
@@ -9986,6 +10078,14 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "latency_calibration_enabled": config.latency_calibration_enabled,
         "latency_calibration_count": config.latency_calibration_count,
         "latency_calibration_pct_gap_threshold": config.latency_calibration_pct_gap_threshold,
+        "latency_calibration_min_relative_gap_aligned_rate": (
+            config.latency_calibration_min_relative_gap_aligned_rate
+        ),
+        "latency_calibration_min_directional_agreement_rate": (
+            config.latency_calibration_min_directional_agreement_rate
+        ),
+        "latency_calibration_min_r_squared": config.latency_calibration_min_r_squared,
+        "deployment_confirmed_finalist_ranking_enabled": config.deployment_confirmed_finalist_ranking_enabled,
         "width_materialization_policy": config.width_materialization_policy,
         "width_group_search_mode": config.search_space.width_group_search_mode,
         "width_recipe_bundle_catalog_summary": _width_recipe_bundle_catalog_summary(config.search_space),
@@ -11149,13 +11249,15 @@ def _attention_width_mode_summary_totals(report: QwenMultiObjectiveReport, mode_
 def _latency_calibration_analysis(report: QwenMultiObjectiveReport) -> dict[str, object]:
     samples = _latency_calibration_sample_rows(report)
     pairs = _latency_calibration_pair_rows(samples, threshold=report.latency_calibration_pct_gap_threshold)
+    summary = _latency_calibration_analysis_summary(
+        samples,
+        pairs,
+        threshold=report.latency_calibration_pct_gap_threshold,
+    )
+    summary.update(_latency_calibration_health_summary(summary, report.run_parameters))
     return {
         "schema_version": "qwen-latency-calibration-analysis-v1",
-        "summary": _latency_calibration_analysis_summary(
-            samples,
-            pairs,
-            threshold=report.latency_calibration_pct_gap_threshold,
-        ),
+        "summary": summary,
         "samples": samples,
         "pairs": pairs,
     }
@@ -11312,6 +11414,55 @@ def _latency_calibration_analysis_summary(
     }
 
 
+def _latency_calibration_health_summary(
+    summary: Mapping[str, object],
+    run_parameters: Mapping[str, object],
+) -> dict[str, object]:
+    min_relative_gap_rate = _optional_float(
+        run_parameters.get("latency_calibration_min_relative_gap_aligned_rate")
+    )
+    if min_relative_gap_rate is None:
+        min_relative_gap_rate = LATENCY_CALIBRATION_MIN_RELATIVE_GAP_ALIGNED_RATE
+    min_directional_rate = _optional_float(
+        run_parameters.get("latency_calibration_min_directional_agreement_rate")
+    )
+    if min_directional_rate is None:
+        min_directional_rate = LATENCY_CALIBRATION_MIN_DIRECTIONAL_AGREEMENT_RATE
+    min_r_squared = _optional_float(run_parameters.get("latency_calibration_min_r_squared"))
+    if min_r_squared is None:
+        min_r_squared = LATENCY_CALIBRATION_MIN_R_SQUARED
+
+    sample_count = int(summary.get("sample_count", 0) or 0)
+    pair_count = int(summary.get("pair_count", 0) or 0)
+    reasons: list[str] = []
+    if sample_count < 2 or pair_count == 0:
+        reasons.append("insufficient_calibration_pairs")
+        status = "insufficient"
+    else:
+        relative_gap_rate = _optional_float(summary.get("relative_gap_aligned_rate"))
+        directional_rate = _optional_float(summary.get("directional_agreement_rate"))
+        r_squared = _optional_float(summary.get("r_squared"))
+        if relative_gap_rate is None or relative_gap_rate < min_relative_gap_rate:
+            reasons.append("relative_gap_aligned_rate_below_threshold")
+        if directional_rate is None or directional_rate < min_directional_rate:
+            reasons.append("directional_agreement_rate_below_threshold")
+        if r_squared is None or r_squared < min_r_squared:
+            reasons.append("r_squared_below_threshold")
+        status = "weak" if reasons else "strong"
+    return {
+        "calibration_health_status": status,
+        "weak_calibration": status == "weak",
+        "calibration_health_warning": status in {"weak", "insufficient"},
+        "calibration_health_reasons": reasons,
+        "min_relative_gap_aligned_rate": float(min_relative_gap_rate),
+        "min_directional_agreement_rate": float(min_directional_rate),
+        "min_r_squared": float(min_r_squared),
+        "deployment_confirmed_finalist_ranking_enabled": bool(
+            run_parameters.get("deployment_confirmed_finalist_ranking_enabled", False)
+        ),
+    }
+
+
 def _latency_calibration_summary_metrics(report: QwenMultiObjectiveReport) -> dict[str, float]:
     summary = _latency_calibration_analysis(report)["summary"]
     metrics: dict[str, float] = {}
@@ -11341,6 +11492,12 @@ def _latency_calibration_summary_metrics(report: QwenMultiObjectiveReport) -> di
         "delta_ratio_p50",
         "delta_ratio_min",
         "delta_ratio_max",
+        "weak_calibration",
+        "calibration_health_warning",
+        "min_relative_gap_aligned_rate",
+        "min_directional_agreement_rate",
+        "min_r_squared",
+        "deployment_confirmed_finalist_ranking_enabled",
     ):
         value = summary.get(key)
         if value is not None:
@@ -11805,21 +11962,24 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
         "",
         "## Finalists",
         "",
-        "| Trial | Candidate | Set | Selection | Intervention | Quality validated | Accuracy | Accuracy/base | Latency p95 | Max tokens | Iterations | Warmup | Latency/base | Throughput | Throughput/base | KD recovery | KD loss initial | KD loss final |",
-        "| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Trial | Candidate | Set | Selection | Confirmation | Deploy rank | Intervention | Quality validated | Accuracy | Accuracy/base | Search p95 | Deployment p95 | Max tokens | Iterations | Warmup | Latency/base | Throughput | Throughput/base | KD recovery | KD loss initial | KD loss final |",
+        "| ---: | --- | --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in finalists:
         lines.append(
-            "| {trial_number} | {candidate_id} | {membership} | {selection_reason} | {pruning_intervention} | {quality_validated} | {accuracy} | {accuracy_base} | {latency} | {max_tokens} | {iterations} | {warmup_iterations} | {latency_base} | {throughput} | {throughput_base} | {kd_recovery} | {kd_initial} | {kd_final} |".format(
+            "| {trial_number} | {candidate_id} | {membership} | {selection_reason} | {confirmation} | {deploy_rank} | {pruning_intervention} | {quality_validated} | {accuracy} | {accuracy_base} | {search_latency} | {deployment_latency} | {max_tokens} | {iterations} | {warmup_iterations} | {latency_base} | {throughput} | {throughput_base} | {kd_recovery} | {kd_initial} | {kd_final} |".format(
                 trial_number=row["trial_number"],
                 candidate_id=row["candidate_id"],
                 membership=row["membership"],
                 selection_reason=_format_report_value(row["selection_reason"]),
+                confirmation=_format_report_value(row["selection_confirmation"]),
+                deploy_rank=_format_report_value(row["deployment_confirmed_rank"]),
                 pruning_intervention=row["pruning_intervention"],
                 quality_validated=_format_report_value(row["quality_validated"]),
                 accuracy=_format_report_value(row["accuracy"]),
                 accuracy_base=_format_report_value(row["accuracy_proportion_of_baseline"]),
-                latency=_format_report_value(row["latency_p95_seconds"]),
+                search_latency=_format_report_value(row["search_latency_p95_seconds"]),
+                deployment_latency=_format_report_value(row["deployment_latency_p95_seconds"]),
                 max_tokens=_format_report_value(row["generation_max_tokens"]),
                 iterations=_format_report_value(row["generation_benchmark_iterations"]),
                 warmup_iterations=_format_report_value(row["generation_benchmark_warmup_iterations"]),
@@ -11832,7 +11992,7 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             )
         )
     if not finalists:
-        lines.append("| | | | No finalized finalists selected | | | | | | | | | | | | | | |")
+        lines.append("| | | | No finalized finalists selected | | | | | | | | | | | | | | | | | | |")
     lines.extend(
         [
             "",
@@ -11931,6 +12091,14 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             "",
             "| Metric | Value |",
             "| --- | ---: |",
+            f"| health status | {_format_report_value(calibration_analysis['calibration_health_status'])} |",
+            f"| health warning | {_format_report_value(calibration_analysis['calibration_health_warning'])} |",
+            f"| weak calibration | {_format_report_value(calibration_analysis['weak_calibration'])} |",
+            f"| health reasons | {_format_report_value(calibration_analysis['calibration_health_reasons'])} |",
+            f"| deployment-confirmed ranking enabled | {_format_report_value(calibration_analysis['deployment_confirmed_finalist_ranking_enabled'])} |",
+            f"| minimum relative-gap aligned rate | {_format_report_value(calibration_analysis['min_relative_gap_aligned_rate'])} |",
+            f"| minimum directional agreement rate | {_format_report_value(calibration_analysis['min_directional_agreement_rate'])} |",
+            f"| minimum R-squared | {_format_report_value(calibration_analysis['min_r_squared'])} |",
             f"| calibrated samples | {_format_report_value(calibration_analysis['sample_count'])} |",
             f"| calibrated pairs | {_format_report_value(calibration_analysis['pair_count'])} |",
             f"| relative gap threshold percentage points | {_format_report_value(calibration_analysis['relative_gap_threshold_percent_points'])} |",
@@ -12234,6 +12402,12 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("latency_calibration_count cannot be negative")
     if config.latency_calibration_pct_gap_threshold < 0:
         raise ValueError("latency_calibration_pct_gap_threshold cannot be negative")
+    if not 0 <= config.latency_calibration_min_relative_gap_aligned_rate <= 1:
+        raise ValueError("latency_calibration_min_relative_gap_aligned_rate must be between 0 and 1")
+    if not 0 <= config.latency_calibration_min_directional_agreement_rate <= 1:
+        raise ValueError("latency_calibration_min_directional_agreement_rate must be between 0 and 1")
+    if config.latency_calibration_min_r_squared < 0:
+        raise ValueError("latency_calibration_min_r_squared cannot be negative")
     if config.width_materialization_policy not in WIDTH_MATERIALIZATION_POLICIES:
         raise ValueError(f"width_materialization_policy must be one of {', '.join(WIDTH_MATERIALIZATION_POLICIES)}")
     if config.search_space.width_group_search_mode not in WIDTH_GROUP_SEARCH_MODES:
@@ -12959,6 +13133,8 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
     layer_local_attention_summary = dict(width_filter_summary.get("layer_local_attention_summary", {}) or {})
     uniform_attention_mode = str(uniform_attention_summary.get("attention_width_mode", "") or "unknown")
     layer_local_attention_mode = str(layer_local_attention_summary.get("attention_width_mode", "") or "unknown")
+    calibration_summary = dict(_latency_calibration_analysis(report)["summary"])
+    calibration_health_status = str(calibration_summary.get("calibration_health_status", "unknown") or "unknown")
     lines = [
         "# HELP slm_qwen_optimizer_trials Total Qwen optimizer trials in the run.",
         "# TYPE slm_qwen_optimizer_trials gauge",
@@ -12972,6 +13148,27 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_calibrated Qwen optimizer calibrated candidates.",
         "# TYPE slm_qwen_optimizer_calibrated gauge",
         f"slm_qwen_optimizer_calibrated {summary_metrics['summary.calibrated_count']}",
+        "# HELP slm_qwen_optimizer_latency_calibration_weak Weak latency proxy calibration indicator.",
+        "# TYPE slm_qwen_optimizer_latency_calibration_weak gauge",
+        f"slm_qwen_optimizer_latency_calibration_weak {summary_metrics.get('latency.calibration.weak_calibration', 0.0)}",
+        "# HELP slm_qwen_optimizer_latency_calibration_health_warning Latency proxy calibration warning indicator.",
+        "# TYPE slm_qwen_optimizer_latency_calibration_health_warning gauge",
+        f"slm_qwen_optimizer_latency_calibration_health_warning {summary_metrics.get('latency.calibration.calibration_health_warning', 0.0)}",
+        "# HELP slm_qwen_optimizer_latency_calibration_health_status Latency proxy calibration health status label.",
+        "# TYPE slm_qwen_optimizer_latency_calibration_health_status gauge",
+        f'slm_qwen_optimizer_latency_calibration_health_status{{status="{_prometheus_label_value(calibration_health_status)}"}} 1.0',
+        "# HELP slm_qwen_optimizer_latency_calibration_min_relative_gap_aligned_rate Healthy calibration minimum relative-gap aligned rate.",
+        "# TYPE slm_qwen_optimizer_latency_calibration_min_relative_gap_aligned_rate gauge",
+        f"slm_qwen_optimizer_latency_calibration_min_relative_gap_aligned_rate {summary_metrics.get('latency.calibration.min_relative_gap_aligned_rate', 0.0)}",
+        "# HELP slm_qwen_optimizer_latency_calibration_min_directional_agreement_rate Healthy calibration minimum directional agreement rate.",
+        "# TYPE slm_qwen_optimizer_latency_calibration_min_directional_agreement_rate gauge",
+        f"slm_qwen_optimizer_latency_calibration_min_directional_agreement_rate {summary_metrics.get('latency.calibration.min_directional_agreement_rate', 0.0)}",
+        "# HELP slm_qwen_optimizer_latency_calibration_min_r_squared Healthy calibration minimum R-squared.",
+        "# TYPE slm_qwen_optimizer_latency_calibration_min_r_squared gauge",
+        f"slm_qwen_optimizer_latency_calibration_min_r_squared {summary_metrics.get('latency.calibration.min_r_squared', 0.0)}",
+        "# HELP slm_qwen_optimizer_deployment_confirmed_finalist_ranking_enabled Deployment-confirmed finalist report ranking enabled.",
+        "# TYPE slm_qwen_optimizer_deployment_confirmed_finalist_ranking_enabled gauge",
+        f"slm_qwen_optimizer_deployment_confirmed_finalist_ranking_enabled {summary_metrics.get('latency.calibration.deployment_confirmed_finalist_ranking_enabled', 0.0)}",
         "# HELP slm_qwen_optimizer_kd_wall_clock_total_seconds Total KD wall-clock seconds across materialized finalists.",
         "# TYPE slm_qwen_optimizer_kd_wall_clock_total_seconds gauge",
         f"slm_qwen_optimizer_kd_wall_clock_total_seconds {summary_metrics['summary.kd.wall_clock_total_seconds']}",
