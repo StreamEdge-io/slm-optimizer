@@ -3447,6 +3447,18 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertTrue(summary["calibration_health_warning"])
         self.assertEqual(summary["calibration_health_reasons"], ["insufficient_calibration_pairs"])
 
+    def test_latency_calibration_health_treats_one_pair_as_insufficient(self):
+        report = self._latency_calibration_report(((0.1, 0.2), (0.2, 0.4)))
+
+        summary = _latency_calibration_analysis(report)["summary"]
+
+        self.assertEqual(summary["sample_count"], 2)
+        self.assertEqual(summary["pair_count"], 1)
+        self.assertEqual(summary["calibration_health_status"], "insufficient")
+        self.assertFalse(summary["weak_calibration"])
+        self.assertTrue(summary["calibration_health_warning"])
+        self.assertEqual(summary["calibration_health_reasons"], ["insufficient_calibration_pairs"])
+
     def test_latency_calibration_thresholds_and_deployment_ranking_from_run_parameters(self):
         report = self._latency_calibration_report(
             ((0.1, 0.4), (0.2, 0.2), (0.3, 0.1)),

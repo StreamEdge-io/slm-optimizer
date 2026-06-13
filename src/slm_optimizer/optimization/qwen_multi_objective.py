@@ -11435,7 +11435,7 @@ def _latency_calibration_health_summary(
     sample_count = int(summary.get("sample_count", 0) or 0)
     pair_count = int(summary.get("pair_count", 0) or 0)
     reasons: list[str] = []
-    if sample_count < 2 or pair_count == 0:
+    if sample_count < 3 or pair_count < 2:
         reasons.append("insufficient_calibration_pairs")
         status = "insufficient"
     else:
