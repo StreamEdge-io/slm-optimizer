@@ -137,11 +137,12 @@ After a successful Job, the launcher runs `scripts/k3s/validate-qwen-multi-objec
 
 Use these profiles as the starting point for current categorical recipe-bundle runs. All toaster profiles should use two GPUs and two-way phase parallelism when `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT=2`; using one-wide baseline, search, or finalist benchmarking wastes available toaster resources and makes run timing harder to compare.
 
-| profile | purpose | trials | top-quality finalists | Pareto finalists | KD epochs | tinyBenchmarks |
+| profile | purpose | trials | top-k finalists | Pareto finalists | KD epochs | tinyBenchmarks |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
 | short smoke | launch/config/categorical-space sanity | 120 | 1 | 1 | 1 | enabled, token-capped |
 | medium smoke | diagnostic confidence across known categorical failure points | 500 | 2 | 2 | 100 | enabled, token-capped |
 | quality materialization | quality finalist artifacts and final comparison | 5000 | 3 | 3 | 300 | enabled, token-capped |
+| throughput-biased quality materialization | lower-latency finalists from aggressive depth and throughput-first extra top-k selection | 10000 | 6 | 6 | 300 | enabled, 64-token comparable |
 
 Export this common categorical bundle block before running any profile:
 
@@ -154,13 +155,15 @@ export SLM_QWEN_WIDTH_RECIPE_BUNDLE_PER_STRATUM_LIMIT=32
 export SLM_QWEN_WIDTH_RECIPE_BUNDLE_RANKED_SELECTION_ENABLED=1
 export SLM_QWEN_WIDTH_MATERIALIZATION_POLICY=hf_structural
 export SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=0
+export SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY=weight_magnitude
 export SLM_QWEN_WIDTH_KEEP_RATIOS=0.95,0.99
 export SLM_QWEN_WIDTH_KEEP_RATIOS_BY_TARGET='self_attn=0.95,0.99;mlp=0.90,0.95,0.99'
 export SLM_QWEN_WIDTH_TARGETS=self_attn,mlp
 export SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL=2
 export SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET='mlp=2;self_attn=1'
-export SLM_QWEN_LAYER_LOCAL_ATTENTION_WIDTH_PRUNING_ENABLED=1
-export SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED=0
+export SLM_QWEN_LAYER_LOCAL_ATTENTION_WIDTH_PRUNING_ENABLED=0
+export SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED=1
+export SLM_QWEN_UNIFORM_ATTENTION_HEADS_REMOVED_PER_LAYER=6
 ```
 
 Export this common toaster parallelism block before running any profile:
@@ -169,11 +172,21 @@ Export this common toaster parallelism block before running any profile:
 export K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT=2
 export SLM_QWEN_SEARCH_GPU_DEVICES=0,1
 export SLM_QWEN_SEARCH_PARALLELISM=2
+export SLM_QWEN_SEARCH_WORKERS_PER_GPU=1
 export SLM_QWEN_BASELINE_GPU_DEVICES=0,1
 export SLM_QWEN_BASELINE_MAX_PARALLELISM=2
 export SLM_QWEN_BENCHMARK_GPU_DEVICES=0,1
 export SLM_QWEN_BENCHMARK_MAX_PARALLELISM=2
 ```
+
+For throughput-biased quality materialization, override search parallelism after the common block:
+
+```bash
+export SLM_QWEN_SEARCH_PARALLELISM=8
+export SLM_QWEN_SEARCH_WORKERS_PER_GPU=4
+```
+
+This keeps `SLM_QWEN_SEARCH_GPU_DEVICES=0,1` as the two in-pod CUDA ordinals and assigns workers in the sequence `0,1,0,1,0,1,0,1`. Do not repeat GPU IDs in `SLM_QWEN_SEARCH_GPU_DEVICES`; use `SLM_QWEN_SEARCH_WORKERS_PER_GPU` to express worker density. Confirm the final report shows `search_parallelism=8`, `search_workers_per_gpu=4`, `search_worker_gpu_density` with four workers on each GPU, and no worker OOM or abrupt-exit failures before treating throughput comparisons as usable.
 
 Short smoke:
 
@@ -258,6 +271,59 @@ scripts/k3s/run-qwen-multi-objective-job-toaster.sh
 
 For the quality profile, run the launcher from a long-lived shell or background supervisor. Do not rely on the default client wait timeout for a 5000-trial job.
 
+Throughput-biased quality materialization:
+
+```bash
+RUN_ID=qwen-throughput-biased-quality-10000-64tok-p8-$(date -u +%Y%m%dT%H%M%SZ)
+
+K3S_QWEN_MULTI_OBJECTIVE_JOB_NAME="$RUN_ID" \
+K3S_QWEN_MULTI_OBJECTIVE_ACTIVE_DEADLINE_SECONDS= \
+SLM_QWEN_MULTI_RUN_ID="$RUN_ID" \
+SLM_QWEN_MULTI_ROOT="/var/lib/slm-optimizer/qwen-multi-objective/$RUN_ID" \
+SLM_QWEN_MULTI_EXPERIMENT="$RUN_ID" \
+SLM_QWEN_MULTI_STUDY="$RUN_ID" \
+SLM_QWEN_MULTI_TRIALS=10000 \
+SLM_QWEN_MAX_DEADLINE_TRIALS=100000 \
+SLM_QWEN_MATERIALIZATION_POLICY=lean \
+SLM_QWEN_DEPTH_LAYER_MIN=16 \
+SLM_QWEN_DEPTH_LAYER_MAX=27 \
+SLM_QWEN_DEPTH_LAYER_COUNTS=1,2,3,4 \
+SLM_QWEN_MAX_LOSS_REGRESSION=0.10 \
+SLM_QWEN_FINALIST_SELECTION_MODE=throughput_first \
+SLM_QWEN_FINALIST_TOP_K=6 \
+SLM_QWEN_PARETO_FINALIST_TOP_K=6 \
+SLM_QWEN_LATENCY_CALIBRATION_COUNT=3 \
+SLM_QWEN_DISABLE_LATENCY_CALIBRATION=0 \
+SLM_QWEN_KD_MODE=qwen-teacher-student \
+SLM_QWEN_KD_EPOCHS=300 \
+SLM_QWEN_KD_DEVICE_STRATEGY=auto \
+SLM_QWEN_KD_OPTIMIZER=sgd \
+SLM_QWEN_TINYBENCH_TASKS=tinyBenchmarks \
+SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS=64 \
+SLM_QWEN_BENCHMARK_ITERATIONS=10 \
+SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS=64 \
+SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS=10 \
+SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS=1 \
+SLM_QWEN_SEARCH_BENCHMARK_MAX_NEW_TOKENS=64 \
+SLM_QWEN_SEARCH_PARALLELISM=8 \
+SLM_QWEN_SEARCH_WORKERS_PER_GPU=4 \
+SLM_QWEN_WIDTH_GROUP_SCORE_STRATEGY=weight_magnitude \
+SLM_QWEN_WIDTH_MATERIALIZATION_POLICY=hf_structural \
+SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=0 \
+SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED=1 \
+SLM_QWEN_LAYER_LOCAL_ATTENTION_WIDTH_PRUNING_ENABLED=0 \
+SLM_QWEN_UNIFORM_ATTENTION_HEADS_REMOVED_PER_LAYER=6 \
+SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION=0 \
+SLM_QWEN_MIN_FREE_DISK_GB=50 \
+scripts/k3s/run-qwen-multi-objective-job-toaster.sh
+```
+
+This profile deliberately shifts the search and finalist-review balance toward latency and token throughput. `SLM_QWEN_MAX_LOSS_REGRESSION=0.10` allows candidates with larger search-time quality loss into the evaluated population, and `SLM_QWEN_FINALIST_SELECTION_MODE=throughput_first` changes only the extra top-k finalist ranking after retained Pareto finalists are selected. Pareto computation remains the same multi-objective frontier over quality and latency; the mode does not remove or reorder the retained Pareto finalist cap.
+
+Lower KD recovery is acceptable for this experiment only when the finalist grid makes the trade explicit: compare `KD recovery`, final tinyBenchmarks accuracy, `Latency/base`, `Throughput/base`, and `Selection`. A lower-recovery finalist should be promoted only if the measured deployment-latency or throughput gain is large enough for the target use case and the baseline/finalist benchmark contract is equivalent.
+
+Use the 64-token settings together. `SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS=64` controls baseline and finalist deployment-latency benchmarks, `SLM_QWEN_SEARCH_BENCHMARK_MAX_NEW_TOKENS=64` controls the search proxy latency objective, and `SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS=64` caps tinyBenchmarks generation. Keeping all three aligned makes this profile comparable to prior 64-token quality runs and prevents max-token changes from masquerading as latency gains.
+
 tinyBenchmarks options:
 
 - Keep `SLM_QWEN_TINYBENCH_TASKS=tinyBenchmarks` for medium smoke and quality materialization so search quality and final reports remain comparable.
@@ -275,6 +341,9 @@ Profile acceptance checks:
 - `qwen-width-recipe-bundle-catalog.json` exists, `bundle_count=5000`, `catalog_target_reached=true`, and `catalog_hard_cap_reached=false`.
 - Finalists materialize without dense fallback: `materialization.width_dense_fallback=0`.
 - Medium and quality profiles retain finalist benchmark artifacts, latency calibration artifacts, KD telemetry, and `qwen-finalist-summary.md`.
+- Throughput-biased quality runs report `max_loss_regression=0.10`, `finalist_selection_mode=throughput_first`, `finalist_top_k=6`, `pareto_finalist_top_k=6`, and `benchmark/search/tinyBenchmarks` max-token settings of `64`.
+- Throughput-biased quality finalist tables include the `Selection` column. Retained Pareto rows should show `pareto`; extra top-k rows selected by the mode should show `top_k_throughput_first`.
+- A lower KD recovery finalist is useful evidence only when the same row shows an explicit deployment-latency or throughput gain and the benchmark equivalence summary is passing.
 
 ## Host-Local Toaster Command
 
@@ -329,6 +398,7 @@ Before a full 3000-trial run with layer-local attention enabled, run a 300-500 t
 Slot mode preserves canonical recipe identity by sorting the final `width_group_ids` set before creating `recipe_id`; selecting the same groups in a different slot order is treated as a duplicate recipe. The original slot choices are still retained in `width_group_slots` for auditability. Duplicate slot selections, missing groups, or incompatible buckets fail with actionable errors instead of being silently repaired.
 Set `SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK=1` only for smoke validation of width-pruned finalist materialization or `search_safe` exploratory runs. Dense fallback defaults to off in the k3s launcher; fallback artifacts are marked as `dense_mask_fallback` and are not deployment-latency claim evidence.
 `SLM_QWEN_FINALIST_TOP_K` controls how many additional top-quality candidates are marked as finalists beyond the Pareto set. The default is `3`.
+`SLM_QWEN_FINALIST_SELECTION_MODE` controls how those extra top-k finalists are ranked after retained Pareto finalists are selected. `quality_first` preserves the historical quality-descending ranking. `latency_first` ranks lower-latency candidates first. `throughput_first` ranks higher-throughput candidates first and is intended for explicit latency/throughput tradeoff experiments. `balanced` ranks by quality divided by latency. These modes do not change Pareto-front computation or the retained Pareto finalist cap.
 `SLM_QWEN_PARETO_FINALIST_TOP_K` optionally caps how many Pareto candidates are retained for final materialization and benchmarking. Leave it unset to keep all Pareto candidates, set it to `0` to retain no Pareto candidates, or set a positive value to retain the top Pareto candidates ranked by quality descending, latency ascending, and trial number ascending.
 `SLM_QWEN_LATENCY_CALIBRATION_COUNT` controls the default calibration sample count. The default is `3`.
 `SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD` controls the tolerance-aware calibration pair analysis. The default is `2.0` percentage points. Final reports compare the relative pair gaps from search p95 latency and deployment p95 latency, count pairs whose gap is within the threshold, summarize mean/p50/p95/min/max gap statistics, and report near-tie pairs where both relative deltas are below the threshold. Use this practical interpretation with the existing directional agreement, rank correlation, R-squared, and absolute error fields when deciding whether tiny pair-order flips are meaningful.
