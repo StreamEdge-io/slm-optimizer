@@ -724,6 +724,7 @@ def run_qwen_multi_objective_optimization(
     else:
         run_config = _with_width_pruning_group_preflight(run_config)
     _validate_categorical_width_recipe_contexts(run_config.search_space)
+    _enforce_search_space_efficiency_strict(run_config)
     _emit_optimizer_stage(
         "width_group_discovery",
         "complete",
@@ -9703,8 +9704,11 @@ def _search_throughput_summary(report: QwenMultiObjectiveReport) -> dict[str, ob
 
 
 def _search_space_efficiency_summary(report: QwenMultiObjectiveReport) -> dict[str, object]:
-    sampled_count = max(0, int(report.unique_candidate_count) + int(report.duplicate_candidate_count))
     requested_trial_count = max(0, int(report.trial_count))
+    sampled_count = max(
+        requested_trial_count,
+        int(report.unique_candidate_count) + int(report.duplicate_candidate_count) + int(report.duplicate_pruned_count),
+    )
     denominator = float(sampled_count or requested_trial_count or 1)
     width_params = dict(report.width_search_parameters)
     bundle_summary = dict(width_params.get("width_recipe_bundle_catalog_summary", {}) or {})
@@ -10058,6 +10062,17 @@ def _search_space_preflight_efficiency_summary(config: QwenMultiObjectiveConfig)
         "warning_reasons": warning_reasons,
         "strict": bool(config.search_space_efficiency_strict),
     }
+
+
+def _enforce_search_space_efficiency_strict(config: QwenMultiObjectiveConfig) -> None:
+    if not config.search_space_efficiency_strict:
+        return
+    summary = _search_space_preflight_efficiency_summary(config)
+    if summary["warning_reasons"]:
+        raise ValueError(
+            "search-space efficiency preflight failed: "
+            + ", ".join(str(reason) for reason in summary["warning_reasons"])
+        )
 
 
 def _adaptive_search_scope_identity(config: QwenMultiObjectiveConfig) -> dict[str, object]:
@@ -12512,13 +12527,6 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         if _search_space_size(config.search_space) <= 0:
             raise ValueError("structured width group search space is empty")
         _validate_categorical_width_recipe_contexts(config.search_space)
-    if config.search_space_efficiency_strict:
-        summary = _search_space_preflight_efficiency_summary(config)
-        if summary["warning_reasons"]:
-            raise ValueError(
-                "search-space efficiency preflight failed: "
-                + ", ".join(str(reason) for reason in summary["warning_reasons"])
-            )
     if config.materialization_policy not in MATERIALIZATION_POLICIES:
         raise ValueError(f"materialization_policy must be one of {', '.join(MATERIALIZATION_POLICIES)}")
     if config.kd_mode not in KD_MODES:

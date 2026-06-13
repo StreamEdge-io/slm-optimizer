@@ -110,6 +110,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _structured_width_group_choices_from_map,
     _search_space_size,
     _search_space_efficiency_summary,
+    _enforce_search_space_efficiency_strict,
     _search_throughput_summary,
     _select_finalist_trial_numbers,
     _search_worker_gpu_assignments,
@@ -6150,8 +6151,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             trial_count=100,
             search_space_efficiency_strict=True,
         )
+        _validate_config(strict)
         with self.assertRaisesRegex(ValueError, "search-space efficiency preflight failed"):
-            _validate_config(strict)
+            _enforce_search_space_efficiency_strict(strict)
 
     def test_cli_accepts_pareto_finalist_cap_from_argument_and_environment(self):
         with mock.patch.dict("os.environ", {"SLM_QWEN_PARETO_FINALIST_TOP_K": "4"}), mock.patch(
@@ -6522,7 +6524,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         )
         report = qwen_report_with_trials(
             (complete, duplicate),
-            trial_count=2,
+            trial_count=3,
             completed_count=1,
             unique_candidate_count=1,
             duplicate_candidate_count=1,
@@ -6536,12 +6538,34 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         summary = _search_space_efficiency_summary(report)
 
-        self.assertEqual(summary["unique_candidate_rate"], 0.5)
-        self.assertEqual(summary["duplicate_candidate_rate"], 0.5)
-        self.assertEqual(summary["duplicate_pruned_rate"], 0.5)
+        self.assertEqual(summary["sampled_candidate_count"], 3)
+        self.assertEqual(summary["unique_candidate_rate"], 0.333333)
+        self.assertEqual(summary["duplicate_candidate_rate"], 0.333333)
+        self.assertEqual(summary["duplicate_pruned_rate"], 0.333333)
         self.assertEqual(summary["completed_unique_candidate_rate"], 1.0)
         self.assertTrue(summary["warning"])
         self.assertIn("duplicate_pruned_rate_high", summary["warning_reasons"])
+
+    def test_search_space_efficiency_summary_counts_duplicate_slot_prunes_in_denominator(self):
+        report = qwen_report_with_trials(
+            (),
+            trial_count=6,
+            completed_count=1,
+            unique_candidate_count=1,
+            duplicate_candidate_count=0,
+            duplicate_pruned_count=5,
+            pruned_count=5,
+            run_parameters={
+                "search_space_efficiency_duplicate_pruned_rate_warning": 0.2,
+                "search_space_efficiency_min_capacity_multiplier": 2.0,
+            },
+        )
+
+        summary = _search_space_efficiency_summary(report)
+
+        self.assertEqual(summary["sampled_candidate_count"], 6)
+        self.assertAlmostEqual(summary["duplicate_pruned_rate"], 5 / 6, places=6)
+        self.assertLessEqual(summary["duplicate_pruned_rate"], 1.0)
 
     def test_width_ratio_reaches_quality_search_candidate_spec(self):
         with mock.patch(
