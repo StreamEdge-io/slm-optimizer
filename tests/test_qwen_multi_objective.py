@@ -5444,6 +5444,16 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(_search_worker_gpu_assignments(dense_config, 10), ("0", "1", "0", "1"))
         self.assertEqual(_effective_search_parallelism(dense_config, 10), 4)
         self.assertEqual(_effective_search_parallelism(dense_config, 3), 3)
+        aggressive_density_config = QwenMultiObjectiveConfig(
+            search_gpu_devices=("0", "1"),
+            search_parallelism=8,
+            search_workers_per_gpu=4,
+        )
+        self.assertEqual(
+            _search_worker_gpu_assignments(aggressive_density_config, 10),
+            ("0", "1", "0", "1", "0", "1", "0", "1"),
+        )
+        self.assertEqual(_effective_search_parallelism(aggressive_density_config, 10), 8)
         partial_density_config = QwenMultiObjectiveConfig(
             search_gpu_devices=("0", "1"),
             search_parallelism=2,
