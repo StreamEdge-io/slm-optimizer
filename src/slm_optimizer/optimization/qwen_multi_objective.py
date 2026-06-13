@@ -665,6 +665,7 @@ class QwenMultiObjectiveReport:
             "adaptive_search_weights_summary": _adaptive_search_weights_summary(self),
             "adaptive_search_weights_artifacts": _adaptive_search_weight_artifact_references(),
             "attention_width_mode_outcome_summary": _attention_width_mode_outcome_summary(self),
+            "attention_width_viability_summary": _attention_width_viability_summary(self),
             "trials": [trial.to_dict() for trial in self.trials],
         }
 
@@ -1277,14 +1278,20 @@ def _uniform_attention_width_group_choices(
     summary: dict[str, object] = {
         "enabled": config.uniform_attention_width_pruning_enabled,
         "heads_removed_per_layer": list(config.uniform_attention_heads_removed_per_layer),
+        "requested_choice_count": len(config.uniform_attention_heads_removed_per_layer),
         "generated_choice_count": 0,
+        "filtered_choice_count": 0,
+        "availability_status": "disabled",
+        "materialization_safe": False,
         "skipped": {},
     }
     if not config.uniform_attention_width_pruning_enabled:
         return (), summary
+    summary["availability_status"] = "evaluating"
     context = _attention_width_unit_context(group_map)
     if not context.get("attention_groups"):
         _increment_count(summary["skipped"], "no_attention_head_groups")
+        summary["availability_status"] = "unavailable_no_attention_head_groups"
         return (), summary
     materializable_units_by_layer = dict(context["materializable_units_by_layer"])  # type: ignore[arg-type]
     expected_layers = tuple(int(layer) for layer in context["expected_layers"])  # type: ignore[arg-type]
@@ -1295,6 +1302,7 @@ def _uniform_attention_width_group_choices(
     )
     if attention_mode == "mqa_unsupported":
         _increment_count(summary["skipped"], "mqa_attention_width_pruning_unsupported")
+        summary["availability_status"] = "unsupported_mqa"
         return (), summary
     choices: list[QwenStructuredWidthGroupChoice] = []
     for raw_count in config.uniform_attention_heads_removed_per_layer:
@@ -1351,14 +1359,20 @@ def _uniform_attention_width_group_choices(
             )
         )
     summary["generated_choice_count"] = len(choices)
+    summary["filtered_choice_count"] = sum(int(count or 0) for count in dict(summary["skipped"]).values())
+    summary["materialization_safe"] = bool(choices)
+    summary["availability_status"] = "available" if choices else "filtered_no_materializable_uniform_choice"
     print(
         json.dumps(
             {
                 "event": "qwen_uniform_attention_width_generation",
+                "availability_status": summary.get("availability_status"),
                 "attention_width_mode": summary.get("attention_width_mode"),
                 "attention_query_heads_per_kv": summary.get("attention_query_heads_per_kv"),
+                "filtered_choice_count": summary.get("filtered_choice_count"),
                 "generated_choice_count": summary.get("generated_choice_count"),
                 "heads_removed_per_layer": summary.get("heads_removed_per_layer"),
+                "materialization_safe": summary.get("materialization_safe"),
                 "skipped": summary.get("skipped"),
             },
             sort_keys=True,
@@ -1377,21 +1391,28 @@ def _layer_local_attention_width_group_choices(
     summary: dict[str, object] = {
         "enabled": config.layer_local_attention_width_pruning_enabled,
         "generated_choice_count": 0,
+        "filtered_choice_count": 0,
+        "availability_status": "disabled",
+        "materialization_safe": False,
         "skipped": {},
     }
     if not config.layer_local_attention_width_pruning_enabled:
         return (), summary
+    summary["availability_status"] = "evaluating"
     context = _attention_width_unit_context(group_map)
     if not context.get("attention_groups"):
         _increment_count(summary["skipped"], "no_attention_head_groups")
+        summary["availability_status"] = "unavailable_no_attention_head_groups"
         return (), summary
     summary.update(_attention_width_summary_fields(context))
     attention_mode = str(context.get("attention_width_mode") or "unknown")
     if attention_mode == "mqa_unsupported":
         _increment_count(summary["skipped"], "mqa_attention_width_pruning_unsupported")
+        summary["availability_status"] = "unsupported_mqa"
         return (), summary
     if attention_mode not in {"mha", "gqa"}:
         _increment_count(summary["skipped"], f"unsupported_attention_width_mode:{attention_mode}")
+        summary["availability_status"] = f"unsupported_attention_width_mode:{attention_mode}"
         return (), summary
 
     materializable_units_by_layer = dict(context["materializable_units_by_layer"])  # type: ignore[arg-type]
@@ -1439,13 +1460,19 @@ def _layer_local_attention_width_group_choices(
                 )
             )
     summary["generated_choice_count"] = len(choices)
+    summary["filtered_choice_count"] = sum(int(count or 0) for count in dict(summary["skipped"]).values())
+    summary["materialization_safe"] = bool(choices)
+    summary["availability_status"] = "available" if choices else "filtered_no_materializable_layer_local_choice"
     print(
         json.dumps(
             {
                 "event": "qwen_layer_local_attention_width_generation",
+                "availability_status": summary.get("availability_status"),
                 "attention_width_mode": summary.get("attention_width_mode"),
                 "attention_query_heads_per_kv": summary.get("attention_query_heads_per_kv"),
+                "filtered_choice_count": summary.get("filtered_choice_count"),
                 "generated_choice_count": summary.get("generated_choice_count"),
+                "materialization_safe": summary.get("materialization_safe"),
                 "skipped": summary.get("skipped"),
             },
             sort_keys=True,
@@ -8785,6 +8812,9 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
     uniform_summary = dict(width_filter_summary.get("uniform_attention_summary", {}) or {})
     global_mlp_summary = dict(width_filter_summary.get("global_mlp_summary", {}) or {})
     layer_local_summary = dict(width_filter_summary.get("layer_local_attention_summary", {}) or {})
+    attention_viability = _attention_width_viability_summary(report)
+    uniform_viability = dict(attention_viability.get("uniform_attention", {}) or {})
+    layer_local_viability = dict(attention_viability.get("layer_local_attention", {}) or {})
     bundle_summary = dict(report.width_search_parameters.get("width_recipe_bundle_catalog_summary", {}) or {})
     discovery_metadata = dict(report.width_search_parameters.get("width_group_discovery_metadata", {}) or {})
     search_assignments = _search_worker_gpu_assignments(
@@ -8894,6 +8924,8 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
             report.width_search_parameters.get("uniform_attention_heads_removed_per_layer", ())
         ),
         "uniform_attention_width_mode": str(uniform_summary.get("attention_width_mode", "")),
+        "uniform_attention_availability_status": str(uniform_viability.get("availability_status", "")),
+        "uniform_attention_materialization_safe": str(uniform_viability.get("materialization_safe", False)).lower(),
         "uniform_attention_query_heads_per_kv": str(uniform_summary.get("attention_query_heads_per_kv", "")),
         "uniform_attention_materializable_unit_count": str(
             uniform_summary.get("attention_materializable_unit_count", "")
@@ -8905,6 +8937,10 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
             report.width_search_parameters.get("layer_local_attention_width_pruning_enabled", "")
         ).lower(),
         "layer_local_attention_width_mode": str(layer_local_summary.get("attention_width_mode", "")),
+        "layer_local_attention_availability_status": str(layer_local_viability.get("availability_status", "")),
+        "layer_local_attention_materialization_safe": str(
+            layer_local_viability.get("materialization_safe", False)
+        ).lower(),
         "layer_local_attention_query_heads_per_kv": str(layer_local_summary.get("attention_query_heads_per_kv", "")),
         "layer_local_attention_materializable_unit_count": str(
             layer_local_summary.get("attention_materializable_unit_count", "")
@@ -8958,6 +8994,7 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
     uniform_summary = dict(width_filter_summary.get("uniform_attention_summary", {}) or {})
     global_mlp_summary = dict(width_filter_summary.get("global_mlp_summary", {}) or {})
     layer_local_summary = dict(width_filter_summary.get("layer_local_attention_summary", {}) or {})
+    uniform_totals = _attention_width_mode_summary_totals(report, "uniform_all_layer_attention")
     layer_local_totals = _attention_width_mode_summary_totals(report, "layer_local_structural_attention")
     benchmark_equivalence = _benchmark_equivalence_summary(report)
     metrics = {
@@ -9030,12 +9067,22 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
             width_filter_summary.get("uniform_attention_generated_choice_count", 0)
             or 0
         ),
+        "summary.uniform_attention_filtered_choice_count": float(
+            uniform_summary.get("filtered_choice_count", 0)
+            or 0
+        ),
+        "summary.uniform_attention_materialization_safe": float(bool(uniform_summary.get("materialization_safe", False))),
         "summary.uniform_attention_query_heads_per_kv": float(
             uniform_summary.get("attention_query_heads_per_kv", 0) or 0
         ),
         "summary.uniform_attention_materializable_unit_count": float(
             uniform_summary.get("attention_materializable_unit_count", 0) or 0
         ),
+        "summary.uniform_attention_sample_count": uniform_totals["sample_count"],
+        "summary.uniform_attention_pass_count": uniform_totals["pass_count"],
+        "summary.uniform_attention_reject_count": uniform_totals["reject_count"],
+        "summary.uniform_attention_finalist_count": uniform_totals["finalist_count"],
+        "summary.uniform_attention_materialized_count": uniform_totals["materialized_count"],
         "summary.global_mlp_generated_choice_count": float(
             width_filter_summary.get("global_mlp_generated_choice_count", 0)
             or 0
@@ -9048,6 +9095,13 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
         "summary.layer_local_attention_generated_choice_count": float(
             width_filter_summary.get("layer_local_attention_generated_choice_count", 0)
             or 0
+        ),
+        "summary.layer_local_attention_filtered_choice_count": float(
+            layer_local_summary.get("filtered_choice_count", 0)
+            or 0
+        ),
+        "summary.layer_local_attention_materialization_safe": float(
+            bool(layer_local_summary.get("materialization_safe", False))
         ),
         "summary.layer_local_attention_query_heads_per_kv": float(
             layer_local_summary.get("attention_query_heads_per_kv", 0) or 0
@@ -11115,6 +11169,56 @@ def _attention_width_mode_outcome_summary(report: QwenMultiObjectiveReport) -> l
     return sorted(rows, key=lambda item: str(item["mode"]))
 
 
+def _attention_width_viability_summary(report: QwenMultiObjectiveReport) -> dict[str, object]:
+    width_filter_summary = dict(report.width_search_parameters.get("width_materialization_filter_summary", {}) or {})
+    uniform_summary = dict(width_filter_summary.get("uniform_attention_summary", {}) or {})
+    layer_local_summary = dict(width_filter_summary.get("layer_local_attention_summary", {}) or {})
+    uniform_totals = _attention_width_mode_summary_totals(report, "uniform_all_layer_attention")
+    layer_local_totals = _attention_width_mode_summary_totals(report, "layer_local_structural_attention")
+    return {
+        "uniform_attention": _attention_width_viability_entry(
+            uniform_summary,
+            enabled=bool(report.width_search_parameters.get("uniform_attention_width_pruning_enabled", False)),
+            generated_choice_count=int(width_filter_summary.get("uniform_attention_generated_choice_count", 0) or 0),
+            totals=uniform_totals,
+        ),
+        "layer_local_attention": _attention_width_viability_entry(
+            layer_local_summary,
+            enabled=bool(report.width_search_parameters.get("layer_local_attention_width_pruning_enabled", False)),
+            generated_choice_count=int(width_filter_summary.get("layer_local_attention_generated_choice_count", 0) or 0),
+            totals=layer_local_totals,
+        ),
+    }
+
+
+def _attention_width_viability_entry(
+    summary: Mapping[str, object],
+    *,
+    enabled: bool,
+    generated_choice_count: int,
+    totals: Mapping[str, float],
+) -> dict[str, object]:
+    skipped = dict(summary.get("skipped", {}) or {})
+    availability_status = str(summary.get("availability_status", "") or ("available" if generated_choice_count else "disabled"))
+    return {
+        "enabled": bool(enabled),
+        "availability_status": availability_status,
+        "materialization_safe": bool(summary.get("materialization_safe", False)),
+        "attention_width_mode": summary.get("attention_width_mode"),
+        "attention_query_heads_per_kv": summary.get("attention_query_heads_per_kv"),
+        "materializable_unit_count": int(summary.get("attention_materializable_unit_count", 0) or 0),
+        "requested_choice_count": int(summary.get("requested_choice_count", generated_choice_count) or 0),
+        "generated_choice_count": int(generated_choice_count),
+        "filtered_choice_count": int(summary.get("filtered_choice_count", sum(int(count or 0) for count in skipped.values())) or 0),
+        "skipped": skipped,
+        "sample_count": float(totals.get("sample_count", 0.0) or 0.0),
+        "pass_count": float(totals.get("pass_count", 0.0) or 0.0),
+        "reject_count": float(totals.get("reject_count", 0.0) or 0.0),
+        "finalist_count": float(totals.get("finalist_count", 0.0) or 0.0),
+        "materialized_count": float(totals.get("materialized_count", 0.0) or 0.0),
+    }
+
+
 def _attention_width_mode_label(params: Mapping[str, object]) -> str:
     if bool(params.get("width_layer_local_attention_pruning", False)):
         metadata = dict(params.get("width_layer_local_attention", {}) or {})
@@ -12104,20 +12208,26 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             f"| recipe bundle per-stratum limit | {_format_report_value(bundle_summary.get('per_stratum_limit'))} |",
             f"| recipe bundle ranked selection | {_format_report_value(bundle_summary.get('ranked_selection_enabled'))} |",
             f"| uniform attention enabled | {_format_report_value(report.width_search_parameters.get('uniform_attention_width_pruning_enabled'))} |",
+            f"| uniform attention availability | {_format_report_value(uniform_attention_summary.get('availability_status'))} |",
             f"| uniform attention heads removed per layer | {_format_report_value(report.width_search_parameters.get('uniform_attention_heads_removed_per_layer'))} |",
             f"| uniform attention mode | {_format_report_value(uniform_attention_summary.get('attention_width_mode'))} |",
             f"| uniform attention query heads per KV | {_format_report_value(uniform_attention_summary.get('attention_query_heads_per_kv'))} |",
             f"| uniform attention materializable units | {_format_report_value(uniform_attention_summary.get('attention_materializable_unit_count'))} |",
+            f"| uniform attention filtered choices | {_format_report_value(uniform_attention_summary.get('filtered_choice_count'))} |",
+            f"| uniform attention materialization safe | {_format_report_value(uniform_attention_summary.get('materialization_safe'))} |",
             f"| uniform attention skipped reasons | {_format_report_value(uniform_attention_summary.get('skipped'))} |",
             f"| global MLP generated choices | {_format_report_value(width_filter_summary.get('global_mlp_generated_choice_count'))} |",
             f"| global MLP layer count | {_format_report_value(global_mlp_summary.get('layer_count'))} |",
             f"| global MLP rank count | {_format_report_value(global_mlp_summary.get('rank_count'))} |",
             f"| global MLP skipped reasons | {_format_report_value(global_mlp_summary.get('skipped'))} |",
             f"| layer-local attention enabled | {_format_report_value(report.width_search_parameters.get('layer_local_attention_width_pruning_enabled'))} |",
+            f"| layer-local attention availability | {_format_report_value(layer_local_attention_summary.get('availability_status'))} |",
             f"| layer-local attention generated choices | {_format_report_value(width_filter_summary.get('layer_local_attention_generated_choice_count'))} |",
             f"| layer-local attention mode | {_format_report_value(layer_local_attention_summary.get('attention_width_mode'))} |",
             f"| layer-local attention query heads per KV | {_format_report_value(layer_local_attention_summary.get('attention_query_heads_per_kv'))} |",
             f"| layer-local attention materializable units | {_format_report_value(layer_local_attention_summary.get('attention_materializable_unit_count'))} |",
+            f"| layer-local attention filtered choices | {_format_report_value(layer_local_attention_summary.get('filtered_choice_count'))} |",
+            f"| layer-local attention materialization safe | {_format_report_value(layer_local_attention_summary.get('materialization_safe'))} |",
             f"| layer-local attention skipped reasons | {_format_report_value(layer_local_attention_summary.get('skipped'))} |",
             f"| max groups per trial | {_format_report_value(report.width_search_parameters.get('width_group_max_groups_per_trial'))} |",
             f"| max groups per trial by target | {_format_report_value(report.width_search_parameters.get('width_group_max_groups_per_trial_by_target'))} |",
@@ -12958,7 +13068,9 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
     global_mlp_summary = dict(width_filter_summary.get("global_mlp_summary", {}) or {})
     layer_local_attention_summary = dict(width_filter_summary.get("layer_local_attention_summary", {}) or {})
     uniform_attention_mode = str(uniform_attention_summary.get("attention_width_mode", "") or "unknown")
+    uniform_attention_status = str(uniform_attention_summary.get("availability_status", "") or "unknown")
     layer_local_attention_mode = str(layer_local_attention_summary.get("attention_width_mode", "") or "unknown")
+    layer_local_attention_status = str(layer_local_attention_summary.get("availability_status", "") or "unknown")
     lines = [
         "# HELP slm_qwen_optimizer_trials Total Qwen optimizer trials in the run.",
         "# TYPE slm_qwen_optimizer_trials gauge",
@@ -13064,6 +13176,27 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_uniform_attention_generated_choices Uniform all-layer attention width choices generated.",
         "# TYPE slm_qwen_optimizer_uniform_attention_generated_choices gauge",
         f"slm_qwen_optimizer_uniform_attention_generated_choices {summary_metrics['summary.uniform_attention_generated_choice_count']}",
+        "# HELP slm_qwen_optimizer_uniform_attention_filtered_choices Uniform all-layer attention head-count choices filtered before search.",
+        "# TYPE slm_qwen_optimizer_uniform_attention_filtered_choices gauge",
+        f"slm_qwen_optimizer_uniform_attention_filtered_choices {summary_metrics['summary.uniform_attention_filtered_choice_count']}",
+        "# HELP slm_qwen_optimizer_uniform_attention_materialization_safe Uniform attention choices are pre-filtered materialization-safe.",
+        "# TYPE slm_qwen_optimizer_uniform_attention_materialization_safe gauge",
+        f"slm_qwen_optimizer_uniform_attention_materialization_safe {summary_metrics['summary.uniform_attention_materialization_safe']}",
+        "# HELP slm_qwen_optimizer_uniform_attention_samples Uniform all-layer attention sampled trials.",
+        "# TYPE slm_qwen_optimizer_uniform_attention_samples gauge",
+        f"slm_qwen_optimizer_uniform_attention_samples {summary_metrics['summary.uniform_attention_sample_count']}",
+        "# HELP slm_qwen_optimizer_uniform_attention_passes Uniform all-layer attention completed trials.",
+        "# TYPE slm_qwen_optimizer_uniform_attention_passes gauge",
+        f"slm_qwen_optimizer_uniform_attention_passes {summary_metrics['summary.uniform_attention_pass_count']}",
+        "# HELP slm_qwen_optimizer_uniform_attention_rejects Uniform all-layer attention quality-gate rejected trials.",
+        "# TYPE slm_qwen_optimizer_uniform_attention_rejects gauge",
+        f"slm_qwen_optimizer_uniform_attention_rejects {summary_metrics['summary.uniform_attention_reject_count']}",
+        "# HELP slm_qwen_optimizer_uniform_attention_finalists Uniform all-layer attention finalist trials.",
+        "# TYPE slm_qwen_optimizer_uniform_attention_finalists gauge",
+        f"slm_qwen_optimizer_uniform_attention_finalists {summary_metrics['summary.uniform_attention_finalist_count']}",
+        "# HELP slm_qwen_optimizer_uniform_attention_materialized Uniform all-layer attention materialized finalist trials.",
+        "# TYPE slm_qwen_optimizer_uniform_attention_materialized gauge",
+        f"slm_qwen_optimizer_uniform_attention_materialized {summary_metrics['summary.uniform_attention_materialized_count']}",
         "# HELP slm_qwen_optimizer_uniform_attention_query_heads_per_kv Query heads per KV unit used by uniform attention width pruning.",
         "# TYPE slm_qwen_optimizer_uniform_attention_query_heads_per_kv gauge",
         f"slm_qwen_optimizer_uniform_attention_query_heads_per_kv {summary_metrics['summary.uniform_attention_query_heads_per_kv']}",
@@ -13073,6 +13206,9 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_uniform_attention_width_mode Uniform attention width pruning mode selected from discovered groups.",
         "# TYPE slm_qwen_optimizer_uniform_attention_width_mode gauge",
         f'slm_qwen_optimizer_uniform_attention_width_mode{{mode="{_prometheus_label_value(uniform_attention_mode)}"}} 1.0',
+        "# HELP slm_qwen_optimizer_uniform_attention_availability_status Uniform attention search availability status.",
+        "# TYPE slm_qwen_optimizer_uniform_attention_availability_status gauge",
+        f'slm_qwen_optimizer_uniform_attention_availability_status{{status="{_prometheus_label_value(uniform_attention_status)}"}} 1.0',
         "# HELP slm_qwen_optimizer_uniform_attention_skipped_reasons Uniform attention width choices skipped by reason.",
         "# TYPE slm_qwen_optimizer_uniform_attention_skipped_reasons gauge",
         "# HELP slm_qwen_optimizer_global_mlp_generated_choices Global all-layer MLP width choices generated.",
@@ -13089,6 +13225,12 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_layer_local_attention_generated_choices Layer-local attention width choices generated.",
         "# TYPE slm_qwen_optimizer_layer_local_attention_generated_choices gauge",
         f"slm_qwen_optimizer_layer_local_attention_generated_choices {summary_metrics['summary.layer_local_attention_generated_choice_count']}",
+        "# HELP slm_qwen_optimizer_layer_local_attention_filtered_choices Layer-local attention choices filtered before search.",
+        "# TYPE slm_qwen_optimizer_layer_local_attention_filtered_choices gauge",
+        f"slm_qwen_optimizer_layer_local_attention_filtered_choices {summary_metrics['summary.layer_local_attention_filtered_choice_count']}",
+        "# HELP slm_qwen_optimizer_layer_local_attention_materialization_safe Layer-local attention choices are pre-filtered materialization-safe.",
+        "# TYPE slm_qwen_optimizer_layer_local_attention_materialization_safe gauge",
+        f"slm_qwen_optimizer_layer_local_attention_materialization_safe {summary_metrics['summary.layer_local_attention_materialization_safe']}",
         "# HELP slm_qwen_optimizer_layer_local_attention_query_heads_per_kv Query heads per KV unit used by layer-local attention width pruning.",
         "# TYPE slm_qwen_optimizer_layer_local_attention_query_heads_per_kv gauge",
         f"slm_qwen_optimizer_layer_local_attention_query_heads_per_kv {summary_metrics['summary.layer_local_attention_query_heads_per_kv']}",
@@ -13098,6 +13240,9 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_layer_local_attention_width_mode Layer-local attention width pruning mode selected from discovered groups.",
         "# TYPE slm_qwen_optimizer_layer_local_attention_width_mode gauge",
         f'slm_qwen_optimizer_layer_local_attention_width_mode{{mode="{_prometheus_label_value(layer_local_attention_mode)}"}} 1.0',
+        "# HELP slm_qwen_optimizer_layer_local_attention_availability_status Layer-local attention search availability status.",
+        "# TYPE slm_qwen_optimizer_layer_local_attention_availability_status gauge",
+        f'slm_qwen_optimizer_layer_local_attention_availability_status{{status="{_prometheus_label_value(layer_local_attention_status)}"}} 1.0',
         "# HELP slm_qwen_optimizer_layer_local_attention_skipped_reasons Layer-local attention width choices skipped by reason.",
         "# TYPE slm_qwen_optimizer_layer_local_attention_skipped_reasons gauge",
         "# HELP slm_qwen_optimizer_attention_width_mode_samples Attention width sampled trials by mode.",
