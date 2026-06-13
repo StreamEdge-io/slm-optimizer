@@ -18,6 +18,8 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     FAILED_TRIAL_LATENCY_P95_SECONDS,
     CHECKPOINT_SELECTION_BEST_SO_FAR,
     CHECKPOINT_SELECTION_INTERVAL_ALIGNED,
+    FINALIST_SELECTION_QUALITY_FIRST,
+    FINALIST_SELECTION_THROUGHPUT_FIRST,
     KD_DEVICE_STRATEGY_AUTO,
     KD_DEVICE_STRATEGY_SINGLE,
     KD_DEVICE_STRATEGY_SPLIT,
@@ -403,6 +405,7 @@ def qwen_report_with_trials(trials, **overrides):
         "wall_clock_seconds": 1.0,
         "materialization_policy": MATERIALIZATION_POLICY_LEAN,
         "finalist_top_k": 3,
+        "finalist_selection_mode": FINALIST_SELECTION_QUALITY_FIRST,
         "search_gpu_devices": (),
         "search_parallelism": 1,
         "baseline_gpu_devices": (),
@@ -4754,6 +4757,112 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertFalse(ranked[0].finalist_candidate)
         self.assertTrue(ranked[1].extra_quality_finalist)
 
+    def test_throughput_first_finalist_selection_prioritizes_fast_extra_candidates(self):
+        trial_results = [
+            QwenMultiObjectiveTrialResult(
+                trial_number=0,
+                candidate_id="retained-pareto",
+                params={"recipe_id": "pareto"},
+                benchmark_score=0.9,
+                latency_p95_seconds=1.0,
+                state="COMPLETE",
+                pareto_candidate=True,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                metrics={"quality.proxy_score": 0.9, "search.tokens_per_second": 90.0},
+            ),
+            QwenMultiObjectiveTrialResult(
+                trial_number=1,
+                candidate_id="quality-first-extra",
+                params={"recipe_id": "quality"},
+                benchmark_score=0.95,
+                latency_p95_seconds=5.0,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                metrics={"quality.proxy_score": 0.95, "search.tokens_per_second": 20.0},
+            ),
+            QwenMultiObjectiveTrialResult(
+                trial_number=2,
+                candidate_id="throughput-first-extra",
+                params={"recipe_id": "throughput"},
+                benchmark_score=0.8,
+                latency_p95_seconds=0.5,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                metrics={"quality.proxy_score": 0.8, "search.tokens_per_second": 200.0},
+            ),
+        ]
+
+        quality_first = _select_finalist_trial_numbers(
+            trial_results,
+            {0},
+            finalist_top_k=1,
+            finalist_selection_mode=FINALIST_SELECTION_QUALITY_FIRST,
+        )
+        throughput_first = _select_finalist_trial_numbers(
+            trial_results,
+            {0},
+            finalist_top_k=1,
+            finalist_selection_mode=FINALIST_SELECTION_THROUGHPUT_FIRST,
+        )
+
+        self.assertEqual(quality_first, {0, 1})
+        self.assertEqual(throughput_first, {0, 2})
+
+    def test_rank_trials_reports_finalist_selection_reason(self):
+        trial_results = [
+            QwenMultiObjectiveTrialResult(
+                trial_number=0,
+                candidate_id="retained-pareto",
+                params={"recipe_id": "pareto"},
+                benchmark_score=0.9,
+                latency_p95_seconds=1.0,
+                state="COMPLETE",
+                pareto_candidate=True,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                metrics={"quality.proxy_score": 0.9},
+            ),
+            QwenMultiObjectiveTrialResult(
+                trial_number=1,
+                candidate_id="skipped-pareto",
+                params={"recipe_id": "skipped-pareto"},
+                benchmark_score=0.85,
+                latency_p95_seconds=1.5,
+                state="COMPLETE",
+                pareto_candidate=True,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                metrics={"quality.proxy_score": 0.85},
+            ),
+            QwenMultiObjectiveTrialResult(
+                trial_number=2,
+                candidate_id="throughput-extra",
+                params={"recipe_id": "throughput"},
+                benchmark_score=0.8,
+                latency_p95_seconds=0.5,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                metrics={"quality.proxy_score": 0.8, "search.tokens_per_second": 200.0},
+            ),
+        ]
+
+        ranked = _rank_trials(
+            trial_results,
+            {0, 1},
+            {0, 2},
+            retained_pareto_numbers={0},
+            finalist_selection_mode=FINALIST_SELECTION_THROUGHPUT_FIRST,
+        )
+        by_trial = {trial.trial_number: trial for trial in ranked}
+
+        self.assertEqual(by_trial[0].finalist_selection_reason, "pareto")
+        self.assertEqual(by_trial[0].finalist_selection_mode, FINALIST_SELECTION_THROUGHPUT_FIRST)
+        self.assertEqual(by_trial[1].finalist_selection_reason, "pareto_skipped")
+        self.assertEqual(by_trial[1].finalist_selection_mode, "")
+        self.assertEqual(by_trial[2].finalist_selection_reason, "top_k_throughput_first")
+        self.assertEqual(by_trial[2].finalist_selection_mode, FINALIST_SELECTION_THROUGHPUT_FIRST)
+
     def test_cli_materialization_policy_defaults_from_environment(self):
         with mock.patch.dict("os.environ", {"SLM_QWEN_MATERIALIZATION_POLICY": MATERIALIZATION_POLICY_PER_TRIAL}), mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization"
@@ -5966,6 +6075,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "SLM_QWEN_SEARCH_PARALLELISM": "2",
                 "SLM_QWEN_SEARCH_WORKERS_PER_GPU": "2",
                 "SLM_QWEN_MAX_LOSS_REGRESSION": "0.10",
+                "SLM_QWEN_FINALIST_SELECTION_MODE": FINALIST_SELECTION_THROUGHPUT_FIRST,
             },
         ), mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
             run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
@@ -5977,6 +6087,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.search_parallelism, 2)
         self.assertEqual(config.search_workers_per_gpu, 2)
         self.assertEqual(config.max_loss_regression, 0.10)
+        self.assertEqual(config.finalist_selection_mode, FINALIST_SELECTION_THROUGHPUT_FIRST)
 
     def test_cli_accepts_prefiltered_categorical_bundle_settings_from_environment(self):
         with mock.patch.dict(
@@ -6157,8 +6268,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(width_params["width_group_discovery_cache_mode"], "auto")
         self.assertEqual(width_params["width_group_discovery_order"], ["cache", "cpu"])
         self.assertEqual(run_params["max_loss_regression"], 0.05)
+        self.assertEqual(run_params["finalist_selection_mode"], FINALIST_SELECTION_QUALITY_FIRST)
         self.assertEqual(run_params["width_group_discovery_metadata"]["source"], "cache")
         self.assertEqual(mlflow_params["max_loss_regression"], "0.05")
+        self.assertEqual(mlflow_params["finalist_selection_mode"], FINALIST_SELECTION_QUALITY_FIRST)
         self.assertEqual(mlflow_params["width_group_discovery_source"], "cache")
         self.assertEqual(mlflow_params["width_group_discovery_cache_status"], "hit")
         self.assertEqual(mlflow_params["width_group_discovery_scoring_device"], "cpu")
@@ -7950,6 +8063,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             materialization_policy=MATERIALIZATION_POLICY_LEAN,
             finalist_candidate=True,
             pareto_finalist_retained=True,
+            finalist_selection_mode=FINALIST_SELECTION_THROUGHPUT_FIRST,
+            finalist_selection_reason="pareto",
             materialized=True,
             search_gpu_device="0",
             search_worker_index=0,
@@ -8001,6 +8116,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             materialization_policy=MATERIALIZATION_POLICY_LEAN,
             finalist_candidate=True,
             extra_quality_finalist=True,
+            finalist_selection_mode=FINALIST_SELECTION_THROUGHPUT_FIRST,
+            finalist_selection_reason="top_k_throughput_first",
             materialized=True,
             search_gpu_device="1",
             search_worker_index=1,
@@ -8081,6 +8198,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             wall_clock_seconds=30.0,
             materialization_policy=MATERIALIZATION_POLICY_LEAN,
             finalist_top_k=1,
+            finalist_selection_mode=FINALIST_SELECTION_THROUGHPUT_FIRST,
             search_gpu_devices=(),
             search_parallelism=1,
             baseline_gpu_devices=("1", "2"),
@@ -8125,8 +8243,12 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         generation_rows = payload["generation_latency_summary"]
         finalist_ids = {row["candidate_id"] for row in payload["finalist_performance_summary"]}
         self.assertEqual(payload["baseline_performance_summary"]["tinybenchmarks_composite_score"], 1.0)
+        self.assertEqual(payload["finalist_selection_mode"], FINALIST_SELECTION_THROUGHPUT_FIRST)
+        self.assertEqual(payload["operational_summary"]["finalist_selection_mode"], FINALIST_SELECTION_THROUGHPUT_FIRST)
         self.assertNotIn("failed-finalist", finalist_ids)
         self.assertEqual(payload["finalist_failure_summary"][0]["candidate_id"], "failed-finalist")
+        self.assertEqual(row["selection_mode"], FINALIST_SELECTION_THROUGHPUT_FIRST)
+        self.assertEqual(row["selection_reason"], "pareto")
         self.assertEqual(row["accuracy_proportion_of_baseline"], 0.9)
         self.assertEqual(row["latency_proportion_of_baseline"], 0.5)
         self.assertEqual(row["latency_semantics"], "generation_complete")
@@ -8154,6 +8276,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(validation_row["deployment_latency_p95_seconds"], 0.25)
         self.assertEqual(validation_row["width_surgery_group_count"], 1.0)
         self.assertEqual(csv_rows[0]["latency_semantics"], "generation_complete")
+        self.assertEqual(csv_rows[0]["finalist_selection_mode"], FINALIST_SELECTION_THROUGHPUT_FIRST)
+        self.assertEqual(csv_rows[0]["finalist_selection_reason"], "pareto")
         self.assertEqual(csv_rows[0]["generation_max_tokens"], "64")
         self.assertEqual(csv_rows[0]["generation_benchmark_iterations"], "10")
         self.assertEqual(csv_rows[0]["generation_benchmark_warmup_iterations"], "1")
@@ -8165,6 +8289,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(csv_rows[0]["deployment_generation_benchmark_warmup_iterations"], "1")
         self.assertEqual(csv_rows[0]["deployment_gpu_memory_model_loaded_mb"], "3900.0")
         self.assertEqual(tradeoff[0]["width_materialization"], "structural_tensor_surgery")
+        self.assertEqual(tradeoff[0]["selection_mode"], FINALIST_SELECTION_THROUGHPUT_FIRST)
+        self.assertEqual(tradeoff[0]["selection_reason"], "pareto")
         self.assertTrue(tradeoff[0]["latency_claim_ready"])
         self.assertEqual(tradeoff[0]["latency_semantics"], "generation_complete")
         self.assertEqual(tradeoff[0]["generation_max_tokens"], 64)
@@ -8215,6 +8341,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         )
         self.assertIn("attn", markdown)
         self.assertIn("topk-mlp", markdown)
+        self.assertIn("top_k_throughput_first", markdown)
         self.assertIn("Structural Materialization Validation", markdown)
         self.assertIn("Search Throughput Diagnostics", markdown)
         self.assertIn("skipped search latency benchmarks", markdown)

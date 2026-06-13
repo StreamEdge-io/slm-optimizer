@@ -232,6 +232,7 @@ spec:
                 --kd-torch-dtype "$SLM_QWEN_KD_TORCH_DTYPE" \
                 --kd-mlflow-log-interval "$SLM_QWEN_KD_MLFLOW_LOG_INTERVAL" \
                 --finalist-top-k "$SLM_QWEN_FINALIST_TOP_K" \
+                --finalist-selection-mode "$SLM_QWEN_FINALIST_SELECTION_MODE" \
                 --latency-calibration-count "$SLM_QWEN_LATENCY_CALIBRATION_COUNT" \
                 --latency-calibration-pct-gap-threshold "$SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD" \
                 --min-free-disk-gb "$SLM_QWEN_MIN_FREE_DISK_GB" \
@@ -372,6 +373,8 @@ spec:
               value: "__KD_MLFLOW_LOG_INTERVAL__"
             - name: SLM_QWEN_FINALIST_TOP_K
               value: "__FINALIST_TOP_K__"
+            - name: SLM_QWEN_FINALIST_SELECTION_MODE
+              value: "__FINALIST_SELECTION_MODE__"
             - name: SLM_QWEN_PARETO_FINALIST_TOP_K
               value: "__PARETO_FINALIST_TOP_K__"
             - name: SLM_QWEN_LATENCY_CALIBRATION_COUNT
