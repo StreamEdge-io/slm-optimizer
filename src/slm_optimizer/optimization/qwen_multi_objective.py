@@ -145,6 +145,8 @@ ADAPTIVE_SEARCH_WEIGHT_DEFAULT_DIMENSIONS = (
     "width_target_family",
     "width_group_layer",
 )
+SEARCH_SPACE_EFFICIENCY_DUPLICATE_PRUNED_RATE_WARNING = 0.20
+SEARCH_SPACE_EFFICIENCY_MIN_CAPACITY_MULTIPLIER = 2.0
 
 
 @dataclass(frozen=True)
@@ -308,6 +310,9 @@ class QwenMultiObjectiveConfig:
     width_pruning_group_map_hash: str | None = None
     allow_width_dense_fallback: bool = False
     fail_hard_on_candidate_failures: bool = False
+    search_space_efficiency_strict: bool = False
+    search_space_efficiency_duplicate_pruned_rate_warning: float = SEARCH_SPACE_EFFICIENCY_DUPLICATE_PRUNED_RATE_WARNING
+    search_space_efficiency_min_capacity_multiplier: float = SEARCH_SPACE_EFFICIENCY_MIN_CAPACITY_MULTIPLIER
     adaptive_reject_learning_enabled: bool = True
     adaptive_reject_pruning_enabled: bool = False
     adaptive_reject_min_samples: int = 50
@@ -652,6 +657,7 @@ class QwenMultiObjectiveReport:
             "adaptive_search_scope_identity": dict(self.adaptive_search_scope_identity),
             "generation_latency_summary": _generation_latency_summary(self),
             "search_throughput_summary": _search_throughput_summary(self),
+            "search_space_efficiency_summary": _search_space_efficiency_summary(self),
             "search_worker_utilization_summary": _search_worker_utilization_rows(self),
             "search_worker_density_summary": _search_worker_density_rows(self),
             "stage_timing_summary": _stage_timing_summary(self),
@@ -718,6 +724,7 @@ def run_qwen_multi_objective_optimization(
     else:
         run_config = _with_width_pruning_group_preflight(run_config)
     _validate_categorical_width_recipe_contexts(run_config.search_space)
+    _enforce_search_space_efficiency_strict(run_config)
     _emit_optimizer_stage(
         "width_group_discovery",
         "complete",
@@ -8080,6 +8087,34 @@ def main(argv: list[str] | None = None) -> int:
         help="Disable score-rank ordering inside recipe-bundle strata and use seeded catalog ordering only.",
     )
     parser.add_argument(
+        "--strict-search-space-efficiency",
+        action="store_true",
+        default=os.environ.get("SLM_QWEN_STRICT_SEARCH_SPACE_EFFICIENCY", "0") == "1",
+        help="Fail during preflight when search-space efficiency warnings are present. Default: warn only.",
+    )
+    parser.add_argument(
+        "--search-space-efficiency-duplicate-pruned-rate-warning",
+        type=float,
+        default=float(
+            os.environ.get(
+                "SLM_QWEN_SEARCH_SPACE_EFFICIENCY_DUPLICATE_PRUNED_RATE_WARNING",
+                str(SEARCH_SPACE_EFFICIENCY_DUPLICATE_PRUNED_RATE_WARNING),
+            )
+        ),
+        help="Duplicate-pruned rate that marks search-space efficiency as warning. Default: 0.20.",
+    )
+    parser.add_argument(
+        "--search-space-efficiency-min-capacity-multiplier",
+        type=float,
+        default=float(
+            os.environ.get(
+                "SLM_QWEN_SEARCH_SPACE_EFFICIENCY_MIN_CAPACITY_MULTIPLIER",
+                str(SEARCH_SPACE_EFFICIENCY_MIN_CAPACITY_MULTIPLIER),
+            )
+        ),
+        help="Minimum estimated recipe capacity multiple versus requested trials before warning. Default: 2.0.",
+    )
+    parser.add_argument(
         "--depth-layer-min",
         type=int,
         default=_parse_optional_int_env("SLM_QWEN_DEPTH_LAYER_MIN", default=20),
@@ -8174,6 +8209,11 @@ def main(argv: list[str] | None = None) -> int:
             optuna_storage_url=args.optuna_storage_url,
             use_optuna=not args.deterministic_smoke,
             max_loss_regression=args.max_loss_regression,
+            search_space_efficiency_strict=args.strict_search_space_efficiency,
+            search_space_efficiency_duplicate_pruned_rate_warning=(
+                args.search_space_efficiency_duplicate_pruned_rate_warning
+            ),
+            search_space_efficiency_min_capacity_multiplier=args.search_space_efficiency_min_capacity_multiplier,
             search_space=QwenMultiObjectiveSearchSpace(
                 depth_layer_min=args.depth_layer_min,
                 depth_layer_max=args.depth_layer_max,
@@ -8786,6 +8826,7 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
     global_mlp_summary = dict(width_filter_summary.get("global_mlp_summary", {}) or {})
     layer_local_summary = dict(width_filter_summary.get("layer_local_attention_summary", {}) or {})
     bundle_summary = dict(report.width_search_parameters.get("width_recipe_bundle_catalog_summary", {}) or {})
+    efficiency = _search_space_efficiency_summary(report)
     discovery_metadata = dict(report.width_search_parameters.get("width_group_discovery_metadata", {}) or {})
     search_assignments = _search_worker_gpu_assignments(
         QwenMultiObjectiveConfig(
@@ -8796,6 +8837,7 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         report.trial_count,
     )
     search_density = _search_worker_gpu_density(search_assignments)
+    estimated_search_space_size = efficiency.get("estimated_search_space_size")
     params = {
         "schema.version": "qwen-multi-objective-summary-v1",
         "optimizer.run_id": report.run_id,
@@ -8880,6 +8922,10 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
             bundle_summary.get("ranked_selection_enabled", "")
         ).lower(),
         "width_recipe_bundle_catalog_summary": _mlflow_param_value(bundle_summary),
+        "estimated_search_space_size": "" if estimated_search_space_size is None else str(estimated_search_space_size),
+        "search_space_efficiency_warning": str(efficiency.get("warning", False)).lower(),
+        "search_space_efficiency_warning_reasons": _mlflow_param_value(efficiency.get("warning_reasons", ())),
+        "search_space_efficiency_strict": str(efficiency.get("strict", False)).lower(),
         "allow_width_dense_fallback": str(report.run_parameters.get("allow_width_dense_fallback", "")).lower(),
         "width_group_max_groups_per_trial_by_target": _mlflow_param_value(
             report.width_search_parameters.get("width_group_max_groups_per_trial_by_target", {})
@@ -8955,6 +9001,7 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
     exit_decision = dict(report.exit_decision) or _optimizer_exit_decision(report).to_dict()
     width_filter_summary = dict(report.width_search_parameters.get("width_materialization_filter_summary", {}) or {})
     bundle_summary = dict(report.width_search_parameters.get("width_recipe_bundle_catalog_summary", {}) or {})
+    efficiency = _search_space_efficiency_summary(report)
     uniform_summary = dict(width_filter_summary.get("uniform_attention_summary", {}) or {})
     global_mlp_summary = dict(width_filter_summary.get("global_mlp_summary", {}) or {})
     layer_local_summary = dict(width_filter_summary.get("layer_local_attention_summary", {}) or {})
@@ -8983,6 +9030,15 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
         "summary.unique_candidate_count": float(report.unique_candidate_count),
         "summary.duplicate_candidate_count": float(report.duplicate_candidate_count),
         "summary.duplicate_pruned_count": float(report.duplicate_pruned_count),
+        "summary.unique_candidate_rate": float(efficiency.get("unique_candidate_rate", 0.0) or 0.0),
+        "summary.duplicate_candidate_rate": float(efficiency.get("duplicate_candidate_rate", 0.0) or 0.0),
+        "summary.duplicate_pruned_rate": float(efficiency.get("duplicate_pruned_rate", 0.0) or 0.0),
+        "summary.completed_unique_candidate_rate": float(
+            efficiency.get("completed_unique_candidate_rate", 0.0) or 0.0
+        ),
+        "summary.estimated_search_space_size": float(efficiency.get("estimated_search_space_size", 0.0) or 0.0),
+        "summary.search_space_efficiency_warning": float(bool(efficiency.get("warning", False))),
+        "summary.search_space_efficiency_strict": float(bool(efficiency.get("strict", False))),
         "summary.exhausted_search_space": float(report.exhausted_search_space),
         "summary.actual_duration_seconds": float(report.wall_clock_seconds),
         "summary.finalist_count": float(sum(1 for trial in report.trials if trial.finalist_candidate)),
@@ -9647,6 +9703,68 @@ def _search_throughput_summary(report: QwenMultiObjectiveReport) -> dict[str, ob
     }
 
 
+def _search_space_efficiency_summary(report: QwenMultiObjectiveReport) -> dict[str, object]:
+    requested_trial_count = max(0, int(report.trial_count))
+    sampled_count = max(
+        requested_trial_count,
+        int(report.unique_candidate_count) + int(report.duplicate_candidate_count) + int(report.duplicate_pruned_count),
+    )
+    denominator = float(sampled_count or requested_trial_count or 1)
+    width_params = dict(report.width_search_parameters)
+    bundle_summary = dict(width_params.get("width_recipe_bundle_catalog_summary", {}) or {})
+    estimated_capacity = _optional_float(width_params.get("estimated_search_space_size"))
+    bundle_count = int(bundle_summary.get("bundle_count", 0) or 0)
+    bundle_target = int(bundle_summary.get("target", 0) or 0)
+    catalog_enabled = bool(bundle_summary.get("enabled", False))
+    catalog_target_reached = bool(bundle_summary.get("catalog_target_reached", False))
+    duplicate_pruned_rate = round(float(report.duplicate_pruned_count) / denominator, 6)
+    duplicate_candidate_rate = round(float(report.duplicate_candidate_count) / denominator, 6)
+    unique_candidate_rate = round(float(report.unique_candidate_count) / denominator, 6)
+    completed_unique_rate = _ratio(float(report.completed_count), float(report.unique_candidate_count))
+    warning_reasons: list[str] = []
+    min_capacity_multiplier = _optional_float(
+        report.run_parameters.get("search_space_efficiency_min_capacity_multiplier")
+    )
+    if min_capacity_multiplier is None:
+        min_capacity_multiplier = SEARCH_SPACE_EFFICIENCY_MIN_CAPACITY_MULTIPLIER
+    duplicate_rate_threshold = _optional_float(
+        report.run_parameters.get("search_space_efficiency_duplicate_pruned_rate_warning")
+    )
+    if duplicate_rate_threshold is None:
+        duplicate_rate_threshold = SEARCH_SPACE_EFFICIENCY_DUPLICATE_PRUNED_RATE_WARNING
+    if duplicate_pruned_rate > duplicate_rate_threshold:
+        warning_reasons.append("duplicate_pruned_rate_high")
+    if catalog_enabled and bundle_target > 0 and not catalog_target_reached:
+        warning_reasons.append("width_recipe_bundle_catalog_target_missed")
+    if (
+        estimated_capacity is not None
+        and requested_trial_count > 0
+        and estimated_capacity < requested_trial_count * min_capacity_multiplier
+    ):
+        warning_reasons.append("estimated_search_space_capacity_low")
+    return {
+        "requested_trial_count": requested_trial_count,
+        "sampled_candidate_count": sampled_count,
+        "unique_candidate_count": int(report.unique_candidate_count),
+        "duplicate_candidate_count": int(report.duplicate_candidate_count),
+        "duplicate_pruned_count": int(report.duplicate_pruned_count),
+        "unique_candidate_rate": unique_candidate_rate,
+        "duplicate_candidate_rate": duplicate_candidate_rate,
+        "duplicate_pruned_rate": duplicate_pruned_rate,
+        "completed_unique_candidate_rate": completed_unique_rate,
+        "estimated_search_space_size": estimated_capacity,
+        "min_capacity_multiplier": float(min_capacity_multiplier),
+        "duplicate_pruned_rate_warning_threshold": float(duplicate_rate_threshold),
+        "width_recipe_bundle_catalog_enabled": catalog_enabled,
+        "width_recipe_bundle_count": bundle_count,
+        "width_recipe_bundle_target": bundle_target,
+        "width_recipe_bundle_target_reached": catalog_target_reached,
+        "warning": bool(warning_reasons),
+        "warning_reasons": warning_reasons,
+        "strict": bool(report.run_parameters.get("search_space_efficiency_strict", False)),
+    }
+
+
 def _search_worker_utilization_rows(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
     grouped: dict[tuple[int, str], list[QwenMultiObjectiveTrialResult]] = {}
     for trial in report.trials:
@@ -9901,6 +10019,7 @@ def _width_search_parameters(config: QwenMultiObjectiveConfig) -> dict[str, obje
         "width_group_slots_enabled": space.width_group_slots_enabled,
         "width_group_search_mode": space.width_group_search_mode,
         "width_recipe_bundle_catalog_summary": _width_recipe_bundle_catalog_summary(space),
+        "estimated_search_space_size": _search_space_size(space),
         "width_group_choice_count": len(space.width_group_choices),
         "width_group_score_strategy": config.width_group_score_strategy,
         "width_group_score_top_k_per_bucket": config.width_group_score_top_k_per_bucket,
@@ -9914,6 +10033,46 @@ def _width_search_parameters(config: QwenMultiObjectiveConfig) -> dict[str, obje
         "uniform_attention_heads_removed_per_layer": list(config.uniform_attention_heads_removed_per_layer),
         "layer_local_attention_width_pruning_enabled": config.layer_local_attention_width_pruning_enabled,
     }
+
+
+def _search_space_preflight_efficiency_summary(config: QwenMultiObjectiveConfig) -> dict[str, object]:
+    bundle_summary = _width_recipe_bundle_catalog_summary(config.search_space)
+    estimated_capacity = int(_search_space_size(config.search_space))
+    requested_trial_count = int(config.trial_count)
+    warning_reasons: list[str] = []
+    if (
+        bundle_summary.get("enabled")
+        and int(bundle_summary.get("target", 0) or 0) > 0
+        and not bool(bundle_summary.get("catalog_target_reached", False))
+    ):
+        warning_reasons.append("width_recipe_bundle_catalog_target_missed")
+    if estimated_capacity < requested_trial_count * config.search_space_efficiency_min_capacity_multiplier:
+        warning_reasons.append("estimated_search_space_capacity_low")
+    return {
+        "requested_trial_count": requested_trial_count,
+        "estimated_search_space_size": estimated_capacity,
+        "min_capacity_multiplier": float(config.search_space_efficiency_min_capacity_multiplier),
+        "duplicate_pruned_rate_warning_threshold": float(
+            config.search_space_efficiency_duplicate_pruned_rate_warning
+        ),
+        "width_recipe_bundle_count": int(bundle_summary.get("bundle_count", 0) or 0),
+        "width_recipe_bundle_target": int(bundle_summary.get("target", 0) or 0),
+        "width_recipe_bundle_target_reached": bool(bundle_summary.get("catalog_target_reached", False)),
+        "warning": bool(warning_reasons),
+        "warning_reasons": warning_reasons,
+        "strict": bool(config.search_space_efficiency_strict),
+    }
+
+
+def _enforce_search_space_efficiency_strict(config: QwenMultiObjectiveConfig) -> None:
+    if not config.search_space_efficiency_strict:
+        return
+    summary = _search_space_preflight_efficiency_summary(config)
+    if summary["warning_reasons"]:
+        raise ValueError(
+            "search-space efficiency preflight failed: "
+            + ", ".join(str(reason) for reason in summary["warning_reasons"])
+        )
 
 
 def _adaptive_search_scope_identity(config: QwenMultiObjectiveConfig) -> dict[str, object]:
@@ -9989,6 +10148,15 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "width_materialization_policy": config.width_materialization_policy,
         "width_group_search_mode": config.search_space.width_group_search_mode,
         "width_recipe_bundle_catalog_summary": _width_recipe_bundle_catalog_summary(config.search_space),
+        "estimated_search_space_size": _search_space_size(config.search_space),
+        "search_space_efficiency_strict": config.search_space_efficiency_strict,
+        "search_space_efficiency_duplicate_pruned_rate_warning": (
+            config.search_space_efficiency_duplicate_pruned_rate_warning
+        ),
+        "search_space_efficiency_min_capacity_multiplier": (
+            config.search_space_efficiency_min_capacity_multiplier
+        ),
+        "search_space_efficiency_preflight_summary": _search_space_preflight_efficiency_summary(config),
         "width_group_discovery_cache_mode": config.width_group_discovery_cache_mode,
         "width_group_discovery_order": list(config.width_group_discovery_order),
         "width_group_discovery_cache_dir": config.width_group_discovery_cache_dir or "",
@@ -11762,6 +11930,7 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
     global_mlp_summary = dict(width_filter_summary.get("global_mlp_summary", {}) or {})
     layer_local_attention_summary = dict(width_filter_summary.get("layer_local_attention_summary", {}) or {})
     bundle_summary = dict(report.width_search_parameters.get("width_recipe_bundle_catalog_summary", {}) or {})
+    search_space_efficiency = _search_space_efficiency_summary(report)
     lines = [
         "# Qwen Optimization Summary",
         "",
@@ -12076,6 +12245,9 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             f"| study | {report.study_name} |",
             f"| trials completed/failed | {report.completed_count}/{report.failed_count} |",
             f"| unique/duplicate candidates | {report.unique_candidate_count}/{report.duplicate_candidate_count} |",
+            f"| duplicate-pruned rate | {_format_report_value(search_space_efficiency.get('duplicate_pruned_rate'))} |",
+            f"| search-space efficiency warning | {_format_report_value(search_space_efficiency.get('warning'))} |",
+            f"| search-space efficiency warning reasons | {_format_report_value(search_space_efficiency.get('warning_reasons'))} |",
             f"| finalist top-k / Pareto cap | {report.finalist_top_k}/{_format_report_value(report.pareto_finalist_top_k)} |",
             f"| finalist selection mode | {_format_report_value(report.finalist_selection_mode)} |",
             f"| max loss regression | {_format_report_value(report.run_parameters.get('max_loss_regression'))} |",
@@ -12101,6 +12273,9 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             f"| recipe bundle seed | {_format_report_value(bundle_summary.get('seed'))} |",
             f"| recipe bundle target / hard cap | {_format_report_value(bundle_summary.get('target'))}/{_format_report_value(bundle_summary.get('hard_cap'))} |",
             f"| recipe bundle target reached | {_format_report_value(bundle_summary.get('catalog_target_reached'))} |",
+            f"| estimated search-space size | {_format_report_value(search_space_efficiency.get('estimated_search_space_size'))} |",
+            f"| unique candidate rate | {_format_report_value(search_space_efficiency.get('unique_candidate_rate'))} |",
+            f"| minimum capacity multiplier | {_format_report_value(search_space_efficiency.get('min_capacity_multiplier'))} |",
             f"| recipe bundle per-stratum limit | {_format_report_value(bundle_summary.get('per_stratum_limit'))} |",
             f"| recipe bundle ranked selection | {_format_report_value(bundle_summary.get('ranked_selection_enabled'))} |",
             f"| uniform attention enabled | {_format_report_value(report.width_search_parameters.get('uniform_attention_width_pruning_enabled'))} |",
@@ -12219,6 +12394,13 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("search_parallelism must be positive")
     if config.search_workers_per_gpu <= 0:
         raise ValueError("search_workers_per_gpu must be positive")
+    if (
+        config.search_space_efficiency_duplicate_pruned_rate_warning < 0.0
+        or config.search_space_efficiency_duplicate_pruned_rate_warning > 1.0
+    ):
+        raise ValueError("search_space_efficiency_duplicate_pruned_rate_warning must be between 0 and 1")
+    if config.search_space_efficiency_min_capacity_multiplier <= 0.0:
+        raise ValueError("search_space_efficiency_min_capacity_multiplier must be positive")
     if config.baseline_max_parallelism <= 0:
         raise ValueError("baseline_max_parallelism must be positive")
     if config.benchmark_max_parallelism <= 0:
@@ -13132,6 +13314,27 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_duplicate_pruned Duplicate Qwen optimizer recipes pruned before evaluation.",
         "# TYPE slm_qwen_optimizer_duplicate_pruned gauge",
         f"slm_qwen_optimizer_duplicate_pruned {summary_metrics['summary.duplicate_pruned_count']}",
+        "# HELP slm_qwen_optimizer_unique_candidate_rate Unique recipe share among sampled Qwen optimizer recipes.",
+        "# TYPE slm_qwen_optimizer_unique_candidate_rate gauge",
+        f"slm_qwen_optimizer_unique_candidate_rate {summary_metrics['summary.unique_candidate_rate']}",
+        "# HELP slm_qwen_optimizer_duplicate_candidate_rate Duplicate recipe share among sampled Qwen optimizer recipes.",
+        "# TYPE slm_qwen_optimizer_duplicate_candidate_rate gauge",
+        f"slm_qwen_optimizer_duplicate_candidate_rate {summary_metrics['summary.duplicate_candidate_rate']}",
+        "# HELP slm_qwen_optimizer_duplicate_pruned_rate Duplicate-pruned recipe share among sampled Qwen optimizer recipes.",
+        "# TYPE slm_qwen_optimizer_duplicate_pruned_rate gauge",
+        f"slm_qwen_optimizer_duplicate_pruned_rate {summary_metrics['summary.duplicate_pruned_rate']}",
+        "# HELP slm_qwen_optimizer_completed_unique_candidate_rate Completed trial count divided by unique sampled recipes.",
+        "# TYPE slm_qwen_optimizer_completed_unique_candidate_rate gauge",
+        f"slm_qwen_optimizer_completed_unique_candidate_rate {summary_metrics['summary.completed_unique_candidate_rate']}",
+        "# HELP slm_qwen_optimizer_estimated_search_space_size Estimated effective Qwen optimizer recipe count.",
+        "# TYPE slm_qwen_optimizer_estimated_search_space_size gauge",
+        f"slm_qwen_optimizer_estimated_search_space_size {summary_metrics['summary.estimated_search_space_size']}",
+        "# HELP slm_qwen_optimizer_search_space_efficiency_warning Search-space efficiency warning flag.",
+        "# TYPE slm_qwen_optimizer_search_space_efficiency_warning gauge",
+        f"slm_qwen_optimizer_search_space_efficiency_warning {summary_metrics['summary.search_space_efficiency_warning']}",
+        "# HELP slm_qwen_optimizer_search_space_efficiency_strict Search-space efficiency strict preflight flag.",
+        "# TYPE slm_qwen_optimizer_search_space_efficiency_strict gauge",
+        f"slm_qwen_optimizer_search_space_efficiency_strict {summary_metrics['summary.search_space_efficiency_strict']}",
         "# HELP slm_qwen_optimizer_checkpoints Qwen optimizer checkpoint materialization attempts.",
         "# TYPE slm_qwen_optimizer_checkpoints gauge",
         f"slm_qwen_optimizer_checkpoints {summary_metrics['summary.checkpoint_count']}",
