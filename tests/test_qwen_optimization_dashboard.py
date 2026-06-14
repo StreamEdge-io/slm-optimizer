@@ -54,6 +54,7 @@ class QwenOptimizationDashboardTests(unittest.TestCase):
         self.assertIn("KD Framebuffer Memory By Pod/GPU", titles)
         self.assertIn("Search Metrics", titles)
         self.assertIn("Search Volume Counts", titles)
+        self.assertIn("Search Space Efficiency", titles)
         self.assertIn("Search Candidate Outcomes", titles)
         self.assertIn("Optimizer Duration", titles)
         self.assertIn("Generation-Complete Latency P95", titles)
@@ -120,6 +121,13 @@ class QwenOptimizationDashboardTests(unittest.TestCase):
             "slm_qwen_optimizer_unique_candidates",
             "slm_qwen_optimizer_duplicate_candidates",
             "slm_qwen_optimizer_duplicate_pruned",
+            "slm_qwen_optimizer_unique_candidate_rate",
+            "slm_qwen_optimizer_duplicate_candidate_rate",
+            "slm_qwen_optimizer_duplicate_pruned_rate",
+            "slm_qwen_optimizer_completed_unique_candidate_rate",
+            "slm_qwen_optimizer_estimated_search_space_size",
+            "slm_qwen_optimizer_search_space_efficiency_warning",
+            "slm_qwen_optimizer_search_space_efficiency_strict",
             "slm_qwen_optimizer_finalists",
             "slm_qwen_optimizer_materialized",
             "slm_qwen_optimizer_calibrated",
