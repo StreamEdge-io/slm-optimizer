@@ -110,6 +110,10 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _with_structured_width_group_choices,
     _structured_width_group_choices_from_map,
     _search_space_size,
+    _attention_width_viability_summary,
+    _uniform_attention_width_group_choices,
+    _search_space_efficiency_summary,
+    _enforce_search_space_efficiency_strict,
     _search_throughput_summary,
     _select_finalist_trial_numbers,
     _search_worker_gpu_assignments,
@@ -1437,6 +1441,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         uniform_summary = config.width_materialization_filter_summary["uniform_attention_summary"]
         self.assertEqual(uniform_summary["attention_width_mode"], "mha")
         self.assertEqual(uniform_summary["attention_query_heads_per_kv"], 1)
+        self.assertEqual(uniform_summary["availability_status"], "available")
+        self.assertTrue(uniform_summary["materialization_safe"])
+        self.assertEqual(uniform_summary["filtered_choice_count"], 0)
 
     def test_uniform_attention_width_pruning_requires_complete_gqa_kv_units(self):
         groups = []
@@ -1496,7 +1503,65 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(uniform_summary["attention_width_mode"], "gqa")
         self.assertEqual(uniform_summary["attention_query_heads_per_kv"], 2)
         self.assertEqual(uniform_summary["attention_materializable_unit_count"], 4)
+        self.assertEqual(uniform_summary["requested_choice_count"], 2)
+        self.assertEqual(uniform_summary["generated_choice_count"], 1)
+        self.assertEqual(uniform_summary["filtered_choice_count"], 1)
+        self.assertEqual(uniform_summary["availability_status"], "available")
+        self.assertTrue(uniform_summary["materialization_safe"])
         self.assertEqual(uniform_summary["skipped"], {"incomplete_kv_share_group_for_1_heads_per_layer": 1})
+
+    def test_uniform_attention_width_pruning_filters_non_materializable_gqa_choices_before_catalog(self):
+        groups = []
+        for layer in (20, 21):
+            for head in range(4):
+                kv = 0 if head < 2 else 1
+                groups.append(
+                    QwenWidthPruningGroup(
+                        f"layer{layer}-attn-head{head}",
+                        layer,
+                        "self_attn",
+                        "attention_head",
+                        (
+                            f"model.layers.{layer}.self_attn.q_proj",
+                            f"model.layers.{layer}.self_attn.k_proj",
+                            f"model.layers.{layer}.self_attn.v_proj",
+                            f"model.layers.{layer}.self_attn.o_proj",
+                        ),
+                        (head,),
+                        module_channel_indices={
+                            f"model.layers.{layer}.self_attn.q_proj": (head,),
+                            f"model.layers.{layer}.self_attn.k_proj": (kv,),
+                            f"model.layers.{layer}.self_attn.v_proj": (kv,),
+                            f"model.layers.{layer}.self_attn.o_proj": (head,),
+                        },
+                        score=1.0,
+                    )
+                )
+        group_map = QwenWidthPruningGroupMap(
+            model_id="tiny-qwen-gqa",
+            discovery_version=DISCOVERY_VERSION,
+            width_targets=("self_attn",),
+            layers=(20, 21),
+            groups=tuple(groups),
+        )
+
+        choices, summary = _uniform_attention_width_group_choices(
+            QwenMultiObjectiveConfig(
+                uniform_attention_width_pruning_enabled=True,
+                uniform_attention_heads_removed_per_layer=(1,),
+            ),
+            group_map,
+            0,
+        )
+
+        self.assertEqual(choices, ())
+        self.assertEqual(summary["attention_width_mode"], "gqa")
+        self.assertEqual(summary["attention_query_heads_per_kv"], 2)
+        self.assertEqual(summary["generated_choice_count"], 0)
+        self.assertEqual(summary["filtered_choice_count"], 1)
+        self.assertEqual(summary["availability_status"], "filtered_no_materializable_uniform_choice")
+        self.assertFalse(summary["materialization_safe"])
+        self.assertEqual(summary["skipped"], {"incomplete_kv_share_group_for_1_heads_per_layer": 1})
 
     def test_uniform_attention_width_sampling_expands_to_concrete_group_ids(self):
         search_space = QwenMultiObjectiveSearchSpace(
@@ -6209,6 +6274,46 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(space.width_recipe_bundle_per_stratum_limit, 16)
         self.assertFalse(space.width_recipe_bundle_ranked_selection_enabled)
 
+    def test_cli_accepts_search_space_efficiency_settings_from_environment(self):
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "SLM_QWEN_STRICT_SEARCH_SPACE_EFFICIENCY": "1",
+                "SLM_QWEN_SEARCH_SPACE_EFFICIENCY_DUPLICATE_PRUNED_RATE_WARNING": "0.35",
+                "SLM_QWEN_SEARCH_SPACE_EFFICIENCY_MIN_CAPACITY_MULTIPLIER": "3.5",
+            },
+        ), mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(["--run-id", "search-space-efficiency", "--deterministic-smoke"])
+
+        self.assertEqual(exit_code, 0)
+        config = run_mock.call_args.args[0]
+        self.assertTrue(config.search_space_efficiency_strict)
+        self.assertEqual(config.search_space_efficiency_duplicate_pruned_rate_warning, 0.35)
+        self.assertEqual(config.search_space_efficiency_min_capacity_multiplier, 3.5)
+
+        with mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(["--run-id", "search-space-efficiency-default", "--deterministic-smoke"])
+
+        self.assertEqual(exit_code, 0)
+        config = run_mock.call_args.args[0]
+        self.assertFalse(config.search_space_efficiency_strict)
+        self.assertEqual(config.search_space_efficiency_duplicate_pruned_rate_warning, 0.20)
+        self.assertEqual(config.search_space_efficiency_min_capacity_multiplier, 2.0)
+
+    def test_search_space_efficiency_strict_preflight_rejects_low_capacity(self):
+        warning_only = QwenMultiObjectiveConfig(trial_count=100)
+        _validate_config(warning_only)
+
+        strict = QwenMultiObjectiveConfig(
+            trial_count=100,
+            search_space_efficiency_strict=True,
+        )
+        _validate_config(strict)
+        with self.assertRaisesRegex(ValueError, "search-space efficiency preflight failed"):
+            _enforce_search_space_efficiency_strict(strict)
+
     def test_cli_accepts_pareto_finalist_cap_from_argument_and_environment(self):
         with mock.patch.dict("os.environ", {"SLM_QWEN_PARETO_FINALIST_TOP_K": "4"}), mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization"
@@ -6430,16 +6535,24 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     "excluded_choice_count": 3,
                     "uniform_attention_generated_choice_count": 1,
                     "uniform_attention_summary": {
+                        "availability_status": "available",
                         "attention_width_mode": "gqa",
                         "attention_query_heads_per_kv": 6,
                         "attention_materializable_unit_count": 56,
+                        "requested_choice_count": 2,
+                        "generated_choice_count": 1,
+                        "filtered_choice_count": 1,
+                        "materialization_safe": True,
                         "skipped": {"incomplete_kv_share_group_for_1_heads_per_layer": 1},
                     },
                     "layer_local_attention_generated_choice_count": 56,
                     "layer_local_attention_summary": {
+                        "availability_status": "available",
                         "attention_width_mode": "gqa",
                         "attention_query_heads_per_kv": 6,
                         "attention_materializable_unit_count": 56,
+                        "filtered_choice_count": 0,
+                        "materialization_safe": True,
                         "skipped": {},
                     },
                     "filtered_counts_by_target": {"mlp": 4},
@@ -6448,6 +6561,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             },
             run_parameters={"allow_width_dense_fallback": False},
         )
+
+        viability = _attention_width_viability_summary(report)
+        self.assertEqual(viability["uniform_attention"]["availability_status"], "available")
+        self.assertEqual(viability["uniform_attention"]["filtered_choice_count"], 1)
 
         with tempfile.TemporaryDirectory() as directory:
             output_dir = Path(directory)
@@ -6466,8 +6583,17 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(catalog_payload["summary"]["bundle_count"], 123)
         self.assertEqual(catalog_payload["bundles"], [])
         self.assertEqual(payload["run_parameters"]["allow_width_dense_fallback"], False)
+        self.assertEqual(payload["search_space_efficiency_summary"]["width_recipe_bundle_count"], 123)
+        self.assertTrue(payload["search_space_efficiency_summary"]["warning"])
+        self.assertIn(
+            "width_recipe_bundle_catalog_target_missed",
+            payload["search_space_efficiency_summary"]["warning_reasons"],
+        )
         self.assertEqual(payload["attention_width_mode_outcome_summary"][0]["mode"], "gqa_layer_local_structural_attention")
         self.assertEqual(payload["attention_width_mode_outcome_summary"][0]["sample_count"], 1)
+        self.assertEqual(payload["attention_width_viability_summary"]["uniform_attention"]["availability_status"], "available")
+        self.assertEqual(payload["attention_width_viability_summary"]["uniform_attention"]["filtered_choice_count"], 1)
+        self.assertTrue(payload["attention_width_viability_summary"]["uniform_attention"]["materialization_safe"])
         self.assertIn("## Width Search Materialization Policy", markdown)
         self.assertIn("| policy | hf_structural |", markdown)
         self.assertIn("| width search mode | prefiltered_categorical_bundles |", markdown)
@@ -6476,10 +6602,17 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("| recipe bundle context count | 2 |", markdown)
         self.assertIn("| recipe bundle discovered / post-stratum choices | 7/4 |", markdown)
         self.assertIn("| recipe bundle target reached | False |", markdown)
+        self.assertIn("| search-space efficiency warning | True |", markdown)
+        self.assertIn("width_recipe_bundle_catalog_target_missed", markdown)
+        self.assertIn("| unique candidate rate | 1 |", markdown)
         self.assertIn("| uniform attention enabled | True |", markdown)
+        self.assertIn("| uniform attention availability | available |", markdown)
         self.assertIn("| uniform attention mode | gqa |", markdown)
         self.assertIn("| uniform attention query heads per KV | 6 |", markdown)
+        self.assertIn("| uniform attention filtered choices | 1 |", markdown)
+        self.assertIn("| uniform attention materialization safe | True |", markdown)
         self.assertIn("| layer-local attention enabled | True |", markdown)
+        self.assertIn("| layer-local attention availability | available |", markdown)
         self.assertIn("| layer-local attention generated choices | 56 |", markdown)
         self.assertIn("| layer-local attention mode | gqa |", markdown)
         self.assertIn("## Attention Width Mode Outcomes", markdown)
@@ -6488,12 +6621,18 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(params["width_group_search_mode"], WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES)
         self.assertEqual(params["width_recipe_bundle_catalog_seed"], "1347")
         self.assertEqual(params["width_recipe_bundle_catalog_target"], "5000")
+        self.assertEqual(params["search_space_efficiency_warning"], "true")
+        self.assertIn("width_recipe_bundle_catalog_target_missed", params["search_space_efficiency_warning_reasons"])
         self.assertEqual(params["allow_width_dense_fallback"], "false")
         self.assertEqual(params["uniform_attention_width_pruning_enabled"], "true")
         self.assertEqual(params["uniform_attention_width_mode"], "gqa")
+        self.assertEqual(params["uniform_attention_availability_status"], "available")
+        self.assertEqual(params["uniform_attention_materialization_safe"], "true")
         self.assertEqual(params["uniform_attention_query_heads_per_kv"], "6")
         self.assertEqual(params["layer_local_attention_width_pruning_enabled"], "true")
         self.assertEqual(params["layer_local_attention_width_mode"], "gqa")
+        self.assertEqual(params["layer_local_attention_availability_status"], "available")
+        self.assertEqual(params["layer_local_attention_materialization_safe"], "true")
         self.assertEqual(params["layer_local_attention_query_heads_per_kv"], "6")
         self.assertEqual(metrics["summary.width_group_choice_count_raw"], 7.0)
         self.assertEqual(metrics["summary.width_recipe_bundle_catalog_enabled"], 1.0)
@@ -6504,12 +6643,25 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(metrics["summary.width_recipe_bundle_context_count"], 2.0)
         self.assertEqual(metrics["summary.width_recipe_bundle_catalog_target_reached"], 0.0)
         self.assertEqual(metrics["summary.width_recipe_bundle_catalog_hard_cap_reached"], 0.0)
+        self.assertEqual(metrics["summary.unique_candidate_rate"], 1.0)
+        self.assertEqual(metrics["summary.duplicate_candidate_rate"], 0.0)
+        self.assertEqual(metrics["summary.duplicate_pruned_rate"], 0.0)
+        self.assertEqual(metrics["summary.search_space_efficiency_warning"], 1.0)
         self.assertEqual(metrics["summary.width_group_choice_count_filtered"], 4.0)
         self.assertEqual(metrics["summary.width_group_choice_count_excluded"], 3.0)
         self.assertEqual(metrics["summary.uniform_attention_generated_choice_count"], 1.0)
+        self.assertEqual(metrics["summary.uniform_attention_filtered_choice_count"], 1.0)
+        self.assertEqual(metrics["summary.uniform_attention_materialization_safe"], 1.0)
         self.assertEqual(metrics["summary.uniform_attention_query_heads_per_kv"], 6.0)
         self.assertEqual(metrics["summary.uniform_attention_materializable_unit_count"], 56.0)
+        self.assertEqual(metrics["summary.uniform_attention_sample_count"], 0.0)
+        self.assertEqual(metrics["summary.uniform_attention_pass_count"], 0.0)
+        self.assertEqual(metrics["summary.uniform_attention_reject_count"], 0.0)
+        self.assertEqual(metrics["summary.uniform_attention_finalist_count"], 0.0)
+        self.assertEqual(metrics["summary.uniform_attention_materialized_count"], 0.0)
         self.assertEqual(metrics["summary.layer_local_attention_generated_choice_count"], 56.0)
+        self.assertEqual(metrics["summary.layer_local_attention_filtered_choice_count"], 0.0)
+        self.assertEqual(metrics["summary.layer_local_attention_materialization_safe"], 1.0)
         self.assertEqual(metrics["summary.layer_local_attention_query_heads_per_kv"], 6.0)
         self.assertEqual(metrics["summary.layer_local_attention_materializable_unit_count"], 56.0)
         self.assertEqual(metrics["summary.layer_local_attention_sample_count"], 1.0)
@@ -6518,11 +6670,26 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(metrics["summary.layer_local_attention_finalist_count"], 1.0)
         self.assertEqual(metrics["summary.layer_local_attention_materialized_count"], 1.0)
         self.assertIn("slm_qwen_optimizer_uniform_attention_generated_choices 1.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_uniform_attention_filtered_choices 1.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_uniform_attention_materialization_safe 1.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_uniform_attention_samples 0.0", prometheus)
         self.assertIn("slm_qwen_optimizer_uniform_attention_query_heads_per_kv 6.0", prometheus)
         self.assertIn('slm_qwen_optimizer_uniform_attention_width_mode{mode="gqa"} 1.0', prometheus)
+        self.assertIn('slm_qwen_optimizer_uniform_attention_availability_status{status="available"} 1.0', prometheus)
         self.assertIn("slm_qwen_optimizer_layer_local_attention_generated_choices 56.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_layer_local_attention_materialization_safe 1.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_layer_local_attention_samples 1.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_layer_local_attention_passes 1.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_layer_local_attention_rejects 0.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_layer_local_attention_finalists 1.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_layer_local_attention_materialized 1.0", prometheus)
         self.assertIn("slm_qwen_optimizer_layer_local_attention_query_heads_per_kv 6.0", prometheus)
         self.assertIn('slm_qwen_optimizer_layer_local_attention_width_mode{mode="gqa"} 1.0', prometheus)
+        self.assertIn('slm_qwen_optimizer_layer_local_attention_availability_status{status="available"} 1.0', prometheus)
+        self.assertIn("slm_qwen_optimizer_unique_candidate_rate 1.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_duplicate_pruned_rate 0.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_search_space_efficiency_warning 1.0", prometheus)
+        self.assertIn('slm_qwen_optimizer_layer_local_attention_availability_status{status="available"} 1.0', prometheus)
         self.assertIn(
             'slm_qwen_optimizer_attention_width_mode_samples{mode="gqa_layer_local_structural_attention"} 1.0',
             prometheus,
@@ -6535,6 +6702,73 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             'slm_qwen_optimizer_uniform_attention_skipped_reasons{reason="incomplete_kv_share_group_for_1_heads_per_layer"} 1.0',
             prometheus,
         )
+
+    def test_search_space_efficiency_summary_flags_high_duplicate_pruned_rate(self):
+        complete = QwenMultiObjectiveTrialResult(
+            trial_number=0,
+            candidate_id="complete",
+            params={},
+            benchmark_score=1.0,
+            latency_p95_seconds=1.0,
+            state="COMPLETE",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+        )
+        duplicate = QwenMultiObjectiveTrialResult(
+            trial_number=1,
+            candidate_id="duplicate",
+            params={},
+            benchmark_score=0.0,
+            latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+            state="PRUNED",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            metrics={"search_space.duplicate_pruned": 1.0},
+        )
+        report = qwen_report_with_trials(
+            (complete, duplicate),
+            trial_count=3,
+            completed_count=1,
+            unique_candidate_count=1,
+            duplicate_candidate_count=1,
+            duplicate_pruned_count=1,
+            pruned_count=1,
+            run_parameters={
+                "search_space_efficiency_duplicate_pruned_rate_warning": 0.2,
+                "search_space_efficiency_min_capacity_multiplier": 2.0,
+            },
+        )
+
+        summary = _search_space_efficiency_summary(report)
+
+        self.assertEqual(summary["sampled_candidate_count"], 3)
+        self.assertEqual(summary["unique_candidate_rate"], 0.333333)
+        self.assertEqual(summary["duplicate_candidate_rate"], 0.333333)
+        self.assertEqual(summary["duplicate_pruned_rate"], 0.333333)
+        self.assertEqual(summary["completed_unique_candidate_rate"], 1.0)
+        self.assertTrue(summary["warning"])
+        self.assertIn("duplicate_pruned_rate_high", summary["warning_reasons"])
+
+    def test_search_space_efficiency_summary_counts_duplicate_slot_prunes_in_denominator(self):
+        report = qwen_report_with_trials(
+            (),
+            trial_count=6,
+            completed_count=1,
+            unique_candidate_count=1,
+            duplicate_candidate_count=0,
+            duplicate_pruned_count=5,
+            pruned_count=5,
+            run_parameters={
+                "search_space_efficiency_duplicate_pruned_rate_warning": 0.2,
+                "search_space_efficiency_min_capacity_multiplier": 2.0,
+            },
+        )
+
+        summary = _search_space_efficiency_summary(report)
+
+        self.assertEqual(summary["sampled_candidate_count"], 6)
+        self.assertAlmostEqual(summary["duplicate_pruned_rate"], 5 / 6, places=6)
+        self.assertLessEqual(summary["duplicate_pruned_rate"], 1.0)
 
     def test_width_ratio_reaches_quality_search_candidate_spec(self):
         with mock.patch(
