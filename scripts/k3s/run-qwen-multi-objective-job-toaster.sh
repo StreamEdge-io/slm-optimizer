@@ -73,6 +73,10 @@ finalist_selection_mode="${SLM_QWEN_FINALIST_SELECTION_MODE:-quality_first}"
 pareto_finalist_top_k="${SLM_QWEN_PARETO_FINALIST_TOP_K:-}"
 latency_calibration_count="${SLM_QWEN_LATENCY_CALIBRATION_COUNT:-2}"
 latency_calibration_pct_gap_threshold="${SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD:-2.0}"
+latency_calibration_min_relative_gap_aligned_rate="${SLM_QWEN_LATENCY_CALIBRATION_MIN_RELATIVE_GAP_ALIGNED_RATE:-0.5}"
+latency_calibration_min_directional_agreement_rate="${SLM_QWEN_LATENCY_CALIBRATION_MIN_DIRECTIONAL_AGREEMENT_RATE:-0.6}"
+latency_calibration_min_r_squared="${SLM_QWEN_LATENCY_CALIBRATION_MIN_R_SQUARED:-0.25}"
+enable_deployment_confirmed_finalist_ranking="${SLM_QWEN_ENABLE_DEPLOYMENT_CONFIRMED_FINALIST_RANKING:-0}"
 enable_checkpoint_materialization="${SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION:-0}"
 checkpoint_interval_trials="${SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS:-0}"
 checkpoint_interval_seconds="${SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS:-0}"
@@ -249,6 +253,10 @@ Environment:
   SLM_QWEN_CHECKPOINT_TINYBENCHMARKS   Set to 0 to skip tinyBenchmarks for checkpoint materializations. Default: 1
   SLM_QWEN_PARETO_FINALIST_TOP_K       Optional cap for retained Pareto finalists. Unset keeps all.
   SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD Relative calibration pair-gap threshold in percentage points. Default: 2.0
+  SLM_QWEN_LATENCY_CALIBRATION_MIN_RELATIVE_GAP_ALIGNED_RATE Minimum healthy relative-gap aligned rate. Default: 0.5
+  SLM_QWEN_LATENCY_CALIBRATION_MIN_DIRECTIONAL_AGREEMENT_RATE Minimum healthy directional agreement rate. Default: 0.6
+  SLM_QWEN_LATENCY_CALIBRATION_MIN_R_SQUARED Minimum healthy R-squared. Default: 0.25
+  SLM_QWEN_ENABLE_DEPLOYMENT_CONFIRMED_FINALIST_RANKING Set to 1 to reorder finalist report rows by deployment benchmarks when calibration is weak.
   SLM_QWEN_WIDTH_KEEP_RATIOS           Width keep ratios. Default: 0.95
   SLM_QWEN_WIDTH_KEEP_RATIOS_BY_TARGET Optional target-specific ratios, e.g. self_attn=0.95,0.99;mlp=0.90,0.95
   SLM_QWEN_WIDTH_TARGETS               Width targets. Default: self_attn,mlp
@@ -456,6 +464,10 @@ sed \
   -e "s|__PARETO_FINALIST_TOP_K__|$pareto_finalist_top_k|g" \
   -e "s|__LATENCY_CALIBRATION_COUNT__|$latency_calibration_count|g" \
   -e "s|__LATENCY_CALIBRATION_PCT_GAP_THRESHOLD__|$latency_calibration_pct_gap_threshold|g" \
+  -e "s|__LATENCY_CALIBRATION_MIN_RELATIVE_GAP_ALIGNED_RATE__|$latency_calibration_min_relative_gap_aligned_rate|g" \
+  -e "s|__LATENCY_CALIBRATION_MIN_DIRECTIONAL_AGREEMENT_RATE__|$latency_calibration_min_directional_agreement_rate|g" \
+  -e "s|__LATENCY_CALIBRATION_MIN_R_SQUARED__|$latency_calibration_min_r_squared|g" \
+  -e "s|__ENABLE_DEPLOYMENT_CONFIRMED_FINALIST_RANKING__|$enable_deployment_confirmed_finalist_ranking|g" \
   -e "s|__ENABLE_CHECKPOINT_MATERIALIZATION__|$enable_checkpoint_materialization|g" \
   -e "s|__CHECKPOINT_INTERVAL_TRIALS__|$checkpoint_interval_trials|g" \
   -e "s|__CHECKPOINT_INTERVAL_SECONDS__|$checkpoint_interval_seconds|g" \
