@@ -6,6 +6,7 @@ import unittest
 import csv
 import json
 import io
+import os
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -53,7 +54,9 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _benchmark_worker_request_payload,
     _benchmark_worker_results_from_payload,
     _config_from_worker_payload,
+    _effective_finalist_materialization_parallelism,
     _launch_benchmark_worker_subprocess,
+    _launch_materialization_worker_subprocess,
     _latency_calibration_analysis,
     _latency_calibration_pair_rows,
     _baseline_worker_task_batches,
@@ -76,11 +79,15 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _parse_benchmark_gpu_devices,
     _parse_baseline_gpu_devices,
     _parse_discovery_order,
+    _parse_kd_gpu_devices,
     _parse_search_gpu_devices,
     _parse_width_group_caps_by_target,
     _move_batch_to_device,
     _move_teacher_logits_to_student_device,
     _materialize_lean_calibration_candidate_worker_batch,
+    _materialization_worker_failure_result,
+    _materialization_worker_request_payload,
+    _materialization_worker_results_from_payload,
     _materialize_lean_finalists,
     _metrics_with_single_latency_calibration,
     _merge_parallel_baseline_metrics,
@@ -417,6 +424,8 @@ def qwen_report_with_trials(trials, **overrides):
         "baseline_max_parallelism": 1,
         "benchmark_gpu_devices": (),
         "benchmark_max_parallelism": 1,
+        "finalist_materialization_parallelism": 1,
+        "kd_gpu_devices": (),
         "pareto_finalist_top_k": None,
         "kd_mode": KD_MODE_QWEN_TEACHER_STUDENT,
         "kd_epochs": 100,
@@ -5059,6 +5068,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "SLM_QWEN_KD_OPTIMIZER": KD_OPTIMIZER_SGD,
                 "SLM_QWEN_KD_TORCH_DTYPE": "float16",
                 "SLM_QWEN_KD_MLFLOW_LOG_INTERVAL": "4",
+                "SLM_QWEN_KD_GPU_DEVICES": "0,1",
+                "SLM_QWEN_FINALIST_MATERIALIZATION_PARALLELISM": "2",
             },
         ), mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
             run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
@@ -5072,6 +5083,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.kd_optimizer, KD_OPTIMIZER_SGD)
         self.assertEqual(config.kd_torch_dtype, "float16")
         self.assertEqual(config.kd_mlflow_log_interval, 4)
+        self.assertEqual(config.kd_gpu_devices, ("0", "1"))
+        self.assertEqual(config.finalist_materialization_parallelism, 2)
 
         with mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
             run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
@@ -5604,6 +5617,21 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(_effective_benchmark_parallelism(config, 1), 1)
         self.assertEqual(_effective_benchmark_parallelism(QwenMultiObjectiveConfig(), 3), 1)
 
+    def test_kd_gpu_devices_parse_and_materialization_parallelism(self):
+        self.assertEqual(_parse_kd_gpu_devices("0, 1,GPU-abc:def"), ("0", "1", "GPU-abc:def"))
+        self.assertEqual(_parse_kd_gpu_devices(""), ())
+        with self.assertRaises(ValueError):
+            _parse_kd_gpu_devices("0,0")
+        with self.assertRaises(ValueError):
+            _parse_kd_gpu_devices("0;rm")
+
+        config = QwenMultiObjectiveConfig(finalist_materialization_parallelism=4)
+        self.assertEqual(_effective_finalist_materialization_parallelism(config, 3), 3)
+        self.assertEqual(_effective_finalist_materialization_parallelism(config, 1), 1)
+        self.assertEqual(_effective_finalist_materialization_parallelism(config, 0), 0)
+        with self.assertRaises(ValueError):
+            _validate_config(QwenMultiObjectiveConfig(finalist_materialization_parallelism=0))
+
     def test_baseline_gpu_devices_parse_parallelism_and_task_batches(self):
         self.assertEqual(_parse_baseline_gpu_devices("0, 1,GPU-abc:def"), ("0", "1", "GPU-abc:def"))
         self.assertEqual(_parse_baseline_gpu_devices(""), ())
@@ -6014,6 +6042,49 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn('namespace="slm-training"', failed.failure_details["loki_hint"]["query"])
         self.assertFalse(evidence_dir.exists())
 
+    def test_materialization_worker_failure_marks_assigned_trial_failed(self):
+        result = QwenMultiObjectiveTrialResult(
+            trial_number=7,
+            candidate_id="candidate",
+            params={},
+            benchmark_score=0.9,
+            latency_p95_seconds=0.2,
+            state="COMPLETE",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            finalist_candidate=True,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = QwenMultiObjectiveConfig(
+                run_id="materialization-worker-failure",
+                output_dir=Path(directory),
+                kd_gpu_devices=("0", "1"),
+            )
+            failed = _materialization_worker_failure_result(
+                config,
+                result,
+                1,
+                RuntimeError("materialization_worker_exit_code:137"),
+                Path(directory) / "materialization-worker-evidence" / "worker-1.jsonl",
+                ((0, result, True),),
+                failure_metadata={
+                    "exit_code": 137,
+                    "signal": None,
+                    "worker_count": 2,
+                    "thread_env": BENCHMARK_WORKER_THREAD_ENV,
+                },
+            )
+
+        self.assertEqual(failed.state, "FAIL")
+        self.assertEqual(failed.failure_details["category"], "materialization_worker")
+        self.assertEqual(failed.failure_details["stage"], "finalist_materialization")
+        self.assertEqual(failed.failure_details["worker_index"], 1)
+        self.assertEqual(failed.failure_details["kd_gpu_devices"], ["0", "1"])
+        self.assertIn("materialization_worker_failed", failed.failure_modes[0])
+        self.assertEqual(failed.metrics["materialization.worker_failed"], 1.0)
+        self.assertEqual(failed.metrics["materialization.worker_count"], 2.0)
+
     def test_benchmark_worker_failure_records_subprocess_evidence(self):
         result = QwenMultiObjectiveTrialResult(
             trial_number=9,
@@ -6143,6 +6214,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             run_id="roundtrip",
             output_dir=Path("/tmp/roundtrip"),
             benchmark_gpu_devices=("0", "1"),
+            kd_gpu_devices=("0", "1"),
+            finalist_materialization_parallelism=2,
             search_space=QwenMultiObjectiveSearchSpace(
                 width_keep_ratios=(0.9, 0.99),
                 width_keep_ratios_by_target={"self_attn": (0.95,), "mlp": (0.9, 0.99)},
@@ -6151,13 +6224,20 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         )
 
         payload = _benchmark_worker_request_payload(config, ((3, result, True),), {"base": 1.0}, "0")
+        materialization_payload = _materialization_worker_request_payload(config, ((3, result, True),), {"base": 1.0}, 1, 2)
         restored_config = _config_from_worker_payload(payload["config"])
         restored_results = _benchmark_worker_results_from_payload(
             {"schema_version": "qwen-benchmark-worker-result-v1", "results": {"3": result.to_dict()}}
         )
+        restored_materialization_results = _materialization_worker_results_from_payload(
+            {"schema_version": "qwen-materialization-worker-result-v1", "results": {"3": result.to_dict()}}
+        )
 
         self.assertEqual(restored_config.output_dir, Path("/tmp/roundtrip"))
         self.assertEqual(restored_config.benchmark_gpu_devices, ("0", "1"))
+        self.assertEqual(restored_config.kd_gpu_devices, ("0", "1"))
+        self.assertEqual(materialization_payload["worker_index"], 1)
+        self.assertEqual(materialization_payload["worker_count"], 2)
         self.assertEqual(restored_config.search_space.width_keep_ratios, (0.9, 0.99))
         self.assertEqual(
             restored_config.search_space.width_keep_ratios_by_target,
@@ -6169,6 +6249,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(restored_results[3].params["width_group_ids"], ())
         self.assertEqual(restored_results[3].params["width_targets"], ("self_attn", "mlp"))
         self.assertEqual(restored_results[3].failure_modes, ("existing",))
+        self.assertEqual(restored_materialization_results[3].candidate_id, "candidate-roundtrip")
 
     def test_launch_benchmark_worker_subprocess_sets_isolation_env(self):
         result = QwenMultiObjectiveTrialResult(
@@ -6199,6 +6280,87 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(env["OMP_NUM_THREADS"], "1")
         self.assertEqual(env["MKL_NUM_THREADS"], "1")
         self.assertIn("qwen_multi_objective_benchmark_worker", " ".join(popen_mock.call_args.args[0]))
+
+    def test_launch_materialization_worker_subprocess_sets_kd_gpu_visibility(self):
+        result = QwenMultiObjectiveTrialResult(
+            trial_number=12,
+            candidate_id="candidate-materialization-launch",
+            params={},
+            benchmark_score=0.9,
+            latency_p95_seconds=0.2,
+            state="COMPLETE",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+        )
+        fake_process = mock.MagicMock()
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.subprocess.Popen",
+            return_value=fake_process,
+        ) as popen_mock:
+            worker = _launch_materialization_worker_subprocess(
+                QwenMultiObjectiveConfig(run_id="launch", output_dir=Path(directory), kd_gpu_devices=("0", "1")),
+                ((0, result, True),),
+                {},
+                1,
+                2,
+            )
+            self.assertTrue(Path(worker["request_path"]).exists())
+
+        env = popen_mock.call_args.kwargs["env"]
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "0,1")
+        self.assertEqual(env["OMP_NUM_THREADS"], "1")
+        self.assertIn("--materialization-request-path", popen_mock.call_args.args[0])
+        self.assertEqual(worker["worker_count"], 2)
+
+    def test_serial_finalist_materialization_sets_kd_gpu_visibility(self):
+        result = QwenMultiObjectiveTrialResult(
+            trial_number=12,
+            candidate_id="candidate-serial-materialization",
+            params={},
+            benchmark_score=0.9,
+            latency_p95_seconds=0.2,
+            state="COMPLETE",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            finalist_candidate=True,
+        )
+
+        def materialize_side_effect(*args, **kwargs):
+            self.assertEqual(os.environ.get("CUDA_VISIBLE_DEVICES"), "0,1")
+            return result
+
+        def benchmark_side_effect(*args, **kwargs):
+            return result
+
+        previous = os.environ.get("CUDA_VISIBLE_DEVICES")
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
+            "os.environ",
+            {"CUDA_VISIBLE_DEVICES": "7"},
+            clear=False,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._materialize_lean_calibration_candidate",
+            side_effect=materialize_side_effect,
+        ) as materialize_mock, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._benchmark_materialized_lean_calibration_candidate",
+            side_effect=benchmark_side_effect,
+        ):
+            ranked = _materialize_lean_finalists(
+                QwenMultiObjectiveConfig(
+                    run_id="serial-kd-gpu",
+                    output_dir=Path(directory),
+                    kd_gpu_devices=("0", "1"),
+                    finalist_materialization_parallelism=1,
+                    latency_calibration_enabled=False,
+                ),
+                (result,),
+                lambda _: mock.MagicMock(),
+                {},
+            )
+
+            self.assertEqual(os.environ.get("CUDA_VISIBLE_DEVICES"), "7")
+        self.assertEqual(os.environ.get("CUDA_VISIBLE_DEVICES"), previous)
+        self.assertEqual(materialize_mock.call_count, 1)
+        self.assertEqual(ranked[0].candidate_id, result.candidate_id)
 
     def test_cli_accepts_parallel_baseline_and_benchmark_settings_from_environment(self):
         with mock.patch.dict(
@@ -7995,6 +8157,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "deployment.gpu_memory_generation_peak_delta_mb": 200.0,
                 "deployment.gpu_memory_reserved_mb": 4200.0,
                 "materialization.retained_artifact": 1.0,
+                "materialization.worker_count": 2.0,
                 "benchmark.worker_failed": 1.0,
                 "kd.started_at": 100.0,
                 "kd.finished_at": 112.5,
@@ -8033,6 +8196,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             baseline_max_parallelism=2,
             benchmark_gpu_devices=("1", "2"),
             benchmark_max_parallelism=2,
+            finalist_materialization_parallelism=2,
+            kd_gpu_devices=("0", "1"),
             baseline_benchmark_contract=benchmark_contract,
             pareto_finalist_top_k=1,
             kd_mode=KD_MODE_QWEN_TEACHER_STUDENT,
@@ -8050,6 +8215,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "search_benchmark_iterations": 2,
                 "search_benchmark_warmup_iterations": 0,
                 "search_benchmark_max_new_tokens": 16,
+                "finalist_materialization_parallelism": 2,
+                "kd_gpu_devices": ["0", "1"],
             },
             trials=(trial,),
         )
@@ -8100,6 +8267,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(params["baseline_max_parallelism"], "2")
         self.assertEqual(params["benchmark_gpu_devices"], "1,2")
         self.assertEqual(params["benchmark_max_parallelism"], "2")
+        self.assertEqual(params["finalist_materialization_parallelism"], "2")
+        self.assertEqual(params["kd_gpu_devices"], "0,1")
         self.assertEqual(params["baseline_benchmark_contract_prompt_hash"], "abc123")
         self.assertEqual(params["trial.0.benchmark_contract_prompt_hash"], "abc123")
         self.assertEqual(params["benchmark_equivalence.equivalent"], "true")
@@ -8129,6 +8298,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(metrics["summary.search_worker_gpu_density_max"], 1.0)
         self.assertEqual(metrics["summary.baseline_parallelism"], 2.0)
         self.assertEqual(metrics["summary.benchmark_parallelism"], 1.0)
+        self.assertEqual(metrics["summary.finalist_materialization_parallelism_requested"], 2.0)
+        self.assertEqual(metrics["summary.finalist_materialization_parallelism_effective"], 2.0)
+        self.assertEqual(metrics["summary.materialization_worker_failed_count"], 0.0)
+        self.assertEqual(metrics["summary.kd_gpu_device_count"], 2.0)
         self.assertEqual(metrics["summary.pareto_retained_count"], 1.0)
         self.assertEqual(metrics["summary.pareto_skipped_count"], 0.0)
         self.assertEqual(metrics["summary.benchmark_worker_failed_count"], 1.0)
@@ -8202,6 +8375,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertNotIn("slm_qwen_optimizer_trial_search_latency_p95_seconds", prometheus)
         self.assertNotIn("slm_qwen_optimizer_trial_deployment_latency_p95_seconds", prometheus)
         self.assertIn("slm_qwen_optimizer_benchmark_worker_failed 1.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_materialization_worker_failed 0.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_finalist_materialization_parallelism_requested 2.0", prometheus)
         self.assertIn("slm_qwen_optimizer_exit_code 0.0", prometheus)
         self.assertIn("slm_qwen_optimizer_benchmark_equivalence_equivalent 1.0", prometheus)
         self.assertIn("slm_qwen_optimizer_benchmark_equivalence_mismatches 0.0", prometheus)
