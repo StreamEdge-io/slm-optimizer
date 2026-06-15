@@ -132,6 +132,7 @@ SUCCESSFUL_OPTIMIZER_STOP_REASONS = frozenset(
         "min_duration_satisfied",
         "search_space_exhausted",
         "max_deadline_trials_reached",
+        "replay_materialization_complete",
     }
 )
 BENCHMARK_WORKER_THREAD_ENV = {
@@ -150,6 +151,20 @@ ADAPTIVE_SEARCH_WEIGHT_DEFAULT_DIMENSIONS = (
 )
 SEARCH_SPACE_EFFICIENCY_DUPLICATE_PRUNED_RATE_WARNING = 0.20
 SEARCH_SPACE_EFFICIENCY_MIN_CAPACITY_MULTIPLIER = 2.0
+REPLAY_REPORT_ARTIFACT_NAME = "qwen-multi-objective-report.json"
+REPLAY_SOURCE_PRIORITY_MLFLOW_THEN_JOB_DIR = "mlflow_then_job_dir"
+REPLAY_SOURCE_PRIORITY_JOB_DIR_THEN_MLFLOW = "job_dir_then_mlflow"
+REPLAY_SOURCE_PRIORITY_MLFLOW_ONLY = "mlflow_only"
+REPLAY_SOURCE_PRIORITY_JOB_DIR_ONLY = "job_dir_only"
+REPLAY_SOURCE_PRIORITIES = (
+    REPLAY_SOURCE_PRIORITY_MLFLOW_THEN_JOB_DIR,
+    REPLAY_SOURCE_PRIORITY_JOB_DIR_THEN_MLFLOW,
+    REPLAY_SOURCE_PRIORITY_MLFLOW_ONLY,
+    REPLAY_SOURCE_PRIORITY_JOB_DIR_ONLY,
+)
+REPLAY_SELECTION_MODE_EXPLICIT = "explicit"
+REPLAY_SELECTION_MODE_HEURISTIC = "heuristic"
+REPLAY_SELECTION_MODES = (REPLAY_SELECTION_MODE_EXPLICIT, REPLAY_SELECTION_MODE_HEURISTIC)
 
 
 @dataclass(frozen=True)
@@ -337,6 +352,17 @@ class QwenMultiObjectiveConfig:
     adaptive_search_weight_hard_prune_min_samples: int = 200
     adaptive_search_weight_hard_prune_reject_rate: float = 0.95
     adaptive_search_weight_dimensions: tuple[str, ...] = ADAPTIVE_SEARCH_WEIGHT_DEFAULT_DIMENSIONS
+
+
+@dataclass(frozen=True)
+class QwenReplayConfig:
+    enabled: bool = False
+    source_priority: str = REPLAY_SOURCE_PRIORITY_MLFLOW_THEN_JOB_DIR
+    source_job_dir: Path | None = None
+    source_mlflow_run_id: str | None = None
+    selection_mode: str = REPLAY_SELECTION_MODE_HEURISTIC
+    trial_numbers: tuple[int, ...] = ()
+    strict_source_config: bool = False
 
 
 @dataclass(frozen=True)
@@ -552,6 +578,7 @@ class QwenMultiObjectiveReport:
     width_recipe_bundle_catalog: tuple[Mapping[str, object], ...] = ()
     run_parameters: Mapping[str, object] = field(default_factory=dict)
     runtime_environment: Mapping[str, str] = field(default_factory=dict)
+    replay_metadata: Mapping[str, object] = field(default_factory=dict)
     adaptive_search_scope_identity: Mapping[str, object] = field(default_factory=dict)
     exit_decision: Mapping[str, object] = field(default_factory=dict)
     trials: tuple[QwenMultiObjectiveTrialResult, ...] = ()
@@ -650,6 +677,7 @@ class QwenMultiObjectiveReport:
             "run_parameters": dict(self.run_parameters),
             "resource_requests": dict(self.resource_requests),
             "runtime_environment": dict(self.runtime_environment),
+            "replay_metadata": dict(self.replay_metadata),
             "checkpoint_materializations": [checkpoint.to_dict() for checkpoint in self.checkpoint_materializations],
             "baseline_enabled": self.baseline_enabled,
             "baseline_metrics": dict(self.baseline_metrics),
@@ -920,6 +948,369 @@ def run_qwen_multi_objective_optimization(
     _log_report_summary_to_mlflow(run_config, report)
     _emit_optimizer_stage("reporting", "complete", run_config, completed_count=report.completed_count, failed_count=report.failed_count)
     return report
+
+
+def run_qwen_multi_objective_replay(
+    config: QwenMultiObjectiveConfig,
+    replay_config: QwenReplayConfig,
+    *,
+    tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport] = run_tinybenchmarks,
+) -> QwenMultiObjectiveReport:
+    _validate_config(config)
+    _validate_replay_config(replay_config)
+    start = time.monotonic()
+    config.output_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_min_free_disk(config.output_dir, config.min_free_disk_gb)
+    source = _resolve_replay_source_report(config, replay_config)
+    source_payload = json.loads(source.report_path.read_text(encoding="utf-8"))
+    source_trials = tuple(_trial_result_from_report_payload(item) for item in source_payload.get("trials", ()))
+    completed_source_trials = tuple(trial for trial in source_trials if trial.state == "COMPLETE")
+    baseline_metrics = {
+        str(key): float(value)
+        for key, value in dict(source_payload.get("baseline_metrics", {}) or {}).items()
+        if _optional_float(value) is not None
+    }
+    source_run_parameters = dict(source_payload.get("run_parameters", {}) or {})
+    source_warnings = _replay_source_config_warnings(source_payload)
+    if source_warnings and replay_config.strict_source_config:
+        raise RuntimeError("invalid replay source config: " + "; ".join(source_warnings))
+    replay_config_effective = _with_replay_source_width_group_map(config, source_payload, source)
+    selected_numbers = _select_replay_trial_numbers(
+        source_trials,
+        replay_config,
+        finalist_top_k=config.finalist_top_k,
+        pareto_finalist_top_k=config.pareto_finalist_top_k,
+        finalist_selection_mode=config.finalist_selection_mode,
+    )
+    pareto_front = _compute_pareto_front(completed_source_trials)
+    pareto_numbers = {point.trial_number for point in pareto_front}
+    retained_pareto_numbers = _select_pareto_finalist_trial_numbers(
+        completed_source_trials,
+        pareto_numbers,
+        config.pareto_finalist_top_k,
+    )
+    replay_ranked = _rank_trials(
+        completed_source_trials,
+        pareto_numbers,
+        selected_numbers,
+        retained_pareto_numbers=retained_pareto_numbers,
+        finalist_selection_mode=config.finalist_selection_mode,
+    )
+    replay_ranked = tuple(
+        replace(
+            trial,
+            finalist_candidate=trial.trial_number in selected_numbers,
+            finalist_selection_mode=config.finalist_selection_mode if trial.trial_number in selected_numbers else "",
+        )
+        for trial in replay_ranked
+    )
+    if replay_config_effective.materialization_policy != MATERIALIZATION_POLICY_LEAN:
+        raise RuntimeError("qwen replay currently supports lean materialization only")
+    _emit_optimizer_stage(
+        "replay_materialization",
+        "start",
+        replay_config_effective,
+        finalist_count=len(selected_numbers),
+    )
+    replay_ranked = _materialize_lean_finalists(
+        replay_config_effective,
+        replay_ranked,
+        tinybenchmarks_runner,
+        baseline_metrics,
+    )
+    _emit_optimizer_stage(
+        "replay_materialization",
+        "complete",
+        replay_config_effective,
+        finalist_count=len(selected_numbers),
+    )
+    wall_clock_seconds = round(time.monotonic() - start, 6)
+    replay_metadata = {
+        "schema_version": "qwen-materialization-replay-v1",
+        "run_type": "replay",
+        "source_priority": replay_config.source_priority,
+        "source_type": source.source_type,
+        "source_report_path": str(source.report_path),
+        "source_job_dir": str(replay_config.source_job_dir or ""),
+        "source_mlflow_run_id": replay_config.source_mlflow_run_id or "",
+        "source_run_id": str(source_payload.get("run_id", "")),
+        "source_job_name": str(source_payload.get("runtime_environment", {}).get("job", "")),
+        "selection_mode": replay_config.selection_mode,
+        "selected_trial_numbers": sorted(selected_numbers),
+        "strict_source_config": replay_config.strict_source_config,
+        "source_config_warnings": source_warnings,
+        "source_run_parameters": source_run_parameters,
+        "effective_run_parameters": _run_parameters(replay_config_effective),
+        "user_overrides": _replay_user_overrides(source_run_parameters, _run_parameters(replay_config_effective)),
+        "baseline_decision": "source_reused",
+    }
+    report = QwenMultiObjectiveReport(
+        run_id=config.run_id,
+        study_name=config.study_name,
+        directions=("maximize", "minimize"),
+        trial_count=len(replay_ranked),
+        completed_count=sum(1 for result in replay_ranked if result.state == "COMPLETE"),
+        failed_count=sum(1 for result in replay_ranked if result.state not in {"COMPLETE", "PRUNED"}),
+        pareto_count=len(pareto_front),
+        unique_candidate_count=len({_architecture_selection_key(trial) for trial in completed_source_trials}),
+        duplicate_candidate_count=0,
+        duplicate_pruned_count=0,
+        pruned_count=sum(1 for result in replay_ranked if result.state == "PRUNED"),
+        exhausted_search_space=False,
+        requested_duration_seconds=None,
+        effective_duration_gate=None,
+        stop_reason="replay_materialization_complete",
+        wall_clock_seconds=wall_clock_seconds,
+        materialization_policy=replay_config_effective.materialization_policy,
+        finalist_top_k=replay_config_effective.finalist_top_k,
+        finalist_selection_mode=replay_config_effective.finalist_selection_mode,
+        search_gpu_devices=replay_config_effective.search_gpu_devices,
+        search_parallelism=replay_config_effective.search_parallelism,
+        search_workers_per_gpu=replay_config_effective.search_workers_per_gpu,
+        baseline_gpu_devices=replay_config_effective.baseline_gpu_devices,
+        baseline_max_parallelism=replay_config_effective.baseline_max_parallelism,
+        benchmark_gpu_devices=replay_config_effective.benchmark_gpu_devices,
+        benchmark_max_parallelism=replay_config_effective.benchmark_max_parallelism,
+        pareto_finalist_top_k=replay_config_effective.pareto_finalist_top_k,
+        kd_mode=replay_config_effective.kd_mode,
+        kd_epochs=replay_config_effective.kd_epochs,
+        pareto_retained_count=len(retained_pareto_numbers & selected_numbers),
+        pareto_skipped_count=max(0, len(pareto_numbers) - len(retained_pareto_numbers & selected_numbers)),
+        extra_quality_finalist_count=sum(1 for result in replay_ranked if result.extra_quality_finalist),
+        latency_calibration_enabled=replay_config_effective.latency_calibration_enabled,
+        latency_calibration_count=replay_config_effective.latency_calibration_count,
+        latency_calibration_pct_gap_threshold=replay_config_effective.latency_calibration_pct_gap_threshold,
+        checkpoint_materialization_enabled=False,
+        min_free_disk_gb=replay_config_effective.min_free_disk_gb,
+        fail_hard_on_candidate_failures=replay_config_effective.fail_hard_on_candidate_failures,
+        width_pruning_group_map_path=replay_config_effective.width_pruning_group_map_path,
+        width_pruning_group_map_hash=replay_config_effective.width_pruning_group_map_hash,
+        baseline_enabled=False,
+        baseline_metrics=baseline_metrics,
+        baseline_benchmark_contract=dict(source_payload.get("baseline_benchmark_contract", {}) or {}),
+        model_id=replay_config_effective.model_id,
+        mlflow_experiment_name=replay_config_effective.mlflow_experiment_name,
+        image_reference=_runtime_image_reference(),
+        resource_requests=_runtime_resource_requests(),
+        width_search_parameters=dict(source_payload.get("width_search_parameters", {}) or _width_search_parameters(replay_config_effective)),
+        run_parameters=_run_parameters(replay_config_effective),
+        runtime_environment=_runtime_environment_summary(replay_config_effective),
+        replay_metadata=replay_metadata,
+        adaptive_search_scope_identity=_adaptive_search_scope_identity(replay_config_effective),
+        trials=replay_ranked,
+    )
+    report = replace(report, exit_decision=_optimizer_exit_decision(report).to_dict())
+    _write_reports(config.output_dir, report, pareto_front)
+    _log_report_summary_to_mlflow(config, report)
+    _emit_optimizer_stage(
+        "replay_reporting",
+        "complete",
+        replay_config_effective,
+        completed_count=report.completed_count,
+        failed_count=report.failed_count,
+    )
+    return report
+
+
+@dataclass(frozen=True)
+class _ReplaySourceReport:
+    report_path: Path
+    source_type: str
+
+
+def _validate_replay_config(config: QwenReplayConfig) -> None:
+    if config.source_priority not in REPLAY_SOURCE_PRIORITIES:
+        raise ValueError(f"replay_source_priority must be one of {', '.join(REPLAY_SOURCE_PRIORITIES)}")
+    if config.selection_mode not in REPLAY_SELECTION_MODES:
+        raise ValueError(f"replay_selection_mode must be one of {', '.join(REPLAY_SELECTION_MODES)}")
+    if config.selection_mode == REPLAY_SELECTION_MODE_EXPLICIT and not config.trial_numbers:
+        raise ValueError("explicit replay selection requires replay trial numbers")
+    if any(number < 0 for number in config.trial_numbers):
+        raise ValueError("replay trial numbers cannot be negative")
+    if not config.source_job_dir and not config.source_mlflow_run_id:
+        raise ValueError("replay requires a source job directory or MLflow run id")
+
+
+def _resolve_replay_source_report(
+    config: QwenMultiObjectiveConfig,
+    replay_config: QwenReplayConfig,
+) -> _ReplaySourceReport:
+    attempts: list[str] = []
+    ordered_sources = _replay_ordered_sources(replay_config.source_priority)
+    for source_type in ordered_sources:
+        if source_type == "job_dir":
+            if not replay_config.source_job_dir:
+                attempts.append("job_dir: not configured")
+                continue
+            report_path = replay_config.source_job_dir / REPLAY_REPORT_ARTIFACT_NAME
+            if report_path.exists():
+                return _ReplaySourceReport(report_path=report_path, source_type=source_type)
+            attempts.append(f"job_dir: missing {report_path}")
+        if source_type == "mlflow":
+            if not replay_config.source_mlflow_run_id:
+                attempts.append("mlflow: not configured")
+                continue
+            try:
+                report_path = _download_replay_report_from_mlflow(config, replay_config.source_mlflow_run_id)
+            except Exception as exc:
+                attempts.append(f"mlflow: {exc}")
+                continue
+            if report_path.exists():
+                return _ReplaySourceReport(report_path=report_path, source_type=source_type)
+            attempts.append(f"mlflow: missing downloaded {report_path}")
+    raise RuntimeError(
+        "unable to resolve replay source report: "
+        f"source_priority={replay_config.source_priority}; "
+        f"source_mlflow_run_id={replay_config.source_mlflow_run_id or ''}; "
+        f"source_job_dir={replay_config.source_job_dir or ''}; "
+        f"required_artifact={REPLAY_REPORT_ARTIFACT_NAME}; attempts={attempts}"
+    )
+
+
+def _replay_ordered_sources(source_priority: str) -> tuple[str, ...]:
+    if source_priority == REPLAY_SOURCE_PRIORITY_MLFLOW_THEN_JOB_DIR:
+        return ("mlflow", "job_dir")
+    if source_priority == REPLAY_SOURCE_PRIORITY_JOB_DIR_THEN_MLFLOW:
+        return ("job_dir", "mlflow")
+    if source_priority == REPLAY_SOURCE_PRIORITY_MLFLOW_ONLY:
+        return ("mlflow",)
+    if source_priority == REPLAY_SOURCE_PRIORITY_JOB_DIR_ONLY:
+        return ("job_dir",)
+    raise ValueError(f"unsupported replay source priority: {source_priority}")
+
+
+def _download_replay_report_from_mlflow(config: QwenMultiObjectiveConfig, run_id: str) -> Path:
+    try:
+        import mlflow
+    except ImportError as exc:  # pragma: no cover - optional dependency surface
+        raise RuntimeError("install tracking optional dependencies to load replay reports from MLflow") from exc
+    if config.mlflow_tracking_uri:
+        mlflow.set_tracking_uri(config.mlflow_tracking_uri)
+    dst = config.output_dir / "replay-source" / "mlflow"
+    dst.mkdir(parents=True, exist_ok=True)
+    downloaded = mlflow.artifacts.download_artifacts(
+        run_id=run_id,
+        artifact_path=REPLAY_REPORT_ARTIFACT_NAME,
+        dst_path=str(dst),
+    )
+    return Path(downloaded)
+
+
+def _trial_result_from_report_payload(payload: Mapping[str, object]) -> QwenMultiObjectiveTrialResult:
+    return QwenMultiObjectiveTrialResult(
+        trial_number=int(payload["trial_number"]),
+        candidate_id=str(payload["candidate_id"]),
+        params=dict(payload.get("params", {}) or {}),
+        benchmark_score=float(payload.get("benchmark_score", 0.0) or 0.0),
+        latency_p95_seconds=float(payload.get("latency_p95_seconds", FAILED_TRIAL_LATENCY_P95_SECONDS) or 0.0),
+        state=str(payload.get("state", "FAIL")),
+        pareto_candidate=bool(payload.get("pareto_candidate", False)),
+        materialization_policy=str(payload.get("materialization_policy", MATERIALIZATION_POLICY_LEAN)),
+        finalist_candidate=False,
+        search_gpu_device=_optional_str(payload.get("search_gpu_device")),
+        search_worker_index=_optional_int(payload.get("search_worker_index")),
+        search_started_at=_optional_float(payload.get("search_started_at")),
+        search_finished_at=_optional_float(payload.get("search_finished_at")),
+        benchmark_gpu_device=_optional_str(payload.get("benchmark_gpu_device")),
+        benchmark_started_at=_optional_float(payload.get("benchmark_started_at")),
+        benchmark_finished_at=_optional_float(payload.get("benchmark_finished_at")),
+        materialized=False,
+        artifact_uri=None,
+        mlflow_run_id=_optional_str(payload.get("mlflow_run_id")),
+        recipe=dict(payload.get("recipe", {}) or {}),
+        metrics={str(key): float(value) for key, value in dict(payload.get("metrics", {}) or {}).items() if _optional_float(value) is not None},
+        benchmark_contract=dict(payload.get("benchmark_contract", {}) or {}),
+        failure_modes=tuple(str(item) for item in payload.get("failure_modes", ()) or ()),
+        failure_details=dict(payload.get("failure_details", {}) or {}),
+        architecture_hash=str(payload.get("architecture_hash", "")),
+        architecture_hash_suffix=str(payload.get("architecture_hash_suffix", "")),
+        architecture_descriptor=dict(payload.get("architecture_descriptor", {}) or {}),
+    )
+
+
+def _optional_str(value: object) -> str | None:
+    if value is None:
+        return None
+    text = str(value)
+    return text or None
+
+
+def _select_replay_trial_numbers(
+    trials: Sequence[QwenMultiObjectiveTrialResult],
+    replay_config: QwenReplayConfig,
+    *,
+    finalist_top_k: int,
+    pareto_finalist_top_k: int | None,
+    finalist_selection_mode: str,
+) -> set[int]:
+    by_number = {trial.trial_number: trial for trial in trials}
+    if replay_config.selection_mode == REPLAY_SELECTION_MODE_EXPLICIT:
+        selected = set(replay_config.trial_numbers)
+        missing = sorted(selected - set(by_number))
+        if missing:
+            raise ValueError(f"replay requested unknown trial numbers: {missing}")
+        invalid = sorted(number for number in selected if by_number[number].state != "COMPLETE")
+        if invalid:
+            raise ValueError(f"replay requested non-complete trial numbers: {invalid}")
+        missing_recipe = sorted(number for number in selected if not by_number[number].params)
+        if missing_recipe:
+            raise ValueError(f"replay requested trials without materialization params: {missing_recipe}")
+        return selected
+    completed_trials = tuple(trial for trial in trials if trial.state == "COMPLETE")
+    pareto_numbers = {point.trial_number for point in _compute_pareto_front(completed_trials)}
+    return _select_finalist_trial_numbers(
+        completed_trials,
+        pareto_numbers,
+        finalist_top_k,
+        pareto_finalist_top_k=pareto_finalist_top_k,
+        finalist_selection_mode=finalist_selection_mode,
+    )
+
+
+def _replay_source_config_warnings(payload: Mapping[str, object]) -> list[str]:
+    warnings: list[str] = []
+    if not isinstance(payload.get("run_parameters"), Mapping):
+        warnings.append("missing_run_parameters")
+    if not isinstance(payload.get("trials"), Sequence) or not payload.get("trials"):
+        warnings.append("missing_trials")
+    if not isinstance(payload.get("baseline_metrics"), Mapping):
+        warnings.append("missing_baseline_metrics")
+    return warnings
+
+
+def _with_replay_source_width_group_map(
+    config: QwenMultiObjectiveConfig,
+    source_payload: Mapping[str, object],
+    source: _ReplaySourceReport,
+) -> QwenMultiObjectiveConfig:
+    if config.width_pruning_group_map_path:
+        return config
+    configured = str(source_payload.get("width_pruning_group_map_path", "") or "")
+    candidates = []
+    if configured:
+        candidates.append(Path(configured))
+    candidates.append(source.report_path.parent / "qwen-width-pruning-group-map.json")
+    for candidate in candidates:
+        if candidate.exists():
+            return replace(config, width_pruning_group_map_path=str(candidate))
+    return config
+
+
+def _replay_user_overrides(
+    source_parameters: Mapping[str, object],
+    effective_parameters: Mapping[str, object],
+) -> dict[str, Mapping[str, object]]:
+    overrides: dict[str, Mapping[str, object]] = {}
+    for key, effective_value in effective_parameters.items():
+        if key not in source_parameters:
+            continue
+        original_value = source_parameters.get(key)
+        if original_value != effective_value:
+            overrides[str(key)] = {
+                "original": original_value,
+                "effective": effective_value,
+            }
+    return overrides
 
 
 def _compute_pareto_front(trial_results: Sequence[QwenMultiObjectiveTrialResult]) -> tuple[object, ...]:
@@ -7742,6 +8133,43 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--optuna-storage-url")
     parser.add_argument("--deterministic-smoke", action="store_true")
     parser.add_argument(
+        "--enable-replay-materialization",
+        action="store_true",
+        default=os.environ.get("SLM_QWEN_REPLAY_ENABLED", "0") == "1",
+        help="Run materialization replay from a completed qwen-multi-objective report instead of search.",
+    )
+    parser.add_argument(
+        "--replay-source-priority",
+        choices=REPLAY_SOURCE_PRIORITIES,
+        default=os.environ.get("SLM_QWEN_REPLAY_SOURCE_PRIORITY", REPLAY_SOURCE_PRIORITY_MLFLOW_THEN_JOB_DIR),
+    )
+    parser.add_argument(
+        "--replay-source-job-dir",
+        type=Path,
+        default=Path(os.environ["SLM_QWEN_REPLAY_SOURCE_JOB_DIR"])
+        if os.environ.get("SLM_QWEN_REPLAY_SOURCE_JOB_DIR")
+        else None,
+    )
+    parser.add_argument(
+        "--replay-source-mlflow-run-id",
+        default=os.environ.get("SLM_QWEN_REPLAY_SOURCE_MLFLOW_RUN_ID"),
+    )
+    parser.add_argument(
+        "--replay-selection-mode",
+        choices=REPLAY_SELECTION_MODES,
+        default=os.environ.get("SLM_QWEN_REPLAY_SELECTION_MODE", ""),
+    )
+    parser.add_argument(
+        "--replay-trial-numbers",
+        default=os.environ.get("SLM_QWEN_REPLAY_TRIAL_NUMBERS", ""),
+        help="Comma-separated completed trial numbers to materialize in explicit replay mode.",
+    )
+    parser.add_argument(
+        "--replay-strict-source-config",
+        action="store_true",
+        default=os.environ.get("SLM_QWEN_REPLAY_STRICT_SOURCE_CONFIG", "0") == "1",
+    )
+    parser.add_argument(
         "--max-loss-regression",
         type=float,
         default=float(os.environ.get("SLM_QWEN_MAX_LOSS_REGRESSION", "0.05")),
@@ -8269,8 +8697,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Log KD loss to MLflow every N epochs and always on the final epoch. Default: 1",
     )
     args = parser.parse_args(argv)
-    report = run_qwen_multi_objective_optimization(
-        QwenMultiObjectiveConfig(
+    run_config = QwenMultiObjectiveConfig(
             run_id=args.run_id,
             job_name=args.job_name,
             output_dir=args.output_dir,
@@ -8396,8 +8823,34 @@ def main(argv: list[str] | None = None) -> int:
                 args.adaptive_search_weight_dimensions,
                 field_name="adaptive_search_weight_dimensions",
             ),
-        )
     )
+    replay_trial_numbers = (
+        _parse_int_csv_values(args.replay_trial_numbers, field_name="replay_trial_numbers")
+        if args.replay_trial_numbers.strip()
+        else ()
+    )
+    replay_enabled = bool(
+        args.enable_replay_materialization
+        or args.replay_source_job_dir is not None
+        or args.replay_source_mlflow_run_id
+        or replay_trial_numbers
+    )
+    replay_selection_mode = args.replay_selection_mode or (
+        REPLAY_SELECTION_MODE_EXPLICIT if replay_trial_numbers else REPLAY_SELECTION_MODE_HEURISTIC
+    )
+    if replay_enabled:
+        replay_config = QwenReplayConfig(
+            enabled=True,
+            source_priority=args.replay_source_priority,
+            source_job_dir=args.replay_source_job_dir,
+            source_mlflow_run_id=args.replay_source_mlflow_run_id,
+            selection_mode=replay_selection_mode,
+            trial_numbers=replay_trial_numbers,
+            strict_source_config=args.replay_strict_source_config,
+        )
+        report = run_qwen_multi_objective_replay(run_config, replay_config)
+    else:
+        report = run_qwen_multi_objective_optimization(run_config)
     print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
     decision = _optimizer_exit_decision(report)
     print(
@@ -8848,6 +9301,7 @@ def _log_report_summary_to_mlflow(config: QwenMultiObjectiveConfig, report: Qwen
     mlflow.set_tracking_uri(config.mlflow_tracking_uri)
     mlflow.set_experiment(config.mlflow_experiment_name)
     job_name = config.job_name or config.run_id
+    run_type = str(report.replay_metadata.get("run_type", "summary") or "summary")
     with mlflow.start_run(run_name="lean-summary"):
         mlflow.log_params(_mlflow_summary_params(report))
         mlflow.log_metrics(_mlflow_summary_metrics(config.output_dir, report))
@@ -8856,8 +9310,11 @@ def _log_report_summary_to_mlflow(config: QwenMultiObjectiveConfig, report: Qwen
                 "slm.schema.version": "qwen-multi-objective-summary-v1",
                 "slm.run_id": config.run_id,
                 "slm.job_name": job_name,
-                "slm.run_type": "summary",
+                "slm.run_type": run_type,
                 "slm.stage": "qwen_multi_objective_summary",
+                "slm.replay.source_job": str(report.replay_metadata.get("source_job_name", "")),
+                "slm.replay.source_run_id": str(report.replay_metadata.get("source_run_id", "")),
+                "slm.replay.selection_mode": str(report.replay_metadata.get("selection_mode", "")),
                 "slm.materialization_policy": report.materialization_policy,
                 "slm.run_status": _summary_run_status(report),
                 "slm.failed_count": str(report.failed_count),
@@ -8923,6 +9380,17 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "schema.version": "qwen-multi-objective-summary-v1",
         "optimizer.run_id": report.run_id,
         "materialization_policy": report.materialization_policy,
+        "replay.run_type": str(report.replay_metadata.get("run_type", "")),
+        "replay.source_priority": str(report.replay_metadata.get("source_priority", "")),
+        "replay.source_report_path": str(report.replay_metadata.get("source_report_path", "")),
+        "replay.source_run_id": str(report.replay_metadata.get("source_run_id", "")),
+        "replay.source_mlflow_run_id": str(report.replay_metadata.get("source_mlflow_run_id", "")),
+        "replay.selection_mode": str(report.replay_metadata.get("selection_mode", "")),
+        "replay.trial_numbers": _mlflow_param_value(report.replay_metadata.get("selected_trial_numbers", ())),
+        "replay.strict_source_config": str(report.replay_metadata.get("strict_source_config", "")).lower(),
+        "replay.source_config_warnings": _mlflow_param_value(
+            report.replay_metadata.get("source_config_warnings", ())
+        ),
         "latency_calibration_enabled": str(report.latency_calibration_enabled).lower(),
         "latency_calibration_count": str(report.latency_calibration_count),
         "latency_calibration_pct_gap_threshold": str(report.latency_calibration_pct_gap_threshold),
@@ -12504,6 +12972,26 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
     )
     for note in assessment.get("notes", ()):
         lines.append(f"- {note}")
+    if report.replay_metadata:
+        lines.extend(
+            [
+                "",
+                "## Replay",
+                "",
+                "| Field | Value |",
+                "| --- | --- |",
+                f"| source priority | {_format_report_value(report.replay_metadata.get('source_priority'))} |",
+                f"| source type | {_format_report_value(report.replay_metadata.get('source_type'))} |",
+                f"| source report | {_format_report_value(report.replay_metadata.get('source_report_path'))} |",
+                f"| source run ID | {_format_report_value(report.replay_metadata.get('source_run_id'))} |",
+                f"| selection mode | {_format_report_value(report.replay_metadata.get('selection_mode'))} |",
+                f"| selected trial numbers | {_format_report_value(report.replay_metadata.get('selected_trial_numbers'))} |",
+                f"| strict source config | {_format_report_value(report.replay_metadata.get('strict_source_config'))} |",
+                f"| source config warnings | {_format_report_value(report.replay_metadata.get('source_config_warnings'))} |",
+                f"| baseline decision | {_format_report_value(report.replay_metadata.get('baseline_decision'))} |",
+                f"| user overrides | {_format_report_value(report.replay_metadata.get('user_overrides'))} |",
+            ]
+        )
     lines.extend(
         [
             "",

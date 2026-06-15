@@ -163,6 +163,26 @@ spec:
               if [[ -n "${SLM_QWEN_DEPTH_LAYER_COUNTS:-}" ]]; then
                 depth_args+=(--depth-layer-counts "$SLM_QWEN_DEPTH_LAYER_COUNTS")
               fi
+              replay_args=()
+              if [[ "${SLM_QWEN_REPLAY_ENABLED:-0}" == "1" || -n "${SLM_QWEN_REPLAY_SOURCE_JOB_DIR:-}" || -n "${SLM_QWEN_REPLAY_SOURCE_MLFLOW_RUN_ID:-}" || -n "${SLM_QWEN_REPLAY_TRIAL_NUMBERS:-}" ]]; then
+                replay_args+=(--enable-replay-materialization)
+                replay_args+=(--replay-source-priority "$SLM_QWEN_REPLAY_SOURCE_PRIORITY")
+              fi
+              if [[ -n "${SLM_QWEN_REPLAY_SOURCE_JOB_DIR:-}" ]]; then
+                replay_args+=(--replay-source-job-dir "$SLM_QWEN_REPLAY_SOURCE_JOB_DIR")
+              fi
+              if [[ -n "${SLM_QWEN_REPLAY_SOURCE_MLFLOW_RUN_ID:-}" ]]; then
+                replay_args+=(--replay-source-mlflow-run-id "$SLM_QWEN_REPLAY_SOURCE_MLFLOW_RUN_ID")
+              fi
+              if [[ -n "${SLM_QWEN_REPLAY_SELECTION_MODE:-}" ]]; then
+                replay_args+=(--replay-selection-mode "$SLM_QWEN_REPLAY_SELECTION_MODE")
+              fi
+              if [[ -n "${SLM_QWEN_REPLAY_TRIAL_NUMBERS:-}" ]]; then
+                replay_args+=(--replay-trial-numbers "$SLM_QWEN_REPLAY_TRIAL_NUMBERS")
+              fi
+              if [[ "${SLM_QWEN_REPLAY_STRICT_SOURCE_CONFIG:-0}" == "1" ]]; then
+                replay_args+=(--replay-strict-source-config)
+              fi
               deadline_args=()
               if [[ -n "${SLM_QWEN_RUN_UNTIL:-}" ]]; then
                 deadline_args+=(--run-until "$SLM_QWEN_RUN_UNTIL")
@@ -268,6 +288,7 @@ spec:
                 "${adaptive_search_weight_args[@]}" \
                 "${width_group_args[@]}" \
                 "${depth_args[@]}" \
+                "${replay_args[@]}" \
                 "${deadline_args[@]}"
 
               echo "Qwen multi-objective report: $SLM_QWEN_MULTI_ROOT/qwen-multi-objective-report.json"
@@ -304,6 +325,20 @@ spec:
               value: "__STUDY__"
             - name: SLM_QWEN_MULTI_TRIALS
               value: "__TRIAL_COUNT__"
+            - name: SLM_QWEN_REPLAY_ENABLED
+              value: "__REPLAY_ENABLED__"
+            - name: SLM_QWEN_REPLAY_SOURCE_PRIORITY
+              value: "__REPLAY_SOURCE_PRIORITY__"
+            - name: SLM_QWEN_REPLAY_SOURCE_JOB_DIR
+              value: "__REPLAY_SOURCE_JOB_DIR__"
+            - name: SLM_QWEN_REPLAY_SOURCE_MLFLOW_RUN_ID
+              value: "__REPLAY_SOURCE_MLFLOW_RUN_ID__"
+            - name: SLM_QWEN_REPLAY_SELECTION_MODE
+              value: "__REPLAY_SELECTION_MODE__"
+            - name: SLM_QWEN_REPLAY_TRIAL_NUMBERS
+              value: "__REPLAY_TRIAL_NUMBERS__"
+            - name: SLM_QWEN_REPLAY_STRICT_SOURCE_CONFIG
+              value: "__REPLAY_STRICT_SOURCE_CONFIG__"
             - name: SLM_QWEN_TINYBENCH_TASKS
               value: "__TINYBENCH_TASKS__"
             - name: SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS
