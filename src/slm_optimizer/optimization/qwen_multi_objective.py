@@ -1283,9 +1283,9 @@ def _download_replay_trial_quality_artifacts_from_mlflow(
 
 
 def _replay_source_output_dir(replay_config: QwenReplayConfig, source: _ReplaySourceReport) -> Path | None:
-    if source.source_type == "job_dir" and replay_config.source_job_dir and replay_config.source_job_dir.exists():
-        return replay_config.source_job_dir
     if source.source_type == "job_dir":
+        if replay_config.source_job_dir and replay_config.source_job_dir.exists():
+            return replay_config.source_job_dir
         return source.report_path.parent
     return None
 
