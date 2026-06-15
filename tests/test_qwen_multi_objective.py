@@ -5312,6 +5312,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         *,
         benchmark_max_new_tokens: int = 16,
         benchmark_iterations: int = 3,
+        benchmark_device: str = "cpu",
     ) -> None:
         baseline_dir = source_dir / "baseline"
         baseline_dir.mkdir(parents=True, exist_ok=True)
@@ -5323,6 +5324,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             "baseline.tokens_per_second": 123.0,
         }
         baseline_contract = {
+            "device": benchmark_device,
             "max_new_tokens": benchmark_max_new_tokens,
             "benchmark_iterations": benchmark_iterations,
             "requested_torch_dtype": "auto",
@@ -5421,6 +5423,31 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             any(reason["code"] == "benchmark_max_tokens_mismatch" for reason in validation["reasons"])
         )
         self.assertTrue(validation["mismatched_fields"])
+
+    def test_reuse_baseline_evaluation_rejects_different_benchmark_device(self):
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
+            source_dir = Path(source)
+            self._write_reusable_baseline_source(source_dir, benchmark_device="cpu")
+            with self.assertRaisesRegex(RuntimeError, "device_mismatch.*cuda.*cpu"):
+                _reuse_baseline_evaluation(
+                    QwenMultiObjectiveConfig(
+                        output_dir=Path(output),
+                        device="cuda",
+                        skip_baseline_benchmark=True,
+                        baseline_reuse_source_dir=source_dir,
+                    )
+                )
+            validation = json.loads(
+                (Path(output) / "baseline" / "qwen-baseline-reuse-validation.json").read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(validation["verification_result"], "rejected")
+        self.assertTrue(
+            any(reason["code"] == "device_mismatch" for reason in validation["reasons"])
+        )
+        self.assertTrue(
+            any(field["field"] == "baseline_benchmark_contract.device" for field in validation["mismatched_fields"])
+        )
 
     def test_reuse_baseline_evaluation_fails_with_descriptive_reason_when_source_report_missing(self):
         with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:

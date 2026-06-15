@@ -4701,6 +4701,7 @@ def _baseline_reuse_validation(
             }
         )
     contract_expected = {
+        "device": config.device,
         "max_new_tokens": config.benchmark_max_new_tokens,
         "benchmark_iterations": config.benchmark_iterations,
         "requested_torch_dtype": config.benchmark_torch_dtype,
