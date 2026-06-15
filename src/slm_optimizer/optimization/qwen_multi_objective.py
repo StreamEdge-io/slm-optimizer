@@ -5138,6 +5138,17 @@ def _baseline_reuse_validation(
                     remediation="Select a source job with complete baseline quality and latency metrics.",
                 )
             )
+    source_reuse = dict(source_payload.get("baseline_reuse", {}) or baseline_payload.get("baseline_reuse", {}) or {})
+    if str(source_reuse.get("verification_result", "")) == "warning":
+        reasons.append(
+            _baseline_reuse_reason(
+                "source_baseline_reuse_warning",
+                current_value=config.baseline_reuse_mismatch_policy,
+                source_value=source_reuse.get("verification_result", "warning"),
+                explanation="The source baseline was itself accepted under warning mode, so it cannot be promoted to a verified strict baseline.",
+                remediation="Use the original measured baseline source, rerun with a verified baseline, or explicitly set baseline reuse mismatch policy to warn.",
+            )
+        )
     expected = _baseline_reuse_expected_fields(config)
     actual = _baseline_reuse_source_fields(source_payload, baseline_payload)
     matched_fields: list[str] = []

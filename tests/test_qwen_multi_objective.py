@@ -5561,6 +5561,70 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(result["metrics"]["baseline.reuse.warning"], 1.0)
         self.assertGreater(result["metrics"]["baseline.reuse.mismatch_count"], 0.0)
 
+    def test_reuse_baseline_evaluation_rejects_warning_source_under_strict_policy(self):
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as warning_output, tempfile.TemporaryDirectory() as strict_output:
+            source_dir = Path(source)
+            warning_dir = Path(warning_output)
+            self._write_reusable_baseline_source(source_dir, benchmark_iterations=3)
+            _reuse_baseline_evaluation(
+                QwenMultiObjectiveConfig(
+                    output_dir=warning_dir,
+                    device="cpu",
+                    benchmark_iterations=5,
+                    skip_baseline_benchmark=True,
+                    baseline_reuse_source_dir=source_dir,
+                    baseline_reuse_mismatch_policy="warn",
+                )
+            )
+
+            with self.assertRaisesRegex(RuntimeError, "source_baseline_reuse_warning"):
+                _reuse_baseline_evaluation(
+                    QwenMultiObjectiveConfig(
+                        output_dir=Path(strict_output),
+                        device="cpu",
+                        benchmark_iterations=5,
+                        skip_baseline_benchmark=True,
+                        baseline_reuse_source_dir=warning_dir,
+                    )
+                )
+            validation = json.loads(
+                (Path(strict_output) / "baseline" / "qwen-baseline-reuse-validation.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+
+        self.assertEqual(validation["verification_result"], "rejected")
+        self.assertTrue(any(reason["code"] == "source_baseline_reuse_warning" for reason in validation["reasons"]))
+
+    def test_reuse_baseline_evaluation_propagates_warning_source_under_warn_policy(self):
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as warning_output, tempfile.TemporaryDirectory() as next_output:
+            source_dir = Path(source)
+            warning_dir = Path(warning_output)
+            self._write_reusable_baseline_source(source_dir, benchmark_iterations=3)
+            _reuse_baseline_evaluation(
+                QwenMultiObjectiveConfig(
+                    output_dir=warning_dir,
+                    device="cpu",
+                    benchmark_iterations=5,
+                    skip_baseline_benchmark=True,
+                    baseline_reuse_source_dir=source_dir,
+                    baseline_reuse_mismatch_policy="warn",
+                )
+            )
+            result = _reuse_baseline_evaluation(
+                QwenMultiObjectiveConfig(
+                    output_dir=Path(next_output),
+                    device="cpu",
+                    benchmark_iterations=5,
+                    skip_baseline_benchmark=True,
+                    baseline_reuse_source_dir=warning_dir,
+                    baseline_reuse_mismatch_policy="warn",
+                )
+            )
+
+        self.assertEqual(result["reuse"]["verification_result"], "warning")
+        self.assertTrue(any(reason["code"] == "source_baseline_reuse_warning" for reason in result["reuse"]["reasons"]))
+
     def test_cli_accepts_baseline_reuse_settings_from_environment_and_args(self):
         with mock.patch.dict(
             "os.environ",
