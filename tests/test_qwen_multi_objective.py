@@ -3773,6 +3773,27 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 ),
             )
 
+    def test_optuna_empty_stored_study_allows_objective_config_resignature(self):
+        class FakeStudy:
+            def __init__(self):
+                self.user_attrs = {
+                    OPTUNA_OBJECTIVE_CONFIG_HASH_ATTR: _objective_config_hash(QwenMultiObjectiveConfig())
+                }
+                self.trials = []
+
+            def set_user_attr(self, key, value):
+                self.user_attrs[key] = value
+
+        config = QwenMultiObjectiveConfig(
+            optuna_storage_url="sqlite:///study.db",
+            objective_priority_mode=OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
+        )
+        study = FakeStudy()
+
+        _validate_or_set_optuna_objective_config(study, config)
+
+        self.assertEqual(study.user_attrs[OPTUNA_OBJECTIVE_CONFIG_HASH_ATTR], _objective_config_hash(config))
+
     def test_optuna_stored_study_rejects_unsigned_existing_trials(self):
         class FakeStudy:
             user_attrs = {}

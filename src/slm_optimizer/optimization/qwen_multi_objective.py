@@ -1052,13 +1052,14 @@ def _validate_or_set_optuna_objective_config(study: object, config: QwenMultiObj
     expected_payload = _objective_config_payload(config)
     user_attrs = dict(getattr(study, "user_attrs", {}) or {})
     existing_hash = str(user_attrs.get(OPTUNA_OBJECTIVE_CONFIG_HASH_ATTR, "") or "")
-    if existing_hash and existing_hash != expected_hash:
+    trial_count = _optuna_study_trial_count(study)
+    if existing_hash and existing_hash != expected_hash and trial_count > 0:
         raise RuntimeError(
             "optuna_objective_config_mismatch: existing stored study objective configuration "
             f"{existing_hash} does not match current configuration {expected_hash}; use a new study_name, "
             "clear the Optuna storage, or rerun with the original objective priority settings."
         )
-    if not existing_hash and _optuna_study_trial_count(study) > 0:
+    if not existing_hash and trial_count > 0:
         raise RuntimeError(
             "optuna_objective_config_missing: existing stored study has trials but no objective configuration "
             "signature; use a new study_name or clear the Optuna storage before running objective priority modes."
