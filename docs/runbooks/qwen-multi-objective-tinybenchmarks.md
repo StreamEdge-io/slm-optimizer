@@ -131,6 +131,41 @@ The k3s Job resource defaults are intentionally configurable for toaster:
 - `SLM_QWEN_BASELINE_MAX_PARALLELISM=2` when `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT=2`
 - `SLM_QWEN_BENCHMARK_MAX_PARALLELISM=2` when `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT=2`
 
+### Reusing a verified baseline benchmark
+
+Set `SLM_QWEN_SKIP_BASELINE_BENCHMARK=1` when a new optimizer run should reuse baseline metrics from a prior job instead of re-benchmarking the unchanged baseline model. The reuse check validates the model identity, local model config hash when `config.json` is available, tinyBenchmarks settings, latency benchmark settings, torch dtype policy, baseline GPU settings, and the saved baseline benchmark contract. The default mismatch policy is `fail`; use `warn` only when the operator accepts that the new run may be compared against a non-identical baseline.
+
+Strict reuse example:
+
+```bash
+SOURCE_JOB=qwen-categorical-medium-smoke-20260610T021500Z
+HOST_OUTPUT_ROOT=/var/lib/slm-optimizer/qwen-multi-objective
+SOURCE_DIR=$HOST_OUTPUT_ROOT/$SOURCE_JOB
+RUN_ID=qwen-categorical-medium-smoke-reuse-baseline-$(date -u +%Y%m%dT%H%M%SZ)
+
+K3S_QWEN_MULTI_OBJECTIVE_JOB_NAME="$RUN_ID" \
+K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT="$HOST_OUTPUT_ROOT" \
+SLM_QWEN_MULTI_RUN_ID="$RUN_ID" \
+SLM_QWEN_MULTI_ROOT="$HOST_OUTPUT_ROOT/$RUN_ID" \
+SLM_QWEN_SKIP_BASELINE_BENCHMARK=1 \
+SLM_QWEN_BASELINE_REUSE_SOURCE_JOB="$SOURCE_JOB" \
+SLM_QWEN_BASELINE_REUSE_SOURCE_DIR="$SOURCE_DIR" \
+SLM_QWEN_BASELINE_REUSE_MISMATCH_POLICY=fail \
+scripts/k3s/run-qwen-multi-objective-job-toaster.sh
+```
+
+Warning-mode reuse example:
+
+```bash
+SLM_QWEN_SKIP_BASELINE_BENCHMARK=1 \
+SLM_QWEN_BASELINE_REUSE_SOURCE_JOB="$SOURCE_JOB" \
+SLM_QWEN_BASELINE_REUSE_SOURCE_DIR="$SOURCE_DIR" \
+SLM_QWEN_BASELINE_REUSE_MISMATCH_POLICY=warn \
+scripts/k3s/run-qwen-multi-objective-job-toaster.sh
+```
+
+When reuse fails, inspect `baseline/qwen-baseline-reuse-validation.json` in the new run output. The diagnostics include a reason code, current value, source value, explanation, and remediation. Common hard-fail reasons include missing source reports, model identifier mismatch, model config hash mismatch, tinyBenchmarks task or limit mismatch, benchmark max-token mismatch, benchmark iteration mismatch, torch dtype mismatch, and baseline GPU parallelism mismatch.
+
 After a successful Job, the launcher runs `scripts/k3s/validate-qwen-multi-objective-soak-lifecycle-toaster.sh` by default. Set `K3S_QWEN_LIFECYCLE_VALIDATE=0` only for local manifest debugging when Prometheus is intentionally unavailable.
 
 ## Recommended Run Profiles

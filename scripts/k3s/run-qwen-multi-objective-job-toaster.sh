@@ -92,6 +92,10 @@ benchmark_iterations="${SLM_QWEN_BENCHMARK_ITERATIONS:-2}"
 benchmark_max_new_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
 benchmark_torch_dtype="${SLM_QWEN_BENCHMARK_TORCH_DTYPE:-auto}"
 save_baseline_artifact="${SLM_QWEN_SAVE_BASELINE_ARTIFACT:-0}"
+skip_baseline_benchmark="${SLM_QWEN_SKIP_BASELINE_BENCHMARK:-0}"
+baseline_reuse_source_job="${SLM_QWEN_BASELINE_REUSE_SOURCE_JOB:-}"
+baseline_reuse_source_dir="${SLM_QWEN_BASELINE_REUSE_SOURCE_DIR:-}"
+baseline_reuse_mismatch_policy="${SLM_QWEN_BASELINE_REUSE_MISMATCH_POLICY:-fail}"
 search_benchmark_iterations="${SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS:-$benchmark_iterations}"
 search_benchmark_warmup_iterations="${SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS:-1}"
 search_benchmark_max_new_tokens="${SLM_QWEN_SEARCH_BENCHMARK_MAX_NEW_TOKENS:-$benchmark_max_new_tokens}"
@@ -248,6 +252,10 @@ Environment:
   SLM_QWEN_BENCHMARK_GPU_DEVICES       Optional comma-separated in-pod CUDA ordinals for parallel finalist benchmarking.
   SLM_QWEN_BENCHMARK_TORCH_DTYPE       Baseline/deployment benchmark model dtype: auto, default, float16, bfloat16, or float32. Default: auto
   SLM_QWEN_SAVE_BASELINE_ARTIFACT      Set to 1 to persist a local copy of the baseline model artifact before benchmarking. Default: 0
+  SLM_QWEN_SKIP_BASELINE_BENCHMARK     Set to 1 to reuse a verified previous baseline instead of measuring a new baseline. Default: 0
+  SLM_QWEN_BASELINE_REUSE_SOURCE_JOB   Optional source job name recorded as baseline reuse provenance.
+  SLM_QWEN_BASELINE_REUSE_SOURCE_DIR   Previous job result directory containing baseline/qwen-baseline-report.json.
+  SLM_QWEN_BASELINE_REUSE_MISMATCH_POLICY fail or warn when source compatibility does not match. Default: fail
   SLM_QWEN_BENCHMARK_MAX_PARALLELISM   Max concurrent benchmark workers. Default: requested GPU count
   SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS Search proxy latency iterations. Default: SLM_QWEN_BENCHMARK_ITERATIONS
   SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS Search proxy latency warmup iterations. Default: 1
@@ -492,6 +500,10 @@ sed \
   -e "s|__BENCHMARK_MAX_NEW_TOKENS__|$benchmark_max_new_tokens|g" \
   -e "s|__BENCHMARK_TORCH_DTYPE__|$benchmark_torch_dtype|g" \
   -e "s|__SAVE_BASELINE_ARTIFACT__|$save_baseline_artifact|g" \
+  -e "s|__SKIP_BASELINE_BENCHMARK__|$skip_baseline_benchmark|g" \
+  -e "s|__BASELINE_REUSE_SOURCE_JOB__|$baseline_reuse_source_job|g" \
+  -e "s|__BASELINE_REUSE_SOURCE_DIR__|$baseline_reuse_source_dir|g" \
+  -e "s|__BASELINE_REUSE_MISMATCH_POLICY__|$baseline_reuse_mismatch_policy|g" \
   -e "s|__SEARCH_BENCHMARK_ITERATIONS__|$search_benchmark_iterations|g" \
   -e "s|__SEARCH_BENCHMARK_WARMUP_ITERATIONS__|$search_benchmark_warmup_iterations|g" \
   -e "s|__SEARCH_BENCHMARK_MAX_NEW_TOKENS__|$search_benchmark_max_new_tokens|g" \
