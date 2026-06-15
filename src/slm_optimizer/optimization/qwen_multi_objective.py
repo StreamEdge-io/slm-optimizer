@@ -821,6 +821,7 @@ def run_qwen_multi_objective_optimization(
                 )
             result = _annotate_search_space_metrics(result, deduped)
             result = _with_objective_scores(run_config, result, baseline_metrics)
+            _log_objective_scores_to_mlflow(run_config, result)
             trial_results.append(result)
             adaptive_reject_state.observe(result)
             adaptive_search_state.observe(result)
@@ -7074,6 +7075,7 @@ def _run_optuna_trials(
         )
         result = _annotate_search_space_metrics(result, deduped)
         result = _with_objective_scores(config, result, baseline_metrics)
+        _log_objective_scores_to_mlflow(config, result)
         trial_results.append(result)
         adaptive_reject_state.observe(result)
         adaptive_search_state.observe(result)
@@ -7252,6 +7254,7 @@ def _run_optuna_trials_parallel(
             )
             result = _annotate_search_space_metrics(result, deduped)
             result = _with_objective_scores(config, result, baseline_metrics)
+            _log_objective_scores_to_mlflow(config, result)
             _log_search_worker_assignment_to_mlflow(config, result)
             trial_results.append(result)
             adaptive_reject_state.observe(result)
@@ -7379,6 +7382,7 @@ def _mark_dead_search_workers(
         )
         result = _annotate_search_space_metrics(result, deduped)
         result = _with_objective_scores(config, result, baseline_metrics)
+        _log_objective_scores_to_mlflow(config, result)
         _log_search_worker_assignment_to_mlflow(config, result)
         trial_results.append(result)
         study.tell(trial, values=(_trial_objective_quality_score(result), _trial_objective_latency_score(result)))
@@ -8954,6 +8958,39 @@ def _log_trial_to_mlflow(
             if artifact_path.exists():
                 mlflow.log_artifacts(str(artifact_path), artifact_path=f"qwen-candidates/{candidate_id}")
         return run.info.run_id
+
+
+def _log_objective_scores_to_mlflow(config: QwenMultiObjectiveConfig, result: QwenMultiObjectiveTrialResult) -> None:
+    if not config.mlflow_tracking_uri or not result.mlflow_run_id:
+        return
+    objective_metrics = {
+        str(key): float(value)
+        for key, value in dict(result.metrics).items()
+        if str(key).startswith("objective.") and _optional_float(value) is not None
+    }
+    if not objective_metrics:
+        return
+    try:
+        import mlflow
+    except ImportError as exc:  # pragma: no cover - optional dependency surface
+        raise RuntimeError("install tracking optional dependencies to log Qwen objective scores") from exc
+    mlflow.set_tracking_uri(config.mlflow_tracking_uri)
+    mlflow.set_experiment(config.mlflow_experiment_name)
+    with mlflow.start_run(run_id=result.mlflow_run_id, run_name=result.candidate_id):
+        params_to_log = _mlflow_params_without_immutable_conflicts(
+            mlflow,
+            result.mlflow_run_id,
+            {"objective_priority_mode": result.objective_priority_mode},
+        )
+        if params_to_log:
+            mlflow.log_params(params_to_log)
+        mlflow.log_metrics(objective_metrics)
+        mlflow.set_tags(
+            {
+                "slm.objective.priority_mode": result.objective_priority_mode,
+                "slm.objective.quality_saturated": str(result.objective_quality_saturated).lower(),
+            }
+        )
 
 
 def _log_baseline_to_mlflow(config: QwenMultiObjectiveConfig, metrics: Mapping[str, float]) -> None:

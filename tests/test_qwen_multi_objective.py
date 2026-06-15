@@ -70,6 +70,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _finalist_performance_summary,
     _global_mlp_selection_metadata,
     _log_baseline_to_mlflow,
+    _log_objective_scores_to_mlflow,
     _log_trial_to_mlflow,
     _log_report_summary_to_mlflow,
     _mlflow_param_value,
@@ -7885,6 +7886,64 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(tags["slm.trial.state"], "COMPLETE")
         self.assertEqual(tags["slm.trial.failed"], "false")
         fake_mlflow.log_dict.assert_called_once_with(descriptor, "architecture-descriptor.json")
+
+    def test_objective_scores_are_logged_to_existing_candidate_mlflow_run(self):
+        fake_run = mock.MagicMock()
+        fake_run.__enter__.return_value = fake_run
+        fake_mlflow = types.SimpleNamespace(
+            set_tracking_uri=mock.MagicMock(),
+            set_experiment=mock.MagicMock(),
+            start_run=mock.MagicMock(return_value=fake_run),
+            log_params=mock.MagicMock(),
+            log_metrics=mock.MagicMock(),
+            set_tags=mock.MagicMock(),
+        )
+        result = QwenMultiObjectiveTrialResult(
+            trial_number=4,
+            candidate_id="trial-0004-abcdef0",
+            params={},
+            benchmark_score=0.72,
+            latency_p95_seconds=1.5,
+            state="COMPLETE",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            objective_quality_score=0.68,
+            objective_latency_score=3.0,
+            objective_quality_retention=0.85,
+            objective_quality_saturated=True,
+            objective_priority_mode=OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
+            mlflow_run_id="candidate-run",
+            metrics={
+                "objective.raw_benchmark_score": 0.72,
+                "objective.quality_score": 0.68,
+                "objective.latency_score": 3.0,
+                "search.wall_clock_seconds": 2.0,
+            },
+        )
+
+        with mock.patch.dict(sys.modules, {"mlflow": fake_mlflow}):
+            _log_objective_scores_to_mlflow(
+                QwenMultiObjectiveConfig(run_id="objective-log", mlflow_tracking_uri="http://mlflow"),
+                result,
+            )
+
+        fake_mlflow.start_run.assert_called_once_with(run_id="candidate-run", run_name="trial-0004-abcdef0")
+        fake_mlflow.log_params.assert_called_once_with(
+            {"objective_priority_mode": OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY}
+        )
+        fake_mlflow.log_metrics.assert_called_once_with(
+            {
+                "objective.raw_benchmark_score": 0.72,
+                "objective.quality_score": 0.68,
+                "objective.latency_score": 3.0,
+            }
+        )
+        fake_mlflow.set_tags.assert_called_once_with(
+            {
+                "slm.objective.priority_mode": OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
+                "slm.objective.quality_saturated": "true",
+            }
+        )
 
     def test_trial_mlflow_params_use_canonical_values_and_skip_immutable_conflicts(self):
         tuple_slots = (
