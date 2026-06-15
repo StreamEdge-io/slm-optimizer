@@ -8,7 +8,8 @@ This document explains the Qwen optimization search process from structural widt
 | --- | --- | --- | --- | --- | --- |
 | 0.1 | 2026-06-07 | Issue #365 / implementation PR | Codex implementation from issue requirements | Initial architecture document and maintenance contract for Qwen optimization search. | 1-8 |
 | 0.2 | 2026-06-11 | Issue #386 / implementation PR | Codex implementation from structural validation failure diagnosis | Documented global MLP structural recipes and the rejection of raw per-layer MLP choices under `hf_structural`. | 2-6 |
-| 0.3 | 2026-06-15 | Issue #407 / PR #412 | Codex implementation from objective-priority controls | Documented objective priority modes, lean proxy quality scaling, and scoring of completed and pruned trials before Optuna/NSGA-II ranking and reporting. | 7-8 |
+| 0.3 | 2026-06-15 | Issue #408 / PR #413 | Codex implementation from materialization replay requirements | Documented materialization replay semantics for completed-run report resolution, finalist re-selection, source trial artifacts, and source-model provenance. | 8 and reporting/materialization |
+| 0.4 | 2026-06-15 | Issue #407 / PR #412 | Codex implementation from objective-priority controls | Documented objective priority modes, lean proxy quality scaling, and scoring of completed and pruned trials before Optuna/NSGA-II ranking and reporting. | 7-8 |
 
 ## Scope
 
@@ -19,8 +20,6 @@ The current Qwen optimizer is a multi-objective search over candidate pruning re
 ```
 
 Optuna maximizes `benchmark_score` and minimizes `latency_p95_seconds`. The production path uses Optuna's `NSGAIISampler`, where NSGA means Non-dominated Sorting Genetic Algorithm. NSGA-II maintains a population of candidate trials, ranks candidates by Pareto dominance, and uses crowding distance to preserve diversity along the quality-latency frontier.
-
-Issue #407 adds objective priority modes on top of the raw objective tuple. `pareto` preserves the original score and latency values. `quality_saturated_latency` caps quality at the configured retention target and then applies objective weights, so candidates that have already met the quality target stop gaining extra quality advantage and NSGA-II can apply more pressure to latency. For `lean` materialization runs, trial quality is a proxy score derived from loss regression, so retention and saturation use a proxy baseline of `1.0` rather than the baseline tinyBenchmarks score. Per-trial objective fields are written for completed, failed, duplicate-pruned, and adaptive-pruned rows before they are appended to the report or returned to Optuna, keeping JSON, CSV, Markdown, Prometheus, MLflow, and NSGA-II semantics aligned.
 
 The optimizer must generalize beyond one Qwen configuration. Model-specific facts such as Qwen GQA structure are used as legality checks, not as hard-coded preferences for good recipes. The search should discover useful patterns through measured quality and latency results while avoiding recipes that cannot produce real structural artifacts.
 
@@ -326,6 +325,42 @@ Quality impact:
 - NSGA-II can fail when the catalog is effectively random labels, when half the catalog is never sampled in a fixed trial budget, or when legal but poor candidates dominate early generations.
 
 The current Qwen multi-objective path uses a small bounded population relative to trial count. Population size controls how many candidates participate in each generation. With a population of 8 and 5000 trials, the sampler can run many generations but only sees recipes it actually samples. If the catalog contains 10000 recipe bundles and the job runs 5000 trials, at least half the catalog will never be directly evaluated. Which unseen candidates are skipped is influenced by the sampler and seed; it is not proof that skipped candidates are bad.
+
+## Materialization Replay Path
+
+Purpose: start from a completed Qwen multi-objective run and materialize finalists without running a new Optuna search.
+
+Inputs:
+
+- A completed source report named `qwen-multi-objective-report.json`.
+- Source priority configuration that resolves the report from MLflow, a job output directory, or a fallback order between those sources.
+- Replay selection mode: explicit trial numbers or the same heuristic finalist selection path used by normal reports.
+- Current replay run settings for finalist counts, materialization, benchmarking, KD, output location, and allowed user overrides.
+
+Outputs:
+
+- A new replay report with `stop_reason=replay_materialization_complete`.
+- Replay metadata that records source type, source report path, source run ID, selected trial numbers, source config warnings, user overrides, baseline decision, source model ID, requested model ID, and effective model ID.
+- Materialized finalist artifacts, benchmark reports, MLflow summary artifacts, and runbook-visible provenance.
+
+Replay deliberately bypasses steps 1-8 search execution. It does not create new candidate recipes, update the Optuna study, or treat replay results as fresh search evidence. Instead, it loads completed source trials from the resolved report, re-selects finalists from those trials, and materializes the selected recipes.
+
+Source resolution is part of replay semantics. When MLflow is the resolved source, replay downloads the selected trial quality artifacts from MLflow and must not silently use a configured local job directory as the source artifact root. When a job directory is the resolved source, replay copies the selected trial quality directories into the replay output before materialization so the source job is not mutated.
+
+The effective replay materialization config uses the source report's base model identity when available. This prevents a replay job launched with a different default `--model-id` from materializing copied source trial metadata against the wrong model. The replay report keeps both `requested_model_id` and `effective_model_id` so intentional user overrides and source-derived behavior remain auditable.
+
+Failure modes:
+
+- Neither MLflow nor the configured job directory contains the required source report.
+- Explicit trial numbers are missing, not complete, or lack materialization parameters.
+- Required source quality artifacts cannot be downloaded or copied for selected trials.
+- Source run parameters are missing or malformed, especially source model identity.
+- User overrides make the source recipe incompatible with the replay materialization policy.
+
+Quality impact:
+
+- Replay is useful for changing finalist selection counts, benchmarking/KD settings, or explicitly materializing known trial numbers without spending another search budget.
+- Replay does not improve the Pareto frontier by itself. It can reveal deployment performance for existing trials, but any new optimization learning must come from a separate search run.
 
 ## 5000-Trial / 10000-Recipe Examples
 

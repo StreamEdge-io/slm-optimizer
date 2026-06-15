@@ -34,6 +34,11 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     OBJECTIVE_PRIORITY_MODE_PARETO,
     OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
     OPTUNA_OBJECTIVE_CONFIG_HASH_ATTR,
+    REPLAY_SELECTION_MODE_EXPLICIT,
+    REPLAY_SELECTION_MODE_HEURISTIC,
+    REPLAY_SOURCE_PRIORITY_JOB_DIR_ONLY,
+    REPLAY_SOURCE_PRIORITY_JOB_DIR_THEN_MLFLOW,
+    REPLAY_SOURCE_PRIORITY_MLFLOW_THEN_JOB_DIR,
     WIDTH_MATERIALIZATION_POLICY_HF_STRUCTURAL,
     WIDTH_MATERIALIZATION_POLICY_SEARCH_SAFE,
     WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES,
@@ -42,11 +47,13 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     QwenMultiObjectiveReport,
     QwenMultiObjectiveSearchSpace,
     QwenMultiObjectiveTrialResult,
+    QwenReplayConfig,
     QwenStructuredWidthGroupChoice,
     BENCHMARK_WORKER_THREAD_ENV,
     _AdaptiveRejectDecision,
     _AdaptiveRejectLearningState,
     _AdaptiveSearchWeightState,
+    _ReplaySourceReport,
     _adaptive_reject_distribution_rows,
     _adaptive_reject_learning_summary,
     _adaptive_search_weight_rows,
@@ -57,6 +64,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _benchmark_worker_request_payload,
     _benchmark_worker_results_from_payload,
     _config_from_worker_payload,
+    _download_replay_trial_quality_artifacts_from_mlflow,
     _effective_finalist_materialization_parallelism,
     _launch_benchmark_worker_subprocess,
     _launch_materialization_worker_subprocess,
@@ -67,6 +75,8 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _align_qwen_kd_logits_and_mask,
     _checkpoint_selection_for_trigger,
     _classify_trial_failure,
+    _compute_pareto_front,
+    _objective_config_hash,
     _effective_benchmark_parallelism,
     _effective_baseline_parallelism,
     _effective_search_parallelism,
@@ -74,7 +84,6 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _finalist_performance_summary,
     _global_mlp_selection_metadata,
     _log_baseline_to_mlflow,
-    _log_objective_scores_to_mlflow,
     _log_trial_to_mlflow,
     _log_report_summary_to_mlflow,
     _mlflow_param_value,
@@ -98,7 +107,6 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _mlflow_summary_metrics,
     _optimizer_exit_decision,
     _optimizer_exit_code,
-    _objective_config_hash,
     _resolve_kd_devices,
     _release_kd_cuda_memory,
     _run_parameters,
@@ -106,17 +114,22 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _run_qwen_teacher_student_kd,
     _reuse_baseline_evaluation,
     _validate_kd_memory_mode,
+    _validate_or_set_optuna_objective_config,
     _prometheus_metrics,
+    _prepare_replay_quality_dir,
     _pruning_intervention_summary,
     _rank_trials,
     _record_qwen_recipe,
+    _with_objective_scores,
+    _resolve_replay_source_report,
+    _ReplaySourceReport,
+    _replay_source_output_dir,
     _result_with_adaptive_reject_decision,
     _pruning_intervention_summary_with_channel_counts,
     _structured_width_budget,
     _categorical_width_recipe_bundle_catalog,
     _width_recipe_bundle_catalog_summary,
     _width_search_parameters,
-    _with_objective_scores,
     _validate_categorical_width_recipe_contexts,
     _parse_optional_int_env,
     _parse_str_env,
@@ -130,14 +143,15 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _enforce_search_space_efficiency_strict,
     _search_throughput_summary,
     _select_finalist_trial_numbers,
+    _select_replay_trial_numbers,
     _search_worker_gpu_assignments,
     _use_parallel_benchmarking,
     _use_parallel_baseline,
     _use_parallel_search,
     _validate_config,
-    _validate_or_set_optuna_objective_config,
     _write_reports,
     main,
+    run_qwen_multi_objective_replay,
     run_qwen_multi_objective_trial,
     run_qwen_multi_objective_optimization,
     sample_qwen_multi_objective_params,
@@ -3890,6 +3904,386 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn('slm_qwen_optimizer_objective_priority_mode{mode="quality_saturated_latency"} 1.0', prometheus)
         self.assertIn("slm_qwen_optimizer_objective_latency_weight 2.0", prometheus)
 
+
+    def test_replay_source_priority_falls_back_to_job_dir_report(self):
+        trial = QwenMultiObjectiveTrialResult(
+            trial_number=7,
+            candidate_id="candidate-7",
+            params={"depth_layers": (20,), "width_keep_ratio": 1.0, "width_targets": ("mlp",)},
+            benchmark_score=0.70,
+            latency_p95_seconds=0.40,
+            state="COMPLETE",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+        )
+        report = qwen_report_with_trials([trial])
+
+        with tempfile.TemporaryDirectory() as directory:
+            source_dir = Path(directory) / "source"
+            _write_reports(source_dir, report, ())
+            resolved = _resolve_replay_source_report(
+                QwenMultiObjectiveConfig(output_dir=Path(directory) / "replay"),
+                QwenReplayConfig(
+                    enabled=True,
+                    source_priority=REPLAY_SOURCE_PRIORITY_MLFLOW_THEN_JOB_DIR,
+                    source_job_dir=source_dir,
+                ),
+            )
+
+        self.assertEqual(resolved.source_type, "job_dir")
+        self.assertEqual(resolved.report_path.name, "qwen-multi-objective-report.json")
+
+    def test_replay_source_output_dir_honors_resolved_mlflow_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            job_dir = root / "stale-job"
+            job_dir.mkdir()
+            mlflow_report = root / "replay" / "replay-source" / "mlflow" / "qwen-multi-objective-report.json"
+            mlflow_report.parent.mkdir(parents=True)
+            mlflow_report.write_text("{}", encoding="utf-8")
+
+            source_output_dir = _replay_source_output_dir(
+                QwenReplayConfig(
+                    enabled=True,
+                    source_priority=REPLAY_SOURCE_PRIORITY_MLFLOW_THEN_JOB_DIR,
+                    source_job_dir=job_dir,
+                    source_mlflow_run_id="source-run",
+                ),
+                _ReplaySourceReport(report_path=mlflow_report, source_type="mlflow"),
+            )
+
+        self.assertIsNone(source_output_dir)
+
+    def test_replay_explicit_selection_validates_completed_trials(self):
+        complete = QwenMultiObjectiveTrialResult(
+            trial_number=1,
+            candidate_id="candidate-1",
+            params={"depth_layers": (20,), "width_keep_ratio": 1.0, "width_targets": ("mlp",)},
+            benchmark_score=0.70,
+            latency_p95_seconds=0.40,
+            state="COMPLETE",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+        )
+        failed = replace(complete, trial_number=2, candidate_id="candidate-2", state="FAIL")
+
+        selected = _select_replay_trial_numbers(
+            [complete, failed],
+            QwenReplayConfig(
+                enabled=True,
+                selection_mode=REPLAY_SELECTION_MODE_EXPLICIT,
+                trial_numbers=(1,),
+                source_priority=REPLAY_SOURCE_PRIORITY_JOB_DIR_ONLY,
+                source_job_dir=Path("/tmp/source"),
+            ),
+            finalist_top_k=1,
+            pareto_finalist_top_k=None,
+            finalist_selection_mode=FINALIST_SELECTION_QUALITY_FIRST,
+        )
+        self.assertEqual(selected, {1})
+
+        with self.assertRaisesRegex(ValueError, "non-complete"):
+            _select_replay_trial_numbers(
+                [complete, failed],
+                QwenReplayConfig(
+                    enabled=True,
+                    selection_mode=REPLAY_SELECTION_MODE_EXPLICIT,
+                    trial_numbers=(2,),
+                    source_priority=REPLAY_SOURCE_PRIORITY_JOB_DIR_ONLY,
+                    source_job_dir=Path("/tmp/source"),
+                ),
+                finalist_top_k=1,
+                pareto_finalist_top_k=None,
+                finalist_selection_mode=FINALIST_SELECTION_QUALITY_FIRST,
+            )
+
+    def test_replay_heuristic_selection_matches_existing_finalist_path(self):
+        trials = [
+            QwenMultiObjectiveTrialResult(
+                trial_number=index,
+                candidate_id=f"candidate-{index}",
+                params={"depth_layers": (20 + index,), "width_keep_ratio": 1.0, "width_targets": ("mlp",)},
+                benchmark_score=score,
+                latency_p95_seconds=latency,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            )
+            for index, (score, latency) in enumerate(((0.72, 0.50), (0.70, 0.30), (0.68, 0.25)))
+        ]
+        pareto_numbers = {point.trial_number for point in _compute_pareto_front(trials)}
+        expected = _select_finalist_trial_numbers(
+            trials,
+            pareto_numbers,
+            finalist_top_k=1,
+            pareto_finalist_top_k=1,
+            finalist_selection_mode=FINALIST_SELECTION_QUALITY_FIRST,
+        )
+
+        selected = _select_replay_trial_numbers(
+            trials,
+            QwenReplayConfig(
+                enabled=True,
+                selection_mode=REPLAY_SELECTION_MODE_HEURISTIC,
+                source_priority=REPLAY_SOURCE_PRIORITY_JOB_DIR_ONLY,
+                source_job_dir=Path("/tmp/source"),
+            ),
+            finalist_top_k=1,
+            pareto_finalist_top_k=1,
+            finalist_selection_mode=FINALIST_SELECTION_QUALITY_FIRST,
+        )
+
+        self.assertEqual(selected, expected)
+
+    def test_replay_run_writes_metadata_without_rerunning_search(self):
+        trial = QwenMultiObjectiveTrialResult(
+            trial_number=5,
+            candidate_id="candidate-5",
+            params={"depth_layers": (20,), "width_keep_ratio": 1.0, "width_targets": ("mlp",)},
+            benchmark_score=0.75,
+            latency_p95_seconds=0.35,
+            state="COMPLETE",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            metrics={"tinybenchmarks.composite_score": 0.75, "search.latency_p95_seconds": 0.35},
+        )
+        source_report = qwen_report_with_trials(
+            [trial],
+            baseline_metrics={"baseline.tinybenchmarks.composite_score": 0.80, "baseline.latency_p95_seconds": 0.50},
+            run_parameters={"finalist_top_k": 3, "benchmark_max_new_tokens": 16},
+        )
+
+        materialization_source_output_dirs = []
+
+        def fake_materialize(config, ranked, tinybenchmarks_runner, baseline_metrics, source_output_dir=None):
+            materialization_source_output_dirs.append(source_output_dir)
+            return tuple(
+                replace(item, materialized=item.finalist_candidate, artifact_uri="s3://replay/candidate-5")
+                if item.finalist_candidate
+                else item
+                for item in ranked
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source_dir = root / "source"
+            output_dir = root / "replay"
+            _write_reports(source_dir, source_report, ())
+            with mock.patch(
+                "slm_optimizer.optimization.qwen_multi_objective._materialize_lean_finalists",
+                side_effect=fake_materialize,
+            ):
+                replay_report = run_qwen_multi_objective_replay(
+                    QwenMultiObjectiveConfig(
+                        run_id="qwen-replay-source",
+                        output_dir=output_dir,
+                        finalist_top_k=1,
+                        pareto_finalist_top_k=0,
+                    ),
+                    QwenReplayConfig(
+                        enabled=True,
+                        source_priority=REPLAY_SOURCE_PRIORITY_JOB_DIR_ONLY,
+                        source_job_dir=source_dir,
+                        selection_mode=REPLAY_SELECTION_MODE_EXPLICIT,
+                        trial_numbers=(5,),
+                    ),
+                )
+            payload = json.loads((output_dir / "qwen-multi-objective-report.json").read_text(encoding="utf-8"))
+            summary_md = (output_dir / "qwen-finalist-summary.md").read_text(encoding="utf-8")
+            params = _mlflow_summary_params(replay_report)
+
+        self.assertEqual(replay_report.stop_reason, "replay_materialization_complete")
+        self.assertEqual(payload["replay_metadata"]["run_type"], "replay")
+        self.assertEqual(payload["replay_metadata"]["selection_mode"], REPLAY_SELECTION_MODE_EXPLICIT)
+        self.assertEqual(payload["replay_metadata"]["selected_trial_numbers"], [5])
+        self.assertIn("## Replay", summary_md)
+        self.assertEqual(params["replay.run_type"], "replay")
+        self.assertEqual(params["replay.selection_mode"], REPLAY_SELECTION_MODE_EXPLICIT)
+        self.assertEqual(materialization_source_output_dirs, [source_dir])
+
+    def test_replay_run_materializes_with_source_model_id(self):
+        trial = QwenMultiObjectiveTrialResult(
+            trial_number=6,
+            candidate_id="candidate-6",
+            params={"depth_layers": (20,), "width_keep_ratio": 1.0, "width_targets": ("mlp",)},
+            benchmark_score=0.75,
+            latency_p95_seconds=0.35,
+            state="COMPLETE",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            metrics={"tinybenchmarks.composite_score": 0.75, "search.latency_p95_seconds": 0.35},
+        )
+        source_report = qwen_report_with_trials(
+            [trial],
+            model_id="source-qwen-model",
+            baseline_metrics={"baseline.tinybenchmarks.composite_score": 0.80, "baseline.latency_p95_seconds": 0.50},
+            run_parameters={"model_id": "source-qwen-model", "finalist_top_k": 1},
+        )
+        materialization_model_ids = []
+
+        def fake_materialize(config, ranked, tinybenchmarks_runner, baseline_metrics, source_output_dir=None):
+            materialization_model_ids.append(config.model_id)
+            return tuple(
+                replace(item, materialized=item.finalist_candidate, artifact_uri="s3://replay/candidate-6")
+                if item.finalist_candidate
+                else item
+                for item in ranked
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source_dir = root / "source"
+            output_dir = root / "replay"
+            _write_reports(source_dir, source_report, ())
+            with mock.patch(
+                "slm_optimizer.optimization.qwen_multi_objective._materialize_lean_finalists",
+                side_effect=fake_materialize,
+            ):
+                replay_report = run_qwen_multi_objective_replay(
+                    QwenMultiObjectiveConfig(
+                        run_id="qwen-replay-source",
+                        output_dir=output_dir,
+                        model_id="current-qwen-model",
+                        finalist_top_k=1,
+                        pareto_finalist_top_k=0,
+                    ),
+                    QwenReplayConfig(
+                        enabled=True,
+                        source_priority=REPLAY_SOURCE_PRIORITY_JOB_DIR_ONLY,
+                        source_job_dir=source_dir,
+                        selection_mode=REPLAY_SELECTION_MODE_EXPLICIT,
+                        trial_numbers=(6,),
+                    ),
+                )
+            payload = json.loads((output_dir / "qwen-multi-objective-report.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(materialization_model_ids, ["source-qwen-model"])
+        self.assertEqual(replay_report.model_id, "source-qwen-model")
+        self.assertEqual(payload["replay_metadata"]["source_model_id"], "source-qwen-model")
+        self.assertEqual(payload["replay_metadata"]["requested_model_id"], "current-qwen-model")
+        self.assertEqual(payload["replay_metadata"]["effective_model_id"], "source-qwen-model")
+
+    def test_replay_source_output_dir_ignores_job_dir_for_mlflow_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            job_dir = root / "job"
+            mlflow_dir = root / "mlflow"
+            job_dir.mkdir()
+            mlflow_dir.mkdir()
+            source_dir = _replay_source_output_dir(
+                QwenReplayConfig(
+                    enabled=True,
+                    source_priority=REPLAY_SOURCE_PRIORITY_MLFLOW_THEN_JOB_DIR,
+                    source_job_dir=job_dir,
+                    source_mlflow_run_id="mlflow-run",
+                ),
+                _ReplaySourceReport(source_type="mlflow", report_path=mlflow_dir / "qwen-multi-objective-report.json"),
+            )
+
+        self.assertIsNone(source_dir)
+
+    def test_prepare_replay_quality_dir_copies_source_without_mutating_it(self):
+        trial = QwenMultiObjectiveTrialResult(
+            trial_number=7,
+            candidate_id="candidate-7",
+            params={},
+            benchmark_score=0.75,
+            latency_p95_seconds=0.35,
+            state="COMPLETE",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source_quality = root / "source" / "trial-0007" / "quality"
+            source_quality.mkdir(parents=True)
+            (source_quality / "qwen-quality-search-report.json").write_text('{"source": true}', encoding="utf-8")
+            (source_quality / "qwen-width-pruning-group-map.json").write_text('{"source_map": true}', encoding="utf-8")
+            external_map = root / "external-map.json"
+            external_map.write_text('{"replay_map": true}', encoding="utf-8")
+
+            quality_dir = _prepare_replay_quality_dir(
+                QwenMultiObjectiveConfig(output_dir=root / "replay", width_pruning_group_map_path=str(external_map)),
+                trial,
+                root / "source",
+            )
+            _ensure_quality_report_width_group_map(
+                QwenMultiObjectiveConfig(output_dir=root / "replay", width_pruning_group_map_path=str(external_map)),
+                quality_dir,
+            )
+
+            self.assertEqual(
+                (root / "source" / "trial-0007" / "quality" / "qwen-width-pruning-group-map.json").read_text(
+                    encoding="utf-8"
+                ),
+                '{"source_map": true}',
+            )
+            self.assertEqual((quality_dir / "qwen-quality-search-report.json").read_text(encoding="utf-8"), '{"source": true}')
+            self.assertEqual((quality_dir / "qwen-width-pruning-group-map.json").read_text(encoding="utf-8"), '{"replay_map": true}')
+
+    def test_replay_mlflow_source_downloads_selected_trial_quality_artifacts(self):
+        trial = QwenMultiObjectiveTrialResult(
+            trial_number=9,
+            candidate_id="candidate-9",
+            params={},
+            benchmark_score=0.75,
+            latency_p95_seconds=0.35,
+            state="COMPLETE",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            finalist_candidate=True,
+            mlflow_run_id="trial-run-9",
+        )
+
+        class FakeArtifacts:
+            def __init__(self):
+                self.calls = []
+
+            def download_artifacts(self, *, run_id, artifact_path, dst_path):
+                self.calls.append((run_id, artifact_path, dst_path))
+                target = Path(dst_path) / Path(artifact_path).name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(f"{run_id}:{artifact_path}", encoding="utf-8")
+                return str(target)
+
+        fake_artifacts = FakeArtifacts()
+        fake_mlflow = types.SimpleNamespace(set_tracking_uri=mock.MagicMock(), artifacts=fake_artifacts)
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(sys.modules, {"mlflow": fake_mlflow}):
+            source_dir = _download_replay_trial_quality_artifacts_from_mlflow(
+                QwenMultiObjectiveConfig(
+                    output_dir=Path(directory),
+                    mlflow_tracking_uri="http://mlflow",
+                    latency_calibration_enabled=False,
+                ),
+                (trial,),
+            )
+
+            quality_dir = source_dir / "trial-0009" / "quality"
+            self.assertEqual(
+                (quality_dir / "qwen-quality-search-report.json").read_text(encoding="utf-8"),
+                "trial-run-9:qwen-candidates/candidate-9/qwen-quality-search-report.json",
+            )
+            self.assertEqual(
+                (quality_dir / "qwen-width-pruning-group-map.json").read_text(encoding="utf-8"),
+                "trial-run-9:qwen-candidates/candidate-9/qwen-width-pruning-group-map.json",
+            )
+            self.assertEqual(
+                fake_artifacts.calls,
+                [
+                    (
+                        "trial-run-9",
+                        "qwen-candidates/candidate-9/qwen-quality-search-report.json",
+                        str(quality_dir),
+                    ),
+                    (
+                        "trial-run-9",
+                        "qwen-candidates/candidate-9/qwen-width-pruning-group-map.json",
+                        str(quality_dir),
+                    ),
+                ],
+            )
+
     def test_checkpoint_materialization_runs_periodically_and_prunes_old_local_artifacts(self):
         quality_results = [fake_quality_report(loss_regression) for loss_regression in (0.01, 0.02, 0.03)]
         materialization_dirs = []
@@ -5253,11 +5647,6 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 state="COMPLETE",
                 pareto_candidate=True,
                 materialization_policy=MATERIALIZATION_POLICY_LEAN,
-                objective_quality_score=0.82,
-                objective_latency_score=0.4,
-                objective_quality_retention=0.91,
-                objective_quality_saturated=True,
-                objective_priority_mode=OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
                 metrics={"quality.proxy_score": 0.9},
             ),
             QwenMultiObjectiveTrialResult(
@@ -5269,11 +5658,6 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 state="COMPLETE",
                 pareto_candidate=True,
                 materialization_policy=MATERIALIZATION_POLICY_LEAN,
-                objective_quality_score=0.8,
-                objective_latency_score=0.6,
-                objective_quality_retention=0.89,
-                objective_quality_saturated=False,
-                objective_priority_mode=OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
                 metrics={"quality.proxy_score": 0.85},
             ),
             QwenMultiObjectiveTrialResult(
@@ -5285,11 +5669,6 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 state="COMPLETE",
                 pareto_candidate=False,
                 materialization_policy=MATERIALIZATION_POLICY_LEAN,
-                objective_quality_score=0.77,
-                objective_latency_score=0.3,
-                objective_quality_retention=0.86,
-                objective_quality_saturated=True,
-                objective_priority_mode=OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
                 metrics={"quality.proxy_score": 0.8, "search.tokens_per_second": 200.0},
             ),
         ]
@@ -5305,25 +5684,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         self.assertEqual(by_trial[0].finalist_selection_reason, "pareto")
         self.assertEqual(by_trial[0].finalist_selection_mode, FINALIST_SELECTION_THROUGHPUT_FIRST)
-        self.assertEqual(by_trial[0].objective_priority_mode, OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY)
-        self.assertAlmostEqual(by_trial[0].objective_quality_score, 0.82)
-        self.assertAlmostEqual(by_trial[0].objective_latency_score, 0.4)
-        self.assertAlmostEqual(by_trial[0].objective_quality_retention, 0.91)
-        self.assertTrue(by_trial[0].objective_quality_saturated)
         self.assertEqual(by_trial[1].finalist_selection_reason, "pareto_skipped")
         self.assertEqual(by_trial[1].finalist_selection_mode, "")
-        self.assertEqual(by_trial[1].objective_priority_mode, OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY)
-        self.assertAlmostEqual(by_trial[1].objective_quality_score, 0.8)
-        self.assertAlmostEqual(by_trial[1].objective_latency_score, 0.6)
-        self.assertAlmostEqual(by_trial[1].objective_quality_retention, 0.89)
-        self.assertFalse(by_trial[1].objective_quality_saturated)
         self.assertEqual(by_trial[2].finalist_selection_reason, "top_k_throughput_first")
         self.assertEqual(by_trial[2].finalist_selection_mode, FINALIST_SELECTION_THROUGHPUT_FIRST)
-        self.assertEqual(by_trial[2].objective_priority_mode, OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY)
-        self.assertAlmostEqual(by_trial[2].objective_quality_score, 0.77)
-        self.assertAlmostEqual(by_trial[2].objective_latency_score, 0.3)
-        self.assertAlmostEqual(by_trial[2].objective_quality_retention, 0.86)
-        self.assertTrue(by_trial[2].objective_quality_saturated)
 
     def test_cli_materialization_policy_defaults_from_environment(self):
         with mock.patch.dict("os.environ", {"SLM_QWEN_MATERIALIZATION_POLICY": MATERIALIZATION_POLICY_PER_TRIAL}), mock.patch(
@@ -7100,6 +7464,30 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertAlmostEqual(config.objective_quality_weight, 1.25)
         self.assertAlmostEqual(config.objective_latency_weight, 2.0)
 
+
+    def test_cli_accepts_replay_settings_from_environment(self):
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "SLM_QWEN_REPLAY_ENABLED": "1",
+                "SLM_QWEN_REPLAY_SOURCE_PRIORITY": REPLAY_SOURCE_PRIORITY_JOB_DIR_THEN_MLFLOW,
+                "SLM_QWEN_REPLAY_SOURCE_JOB_DIR": "/tmp/source-job",
+                "SLM_QWEN_REPLAY_TRIAL_NUMBERS": "12,87,203",
+                "SLM_QWEN_REPLAY_STRICT_SOURCE_CONFIG": "1",
+            },
+        ), mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_replay") as replay_mock:
+            replay_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(["--run-id", "qwen-replay-source", "--deterministic-smoke"])
+
+        self.assertEqual(exit_code, 0)
+        run_config, replay_config = replay_mock.call_args.args
+        self.assertEqual(run_config.run_id, "qwen-replay-source")
+        self.assertEqual(replay_config.source_priority, REPLAY_SOURCE_PRIORITY_JOB_DIR_THEN_MLFLOW)
+        self.assertEqual(replay_config.source_job_dir, Path("/tmp/source-job"))
+        self.assertEqual(replay_config.selection_mode, REPLAY_SELECTION_MODE_EXPLICIT)
+        self.assertEqual(replay_config.trial_numbers, (12, 87, 203))
+        self.assertTrue(replay_config.strict_source_config)
+
     def test_cli_accepts_prefiltered_categorical_bundle_settings_from_environment(self):
         with mock.patch.dict(
             "os.environ",
@@ -8565,64 +8953,6 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(tags["slm.trial.failed"], "false")
         fake_mlflow.log_dict.assert_called_once_with(descriptor, "architecture-descriptor.json")
 
-    def test_objective_scores_are_logged_to_existing_candidate_mlflow_run(self):
-        fake_run = mock.MagicMock()
-        fake_run.__enter__.return_value = fake_run
-        fake_mlflow = types.SimpleNamespace(
-            set_tracking_uri=mock.MagicMock(),
-            set_experiment=mock.MagicMock(),
-            start_run=mock.MagicMock(return_value=fake_run),
-            log_params=mock.MagicMock(),
-            log_metrics=mock.MagicMock(),
-            set_tags=mock.MagicMock(),
-        )
-        result = QwenMultiObjectiveTrialResult(
-            trial_number=4,
-            candidate_id="trial-0004-abcdef0",
-            params={},
-            benchmark_score=0.72,
-            latency_p95_seconds=1.5,
-            state="COMPLETE",
-            pareto_candidate=False,
-            materialization_policy=MATERIALIZATION_POLICY_LEAN,
-            objective_quality_score=0.68,
-            objective_latency_score=3.0,
-            objective_quality_retention=0.85,
-            objective_quality_saturated=True,
-            objective_priority_mode=OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
-            mlflow_run_id="candidate-run",
-            metrics={
-                "objective.raw_benchmark_score": 0.72,
-                "objective.quality_score": 0.68,
-                "objective.latency_score": 3.0,
-                "search.wall_clock_seconds": 2.0,
-            },
-        )
-
-        with mock.patch.dict(sys.modules, {"mlflow": fake_mlflow}):
-            _log_objective_scores_to_mlflow(
-                QwenMultiObjectiveConfig(run_id="objective-log", mlflow_tracking_uri="http://mlflow"),
-                result,
-            )
-
-        fake_mlflow.start_run.assert_called_once_with(run_id="candidate-run", run_name="trial-0004-abcdef0")
-        fake_mlflow.log_params.assert_called_once_with(
-            {"objective_priority_mode": OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY}
-        )
-        fake_mlflow.log_metrics.assert_called_once_with(
-            {
-                "objective.raw_benchmark_score": 0.72,
-                "objective.quality_score": 0.68,
-                "objective.latency_score": 3.0,
-            }
-        )
-        fake_mlflow.set_tags.assert_called_once_with(
-            {
-                "slm.objective.priority_mode": OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
-                "slm.objective.quality_saturated": "true",
-            }
-        )
-
     def test_trial_mlflow_params_use_canonical_values_and_skip_immutable_conflicts(self):
         tuple_slots = (
             {"slot": 1, "target_family": "self_attn", "layer_index": 6, "group_id": "layer6.self_attn.head9"},
@@ -8974,10 +9304,13 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             start_run=mock.MagicMock(return_value=fake_run),
             log_params=mock.MagicMock(),
             log_metrics=mock.MagicMock(),
+            log_artifact=mock.MagicMock(),
             set_tags=mock.MagicMock(),
         )
 
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(sys.modules, {"mlflow": fake_mlflow}):
+            report_path = Path(directory) / "qwen-multi-objective-report.json"
+            report_path.write_text("{}", encoding="utf-8")
             _log_report_summary_to_mlflow(
                 QwenMultiObjectiveConfig(
                     run_id="summary",
@@ -8994,6 +9327,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         metrics = fake_mlflow.log_metrics.call_args.args[0]
         tags = fake_mlflow.set_tags.call_args.args[0]
         fake_mlflow.start_run.assert_called_once_with(run_name="lean-summary")
+        fake_mlflow.log_artifact.assert_any_call(str(report_path))
         self.assertEqual(params["optimizer.run_id"], "summary")
         self.assertEqual(params["trial.0.finalist_candidate"], "true")
         self.assertEqual(params["trial.0.search_gpu_device"], "0")

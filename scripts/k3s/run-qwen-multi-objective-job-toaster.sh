@@ -25,6 +25,13 @@ else
 fi
 study="${SLM_QWEN_MULTI_STUDY:-$run_id}"
 trial_count="${SLM_QWEN_MULTI_TRIALS:-2}"
+replay_enabled="${SLM_QWEN_REPLAY_ENABLED:-0}"
+replay_source_priority="${SLM_QWEN_REPLAY_SOURCE_PRIORITY:-mlflow_then_job_dir}"
+replay_source_job_dir="${SLM_QWEN_REPLAY_SOURCE_JOB_DIR:-}"
+replay_source_mlflow_run_id="${SLM_QWEN_REPLAY_SOURCE_MLFLOW_RUN_ID:-}"
+replay_selection_mode="${SLM_QWEN_REPLAY_SELECTION_MODE:-}"
+replay_trial_numbers="${SLM_QWEN_REPLAY_TRIAL_NUMBERS:-}"
+replay_strict_source_config="${SLM_QWEN_REPLAY_STRICT_SOURCE_CONFIG:-0}"
 tinybench_tasks="${SLM_QWEN_TINYBENCH_TASKS:-tinyBenchmarks}"
 tinybench_generation_max_tokens="${SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS:-}"
 width_keep_ratios="${SLM_QWEN_WIDTH_KEEP_RATIOS:-0.95}"
@@ -437,6 +444,13 @@ sed \
   -e "s|__EXPERIMENT__|$experiment|g" \
   -e "s|__STUDY__|$study|g" \
   -e "s|__TRIAL_COUNT__|$trial_count|g" \
+  -e "s|__REPLAY_ENABLED__|$replay_enabled|g" \
+  -e "s|__REPLAY_SOURCE_PRIORITY__|$replay_source_priority|g" \
+  -e "s|__REPLAY_SOURCE_JOB_DIR__|$replay_source_job_dir|g" \
+  -e "s|__REPLAY_SOURCE_MLFLOW_RUN_ID__|$replay_source_mlflow_run_id|g" \
+  -e "s|__REPLAY_SELECTION_MODE__|$replay_selection_mode|g" \
+  -e "s|__REPLAY_TRIAL_NUMBERS__|$replay_trial_numbers|g" \
+  -e "s|__REPLAY_STRICT_SOURCE_CONFIG__|$replay_strict_source_config|g" \
   -e "s|__TINYBENCH_TASKS__|$tinybench_tasks|g" \
   -e "s|__TINYBENCH_GENERATION_MAX_TOKENS__|$tinybench_generation_max_tokens|g" \
   -e "s|__WIDTH_KEEP_RATIOS__|$width_keep_ratios|g" \
