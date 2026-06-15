@@ -139,12 +139,14 @@ Strict reuse example:
 
 ```bash
 SOURCE_JOB=qwen-categorical-medium-smoke-20260610T021500Z
-SOURCE_DIR=/var/lib/slm-optimizer/qwen-multi-objective/$SOURCE_JOB
+HOST_OUTPUT_ROOT=/var/lib/slm-optimizer/qwen-multi-objective
+SOURCE_DIR=$HOST_OUTPUT_ROOT/$SOURCE_JOB
 RUN_ID=qwen-categorical-medium-smoke-reuse-baseline-$(date -u +%Y%m%dT%H%M%SZ)
 
 K3S_QWEN_MULTI_OBJECTIVE_JOB_NAME="$RUN_ID" \
+K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT="$HOST_OUTPUT_ROOT" \
 SLM_QWEN_MULTI_RUN_ID="$RUN_ID" \
-SLM_QWEN_MULTI_ROOT="/var/lib/slm-optimizer/qwen-multi-objective/$RUN_ID" \
+SLM_QWEN_MULTI_ROOT="$HOST_OUTPUT_ROOT/$RUN_ID" \
 SLM_QWEN_SKIP_BASELINE_BENCHMARK=1 \
 SLM_QWEN_BASELINE_REUSE_SOURCE_JOB="$SOURCE_JOB" \
 SLM_QWEN_BASELINE_REUSE_SOURCE_DIR="$SOURCE_DIR" \
