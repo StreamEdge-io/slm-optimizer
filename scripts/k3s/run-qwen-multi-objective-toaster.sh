@@ -6,6 +6,13 @@ root="${SLM_QWEN_MULTI_ROOT:-/tmp/slm-optimizer-issue-142-qwen-multi-objective}"
 experiment="${SLM_QWEN_MULTI_EXPERIMENT:-issue-142-qwen-multi-objective}"
 study_name="${SLM_QWEN_MULTI_STUDY:-issue-142-qwen-multi-objective}"
 optuna_storage_url="${SLM_QWEN_OPTUNA_STORAGE_URL:-}"
+replay_enabled="${SLM_QWEN_REPLAY_ENABLED:-0}"
+replay_source_priority="${SLM_QWEN_REPLAY_SOURCE_PRIORITY:-mlflow_then_job_dir}"
+replay_source_job_dir="${SLM_QWEN_REPLAY_SOURCE_JOB_DIR:-}"
+replay_source_mlflow_run_id="${SLM_QWEN_REPLAY_SOURCE_MLFLOW_RUN_ID:-}"
+replay_selection_mode="${SLM_QWEN_REPLAY_SELECTION_MODE:-}"
+replay_trial_numbers="${SLM_QWEN_REPLAY_TRIAL_NUMBERS:-}"
+replay_strict_source_config="${SLM_QWEN_REPLAY_STRICT_SOURCE_CONFIG:-0}"
 trial_count="${SLM_QWEN_MULTI_TRIALS:-2}"
 tasks="${SLM_QWEN_TINYBENCH_TASKS:-tinyBenchmarks}"
 device="${SLM_QWEN_MULTI_DEVICE:-cuda}"
@@ -101,6 +108,13 @@ Environment:
   SLM_QWEN_MULTI_ROOT                Evidence/output root under /tmp.
   SLM_QWEN_MULTI_EXPERIMENT          MLflow experiment name.
   SLM_QWEN_MULTI_STUDY               Optuna study name.
+  SLM_QWEN_REPLAY_ENABLED            Set to 1 to run materialization replay instead of search.
+  SLM_QWEN_REPLAY_SOURCE_PRIORITY    mlflow_then_job_dir, job_dir_then_mlflow, mlflow_only, or job_dir_only.
+  SLM_QWEN_REPLAY_SOURCE_JOB_DIR     Completed job output directory containing qwen-multi-objective-report.json.
+  SLM_QWEN_REPLAY_SOURCE_MLFLOW_RUN_ID Completed MLflow summary run id containing qwen-multi-objective-report.json.
+  SLM_QWEN_REPLAY_SELECTION_MODE     explicit or heuristic. Defaults from replay trial numbers.
+  SLM_QWEN_REPLAY_TRIAL_NUMBERS      Comma-separated completed trial numbers for explicit replay.
+  SLM_QWEN_REPLAY_STRICT_SOURCE_CONFIG Set to 1 to fail on missing/invalid source config.
   SLM_QWEN_OPTUNA_STORAGE_URL        Optional Optuna storage URL. Defaults to in-memory study.
   SLM_QWEN_MULTI_TRIALS              Trial count. Default: 2
   SLM_QWEN_TINYBENCH_TASKS           tinyBenchmarks task group/list. Default: tinyBenchmarks
@@ -424,6 +438,30 @@ fi
 
 if [[ -n "$tinybench_limit" ]]; then
   args+=(--tinybenchmarks-limit "$tinybench_limit")
+fi
+
+if [[ "$replay_enabled" == "1" || -n "$replay_source_job_dir" || -n "$replay_source_mlflow_run_id" || -n "$replay_trial_numbers" ]]; then
+  args+=(--enable-replay-materialization --replay-source-priority "$replay_source_priority")
+fi
+
+if [[ -n "$replay_source_job_dir" ]]; then
+  args+=(--replay-source-job-dir "$replay_source_job_dir")
+fi
+
+if [[ -n "$replay_source_mlflow_run_id" ]]; then
+  args+=(--replay-source-mlflow-run-id "$replay_source_mlflow_run_id")
+fi
+
+if [[ -n "$replay_selection_mode" ]]; then
+  args+=(--replay-selection-mode "$replay_selection_mode")
+fi
+
+if [[ -n "$replay_trial_numbers" ]]; then
+  args+=(--replay-trial-numbers "$replay_trial_numbers")
+fi
+
+if [[ "$replay_strict_source_config" == "1" ]]; then
+  args+=(--replay-strict-source-config)
 fi
 
 if [[ -n "$tinybench_generation_max_tokens" ]]; then

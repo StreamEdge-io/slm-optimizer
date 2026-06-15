@@ -706,6 +706,30 @@ Checkpoint outputs are clearly separated from final finalists:
 
 Set `SLM_QWEN_CHECKPOINT_TINYBENCHMARKS=0` to skip tinyBenchmarks for checkpoint materializations while still materializing checkpoint artifacts and preserving final finalist tinyBenchmarks. Checkpoint trial metrics include `checkpoint.tinybenchmarks_enabled`, `checkpoint.tinybenchmarks_ran`, and `checkpoint.tinybenchmarks_skipped` so MLflow and the checkpoint report show whether the expensive checkpoint quality benchmark was intentionally skipped.
 
+## Materialization replay
+
+Use replay when a completed search already exists and only finalist selection/materialization should be rerun. Replay does not rerun Optuna search and does not mutate the original job. The canonical replay input is `qwen-multi-objective-report.json`; CSV and table artifacts are diagnostic only.
+
+Source priority is controlled by `SLM_QWEN_REPLAY_SOURCE_PRIORITY`:
+
+- `mlflow_then_job_dir` is the default. It tries the MLflow summary run artifact first, then the completed job directory.
+- `job_dir_then_mlflow` checks the completed job directory first, then MLflow.
+- `mlflow_only` fails if MLflow does not contain `qwen-multi-objective-report.json`.
+- `job_dir_only` fails if the completed job directory does not contain `qwen-multi-objective-report.json`.
+
+Configure source identity with `SLM_QWEN_REPLAY_SOURCE_MLFLOW_RUN_ID` and/or `SLM_QWEN_REPLAY_SOURCE_JOB_DIR`. If neither configured source contains the report, replay fails with the checked source identifiers, source priority, and required artifact name.
+
+MLflow replay sources use the summary run's root `qwen-multi-objective-report.json` artifact plus the selected trials' candidate-run quality artifacts. Replay-aware candidate runs log `qwen-quality-search-report.json` and `qwen-width-pruning-group-map.json` under `qwen-candidates/<candidate_id>/`; replay downloads those files into the replay output before materialization so the completed source run remains unchanged.
+
+Trial selection modes:
+
+- Explicit replay: set `SLM_QWEN_REPLAY_TRIAL_NUMBERS=12,87,203`. Selection defaults to `explicit`, or set `SLM_QWEN_REPLAY_SELECTION_MODE=explicit`. Each requested trial must exist, be `COMPLETE`, and contain materialization parameters.
+- Heuristic replay: leave trial numbers empty or set `SLM_QWEN_REPLAY_SELECTION_MODE=heuristic`. Replay reconstructs completed trials from the source report and uses the same Pareto plus top-k finalist selection path as normal optimization, honoring current `SLM_QWEN_FINALIST_TOP_K`, `SLM_QWEN_PARETO_FINALIST_TOP_K`, and `SLM_QWEN_FINALIST_SELECTION_MODE`.
+
+Replay uses current code defaults plus source report configuration context and explicit `SLM_QWEN_*` overrides from the replay job. Override examples include `SLM_QWEN_FINALIST_TOP_K=6`, `SLM_QWEN_PARETO_FINALIST_TOP_K=6`, `SLM_QWEN_FINALIST_SELECTION_MODE=throughput_first`, `SLM_QWEN_KD_EPOCHS=600`, and `SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS=64`. The replay report records source parameters, effective parameters, and detected user overrides. Set `SLM_QWEN_REPLAY_STRICT_SOURCE_CONFIG=1` to fail on missing source report sections that would otherwise be warnings.
+
+Replay job names should include `replay`, for example `qwen-replay-<source-job>-<timestamp>`. Replay reports and MLflow summary tags include `slm.run_type=replay`, source run/job identifiers, source report path, selection mode, selected trial numbers, source config warnings, and baseline reuse decision.
+
 ## Width-group importance scoring
 
 Width-group discovery can attach deterministic local importance scores to dependency-safe width groups before search. This is separate from raw channel pruning: Optuna still selects dependency-safe groups, and scoring only changes which discovered groups are exposed to the search space.
