@@ -4549,10 +4549,16 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         )
         self.assertTrue(tinybenchmarks_calls[0].endswith("-finalist"))
         self.assertEqual(report.trials[0].benchmark_score, 0.9)
+        self.assertEqual(report.trials[0].objective_quality_score, 0.9)
+        self.assertEqual(report.trials[0].objective_latency_score, 0.25)
         self.assertEqual(report.trials[0].metrics["tinybenchmarks.composite_score"], 0.9)
         self.assertEqual(report.trials[0].metrics["tinybenchmarks.skipped_structural_manifest_loader"], 0.0)
         self.assertNotIn("tinybenchmarks.skipped", report.trials[0].metrics)
         self.assertEqual(report.trials[0].metrics["deployment.latency_p95_seconds"], 0.25)
+        self.assertEqual(report.trials[0].metrics["objective.raw_benchmark_score"], 0.9)
+        self.assertEqual(report.trials[0].metrics["objective.raw_latency_p95_seconds"], 0.25)
+        self.assertEqual(report.trials[0].metrics["objective.quality_score"], 0.9)
+        self.assertEqual(report.trials[0].metrics["objective.latency_score"], 0.25)
 
     def test_checkpoint_materialization_is_disabled_by_default(self):
         quality_results = [fake_quality_report(loss_regression) for loss_regression in (0.01, 0.02)]

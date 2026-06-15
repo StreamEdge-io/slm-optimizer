@@ -4257,32 +4257,39 @@ def _benchmark_materialized_lean_calibration_candidate(
         if not retain_artifact:
             artifact_uri = None
             _cleanup_materialized_lean_candidate(config, result, retain_artifact=retain_artifact, stage=stage)
+        benchmarked_result = _with_objective_scores(
+            config,
+            replace(
+                result,
+                benchmark_score=tinybench_score,
+                latency_p95_seconds=benchmark.latency_p95_seconds,
+                benchmark_gpu_device=benchmark_gpu_device,
+                benchmark_started_at=metrics["benchmark.started_at"],
+                benchmark_finished_at=metrics["benchmark.finished_at"],
+                materialized=retain_artifact,
+                artifact_uri=artifact_uri,
+                metrics=metrics,
+                benchmark_contract=dict(getattr(benchmark, "benchmark_contract", {}) or {}),
+            ),
+            baseline_metrics,
+        )
         mlflow_run_id = _log_trial_to_mlflow(
             config,
-            result.candidate_id,
-            result.params,
-            metrics,
+            benchmarked_result.candidate_id,
+            benchmarked_result.params,
+            benchmarked_result.metrics,
             artifact_uri,
             tuple(failure_modes),
             mlflow_run_id=result.mlflow_run_id,
             artifact_paths=(candidate_dir,) if retain_artifact else (),
-            architecture=_architecture_from_result(result),
-            trial_number=result.trial_number,
+            architecture=_architecture_from_result(benchmarked_result),
+            trial_number=benchmarked_result.trial_number,
             benchmark_gpu_device=benchmark_gpu_device,
             kd_loss_curve=kd_loss_curve,
         )
         return replace(
-            result,
-            benchmark_score=tinybench_score,
-            latency_p95_seconds=benchmark.latency_p95_seconds,
-            benchmark_gpu_device=benchmark_gpu_device,
-            benchmark_started_at=metrics["benchmark.started_at"],
-            benchmark_finished_at=metrics["benchmark.finished_at"],
-            materialized=retain_artifact,
-            artifact_uri=artifact_uri,
+            benchmarked_result,
             mlflow_run_id=mlflow_run_id or result.mlflow_run_id,
-            metrics=metrics,
-            benchmark_contract=dict(getattr(benchmark, "benchmark_contract", {}) or {}),
         )
     except Exception as exc:
         failure_modes.append(str(exc))
