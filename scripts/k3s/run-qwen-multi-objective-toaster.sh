@@ -11,6 +11,10 @@ tasks="${SLM_QWEN_TINYBENCH_TASKS:-tinyBenchmarks}"
 device="${SLM_QWEN_MULTI_DEVICE:-cuda}"
 benchmark_iterations="${SLM_QWEN_BENCHMARK_ITERATIONS:-3}"
 benchmark_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
+skip_baseline_benchmark="${SLM_QWEN_SKIP_BASELINE_BENCHMARK:-0}"
+baseline_reuse_source_job="${SLM_QWEN_BASELINE_REUSE_SOURCE_JOB:-}"
+baseline_reuse_source_dir="${SLM_QWEN_BASELINE_REUSE_SOURCE_DIR:-}"
+baseline_reuse_mismatch_policy="${SLM_QWEN_BASELINE_REUSE_MISMATCH_POLICY:-fail}"
 search_benchmark_iterations="${SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS:-$benchmark_iterations}"
 search_benchmark_warmup_iterations="${SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS:-1}"
 search_benchmark_tokens="${SLM_QWEN_SEARCH_BENCHMARK_MAX_NEW_TOKENS:-$benchmark_tokens}"
@@ -129,6 +133,10 @@ Environment:
   SLM_QWEN_LAYER_LOCAL_ATTENTION_WIDTH_PRUNING_ENABLED Set to 1 to expose layer-local complete-KV-unit attention choices. Default: 0
   SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK Set to 1 for smoke-only dense width artifact materialization.
   SLM_QWEN_BENCHMARK_ITERATIONS      Latency benchmark iterations. Default: 3
+  SLM_QWEN_SKIP_BASELINE_BENCHMARK   Set to 1 to reuse a verified previous baseline instead of measuring a new baseline. Default: 0
+  SLM_QWEN_BASELINE_REUSE_SOURCE_JOB Optional source job name recorded as baseline reuse provenance.
+  SLM_QWEN_BASELINE_REUSE_SOURCE_DIR Previous job result directory containing baseline/qwen-baseline-report.json.
+  SLM_QWEN_BASELINE_REUSE_MISMATCH_POLICY fail or warn when source compatibility does not match. Default: fail
   SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS Search proxy latency iterations. Default: SLM_QWEN_BENCHMARK_ITERATIONS
   SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS Search proxy latency warmup iterations. Default: 1
   SLM_QWEN_SEARCH_BENCHMARK_MAX_NEW_TOKENS Search proxy latency max_new_tokens. Default: SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS
@@ -326,6 +334,7 @@ args=(
   --width-group-discovery-order "$width_group_discovery_order"
   --benchmark-iterations "$benchmark_iterations"
   --benchmark-max-new-tokens "$benchmark_tokens"
+  --baseline-reuse-mismatch-policy "$baseline_reuse_mismatch_policy"
   --search-benchmark-iterations "$search_benchmark_iterations"
   --search-benchmark-warmup-iterations "$search_benchmark_warmup_iterations"
   --search-benchmark-max-new-tokens "$search_benchmark_tokens"
@@ -381,6 +390,16 @@ fi
 
 if [[ -n "$benchmark_gpu_devices" ]]; then
   args+=(--benchmark-gpu-devices "$benchmark_gpu_devices")
+fi
+
+if [[ "$skip_baseline_benchmark" == "1" ]]; then
+  args+=(--skip-baseline-benchmark)
+fi
+if [[ -n "$baseline_reuse_source_job" ]]; then
+  args+=(--baseline-reuse-source-job "$baseline_reuse_source_job")
+fi
+if [[ -n "$baseline_reuse_source_dir" ]]; then
+  args+=(--baseline-reuse-source-dir "$baseline_reuse_source_dir")
 fi
 
 if [[ "$enable_checkpoint_materialization" == "1" ]]; then
