@@ -3581,7 +3581,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             output_dir = Path(directory)
-            _write_reports(output_dir, report, ())
+            _write_reports(output_dir, report, _compute_pareto_front([trial]))
             final_report = json.loads((output_dir / "qwen-multi-objective-report.json").read_text(encoding="utf-8"))
             analysis = json.loads((output_dir / "qwen-latency-calibration-analysis.json").read_text(encoding="utf-8"))
             pairs_csv = (output_dir / "qwen-latency-calibration-pairs.csv").read_text(encoding="utf-8")
@@ -3881,8 +3881,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             output_dir = Path(directory)
-            _write_reports(output_dir, report, ())
+            _write_reports(output_dir, report, _compute_pareto_front([trial]))
             final_report = json.loads((output_dir / "qwen-multi-objective-report.json").read_text(encoding="utf-8"))
+            pareto_front = json.loads((output_dir / "qwen-pareto-front.json").read_text(encoding="utf-8"))
             trials_csv = (output_dir / "qwen-multi-objective-trials.csv").read_text(encoding="utf-8")
             tradeoff = json.loads((output_dir / "qwen-ranked-tradeoff-table.json").read_text(encoding="utf-8"))
             summary_md = (output_dir / "qwen-finalist-summary.md").read_text(encoding="utf-8")
@@ -3892,6 +3893,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         self.assertEqual(final_report["objective_priority_mode"], OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY)
         self.assertEqual(final_report["objective_quality_target_retention"], 0.85)
+        self.assertAlmostEqual(pareto_front[0]["benchmark_score"], 0.95)
+        self.assertAlmostEqual(pareto_front[0]["latency_p95"], 0.50)
+        self.assertAlmostEqual(pareto_front[0]["objective_quality_score"], 0.85 * 1.25)
+        self.assertAlmostEqual(pareto_front[0]["objective_latency_score"], 1.0)
         self.assertIn("objective_quality_score", trials_csv)
         self.assertIn("objective_latency_score", trials_csv)
         self.assertEqual(tradeoff[0]["objective_priority_mode"], OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY)

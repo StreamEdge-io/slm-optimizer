@@ -421,6 +421,16 @@ class QwenOptimizerExitDecision:
 
 
 @dataclass(frozen=True)
+class QwenParetoReportPoint:
+    trial_number: int
+    benchmark_score: float
+    latency_p95: float
+    objective_quality_score: float
+    objective_latency_score: float
+    params: Mapping[str, object]
+
+
+@dataclass(frozen=True)
 class _ResidentQualityEvaluatorInitFailure:
     """Defers resident runtime setup failures into normal trial failure accounting."""
 
@@ -1466,7 +1476,9 @@ def _replay_user_overrides(
 
 
 def _compute_pareto_front(trial_results: Sequence[QwenMultiObjectiveTrialResult]) -> tuple[object, ...]:
-    return compute_pareto_front(
+    completed = tuple(result for result in trial_results if result.state == "COMPLETE")
+    by_trial_number = {result.trial_number: result for result in completed}
+    objective_front = compute_pareto_front(
         tuple(
             NASTrial(
                 number=result.trial_number,
@@ -1476,9 +1488,19 @@ def _compute_pareto_front(trial_results: Sequence[QwenMultiObjectiveTrialResult]
                 state=TrialState.COMPLETE if result.state == "COMPLETE" else TrialState.FAIL,
                 error=";".join(result.failure_modes) if result.failure_modes else None,
             )
-            for result in trial_results
-            if result.state == "COMPLETE"
+            for result in completed
         )
+    )
+    return tuple(
+        QwenParetoReportPoint(
+            trial_number=point.trial_number,
+            benchmark_score=float(by_trial_number[point.trial_number].benchmark_score),
+            latency_p95=float(by_trial_number[point.trial_number].latency_p95_seconds),
+            objective_quality_score=float(point.benchmark_score),
+            objective_latency_score=float(point.latency_p95),
+            params=point.params,
+        )
+        for point in objective_front
     )
 
 
