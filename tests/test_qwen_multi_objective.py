@@ -3736,7 +3736,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             run_parameters={"finalist_top_k": 3, "benchmark_max_new_tokens": 16},
         )
 
-        def fake_materialize(config, ranked, tinybenchmarks_runner, baseline_metrics):
+        materialization_source_output_dirs = []
+
+        def fake_materialize(config, ranked, tinybenchmarks_runner, baseline_metrics, source_output_dir=None):
+            materialization_source_output_dirs.append(source_output_dir)
             return tuple(
                 replace(item, materialized=item.finalist_candidate, artifact_uri="s3://replay/candidate-5")
                 if item.finalist_candidate
@@ -3779,6 +3782,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("## Replay", summary_md)
         self.assertEqual(params["replay.run_type"], "replay")
         self.assertEqual(params["replay.selection_mode"], REPLAY_SELECTION_MODE_EXPLICIT)
+        self.assertEqual(materialization_source_output_dirs, [source_dir])
 
     def test_checkpoint_materialization_runs_periodically_and_prunes_old_local_artifacts(self):
         quality_results = [fake_quality_report(loss_regression) for loss_regression in (0.01, 0.02, 0.03)]
@@ -8265,10 +8269,13 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             start_run=mock.MagicMock(return_value=fake_run),
             log_params=mock.MagicMock(),
             log_metrics=mock.MagicMock(),
+            log_artifact=mock.MagicMock(),
             set_tags=mock.MagicMock(),
         )
 
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(sys.modules, {"mlflow": fake_mlflow}):
+            report_path = Path(directory) / "qwen-multi-objective-report.json"
+            report_path.write_text("{}", encoding="utf-8")
             _log_report_summary_to_mlflow(
                 QwenMultiObjectiveConfig(
                     run_id="summary",
@@ -8285,6 +8292,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         metrics = fake_mlflow.log_metrics.call_args.args[0]
         tags = fake_mlflow.set_tags.call_args.args[0]
         fake_mlflow.start_run.assert_called_once_with(run_name="lean-summary")
+        fake_mlflow.log_artifact.assert_any_call(str(report_path))
         self.assertEqual(params["optimizer.run_id"], "summary")
         self.assertEqual(params["trial.0.finalist_candidate"], "true")
         self.assertEqual(params["trial.0.search_gpu_device"], "0")

@@ -1017,6 +1017,7 @@ def run_qwen_multi_objective_replay(
         replay_ranked,
         tinybenchmarks_runner,
         baseline_metrics,
+        source_output_dir=_replay_source_output_dir(replay_config, source),
     )
     _emit_optimizer_stage(
         "replay_materialization",
@@ -1194,6 +1195,14 @@ def _download_replay_report_from_mlflow(config: QwenMultiObjectiveConfig, run_id
         dst_path=str(dst),
     )
     return Path(downloaded)
+
+
+def _replay_source_output_dir(replay_config: QwenReplayConfig, source: _ReplaySourceReport) -> Path | None:
+    if replay_config.source_job_dir and replay_config.source_job_dir.exists():
+        return replay_config.source_job_dir
+    if source.source_type == "job_dir":
+        return source.report_path.parent
+    return None
 
 
 def _trial_result_from_report_payload(payload: Mapping[str, object]) -> QwenMultiObjectiveTrialResult:
@@ -2544,6 +2553,7 @@ def _materialize_lean_finalists(
     ranked: Sequence[QwenMultiObjectiveTrialResult],
     tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
     baseline_metrics: Mapping[str, float],
+    source_output_dir: Path | None = None,
 ) -> tuple[QwenMultiObjectiveTrialResult, ...]:
     sample_numbers = _latency_calibration_sample_numbers(ranked, config.latency_calibration_count)
     work: list[tuple[int, QwenMultiObjectiveTrialResult, bool]] = []
@@ -2567,6 +2577,7 @@ def _materialize_lean_finalists(
             retain_artifact=retain_artifact,
             baseline_metrics=baseline_metrics,
             skip_benchmark=True,
+            source_output_dir=source_output_dir,
         )
         if materialized.state != "COMPLETE":
             calibrated[index] = materialized
@@ -3718,9 +3729,11 @@ def _materialize_lean_calibration_candidate(
     benchmark_gpu_device: str | None = None,
     skip_tinybenchmarks: bool = False,
     skip_benchmark: bool = False,
+    source_output_dir: Path | None = None,
 ) -> QwenMultiObjectiveTrialResult:
     trial_root = config.output_dir / f"trial-{result.trial_number:04d}"
-    quality_dir = trial_root / "quality"
+    quality_root = source_output_dir or config.output_dir
+    quality_dir = quality_root / f"trial-{result.trial_number:04d}" / "quality"
     stage_name = stage or ("finalist" if retain_artifact else "calibration")
     materialization_dir = trial_root / f"{stage_name}-materialization"
     artifact_uri: str | None = None
@@ -9324,6 +9337,12 @@ def _log_report_summary_to_mlflow(config: QwenMultiObjectiveConfig, report: Qwen
                 "slm.exit.reason": str(dict(report.exit_decision).get("reason", "")),
             }
         )
+        report_path = config.output_dir / REPLAY_REPORT_ARTIFACT_NAME
+        if report_path.exists():
+            if hasattr(mlflow, "log_artifact"):
+                mlflow.log_artifact(str(report_path))
+            elif hasattr(mlflow, "log_artifacts"):
+                mlflow.log_artifacts(str(report_path.parent))
         for artifact_path in _convergence_artifact_paths(config.output_dir):
             if artifact_path.exists():
                 if hasattr(mlflow, "log_artifact"):
