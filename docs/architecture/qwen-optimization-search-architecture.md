@@ -8,6 +8,7 @@ This document explains the Qwen optimization search process from structural widt
 | --- | --- | --- | --- | --- | --- |
 | 0.1 | 2026-06-07 | Issue #365 / implementation PR | Codex implementation from issue requirements | Initial architecture document and maintenance contract for Qwen optimization search. | 1-8 |
 | 0.2 | 2026-06-11 | Issue #386 / implementation PR | Codex implementation from structural validation failure diagnosis | Documented global MLP structural recipes and the rejection of raw per-layer MLP choices under `hf_structural`. | 2-6 |
+| 0.3 | 2026-06-15 | Issue #407 / PR #412 | Codex implementation from objective-priority controls | Documented objective priority modes, lean proxy quality scaling, and scoring of completed and pruned trials before Optuna/NSGA-II ranking and reporting. | 7-8 |
 
 ## Scope
 
@@ -18,6 +19,8 @@ The current Qwen optimizer is a multi-objective search over candidate pruning re
 ```
 
 Optuna maximizes `benchmark_score` and minimizes `latency_p95_seconds`. The production path uses Optuna's `NSGAIISampler`, where NSGA means Non-dominated Sorting Genetic Algorithm. NSGA-II maintains a population of candidate trials, ranks candidates by Pareto dominance, and uses crowding distance to preserve diversity along the quality-latency frontier.
+
+Issue #407 adds objective priority modes on top of the raw objective tuple. `pareto` preserves the original score and latency values. `quality_saturated_latency` caps quality at the configured retention target and then applies objective weights, so candidates that have already met the quality target stop gaining extra quality advantage and NSGA-II can apply more pressure to latency. For `lean` materialization runs, trial quality is a proxy score derived from loss regression, so retention and saturation use a proxy baseline of `1.0` rather than the baseline tinyBenchmarks score. Per-trial objective fields are written for completed, failed, duplicate-pruned, and adaptive-pruned rows before they are appended to the report or returned to Optuna, keeping JSON, CSV, Markdown, Prometheus, MLflow, and NSGA-II semantics aligned.
 
 The optimizer must generalize beyond one Qwen configuration. Model-specific facts such as Qwen GQA structure are used as legality checks, not as hard-coded preferences for good recipes. The search should discover useful patterns through measured quality and latency results while avoiding recipes that cannot produce real structural artifacts.
 

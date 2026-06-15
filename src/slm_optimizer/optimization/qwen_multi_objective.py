@@ -820,8 +820,7 @@ def run_qwen_multi_objective_optimization(
                     adaptive_reject_decision=decision if decision.action == "bias" else None,
                 )
             result = _annotate_search_space_metrics(result, deduped)
-            result = _with_objective_scores(run_config, result, baseline_metrics)
-            _log_objective_scores_to_mlflow(run_config, result)
+            result = _with_objective_scores_and_tracking(run_config, result, baseline_metrics)
             trial_results.append(result)
             adaptive_reject_state.observe(result)
             adaptive_search_state.observe(result)
@@ -994,12 +993,12 @@ def _with_objective_scores(
     raw_latency = float(result.latency_p95_seconds)
     quality_score = raw_quality
     latency_score = raw_latency
-    retention = _objective_quality_retention(raw_quality, baseline_metrics)
+    retention = _objective_quality_retention(result, raw_quality, baseline_metrics)
     saturated = False
 
     if config.objective_priority_mode == OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY:
         target_retention = config.objective_quality_target_retention
-        baseline_score = _baseline_objective_quality_score(baseline_metrics)
+        baseline_score = _baseline_objective_quality_score_for_result(result, baseline_metrics)
         if target_retention is not None and baseline_score is not None:
             quality_ceiling = baseline_score * float(target_retention)
             saturated = raw_quality >= quality_ceiling
@@ -1035,11 +1034,34 @@ def _with_objective_scores(
     )
 
 
-def _objective_quality_retention(raw_quality: float, baseline_metrics: Mapping[str, float]) -> float | None:
-    baseline_score = _baseline_objective_quality_score(baseline_metrics)
+def _with_objective_scores_and_tracking(
+    config: QwenMultiObjectiveConfig,
+    result: QwenMultiObjectiveTrialResult,
+    baseline_metrics: Mapping[str, float],
+) -> QwenMultiObjectiveTrialResult:
+    scored = _with_objective_scores(config, result, baseline_metrics)
+    _log_objective_scores_to_mlflow(config, scored)
+    return scored
+
+
+def _objective_quality_retention(
+    result: QwenMultiObjectiveTrialResult,
+    raw_quality: float,
+    baseline_metrics: Mapping[str, float],
+) -> float | None:
+    baseline_score = _baseline_objective_quality_score_for_result(result, baseline_metrics)
     if baseline_score is None:
         return None
     return float(raw_quality) / baseline_score
+
+
+def _baseline_objective_quality_score_for_result(
+    result: QwenMultiObjectiveTrialResult,
+    baseline_metrics: Mapping[str, float],
+) -> float | None:
+    if result.materialization_policy == MATERIALIZATION_POLICY_LEAN:
+        return 1.0
+    return _baseline_objective_quality_score(baseline_metrics)
 
 
 def _baseline_objective_quality_score(baseline_metrics: Mapping[str, float]) -> float | None:
@@ -7043,6 +7065,7 @@ def _run_optuna_trials(
                 config,
                 exc,
             )
+            result = _with_objective_scores_and_tracking(config, result, baseline_metrics)
             trial_results.append(result)
             raise optuna.TrialPruned(f"duplicate_width_group_slot:{exc.group_id}") from exc
         deduped = _record_qwen_recipe(params, seen_recipe_keys, config.search_space)
@@ -7056,12 +7079,14 @@ def _run_optuna_trials(
                 config,
                 deduped,
             )
+            result = _with_objective_scores_and_tracking(config, result, baseline_metrics)
             trial_results.append(result)
             raise optuna.TrialPruned(f"duplicate_qwen_recipe:{_recipe_key_from_params(params)}")
         decision = adaptive_reject_state.decision(params)
         if decision.action == "prune":
             result = _adaptive_reject_pruned_trial_result(int(getattr(trial, "number")), params, config, decision)
             result = _annotate_search_space_metrics(result, deduped)
+            result = _with_objective_scores_and_tracking(config, result, baseline_metrics)
             trial_results.append(result)
             raise optuna.TrialPruned(f"adaptive_reject_pruned:{decision.highest_risk_dimension}:{decision.highest_risk_region}")
         result = _run_trial_with_resident_quality_evaluator(
@@ -7074,8 +7099,7 @@ def _run_optuna_trials(
             adaptive_reject_decision=decision if decision.action == "bias" else None,
         )
         result = _annotate_search_space_metrics(result, deduped)
-        result = _with_objective_scores(config, result, baseline_metrics)
-        _log_objective_scores_to_mlflow(config, result)
+        result = _with_objective_scores_and_tracking(config, result, baseline_metrics)
         trial_results.append(result)
         adaptive_reject_state.observe(result)
         adaptive_search_state.observe(result)
@@ -7150,6 +7174,7 @@ def _run_optuna_trials_parallel(
             except DuplicateStructuredWidthSlotSelection as exc:
                 trial_number = int(getattr(trial, "number"))
                 result = _duplicate_slot_pruned_trial_result(trial_number, exc.partial_params, config, exc)
+                result = _with_objective_scores_and_tracking(config, result, baseline_metrics)
                 trial_results.append(result)
                 study.tell(trial, state=optuna.trial.TrialState.PRUNED)
                 _maybe_materialize_checkpoint(
@@ -7169,6 +7194,7 @@ def _run_optuna_trials_parallel(
             trial_number = int(getattr(trial, "number"))
             if deduped.duplicate:
                 result = _duplicate_pruned_trial_result(trial_number, params, config, deduped)
+                result = _with_objective_scores_and_tracking(config, result, baseline_metrics)
                 trial_results.append(result)
                 study.tell(trial, state=optuna.trial.TrialState.PRUNED)
                 _maybe_materialize_checkpoint(
@@ -7185,6 +7211,7 @@ def _run_optuna_trials_parallel(
             if decision.action == "prune":
                 result = _adaptive_reject_pruned_trial_result(trial_number, params, config, decision)
                 result = _annotate_search_space_metrics(result, deduped)
+                result = _with_objective_scores_and_tracking(config, result, baseline_metrics)
                 trial_results.append(result)
                 study.tell(trial, state=optuna.trial.TrialState.PRUNED)
                 _maybe_materialize_checkpoint(
@@ -7253,8 +7280,7 @@ def _run_optuna_trials_parallel(
                 gpu_worker_slot_index=worker_slots[worker_index],
             )
             result = _annotate_search_space_metrics(result, deduped)
-            result = _with_objective_scores(config, result, baseline_metrics)
-            _log_objective_scores_to_mlflow(config, result)
+            result = _with_objective_scores_and_tracking(config, result, baseline_metrics)
             _log_search_worker_assignment_to_mlflow(config, result)
             trial_results.append(result)
             adaptive_reject_state.observe(result)
@@ -7381,8 +7407,7 @@ def _mark_dead_search_workers(
             gpu_worker_slot_index=worker_slots[worker_index],
         )
         result = _annotate_search_space_metrics(result, deduped)
-        result = _with_objective_scores(config, result, baseline_metrics)
-        _log_objective_scores_to_mlflow(config, result)
+        result = _with_objective_scores_and_tracking(config, result, baseline_metrics)
         _log_search_worker_assignment_to_mlflow(config, result)
         trial_results.append(result)
         study.tell(trial, values=(_trial_objective_quality_score(result), _trial_objective_latency_score(result)))

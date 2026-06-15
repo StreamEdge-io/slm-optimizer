@@ -3624,7 +3624,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(scored.objective_priority_mode, OBJECTIVE_PRIORITY_MODE_PARETO)
         self.assertAlmostEqual(scored.objective_quality_score, 0.72)
         self.assertAlmostEqual(scored.objective_latency_score, 0.42)
-        self.assertAlmostEqual(scored.objective_quality_retention, 0.9)
+        self.assertAlmostEqual(scored.objective_quality_retention, 0.72)
         self.assertFalse(scored.objective_quality_saturated)
         self.assertAlmostEqual(scored.metrics["objective.raw_benchmark_score"], 0.72)
         self.assertAlmostEqual(scored.metrics["objective.raw_latency_p95_seconds"], 0.42)
@@ -3654,12 +3654,60 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         )
 
         self.assertEqual(scored.objective_priority_mode, OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY)
-        self.assertAlmostEqual(scored.objective_quality_retention, 0.95)
-        self.assertTrue(scored.objective_quality_saturated)
-        self.assertAlmostEqual(scored.objective_quality_score, 0.80 * 0.85 * 1.5)
+        self.assertAlmostEqual(scored.objective_quality_retention, 0.76)
+        self.assertFalse(scored.objective_quality_saturated)
+        self.assertAlmostEqual(scored.objective_quality_score, 0.76 * 1.5)
         self.assertAlmostEqual(scored.objective_latency_score, 1.0)
         self.assertAlmostEqual(scored.metrics["objective.quality_target_retention"], 0.85)
-        self.assertEqual(scored.metrics["objective.quality_saturated"], 1.0)
+        self.assertEqual(scored.metrics["objective.quality_saturated"], 0.0)
+
+    def test_objective_priority_lean_quality_saturation_uses_proxy_scale(self):
+        trial = QwenMultiObjectiveTrialResult(
+            trial_number=3,
+            candidate_id="candidate-3",
+            params={"depth_layers": (20,)},
+            benchmark_score=0.95,
+            latency_p95_seconds=0.50,
+            state="COMPLETE",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+        )
+
+        scored = _with_objective_scores(
+            QwenMultiObjectiveConfig(
+                objective_priority_mode=OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
+                objective_quality_target_retention=0.85,
+            ),
+            trial,
+            {"baseline.tinybenchmarks.composite_score": 0.80},
+        )
+
+        self.assertAlmostEqual(scored.objective_quality_retention, 0.95)
+        self.assertTrue(scored.objective_quality_saturated)
+        self.assertAlmostEqual(scored.objective_quality_score, 0.85)
+
+    def test_objective_priority_pruned_trials_keep_selected_mode(self):
+        trial = QwenMultiObjectiveTrialResult(
+            trial_number=4,
+            candidate_id="candidate-4",
+            params={"depth_layers": (20,)},
+            benchmark_score=0.0,
+            latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+            state="PRUNED",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            metrics={"search_space.duplicate_pruned": 1.0},
+        )
+
+        scored = _with_objective_scores(
+            QwenMultiObjectiveConfig(objective_priority_mode=OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY),
+            trial,
+            {"baseline.tinybenchmarks.composite_score": 0.80},
+        )
+
+        self.assertEqual(scored.objective_priority_mode, OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY)
+        self.assertEqual(scored.metrics["objective.quality_saturated"], 0.0)
+        self.assertIn("objective.quality_score", scored.metrics)
 
     def test_objective_priority_artifacts_metrics_and_markdown_are_written(self):
         trial = _with_objective_scores(
@@ -3673,7 +3721,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 trial_number=3,
                 candidate_id="candidate-3",
                 params={"depth_layers": (20,)},
-                benchmark_score=0.76,
+                benchmark_score=0.95,
                 latency_p95_seconds=0.50,
                 state="COMPLETE",
                 pareto_candidate=True,
