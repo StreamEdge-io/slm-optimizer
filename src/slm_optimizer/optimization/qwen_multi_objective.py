@@ -150,6 +150,12 @@ ADAPTIVE_SEARCH_WEIGHT_DEFAULT_DIMENSIONS = (
 )
 SEARCH_SPACE_EFFICIENCY_DUPLICATE_PRUNED_RATE_WARNING = 0.20
 SEARCH_SPACE_EFFICIENCY_MIN_CAPACITY_MULTIPLIER = 2.0
+OBJECTIVE_PRIORITY_MODE_PARETO = "pareto"
+OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY = "quality_saturated_latency"
+OBJECTIVE_PRIORITY_MODES = (
+    OBJECTIVE_PRIORITY_MODE_PARETO,
+    OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
+)
 
 
 @dataclass(frozen=True)
@@ -244,6 +250,10 @@ class QwenMultiObjectiveConfig:
     study_name: str = "qwen-multi-objective"
     optuna_storage_url: str | None = None
     use_optuna: bool = True
+    objective_priority_mode: str = OBJECTIVE_PRIORITY_MODE_PARETO
+    objective_quality_target_retention: float | None = None
+    objective_quality_weight: float = 1.0
+    objective_latency_weight: float = 1.0
     search_space: QwenMultiObjectiveSearchSpace = QwenMultiObjectiveSearchSpace()
     max_loss_regression: float = 0.05
     tinybenchmarks_tasks: tuple[str, ...] = DEFAULT_TINYBENCHMARK_TASKS
@@ -401,6 +411,11 @@ class QwenMultiObjectiveTrialResult:
     state: str
     pareto_candidate: bool
     materialization_policy: str
+    objective_quality_score: float | None = None
+    objective_latency_score: float | None = None
+    objective_quality_retention: float | None = None
+    objective_quality_saturated: bool = False
+    objective_priority_mode: str = OBJECTIVE_PRIORITY_MODE_PARETO
     finalist_candidate: bool = False
     search_gpu_device: str | None = None
     search_worker_index: int | None = None
@@ -433,6 +448,11 @@ class QwenMultiObjectiveTrialResult:
             "params": dict(self.params),
             "benchmark_score": self.benchmark_score,
             "latency_p95_seconds": self.latency_p95_seconds,
+            "objective_quality_score": self.objective_quality_score,
+            "objective_latency_score": self.objective_latency_score,
+            "objective_quality_retention": self.objective_quality_retention,
+            "objective_quality_saturated": self.objective_quality_saturated,
+            "objective_priority_mode": self.objective_priority_mode,
             "state": self.state,
             "pareto_candidate": self.pareto_candidate,
             "materialization_policy": self.materialization_policy,
@@ -526,6 +546,10 @@ class QwenMultiObjectiveReport:
     extra_quality_finalist_count: int
     latency_calibration_enabled: bool
     latency_calibration_count: int
+    objective_priority_mode: str = OBJECTIVE_PRIORITY_MODE_PARETO
+    objective_quality_target_retention: float | None = None
+    objective_quality_weight: float = 1.0
+    objective_latency_weight: float = 1.0
     finalist_selection_mode: str = FINALIST_SELECTION_QUALITY_FIRST
     latency_calibration_pct_gap_threshold: float = 2.0
     search_workers_per_gpu: int = 1
@@ -595,6 +619,10 @@ class QwenMultiObjectiveReport:
             "wall_clock_seconds": self.wall_clock_seconds,
             "materialization_policy": self.materialization_policy,
             "finalist_top_k": self.finalist_top_k,
+            "objective_priority_mode": self.objective_priority_mode,
+            "objective_quality_target_retention": self.objective_quality_target_retention,
+            "objective_quality_weight": self.objective_quality_weight,
+            "objective_latency_weight": self.objective_latency_weight,
             "finalist_selection_mode": self.finalist_selection_mode,
             "search_gpu_devices": list(self.search_gpu_devices),
             "search_parallelism": self.search_parallelism,
@@ -792,6 +820,7 @@ def run_qwen_multi_objective_optimization(
                     adaptive_reject_decision=decision if decision.action == "bias" else None,
                 )
             result = _annotate_search_space_metrics(result, deduped)
+            result = _with_objective_scores(run_config, result, baseline_metrics)
             trial_results.append(result)
             adaptive_reject_state.observe(result)
             adaptive_search_state.observe(result)
@@ -854,6 +883,10 @@ def run_qwen_multi_objective_optimization(
         wall_clock_seconds=wall_clock_seconds,
         materialization_policy=run_config.materialization_policy,
         finalist_top_k=run_config.finalist_top_k,
+        objective_priority_mode=run_config.objective_priority_mode,
+        objective_quality_target_retention=run_config.objective_quality_target_retention,
+        objective_quality_weight=run_config.objective_quality_weight,
+        objective_latency_weight=run_config.objective_latency_weight,
         finalist_selection_mode=run_config.finalist_selection_mode,
         search_gpu_devices=run_config.search_gpu_devices,
         search_parallelism=run_config.search_parallelism,
@@ -928,8 +961,8 @@ def _compute_pareto_front(trial_results: Sequence[QwenMultiObjectiveTrialResult]
             NASTrial(
                 number=result.trial_number,
                 params=dict(result.params),
-                benchmark_score=result.benchmark_score,
-                latency_p95=result.latency_p95_seconds,
+                benchmark_score=_trial_objective_quality_score(result),
+                latency_p95=_trial_objective_latency_score(result),
                 state=TrialState.COMPLETE if result.state == "COMPLETE" else TrialState.FAIL,
                 error=";".join(result.failure_modes) if result.failure_modes else None,
             )
@@ -937,6 +970,83 @@ def _compute_pareto_front(trial_results: Sequence[QwenMultiObjectiveTrialResult]
             if result.state == "COMPLETE"
         )
     )
+
+
+def _trial_objective_quality_score(result: QwenMultiObjectiveTrialResult) -> float:
+    if result.objective_quality_score is not None:
+        return float(result.objective_quality_score)
+    return float(result.benchmark_score)
+
+
+def _trial_objective_latency_score(result: QwenMultiObjectiveTrialResult) -> float:
+    if result.objective_latency_score is not None:
+        return float(result.objective_latency_score)
+    return float(result.latency_p95_seconds)
+
+
+def _with_objective_scores(
+    config: QwenMultiObjectiveConfig,
+    result: QwenMultiObjectiveTrialResult,
+    baseline_metrics: Mapping[str, float],
+) -> QwenMultiObjectiveTrialResult:
+    raw_quality = float(result.benchmark_score)
+    raw_latency = float(result.latency_p95_seconds)
+    quality_score = raw_quality
+    latency_score = raw_latency
+    retention = _objective_quality_retention(raw_quality, baseline_metrics)
+    saturated = False
+
+    if config.objective_priority_mode == OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY:
+        target_retention = config.objective_quality_target_retention
+        baseline_score = _baseline_objective_quality_score(baseline_metrics)
+        if target_retention is not None and baseline_score is not None:
+            quality_ceiling = baseline_score * float(target_retention)
+            saturated = raw_quality >= quality_ceiling
+            quality_score = min(raw_quality, quality_ceiling)
+        quality_score *= float(config.objective_quality_weight)
+        latency_score *= float(config.objective_latency_weight)
+
+    metrics = dict(result.metrics)
+    metrics.update(
+        {
+            "objective.raw_benchmark_score": raw_quality,
+            "objective.raw_latency_p95_seconds": raw_latency,
+            "objective.quality_score": float(quality_score),
+            "objective.latency_score": float(latency_score),
+            "objective.quality_weight": float(config.objective_quality_weight),
+            "objective.latency_weight": float(config.objective_latency_weight),
+            "objective.quality_saturated": 1.0 if saturated else 0.0,
+        }
+    )
+    if retention is not None:
+        metrics["objective.quality_retention"] = float(retention)
+    if config.objective_quality_target_retention is not None:
+        metrics["objective.quality_target_retention"] = float(config.objective_quality_target_retention)
+
+    return replace(
+        result,
+        objective_quality_score=float(quality_score),
+        objective_latency_score=float(latency_score),
+        objective_quality_retention=retention,
+        objective_quality_saturated=saturated,
+        objective_priority_mode=config.objective_priority_mode,
+        metrics=metrics,
+    )
+
+
+def _objective_quality_retention(raw_quality: float, baseline_metrics: Mapping[str, float]) -> float | None:
+    baseline_score = _baseline_objective_quality_score(baseline_metrics)
+    if baseline_score is None:
+        return None
+    return float(raw_quality) / baseline_score
+
+
+def _baseline_objective_quality_score(baseline_metrics: Mapping[str, float]) -> float | None:
+    for key in ("baseline.tinybenchmarks.composite_score", "baseline.objective.benchmark_score"):
+        score = _positive_float(baseline_metrics.get(key))
+        if score is not None:
+            return score
+    return None
 
 
 def _with_width_pruning_group_preflight(config: QwenMultiObjectiveConfig) -> QwenMultiObjectiveConfig:
@@ -6958,10 +7068,11 @@ def _run_optuna_trials(
             adaptive_reject_decision=decision if decision.action == "bias" else None,
         )
         result = _annotate_search_space_metrics(result, deduped)
+        result = _with_objective_scores(config, result, baseline_metrics)
         trial_results.append(result)
         adaptive_reject_state.observe(result)
         adaptive_search_state.observe(result)
-        return result.benchmark_score, result.latency_p95_seconds
+        return _trial_objective_quality_score(result), _trial_objective_latency_score(result)
 
     while _should_start_next_trial(config, start_monotonic, deadline_gate, len(trial_results), exhausted_search_space):
         study.optimize(objective, n_trials=1)
@@ -7135,11 +7246,12 @@ def _run_optuna_trials_parallel(
                 gpu_worker_slot_index=worker_slots[worker_index],
             )
             result = _annotate_search_space_metrics(result, deduped)
+            result = _with_objective_scores(config, result, baseline_metrics)
             _log_search_worker_assignment_to_mlflow(config, result)
             trial_results.append(result)
             adaptive_reject_state.observe(result)
             adaptive_search_state.observe(result)
-            study.tell(trial, values=(result.benchmark_score, result.latency_p95_seconds))
+            study.tell(trial, values=(_trial_objective_quality_score(result), _trial_objective_latency_score(result)))
             _maybe_materialize_checkpoint(
                 config,
                 trial_results,
@@ -7261,9 +7373,10 @@ def _mark_dead_search_workers(
             gpu_worker_slot_index=worker_slots[worker_index],
         )
         result = _annotate_search_space_metrics(result, deduped)
+        result = _with_objective_scores(config, result, baseline_metrics)
         _log_search_worker_assignment_to_mlflow(config, result)
         trial_results.append(result)
-        study.tell(trial, values=(result.benchmark_score, result.latency_p95_seconds))
+        study.tell(trial, values=(_trial_objective_quality_score(result), _trial_objective_latency_score(result)))
         in_flight.pop(trial_number, None)
         _maybe_materialize_checkpoint(
             config,
@@ -7741,6 +7854,36 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--study-name", default="qwen-multi-objective")
     parser.add_argument("--optuna-storage-url")
     parser.add_argument("--deterministic-smoke", action="store_true")
+    parser.add_argument(
+        "--objective-priority-mode",
+        choices=OBJECTIVE_PRIORITY_MODES,
+        default=os.environ.get("SLM_QWEN_OBJECTIVE_PRIORITY_MODE", OBJECTIVE_PRIORITY_MODE_PARETO),
+        help=(
+            "Objective transform used before returning values to Optuna/NSGA-II. "
+            "Default pareto preserves raw quality and latency."
+        ),
+    )
+    parser.add_argument(
+        "--objective-quality-target-retention",
+        type=float,
+        default=_parse_optional_float_env("SLM_QWEN_OBJECTIVE_QUALITY_TARGET_RETENTION"),
+        help=(
+            "Baseline-relative quality retention target used by quality_saturated_latency mode, "
+            "for example 0.85. Unset preserves raw quality."
+        ),
+    )
+    parser.add_argument(
+        "--objective-quality-weight",
+        type=float,
+        default=float(os.environ.get("SLM_QWEN_OBJECTIVE_QUALITY_WEIGHT", "1.0")),
+        help="Positive multiplier applied to the optimizer quality objective. Default: 1.0",
+    )
+    parser.add_argument(
+        "--objective-latency-weight",
+        type=float,
+        default=float(os.environ.get("SLM_QWEN_OBJECTIVE_LATENCY_WEIGHT", "1.0")),
+        help="Positive multiplier applied to the optimizer latency objective. Default: 1.0",
+    )
     parser.add_argument(
         "--max-loss-regression",
         type=float,
@@ -8281,6 +8424,10 @@ def main(argv: list[str] | None = None) -> int:
             study_name=args.study_name,
             optuna_storage_url=args.optuna_storage_url,
             use_optuna=not args.deterministic_smoke,
+            objective_priority_mode=args.objective_priority_mode,
+            objective_quality_target_retention=args.objective_quality_target_retention,
+            objective_quality_weight=args.objective_quality_weight,
+            objective_latency_weight=args.objective_latency_weight,
             max_loss_regression=args.max_loss_regression,
             search_space_efficiency_strict=args.strict_search_space_efficiency,
             search_space_efficiency_duplicate_pruned_rate_warning=(
@@ -8531,6 +8678,13 @@ def _parse_optional_int_env(name: str, *, default: int | None = None) -> int | N
     if value is None or not value.strip():
         return default
     return int(value)
+
+
+def _parse_optional_float_env(name: str, *, default: float | None = None) -> float | None:
+    value = os.environ.get(name)
+    if value is None or not value.strip():
+        return default
+    return float(value)
 
 
 def _parse_str_env(name: str, *, default: str) -> str:
@@ -8923,6 +9077,12 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "schema.version": "qwen-multi-objective-summary-v1",
         "optimizer.run_id": report.run_id,
         "materialization_policy": report.materialization_policy,
+        "objective_priority_mode": report.objective_priority_mode,
+        "objective_quality_target_retention": (
+            "" if report.objective_quality_target_retention is None else str(report.objective_quality_target_retention)
+        ),
+        "objective_quality_weight": str(report.objective_quality_weight),
+        "objective_latency_weight": str(report.objective_latency_weight),
         "latency_calibration_enabled": str(report.latency_calibration_enabled).lower(),
         "latency_calibration_count": str(report.latency_calibration_count),
         "latency_calibration_pct_gap_threshold": str(report.latency_calibration_pct_gap_threshold),
@@ -9121,6 +9281,12 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
             benchmark_equivalence.get("baseline_parallel_contract_mismatch_count", 0) or 0
         ),
         "summary.fail_hard_on_candidate_failures": float(report.fail_hard_on_candidate_failures),
+        "summary.objective_quality_weight": float(report.objective_quality_weight),
+        "summary.objective_latency_weight": float(report.objective_latency_weight),
+        "summary.objective_quality_target_retention": float(report.objective_quality_target_retention or 0.0),
+        "summary.objective_quality_saturated_trial_count": float(
+            sum(1 for trial in report.trials if trial.objective_quality_saturated)
+        ),
         "summary.pruned_count": float(report.pruned_count),
         "summary.unique_candidate_count": float(report.unique_candidate_count),
         "summary.duplicate_candidate_count": float(report.duplicate_candidate_count),
@@ -10284,6 +10450,10 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "min_duration_seconds": config.min_duration_seconds,
         "max_deadline_trials": config.max_deadline_trials,
         "materialization_policy": config.materialization_policy,
+        "objective_priority_mode": config.objective_priority_mode,
+        "objective_quality_target_retention": config.objective_quality_target_retention,
+        "objective_quality_weight": config.objective_quality_weight,
+        "objective_latency_weight": config.objective_latency_weight,
         "max_loss_regression": config.max_loss_regression,
         "finalist_top_k": config.finalist_top_k,
         "finalist_selection_mode": config.finalist_selection_mode,
@@ -10720,6 +10890,11 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "materialized",
                 "benchmark_score",
                 "latency_p95_seconds",
+                "objective_priority_mode",
+                "objective_quality_score",
+                "objective_latency_score",
+                "objective_quality_retention",
+                "objective_quality_saturated",
                 "depth_layers",
                 "width_keep_ratio",
                 "width_keep_ratio_source",
@@ -10810,6 +10985,11 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "materialized": trial.materialized,
                     "benchmark_score": trial.benchmark_score,
                     "latency_p95_seconds": trial.latency_p95_seconds,
+                    "objective_priority_mode": trial.objective_priority_mode,
+                    "objective_quality_score": _csv_optional_value(trial.objective_quality_score),
+                    "objective_latency_score": _csv_optional_value(trial.objective_latency_score),
+                    "objective_quality_retention": _csv_optional_value(trial.objective_quality_retention),
+                    "objective_quality_saturated": trial.objective_quality_saturated,
                     "depth_layers": ",".join(str(index) for index in _depth_layers_from_params(trial.params)),
                     "width_keep_ratio": trial.params.get("width_keep_ratio", ""),
                     "width_keep_ratio_source": trial.params.get("width_keep_ratio_source", ""),
@@ -10915,6 +11095,11 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
             "materialized": trial.materialized,
             "benchmark_score": trial.benchmark_score,
             "latency_p95_seconds": trial.latency_p95_seconds,
+            "objective_priority_mode": trial.objective_priority_mode,
+            "objective_quality_score": trial.objective_quality_score,
+            "objective_latency_score": trial.objective_latency_score,
+            "objective_quality_retention": trial.objective_quality_retention,
+            "objective_quality_saturated": trial.objective_quality_saturated,
             "depth_layers": list(_depth_layers_from_params(trial.params)),
             "width_keep_ratio": trial.params.get("width_keep_ratio"),
             "width_keep_ratio_source": trial.params.get("width_keep_ratio_source"),
@@ -12522,6 +12707,10 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             f"| search-space efficiency warning reasons | {_format_report_value(search_space_efficiency.get('warning_reasons'))} |",
             f"| finalist top-k / Pareto cap | {report.finalist_top_k}/{_format_report_value(report.pareto_finalist_top_k)} |",
             f"| finalist selection mode | {_format_report_value(report.finalist_selection_mode)} |",
+            f"| objective priority mode | {_format_report_value(report.objective_priority_mode)} |",
+            f"| objective quality target retention | {_format_report_value(report.objective_quality_target_retention)} |",
+            f"| objective quality weight | {_format_report_value(report.objective_quality_weight)} |",
+            f"| objective latency weight | {_format_report_value(report.objective_latency_weight)} |",
             f"| max loss regression | {_format_report_value(report.run_parameters.get('max_loss_regression'))} |",
             f"| KD mode / epochs | {report.kd_mode}/{report.kd_epochs} |",
             f"| search GPUs / parallelism | {','.join(report.search_gpu_devices)}/{report.search_parallelism} |",
@@ -12668,6 +12857,14 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("search_benchmark_max_new_tokens must be positive")
     if config.benchmark_torch_dtype not in BENCHMARK_TORCH_DTYPES:
         raise ValueError(f"benchmark_torch_dtype must be one of {', '.join(BENCHMARK_TORCH_DTYPES)}")
+    if config.objective_priority_mode not in OBJECTIVE_PRIORITY_MODES:
+        raise ValueError(f"objective_priority_mode must be one of {', '.join(OBJECTIVE_PRIORITY_MODES)}")
+    if config.objective_quality_target_retention is not None and config.objective_quality_target_retention <= 0.0:
+        raise ValueError("objective_quality_target_retention must be positive when set")
+    if config.objective_quality_weight <= 0.0:
+        raise ValueError("objective_quality_weight must be positive")
+    if config.objective_latency_weight <= 0.0:
+        raise ValueError("objective_latency_weight must be positive")
     if config.search_parallelism <= 0:
         raise ValueError("search_parallelism must be positive")
     if config.search_workers_per_gpu <= 0:
@@ -13436,6 +13633,27 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_finalists Qwen optimizer finalist candidates.",
         "# TYPE slm_qwen_optimizer_finalists gauge",
         f"slm_qwen_optimizer_finalists {summary_metrics['summary.finalist_count']}",
+        "# HELP slm_qwen_optimizer_objective_priority_mode Optimizer objective priority mode label.",
+        "# TYPE slm_qwen_optimizer_objective_priority_mode gauge",
+        *[
+            (
+                f'slm_qwen_optimizer_objective_priority_mode{{mode="{_prometheus_label_value(mode)}"}} '
+                f"{1.0 if report.objective_priority_mode == mode else 0.0}"
+            )
+            for mode in OBJECTIVE_PRIORITY_MODES
+        ],
+        "# HELP slm_qwen_optimizer_objective_quality_weight Configured optimizer quality objective weight.",
+        "# TYPE slm_qwen_optimizer_objective_quality_weight gauge",
+        f"slm_qwen_optimizer_objective_quality_weight {summary_metrics['summary.objective_quality_weight']}",
+        "# HELP slm_qwen_optimizer_objective_latency_weight Configured optimizer latency objective weight.",
+        "# TYPE slm_qwen_optimizer_objective_latency_weight gauge",
+        f"slm_qwen_optimizer_objective_latency_weight {summary_metrics['summary.objective_latency_weight']}",
+        "# HELP slm_qwen_optimizer_objective_quality_target_retention Configured quality retention target for objective saturation.",
+        "# TYPE slm_qwen_optimizer_objective_quality_target_retention gauge",
+        f"slm_qwen_optimizer_objective_quality_target_retention {summary_metrics['summary.objective_quality_target_retention']}",
+        "# HELP slm_qwen_optimizer_objective_quality_saturated_trials Completed trials whose quality objective was saturated.",
+        "# TYPE slm_qwen_optimizer_objective_quality_saturated_trials gauge",
+        f"slm_qwen_optimizer_objective_quality_saturated_trials {summary_metrics['summary.objective_quality_saturated_trial_count']}",
         "# HELP slm_qwen_optimizer_materialized Qwen optimizer materialized candidates.",
         "# TYPE slm_qwen_optimizer_materialized gauge",
         f"slm_qwen_optimizer_materialized {summary_metrics['summary.materialized_count']}",

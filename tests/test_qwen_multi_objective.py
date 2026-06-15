@@ -30,6 +30,8 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     KD_OPTIMIZER_SGD,
     MATERIALIZATION_POLICY_LEAN,
     MATERIALIZATION_POLICY_PER_TRIAL,
+    OBJECTIVE_PRIORITY_MODE_PARETO,
+    OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
     WIDTH_MATERIALIZATION_POLICY_HF_STRUCTURAL,
     WIDTH_MATERIALIZATION_POLICY_SEARCH_SAFE,
     WIDTH_GROUP_SEARCH_MODE_PREFILTERED_CATEGORICAL_BUNDLES,
@@ -103,6 +105,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _categorical_width_recipe_bundle_catalog,
     _width_recipe_bundle_catalog_summary,
     _width_search_parameters,
+    _with_objective_scores,
     _validate_categorical_width_recipe_contexts,
     _parse_optional_int_env,
     _parse_str_env,
@@ -3599,6 +3602,124 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn('slm_qwen_optimizer_latency_calibration_health_status{status="strong"} 1.0', prometheus)
         self.assertIn("slm_qwen_optimizer_latency_calibration_min_r_squared 0.25", prometheus)
 
+    def test_objective_priority_default_preserves_raw_objective_values(self):
+        trial = QwenMultiObjectiveTrialResult(
+            trial_number=1,
+            candidate_id="candidate-1",
+            params={"depth_layers": (20,)},
+            benchmark_score=0.72,
+            latency_p95_seconds=0.42,
+            state="COMPLETE",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+        )
+
+        scored = _with_objective_scores(
+            QwenMultiObjectiveConfig(),
+            trial,
+            {"baseline.tinybenchmarks.composite_score": 0.80},
+        )
+
+        self.assertEqual(scored.objective_priority_mode, OBJECTIVE_PRIORITY_MODE_PARETO)
+        self.assertAlmostEqual(scored.objective_quality_score, 0.72)
+        self.assertAlmostEqual(scored.objective_latency_score, 0.42)
+        self.assertAlmostEqual(scored.objective_quality_retention, 0.9)
+        self.assertFalse(scored.objective_quality_saturated)
+        self.assertAlmostEqual(scored.metrics["objective.raw_benchmark_score"], 0.72)
+        self.assertAlmostEqual(scored.metrics["objective.raw_latency_p95_seconds"], 0.42)
+
+    def test_objective_priority_quality_saturation_applies_target_and_weights(self):
+        trial = QwenMultiObjectiveTrialResult(
+            trial_number=2,
+            candidate_id="candidate-2",
+            params={"depth_layers": (20,)},
+            benchmark_score=0.76,
+            latency_p95_seconds=0.50,
+            state="COMPLETE",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+        )
+        config = QwenMultiObjectiveConfig(
+            objective_priority_mode=OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
+            objective_quality_target_retention=0.85,
+            objective_quality_weight=1.5,
+            objective_latency_weight=2.0,
+        )
+
+        scored = _with_objective_scores(
+            config,
+            trial,
+            {"baseline.tinybenchmarks.composite_score": 0.80},
+        )
+
+        self.assertEqual(scored.objective_priority_mode, OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY)
+        self.assertAlmostEqual(scored.objective_quality_retention, 0.95)
+        self.assertTrue(scored.objective_quality_saturated)
+        self.assertAlmostEqual(scored.objective_quality_score, 0.80 * 0.85 * 1.5)
+        self.assertAlmostEqual(scored.objective_latency_score, 1.0)
+        self.assertAlmostEqual(scored.metrics["objective.quality_target_retention"], 0.85)
+        self.assertEqual(scored.metrics["objective.quality_saturated"], 1.0)
+
+    def test_objective_priority_artifacts_metrics_and_markdown_are_written(self):
+        trial = _with_objective_scores(
+            QwenMultiObjectiveConfig(
+                objective_priority_mode=OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
+                objective_quality_target_retention=0.85,
+                objective_quality_weight=1.25,
+                objective_latency_weight=2.0,
+            ),
+            QwenMultiObjectiveTrialResult(
+                trial_number=3,
+                candidate_id="candidate-3",
+                params={"depth_layers": (20,)},
+                benchmark_score=0.76,
+                latency_p95_seconds=0.50,
+                state="COMPLETE",
+                pareto_candidate=True,
+                materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            ),
+            {"baseline.tinybenchmarks.composite_score": 0.80},
+        )
+        report = qwen_report_with_trials(
+            [trial],
+            objective_priority_mode=OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
+            objective_quality_target_retention=0.85,
+            objective_quality_weight=1.25,
+            objective_latency_weight=2.0,
+            baseline_metrics={"baseline.tinybenchmarks.composite_score": 0.80},
+            run_parameters={
+                "objective_priority_mode": OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
+                "objective_quality_target_retention": 0.85,
+                "objective_quality_weight": 1.25,
+                "objective_latency_weight": 2.0,
+            },
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            _write_reports(output_dir, report, ())
+            final_report = json.loads((output_dir / "qwen-multi-objective-report.json").read_text(encoding="utf-8"))
+            trials_csv = (output_dir / "qwen-multi-objective-trials.csv").read_text(encoding="utf-8")
+            tradeoff = json.loads((output_dir / "qwen-ranked-tradeoff-table.json").read_text(encoding="utf-8"))
+            summary_md = (output_dir / "qwen-finalist-summary.md").read_text(encoding="utf-8")
+            metrics = _mlflow_summary_metrics(output_dir, report)
+            params = _mlflow_summary_params(report)
+            prometheus = _prometheus_metrics(output_dir, report)
+
+        self.assertEqual(final_report["objective_priority_mode"], OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY)
+        self.assertEqual(final_report["objective_quality_target_retention"], 0.85)
+        self.assertIn("objective_quality_score", trials_csv)
+        self.assertIn("objective_latency_score", trials_csv)
+        self.assertEqual(tradeoff[0]["objective_priority_mode"], OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY)
+        self.assertAlmostEqual(tradeoff[0]["objective_latency_score"], 1.0)
+        self.assertIn("| objective priority mode | quality_saturated_latency |", summary_md)
+        self.assertEqual(params["objective_priority_mode"], OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY)
+        self.assertEqual(params["objective_quality_weight"], "1.25")
+        self.assertAlmostEqual(metrics["summary.objective_latency_weight"], 2.0)
+        self.assertAlmostEqual(metrics["summary.objective_quality_saturated_trial_count"], 1.0)
+        self.assertIn('slm_qwen_optimizer_objective_priority_mode{mode="quality_saturated_latency"} 1.0', prometheus)
+        self.assertIn("slm_qwen_optimizer_objective_latency_weight 2.0", prometheus)
+
     def test_checkpoint_materialization_runs_periodically_and_prunes_old_local_artifacts(self):
         quality_results = [fake_quality_report(loss_regression) for loss_regression in (0.01, 0.02, 0.03)]
         materialization_dirs = []
@@ -6249,6 +6370,26 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.search_workers_per_gpu, 2)
         self.assertEqual(config.max_loss_regression, 0.10)
         self.assertEqual(config.finalist_selection_mode, FINALIST_SELECTION_THROUGHPUT_FIRST)
+
+    def test_cli_accepts_objective_priority_settings_from_environment(self):
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "SLM_QWEN_OBJECTIVE_PRIORITY_MODE": OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
+                "SLM_QWEN_OBJECTIVE_QUALITY_TARGET_RETENTION": "0.85",
+                "SLM_QWEN_OBJECTIVE_QUALITY_WEIGHT": "1.25",
+                "SLM_QWEN_OBJECTIVE_LATENCY_WEIGHT": "2.0",
+            },
+        ), mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(["--run-id", "objective-priority", "--deterministic-smoke"])
+
+        self.assertEqual(exit_code, 0)
+        config = run_mock.call_args.args[0]
+        self.assertEqual(config.objective_priority_mode, OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY)
+        self.assertAlmostEqual(config.objective_quality_target_retention, 0.85)
+        self.assertAlmostEqual(config.objective_quality_weight, 1.25)
+        self.assertAlmostEqual(config.objective_latency_weight, 2.0)
 
     def test_cli_accepts_prefiltered_categorical_bundle_settings_from_environment(self):
         with mock.patch.dict(

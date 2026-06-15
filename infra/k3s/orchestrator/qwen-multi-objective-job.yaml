@@ -163,6 +163,10 @@ spec:
               if [[ -n "${SLM_QWEN_DEPTH_LAYER_COUNTS:-}" ]]; then
                 depth_args+=(--depth-layer-counts "$SLM_QWEN_DEPTH_LAYER_COUNTS")
               fi
+              objective_args=()
+              if [[ -n "${SLM_QWEN_OBJECTIVE_QUALITY_TARGET_RETENTION:-}" ]]; then
+                objective_args+=(--objective-quality-target-retention "$SLM_QWEN_OBJECTIVE_QUALITY_TARGET_RETENTION")
+              fi
               deadline_args=()
               if [[ -n "${SLM_QWEN_RUN_UNTIL:-}" ]]; then
                 deadline_args+=(--run-until "$SLM_QWEN_RUN_UNTIL")
@@ -233,6 +237,9 @@ spec:
                 --baseline-max-parallelism "$SLM_QWEN_BASELINE_MAX_PARALLELISM" \
                 --benchmark-max-parallelism "$SLM_QWEN_BENCHMARK_MAX_PARALLELISM" \
                 --materialization-policy "$SLM_QWEN_MATERIALIZATION_POLICY" \
+                --objective-priority-mode "$SLM_QWEN_OBJECTIVE_PRIORITY_MODE" \
+                --objective-quality-weight "$SLM_QWEN_OBJECTIVE_QUALITY_WEIGHT" \
+                --objective-latency-weight "$SLM_QWEN_OBJECTIVE_LATENCY_WEIGHT" \
                 --max-loss-regression "$SLM_QWEN_MAX_LOSS_REGRESSION" \
                 --kd-mode "$SLM_QWEN_KD_MODE" \
                 --kd-epochs "$SLM_QWEN_KD_EPOCHS" \
@@ -268,6 +275,7 @@ spec:
                 "${adaptive_search_weight_args[@]}" \
                 "${width_group_args[@]}" \
                 "${depth_args[@]}" \
+                "${objective_args[@]}" \
                 "${deadline_args[@]}"
 
               echo "Qwen multi-objective report: $SLM_QWEN_MULTI_ROOT/qwen-multi-objective-report.json"
@@ -304,6 +312,14 @@ spec:
               value: "__STUDY__"
             - name: SLM_QWEN_MULTI_TRIALS
               value: "__TRIAL_COUNT__"
+            - name: SLM_QWEN_OBJECTIVE_PRIORITY_MODE
+              value: "__OBJECTIVE_PRIORITY_MODE__"
+            - name: SLM_QWEN_OBJECTIVE_QUALITY_TARGET_RETENTION
+              value: "__OBJECTIVE_QUALITY_TARGET_RETENTION__"
+            - name: SLM_QWEN_OBJECTIVE_QUALITY_WEIGHT
+              value: "__OBJECTIVE_QUALITY_WEIGHT__"
+            - name: SLM_QWEN_OBJECTIVE_LATENCY_WEIGHT
+              value: "__OBJECTIVE_LATENCY_WEIGHT__"
             - name: SLM_QWEN_TINYBENCH_TASKS
               value: "__TINYBENCH_TASKS__"
             - name: SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS
