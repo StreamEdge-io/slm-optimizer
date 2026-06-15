@@ -114,6 +114,8 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _rank_trials,
     _record_qwen_recipe,
     _resolve_replay_source_report,
+    _ReplaySourceReport,
+    _replay_source_output_dir,
     _result_with_adaptive_reject_decision,
     _pruning_intervention_summary_with_channel_counts,
     _structured_width_budget,
@@ -3647,6 +3649,27 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         self.assertEqual(resolved.source_type, "job_dir")
         self.assertEqual(resolved.report_path.name, "qwen-multi-objective-report.json")
+
+    def test_replay_source_output_dir_honors_resolved_mlflow_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            job_dir = root / "stale-job"
+            job_dir.mkdir()
+            mlflow_report = root / "replay" / "replay-source" / "mlflow" / "qwen-multi-objective-report.json"
+            mlflow_report.parent.mkdir(parents=True)
+            mlflow_report.write_text("{}", encoding="utf-8")
+
+            source_output_dir = _replay_source_output_dir(
+                QwenReplayConfig(
+                    enabled=True,
+                    source_priority=REPLAY_SOURCE_PRIORITY_MLFLOW_THEN_JOB_DIR,
+                    source_job_dir=job_dir,
+                    source_mlflow_run_id="source-run",
+                ),
+                _ReplaySourceReport(report_path=mlflow_report, source_type="mlflow"),
+            )
+
+        self.assertIsNone(source_output_dir)
 
     def test_replay_explicit_selection_validates_completed_trials(self):
         complete = QwenMultiObjectiveTrialResult(
