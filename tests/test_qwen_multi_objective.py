@@ -5077,6 +5077,11 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 state="COMPLETE",
                 pareto_candidate=True,
                 materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                objective_quality_score=0.82,
+                objective_latency_score=0.4,
+                objective_quality_retention=0.91,
+                objective_quality_saturated=True,
+                objective_priority_mode=OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
                 metrics={"quality.proxy_score": 0.9},
             ),
             QwenMultiObjectiveTrialResult(
@@ -5088,6 +5093,11 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 state="COMPLETE",
                 pareto_candidate=True,
                 materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                objective_quality_score=0.8,
+                objective_latency_score=0.6,
+                objective_quality_retention=0.89,
+                objective_quality_saturated=False,
+                objective_priority_mode=OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
                 metrics={"quality.proxy_score": 0.85},
             ),
             QwenMultiObjectiveTrialResult(
@@ -5099,6 +5109,11 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 state="COMPLETE",
                 pareto_candidate=False,
                 materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                objective_quality_score=0.77,
+                objective_latency_score=0.3,
+                objective_quality_retention=0.86,
+                objective_quality_saturated=True,
+                objective_priority_mode=OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
                 metrics={"quality.proxy_score": 0.8, "search.tokens_per_second": 200.0},
             ),
         ]
@@ -5114,10 +5129,25 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         self.assertEqual(by_trial[0].finalist_selection_reason, "pareto")
         self.assertEqual(by_trial[0].finalist_selection_mode, FINALIST_SELECTION_THROUGHPUT_FIRST)
+        self.assertEqual(by_trial[0].objective_priority_mode, OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY)
+        self.assertAlmostEqual(by_trial[0].objective_quality_score, 0.82)
+        self.assertAlmostEqual(by_trial[0].objective_latency_score, 0.4)
+        self.assertAlmostEqual(by_trial[0].objective_quality_retention, 0.91)
+        self.assertTrue(by_trial[0].objective_quality_saturated)
         self.assertEqual(by_trial[1].finalist_selection_reason, "pareto_skipped")
         self.assertEqual(by_trial[1].finalist_selection_mode, "")
+        self.assertEqual(by_trial[1].objective_priority_mode, OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY)
+        self.assertAlmostEqual(by_trial[1].objective_quality_score, 0.8)
+        self.assertAlmostEqual(by_trial[1].objective_latency_score, 0.6)
+        self.assertAlmostEqual(by_trial[1].objective_quality_retention, 0.89)
+        self.assertFalse(by_trial[1].objective_quality_saturated)
         self.assertEqual(by_trial[2].finalist_selection_reason, "top_k_throughput_first")
         self.assertEqual(by_trial[2].finalist_selection_mode, FINALIST_SELECTION_THROUGHPUT_FIRST)
+        self.assertEqual(by_trial[2].objective_priority_mode, OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY)
+        self.assertAlmostEqual(by_trial[2].objective_quality_score, 0.77)
+        self.assertAlmostEqual(by_trial[2].objective_latency_score, 0.3)
+        self.assertAlmostEqual(by_trial[2].objective_quality_retention, 0.86)
+        self.assertTrue(by_trial[2].objective_quality_saturated)
 
     def test_cli_materialization_policy_defaults_from_environment(self):
         with mock.patch.dict("os.environ", {"SLM_QWEN_MATERIALIZATION_POLICY": MATERIALIZATION_POLICY_PER_TRIAL}), mock.patch(
