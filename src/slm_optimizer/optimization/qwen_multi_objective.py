@@ -123,6 +123,8 @@ ARCHITECTURE_DESCRIPTOR_VERSION = "qwen-architecture-changes-v1"
 WIDTH_MASK_SEED_DESCRIPTOR_VERSION = "qwen-width-mask-seed-v1"
 BENCHMARK_WORKER_REQUEST_SCHEMA_VERSION = "qwen-benchmark-worker-request-v1"
 BENCHMARK_WORKER_RESULT_SCHEMA_VERSION = "qwen-benchmark-worker-result-v1"
+MATERIALIZATION_WORKER_REQUEST_SCHEMA_VERSION = "qwen-materialization-worker-request-v1"
+MATERIALIZATION_WORKER_RESULT_SCHEMA_VERSION = "qwen-materialization-worker-result-v1"
 BASELINE_WORKER_REQUEST_SCHEMA_VERSION = "qwen-baseline-worker-request-v1"
 BASELINE_WORKER_RESULT_SCHEMA_VERSION = "qwen-baseline-worker-result-v1"
 SUCCESSFUL_OPTIMIZER_STOP_REASONS = frozenset(
@@ -279,6 +281,8 @@ class QwenMultiObjectiveConfig:
     search_workers_per_gpu: int = 1
     benchmark_gpu_devices: tuple[str, ...] = ()
     benchmark_max_parallelism: int = 1
+    finalist_materialization_parallelism: int = 1
+    kd_gpu_devices: tuple[str, ...] = ()
     finalist_top_k: int = 3
     finalist_selection_mode: str = FINALIST_SELECTION_QUALITY_FIRST
     pareto_finalist_top_k: int | None = None
@@ -554,6 +558,8 @@ class QwenMultiObjectiveReport:
     latency_calibration_count: int
     finalist_selection_mode: str = FINALIST_SELECTION_QUALITY_FIRST
     latency_calibration_pct_gap_threshold: float = 2.0
+    finalist_materialization_parallelism: int = 1
+    kd_gpu_devices: tuple[str, ...] = ()
     search_workers_per_gpu: int = 1
     checkpoint_materialization_enabled: bool = False
     checkpoint_interval_trials: int = 0
@@ -650,6 +656,8 @@ class QwenMultiObjectiveReport:
             "baseline_max_parallelism": self.baseline_max_parallelism,
             "benchmark_gpu_devices": list(self.benchmark_gpu_devices),
             "benchmark_max_parallelism": self.benchmark_max_parallelism,
+            "finalist_materialization_parallelism": self.finalist_materialization_parallelism,
+            "kd_gpu_devices": list(self.kd_gpu_devices),
             "pareto_finalist_top_k": self.pareto_finalist_top_k,
             "kd_mode": self.kd_mode,
             "kd_epochs": self.kd_epochs,
@@ -890,6 +898,8 @@ def run_qwen_multi_objective_optimization(
         baseline_max_parallelism=run_config.baseline_max_parallelism,
         benchmark_gpu_devices=run_config.benchmark_gpu_devices,
         benchmark_max_parallelism=run_config.benchmark_max_parallelism,
+        finalist_materialization_parallelism=run_config.finalist_materialization_parallelism,
+        kd_gpu_devices=run_config.kd_gpu_devices,
         pareto_finalist_top_k=run_config.pareto_finalist_top_k,
         kd_mode=run_config.kd_mode,
         kd_epochs=run_config.kd_epochs,
@@ -1012,12 +1022,18 @@ def run_qwen_multi_objective_replay(
         replay_config_effective,
         finalist_count=len(selected_numbers),
     )
+    replay_source_output_dir = _replay_source_output_dir(replay_config, source)
+    if replay_source_output_dir is None and source.source_type == "mlflow":
+        replay_source_output_dir = _download_replay_trial_quality_artifacts_from_mlflow(
+            replay_config_effective,
+            replay_ranked,
+        )
     replay_ranked = _materialize_lean_finalists(
         replay_config_effective,
         replay_ranked,
         tinybenchmarks_runner,
         baseline_metrics,
-        source_output_dir=_replay_source_output_dir(replay_config, source),
+        source_output_dir=replay_source_output_dir,
     )
     _emit_optimizer_stage(
         "replay_materialization",
@@ -1195,6 +1211,53 @@ def _download_replay_report_from_mlflow(config: QwenMultiObjectiveConfig, run_id
         dst_path=str(dst),
     )
     return Path(downloaded)
+
+
+def _download_replay_trial_quality_artifacts_from_mlflow(
+    config: QwenMultiObjectiveConfig,
+    ranked: Sequence[QwenMultiObjectiveTrialResult],
+) -> Path:
+    try:
+        import mlflow
+    except ImportError as exc:  # pragma: no cover - optional dependency surface
+        raise RuntimeError("install tracking optional dependencies to load replay trial artifacts from MLflow") from exc
+    if config.mlflow_tracking_uri:
+        mlflow.set_tracking_uri(config.mlflow_tracking_uri)
+    source_output_dir = config.output_dir / "replay-source" / "mlflow-trials"
+    missing: list[str] = []
+    sample_numbers = _latency_calibration_sample_numbers(ranked, config.latency_calibration_count)
+    for result in ranked:
+        should_materialize = result.finalist_candidate or (
+            config.latency_calibration_enabled and result.trial_number in sample_numbers
+        )
+        if not should_materialize or result.state != "COMPLETE":
+            continue
+        if not result.mlflow_run_id:
+            missing.append(f"trial-{result.trial_number:04d}:missing_mlflow_run_id")
+            continue
+        quality_dir = source_output_dir / f"trial-{result.trial_number:04d}" / "quality"
+        quality_dir.mkdir(parents=True, exist_ok=True)
+        artifact_root = f"qwen-candidates/{result.candidate_id}"
+        try:
+            mlflow.artifacts.download_artifacts(
+                run_id=result.mlflow_run_id,
+                artifact_path=f"{artifact_root}/qwen-quality-search-report.json",
+                dst_path=str(quality_dir),
+            )
+        except Exception as exc:
+            missing.append(f"trial-{result.trial_number:04d}:qwen-quality-search-report.json:{exc}")
+            continue
+        try:
+            mlflow.artifacts.download_artifacts(
+                run_id=result.mlflow_run_id,
+                artifact_path=f"{artifact_root}/qwen-width-pruning-group-map.json",
+                dst_path=str(quality_dir),
+            )
+        except Exception:
+            pass
+    if missing:
+        raise RuntimeError("unable to download replay trial quality artifacts from MLflow: " + "; ".join(missing))
+    return source_output_dir
 
 
 def _replay_source_output_dir(replay_config: QwenReplayConfig, source: _ReplaySourceReport) -> Path | None:
@@ -2136,6 +2199,25 @@ def _ensure_quality_report_width_group_map(config: QwenMultiObjectiveConfig, qua
     shutil.copyfile(source, target)
 
 
+def _prepare_replay_quality_dir(
+    config: QwenMultiObjectiveConfig,
+    result: QwenMultiObjectiveTrialResult,
+    source_output_dir: Path,
+) -> Path:
+    source_quality_dir = source_output_dir / f"trial-{result.trial_number:04d}" / "quality"
+    target_quality_dir = config.output_dir / f"trial-{result.trial_number:04d}" / "quality"
+    for name in ("qwen-quality-search-report.json", "qwen-width-pruning-group-map.json"):
+        source = source_quality_dir / name
+        if not source.exists():
+            continue
+        target = target_quality_dir / name
+        if target.exists() and source.read_bytes() == target.read_bytes():
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    return target_quality_dir
+
+
 def _rank_trials(
     trial_results: Sequence[QwenMultiObjectiveTrialResult],
     pareto_numbers: set[int],
@@ -2338,6 +2420,7 @@ def run_qwen_multi_objective_trial(
                 "COMPLETE",
                 adaptive_reject_decision,
             )
+            _ensure_quality_report_width_group_map(config, quality_dir)
             mlflow_run_id = _log_trial_to_mlflow(
                 config,
                 candidate_id,
@@ -2345,6 +2428,7 @@ def run_qwen_multi_objective_trial(
                 metrics,
                 artifact_uri,
                 (),
+                artifact_paths=(quality_dir,),
                 architecture=architecture,
                 trial_number=trial_number,
             )
@@ -2568,17 +2652,24 @@ def _materialize_lean_finalists(
         index = len(calibrated)
         calibrated.append(None)
         work.append((index, result, result.finalist_candidate))
-    benchmark_ready: list[tuple[int, QwenMultiObjectiveTrialResult, bool]] = []
-    for index, result, retain_artifact in work:
-        materialized = _materialize_lean_calibration_candidate(
+    if _use_parallel_finalist_materialization(config, tinybenchmarks_runner, len(work)):
+        materialized_results = _materialize_lean_finalists_parallel(
             config,
-            result,
-            tinybenchmarks_runner,
-            retain_artifact=retain_artifact,
-            baseline_metrics=baseline_metrics,
-            skip_benchmark=True,
+            work,
+            baseline_metrics,
             source_output_dir=source_output_dir,
         )
+    else:
+        materialized_results = _materialize_lean_finalists_serial(
+            config,
+            work,
+            tinybenchmarks_runner,
+            baseline_metrics=baseline_metrics,
+            source_output_dir=source_output_dir,
+        )
+    benchmark_ready: list[tuple[int, QwenMultiObjectiveTrialResult, bool]] = []
+    for index, _, retain_artifact in work:
+        materialized = materialized_results[index]
         if materialized.state != "COMPLETE":
             calibrated[index] = materialized
             continue
@@ -2600,6 +2691,49 @@ def _materialize_lean_finalists(
                 baseline_metrics=baseline_metrics,
             )
     return _add_latency_calibration_metrics(tuple(result for result in calibrated if result is not None), enabled=config.latency_calibration_enabled)
+
+
+def _use_parallel_finalist_materialization(
+    config: QwenMultiObjectiveConfig,
+    tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
+    candidate_count: int,
+) -> bool:
+    return bool(
+        candidate_count > 1
+        and _effective_finalist_materialization_parallelism(config, candidate_count) > 1
+        and tinybenchmarks_runner is run_tinybenchmarks
+    )
+
+
+def _materialize_lean_finalists_serial(
+    config: QwenMultiObjectiveConfig,
+    work: Sequence[tuple[int, QwenMultiObjectiveTrialResult, bool]],
+    tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
+    baseline_metrics: Mapping[str, float],
+    source_output_dir: Path | None = None,
+) -> dict[int, QwenMultiObjectiveTrialResult]:
+    previous = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if config.kd_gpu_devices:
+        os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(config.kd_gpu_devices)
+    try:
+        return {
+            index: _materialize_lean_calibration_candidate(
+                config,
+                result,
+                tinybenchmarks_runner,
+                retain_artifact=retain_artifact,
+                baseline_metrics=baseline_metrics,
+                skip_benchmark=True,
+                source_output_dir=source_output_dir,
+            )
+            for index, result, retain_artifact in work
+        }
+    finally:
+        if config.kd_gpu_devices:
+            if previous is None:
+                os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            else:
+                os.environ["CUDA_VISIBLE_DEVICES"] = previous
 
 
 def _use_parallel_benchmarking(
@@ -2690,6 +2824,12 @@ def _effective_benchmark_parallelism(config: QwenMultiObjectiveConfig, candidate
     return max(1, min(config.benchmark_max_parallelism, len(config.benchmark_gpu_devices), candidate_count))
 
 
+def _effective_finalist_materialization_parallelism(config: QwenMultiObjectiveConfig, candidate_count: int) -> int:
+    if candidate_count <= 0:
+        return 0
+    return max(1, min(config.finalist_materialization_parallelism, candidate_count))
+
+
 def _effective_baseline_parallelism(config: QwenMultiObjectiveConfig) -> int:
     if not config.baseline_gpu_devices:
         return 1
@@ -2701,6 +2841,68 @@ def _use_parallel_baseline(
     tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
 ) -> bool:
     return bool(_effective_baseline_parallelism(config) > 1 and tinybenchmarks_runner is run_tinybenchmarks)
+
+
+def _materialize_lean_finalists_parallel(
+    config: QwenMultiObjectiveConfig,
+    work: Sequence[tuple[int, QwenMultiObjectiveTrialResult, bool]],
+    baseline_metrics: Mapping[str, float],
+    source_output_dir: Path | None = None,
+) -> dict[int, QwenMultiObjectiveTrialResult]:
+    results: dict[int, QwenMultiObjectiveTrialResult] = {}
+    worker_count = _effective_finalist_materialization_parallelism(config, len(work))
+    batches: list[list[tuple[int, QwenMultiObjectiveTrialResult, bool]]] = [[] for _ in range(worker_count)]
+    for offset, item in enumerate(work):
+        batches[offset % worker_count].append(item)
+    workers = [
+        _launch_materialization_worker_subprocess(
+            config,
+            batch,
+            dict(baseline_metrics),
+            worker_index,
+            worker_count,
+            source_output_dir=source_output_dir,
+        )
+        for worker_index, batch in enumerate(batches)
+        if batch
+    ]
+    for worker in workers:
+        return_code = worker["process"].wait()
+        batch = worker["batch"]
+        worker_index = int(worker["worker_index"])
+        worker_log_path = Path(worker["worker_log_path"])
+        result_path = Path(worker["result_path"])
+        if return_code == 0 and result_path.exists():
+            try:
+                payload = json.loads(result_path.read_text(encoding="utf-8"))
+                worker_results = _materialization_worker_results_from_payload(payload)
+                missing_indexes = [index for index, _, _ in batch if index not in worker_results]
+                if not missing_indexes:
+                    results.update(worker_results)
+                    continue
+                failure_exc = RuntimeError(f"materialization_worker_result_missing_indexes:{missing_indexes}")
+            except Exception as exc:
+                failure_exc = RuntimeError(f"materialization_worker_result_read_failed: {exc}")
+        else:
+            if return_code == 0:
+                failure_exc = RuntimeError("materialization_worker_result_missing")
+            elif return_code < 0:
+                failure_exc = RuntimeError(f"materialization_worker_signal:{-return_code}")
+            else:
+                failure_exc = RuntimeError(f"materialization_worker_exit_code:{return_code}")
+        for index, result, retain_artifact in batch:
+            if not retain_artifact:
+                _cleanup_materialized_lean_candidate(config, result, retain_artifact=retain_artifact)
+            results[index] = _materialization_worker_failure_result(
+                config,
+                result,
+                worker_index,
+                failure_exc,
+                worker_log_path,
+                batch,
+                failure_metadata=_benchmark_worker_failure_metadata(worker, return_code),
+            )
+    return results
 
 
 def _materialize_lean_calibration_candidates_parallel(
@@ -2770,6 +2972,72 @@ def _cleanup_materialized_lean_candidate(
     stage_name = stage or "calibration"
     trial_root = config.output_dir / f"trial-{result.trial_number:04d}"
     shutil.rmtree(trial_root / f"{stage_name}-materialization", ignore_errors=True)
+
+
+def _launch_materialization_worker_subprocess(
+    config: QwenMultiObjectiveConfig,
+    batch: Sequence[tuple[int, QwenMultiObjectiveTrialResult, bool]],
+    baseline_metrics: Mapping[str, float],
+    worker_index: int,
+    worker_count: int,
+    source_output_dir: Path | None = None,
+) -> dict[str, object]:
+    worker_dir = config.output_dir / "materialization-worker-subprocesses"
+    request_dir = worker_dir / "requests"
+    result_dir = worker_dir / "results"
+    stdout_dir = worker_dir / "stdout"
+    stderr_dir = worker_dir / "stderr"
+    for directory in (request_dir, result_dir, stdout_dir, stderr_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+    token = _safe_evidence_token(str(worker_index))
+    request_path = request_dir / f"worker-{token}.json"
+    result_path = result_dir / f"worker-{token}.json"
+    stdout_path = stdout_dir / f"worker-{token}.log"
+    stderr_path = stderr_dir / f"worker-{token}.log"
+    worker_log_path = _materialization_worker_log_path(config, worker_index)
+    request_payload = _materialization_worker_request_payload(
+        config,
+        batch,
+        baseline_metrics,
+        worker_index,
+        worker_count,
+        source_output_dir=source_output_dir,
+    )
+    request_path.write_text(json.dumps(request_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    env = os.environ.copy()
+    env.update(BENCHMARK_WORKER_THREAD_ENV)
+    if config.kd_gpu_devices:
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(config.kd_gpu_devices)
+    command = [
+        sys.executable,
+        "-m",
+        "slm_optimizer.optimization.qwen_multi_objective_benchmark_worker",
+        "--materialization-request-path",
+        str(request_path),
+        "--result-path",
+        str(result_path),
+    ]
+    stdout_handle = stdout_path.open("wb")
+    stderr_handle = stderr_path.open("wb")
+    try:
+        process = subprocess.Popen(command, env=env, stdout=stdout_handle, stderr=stderr_handle)
+    finally:
+        stdout_handle.close()
+        stderr_handle.close()
+    return {
+        "process": process,
+        "command": command,
+        "worker_index": worker_index,
+        "worker_count": worker_count,
+        "device": ",".join(config.kd_gpu_devices),
+        "batch": tuple(batch),
+        "worker_log_path": worker_log_path,
+        "request_path": request_path,
+        "result_path": result_path,
+        "stdout_path": stdout_path,
+        "stderr_path": stderr_path,
+        "thread_env": dict(BENCHMARK_WORKER_THREAD_ENV),
+    }
 
 
 def _launch_benchmark_worker_subprocess(
@@ -2927,6 +3195,122 @@ def _materialize_lean_calibration_candidate_worker_batch(
             os.environ["CUDA_VISIBLE_DEVICES"] = previous
 
 
+def _materialize_lean_finalist_materialization_worker_batch(
+    config: QwenMultiObjectiveConfig,
+    batch: Sequence[tuple[int, QwenMultiObjectiveTrialResult, bool]],
+    baseline_metrics: Mapping[str, float],
+    worker_index: int,
+    worker_count: int,
+    source_output_dir: Path | None = None,
+) -> dict[int, QwenMultiObjectiveTrialResult]:
+    worker_log_path = _materialization_worker_log_path(config, worker_index)
+    gpu_devices = ",".join(config.kd_gpu_devices)
+    batch_payload = [
+        {
+            "candidate_id": result.candidate_id,
+            "trial_number": result.trial_number,
+            "retain_artifact": retain_artifact,
+        }
+        for _, result, retain_artifact in batch
+    ]
+    _append_materialization_worker_event(
+        worker_log_path,
+        {
+            "event": "qwen_materialization_worker_start",
+            "run_id": config.run_id,
+            "worker_index": worker_index,
+            "worker_count": worker_count,
+            "kd_gpu_devices": list(config.kd_gpu_devices),
+            "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
+            "batch": batch_payload,
+        },
+    )
+    print(
+        json.dumps(
+            {
+                "event": "qwen_materialization_worker_start",
+                "run_id": config.run_id,
+                "worker_index": worker_index,
+                "worker_count": worker_count,
+                "kd_gpu_devices": gpu_devices,
+                "batch_size": len(batch),
+                "worker_log_path": str(worker_log_path),
+            },
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+    started = time.perf_counter()
+    try:
+        results: dict[int, QwenMultiObjectiveTrialResult] = {}
+        for index, result, retain_artifact in batch:
+            assignment_event = {
+                "event": "qwen_materialization_worker_candidate_assignment",
+                "run_id": config.run_id,
+                "candidate_id": result.candidate_id,
+                "trial_number": result.trial_number,
+                "worker_index": worker_index,
+                "kd_gpu_devices": list(config.kd_gpu_devices),
+            }
+            _append_materialization_worker_event(worker_log_path, assignment_event)
+            print(json.dumps(assignment_event, sort_keys=True), flush=True)
+            materialized = _materialize_lean_calibration_candidate(
+                config,
+                result,
+                run_tinybenchmarks,
+                retain_artifact=retain_artifact,
+                baseline_metrics=baseline_metrics,
+                skip_benchmark=True,
+                source_output_dir=source_output_dir,
+            )
+            metrics = dict(materialized.metrics)
+            metrics.update(
+                {
+                    "materialization.worker_index": float(worker_index),
+                    "materialization.worker_count": float(worker_count),
+                    "materialization.kd_gpu_device_count": float(len(config.kd_gpu_devices)),
+                }
+            )
+            results[index] = replace(materialized, metrics=metrics)
+            _append_materialization_worker_event(
+                worker_log_path,
+                {
+                    "event": "qwen_materialization_worker_candidate_complete",
+                    "run_id": config.run_id,
+                    "candidate_id": result.candidate_id,
+                    "trial_number": result.trial_number,
+                    "worker_index": worker_index,
+                    "state": results[index].state,
+                    "failure_modes": list(results[index].failure_modes),
+                },
+            )
+        _append_materialization_worker_event(
+            worker_log_path,
+            {
+                "event": "qwen_materialization_worker_complete",
+                "run_id": config.run_id,
+                "worker_index": worker_index,
+                "worker_count": worker_count,
+                "completed_count": len(results),
+                "wall_clock_seconds": time.perf_counter() - started,
+            },
+        )
+        return results
+    except Exception as exc:
+        _append_materialization_worker_event(
+            worker_log_path,
+            {
+                "event": "qwen_materialization_worker_exception",
+                "run_id": config.run_id,
+                "worker_index": worker_index,
+                "exception_type": type(exc).__name__,
+                "message": str(exc),
+                "traceback": traceback.format_exc(),
+            },
+        )
+        raise
+
+
 def _benchmark_worker_request_payload(
     config: QwenMultiObjectiveConfig,
     batch: Sequence[tuple[int, QwenMultiObjectiveTrialResult, bool]],
@@ -2938,6 +3322,32 @@ def _benchmark_worker_request_payload(
         "config": _config_to_worker_payload(config),
         "baseline_metrics": dict(baseline_metrics),
         "gpu_device": gpu_device,
+        "batch": [
+            {
+                "index": index,
+                "result": result.to_dict(),
+                "retain_artifact": retain_artifact,
+            }
+            for index, result, retain_artifact in batch
+        ],
+    }
+
+
+def _materialization_worker_request_payload(
+    config: QwenMultiObjectiveConfig,
+    batch: Sequence[tuple[int, QwenMultiObjectiveTrialResult, bool]],
+    baseline_metrics: Mapping[str, float],
+    worker_index: int,
+    worker_count: int,
+    source_output_dir: Path | None = None,
+) -> dict[str, object]:
+    return {
+        "schema_version": MATERIALIZATION_WORKER_REQUEST_SCHEMA_VERSION,
+        "config": _config_to_worker_payload(config),
+        "baseline_metrics": dict(baseline_metrics),
+        "worker_index": worker_index,
+        "worker_count": worker_count,
+        "source_output_dir": "" if source_output_dir is None else str(source_output_dir),
         "batch": [
             {
                 "index": index,
@@ -2970,6 +3380,35 @@ def _run_benchmark_worker_request(request_path: Path, result_path: Path) -> None
     )
     result_payload = {
         "schema_version": BENCHMARK_WORKER_RESULT_SCHEMA_VERSION,
+        "results": {str(index): result.to_dict() for index, result in results.items()},
+    }
+    result_path.parent.mkdir(parents=True, exist_ok=True)
+    result_path.write_text(json.dumps(result_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _run_materialization_worker_request(request_path: Path, result_path: Path) -> None:
+    payload = json.loads(request_path.read_text(encoding="utf-8"))
+    if payload.get("schema_version") != MATERIALIZATION_WORKER_REQUEST_SCHEMA_VERSION:
+        raise ValueError(f"unsupported materialization worker request schema: {payload.get('schema_version')}")
+    config = _config_from_worker_payload(payload["config"])
+    batch = tuple(
+        (
+            int(item["index"]),
+            _trial_result_from_worker_payload(item["result"]),
+            bool(item["retain_artifact"]),
+        )
+        for item in payload["batch"]
+    )
+    results = _materialize_lean_finalist_materialization_worker_batch(
+        config,
+        batch,
+        dict(payload["baseline_metrics"]),
+        int(payload["worker_index"]),
+        int(payload["worker_count"]),
+        source_output_dir=Path(str(payload["source_output_dir"])) if payload.get("source_output_dir") else None,
+    )
+    result_payload = {
+        "schema_version": MATERIALIZATION_WORKER_RESULT_SCHEMA_VERSION,
         "results": {str(index): result.to_dict() for index, result in results.items()},
     }
     result_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3140,6 +3579,15 @@ def _benchmark_worker_results_from_payload(payload: Mapping[str, object]) -> dic
     return {int(index): _trial_result_from_worker_payload(result) for index, result in results.items()}
 
 
+def _materialization_worker_results_from_payload(payload: Mapping[str, object]) -> dict[int, QwenMultiObjectiveTrialResult]:
+    if payload.get("schema_version") != MATERIALIZATION_WORKER_RESULT_SCHEMA_VERSION:
+        raise ValueError(f"unsupported materialization worker result schema: {payload.get('schema_version')}")
+    results = payload.get("results")
+    if not isinstance(results, Mapping):
+        raise ValueError("materialization worker result payload missing results")
+    return {int(index): _trial_result_from_worker_payload(result) for index, result in results.items()}
+
+
 def _candidate_manifest_from_materialization_report(path: Path) -> dict[str, object]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     candidates = payload.get("candidates")
@@ -3221,7 +3669,9 @@ def _config_from_worker_payload(payload: Mapping[str, object]) -> QwenMultiObjec
     data["output_dir"] = Path(str(data["output_dir"]))
     data["tinybenchmarks_tasks"] = tuple(data.get("tinybenchmarks_tasks", DEFAULT_TINYBENCHMARK_TASKS))
     data["baseline_gpu_devices"] = tuple(data.get("baseline_gpu_devices", ()))
+    data["search_gpu_devices"] = tuple(data.get("search_gpu_devices", ()))
     data["benchmark_gpu_devices"] = tuple(data.get("benchmark_gpu_devices", ()))
+    data["kd_gpu_devices"] = tuple(data.get("kd_gpu_devices", ()))
     return QwenMultiObjectiveConfig(**data)
 
 
@@ -3252,6 +3702,7 @@ def _benchmark_worker_failure_metadata(worker: Mapping[str, object], return_code
         "stderr_path": str(worker["stderr_path"]),
         "exit_code": exit_code,
         "signal": signal,
+        "worker_count": worker.get("worker_count"),
         "thread_env": dict(worker["thread_env"]),
     }
 
@@ -3352,9 +3803,113 @@ def _benchmark_worker_failure_result(
     )
 
 
+def _materialization_worker_failure_result(
+    config: QwenMultiObjectiveConfig,
+    result: QwenMultiObjectiveTrialResult,
+    worker_index: int,
+    exc: Exception,
+    worker_log_path: Path,
+    batch: Sequence[tuple[int, QwenMultiObjectiveTrialResult, bool]],
+    failure_metadata: Mapping[str, object] | None = None,
+) -> QwenMultiObjectiveTrialResult:
+    now = time.time()
+    classification = _classify_benchmark_worker_failure(exc)
+    failure_metadata = dict(failure_metadata or {})
+    created_at = datetime.fromtimestamp(now, tz=timezone.utc).isoformat()
+    details: dict[str, object] = {
+        "schema_version": "qwen-materialization-worker-failure-v1",
+        "run_id": config.run_id,
+        "classification": classification,
+        "category": "materialization_worker",
+        "stage": "finalist_materialization",
+        "candidate_id": result.candidate_id,
+        "trial_number": result.trial_number,
+        "worker_index": worker_index,
+        "kd_gpu_devices": list(config.kd_gpu_devices),
+        "exception_type": type(exc).__name__,
+        "message": str(exc),
+        "exit_code": failure_metadata.get("exit_code"),
+        "signal": failure_metadata.get("signal"),
+        "created_at": created_at,
+        "loki_hint": _benchmark_worker_failure_loki_hint(config, result, created_at),
+        "worker_log_path": str(worker_log_path),
+        "batch": [
+            {
+                "candidate_id": batch_result.candidate_id,
+                "trial_number": batch_result.trial_number,
+                "retain_artifact": retain_artifact,
+            }
+            for _, batch_result, retain_artifact in batch
+        ],
+    }
+    print(
+        json.dumps(
+            {
+                "event": "qwen_materialization_worker_failed",
+                "run_id": config.run_id,
+                "candidate_id": result.candidate_id,
+                "trial_number": result.trial_number,
+                "worker_index": worker_index,
+                "classification": classification,
+                "message": str(exc),
+                "created_at": created_at,
+            },
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+    metrics = dict(result.metrics)
+    metrics.update(
+        {
+            "materialization.finalist_retained": 0.0,
+            "materialization.retained_artifact": 0.0,
+            "materialization.started_at": now,
+            "materialization.finished_at": now,
+            "materialization.worker_failed": 1.0,
+            "materialization.worker_failure_abrupt_exit": 1.0
+            if classification == "worker_process_abrupt_exit"
+            else 0.0,
+            "materialization.worker_index": float(worker_index),
+            "materialization.worker_count": float(failure_metadata.get("worker_count") or 0.0),
+            "materialization.kd_gpu_device_count": float(len(config.kd_gpu_devices)),
+        }
+    )
+    failure_modes = tuple([*result.failure_modes, f"materialization_worker_failed: {exc}"])
+    mlflow_run_id = _log_trial_to_mlflow(
+        config,
+        result.candidate_id,
+        result.params,
+        metrics,
+        None,
+        failure_modes,
+        mlflow_run_id=result.mlflow_run_id,
+        architecture=_architecture_from_result(result),
+        trial_number=result.trial_number,
+        benchmark_gpu_device=result.benchmark_gpu_device,
+        failure_details=details,
+    )
+    return replace(
+        result,
+        state="FAIL",
+        benchmark_score=0.0,
+        latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+        materialized=False,
+        artifact_uri=None,
+        mlflow_run_id=mlflow_run_id or result.mlflow_run_id,
+        metrics=metrics,
+        failure_modes=failure_modes,
+        failure_details=details,
+    )
+
+
 def _benchmark_worker_log_path(config: QwenMultiObjectiveConfig, gpu_device: str) -> Path:
     token = _safe_evidence_token(gpu_device)
     return config.output_dir / "benchmark-worker-evidence" / f"worker-gpu-{token}.jsonl"
+
+
+def _materialization_worker_log_path(config: QwenMultiObjectiveConfig, worker_index: int) -> Path:
+    token = _safe_evidence_token(str(worker_index))
+    return config.output_dir / "materialization-worker-evidence" / f"worker-{token}.jsonl"
 
 
 def _finalist_failure_details(
@@ -3408,6 +3963,10 @@ def _append_benchmark_worker_event(path: Path, payload: Mapping[str, object]) ->
     event = {"created_at": datetime.now(timezone.utc).isoformat(), **dict(payload)}
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(event, sort_keys=True) + "\n")
+
+
+def _append_materialization_worker_event(path: Path, payload: Mapping[str, object]) -> None:
+    _append_benchmark_worker_event(path, payload)
 
 
 def _classify_benchmark_worker_failure(exc: Exception) -> str:
@@ -3732,8 +4291,11 @@ def _materialize_lean_calibration_candidate(
     source_output_dir: Path | None = None,
 ) -> QwenMultiObjectiveTrialResult:
     trial_root = config.output_dir / f"trial-{result.trial_number:04d}"
-    quality_root = source_output_dir or config.output_dir
-    quality_dir = quality_root / f"trial-{result.trial_number:04d}" / "quality"
+    quality_dir = (
+        _prepare_replay_quality_dir(config, result, source_output_dir)
+        if source_output_dir is not None
+        else trial_root / "quality"
+    )
     stage_name = stage or ("finalist" if retain_artifact else "calibration")
     materialization_dir = trial_root / f"{stage_name}-materialization"
     artifact_uri: str | None = None
@@ -8264,6 +8826,20 @@ def main(argv: list[str] | None = None) -> int:
         default=int(os.environ.get("SLM_QWEN_BENCHMARK_MAX_PARALLELISM", "1")),
     )
     parser.add_argument(
+        "--finalist-materialization-parallelism",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_FINALIST_MATERIALIZATION_PARALLELISM", "1")),
+        help="Maximum concurrent finalist materialization/KD workers. Default: 1",
+    )
+    parser.add_argument(
+        "--kd-gpu-devices",
+        default=os.environ.get("SLM_QWEN_KD_GPU_DEVICES", ""),
+        help=(
+            "Optional comma-separated CUDA device identifiers exposed to each finalist materialization/KD worker. "
+            "Unset preserves the process CUDA visibility."
+        ),
+    )
+    parser.add_argument(
         "--search-gpu-devices",
         default=os.environ.get("SLM_QWEN_SEARCH_GPU_DEVICES", ""),
         help="Optional comma-separated GPU identifiers for parallel optimization search workers.",
@@ -8766,6 +9342,8 @@ def main(argv: list[str] | None = None) -> int:
             search_workers_per_gpu=args.search_workers_per_gpu,
             benchmark_gpu_devices=_parse_benchmark_gpu_devices(args.benchmark_gpu_devices),
             benchmark_max_parallelism=args.benchmark_max_parallelism,
+            finalist_materialization_parallelism=args.finalist_materialization_parallelism,
+            kd_gpu_devices=_parse_kd_gpu_devices(args.kd_gpu_devices),
             finalist_top_k=args.finalist_top_k,
             finalist_selection_mode=args.finalist_selection_mode,
             pareto_finalist_top_k=args.pareto_finalist_top_k,
@@ -8977,6 +9555,12 @@ def _parse_baseline_gpu_devices(value: str) -> tuple[str, ...]:
 
 
 def _parse_search_gpu_devices(value: str) -> tuple[str, ...]:
+    devices = _parse_optional_csv_values(value)
+    _validate_benchmark_gpu_devices(devices)
+    return devices
+
+
+def _parse_kd_gpu_devices(value: str) -> tuple[str, ...]:
     devices = _parse_optional_csv_values(value)
     _validate_benchmark_gpu_devices(devices)
     return devices
@@ -9433,6 +10017,8 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "baseline_enabled": str(report.baseline_enabled).lower(),
         "benchmark_gpu_devices": ",".join(report.benchmark_gpu_devices),
         "benchmark_max_parallelism": str(report.benchmark_max_parallelism),
+        "finalist_materialization_parallelism": str(report.finalist_materialization_parallelism),
+        "kd_gpu_devices": ",".join(report.kd_gpu_devices),
         "benchmark_torch_dtype": str(report.run_parameters.get("benchmark_torch_dtype", "")),
         "save_baseline_artifact": str(report.run_parameters.get("save_baseline_artifact", "")).lower(),
         "baseline_benchmark_contract_prompt_hash": str(report.baseline_benchmark_contract.get("prompt_hash", "")),
@@ -9802,6 +10388,21 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
         "summary.benchmark_worker_failed_count": float(
             sum(1 for trial in report.trials if trial.metrics.get("benchmark.worker_failed") == 1.0)
         ),
+        "summary.finalist_materialization_parallelism_requested": float(report.finalist_materialization_parallelism),
+        "summary.finalist_materialization_parallelism_effective": float(
+            max(
+                (
+                    trial.metrics.get("materialization.worker_count", 0.0)
+                    for trial in report.trials
+                    if "materialization.worker_count" in trial.metrics
+                ),
+                default=1.0,
+            )
+        ),
+        "summary.materialization_worker_failed_count": float(
+            sum(1 for trial in report.trials if trial.metrics.get("materialization.worker_failed") == 1.0)
+        ),
+        "summary.kd_gpu_device_count": float(len(report.kd_gpu_devices)),
         "summary.quality_gate_rejection_count": float(
             sum(
                 1
@@ -10832,6 +11433,8 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "search_benchmark_max_new_tokens": _effective_search_benchmark_max_new_tokens(config),
         "benchmark_gpu_devices": list(config.benchmark_gpu_devices),
         "benchmark_max_parallelism": config.benchmark_max_parallelism,
+        "finalist_materialization_parallelism": config.finalist_materialization_parallelism,
+        "kd_gpu_devices": list(config.kd_gpu_devices),
         "tinybenchmarks_tasks": list(config.tinybenchmarks_tasks),
         "tinybenchmarks_generation_max_tokens": config.tinybenchmarks_generation_max_tokens,
         "checkpoint_materialization_enabled": config.checkpoint_materialization_enabled,
@@ -13037,6 +13640,7 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             f"| search worker GPU density | {_format_report_value(search_density)} |",
             f"| baseline GPUs / parallelism | {','.join(report.baseline_gpu_devices)}/{report.baseline_max_parallelism} |",
             f"| benchmark GPUs / parallelism | {','.join(report.benchmark_gpu_devices)}/{report.benchmark_max_parallelism} |",
+            f"| KD GPUs / finalist materialization parallelism | {','.join(report.kd_gpu_devices)}/{report.finalist_materialization_parallelism} |",
             "",
             "## Width Search Materialization Policy",
             "",
@@ -13190,9 +13794,12 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("baseline_max_parallelism must be positive")
     if config.benchmark_max_parallelism <= 0:
         raise ValueError("benchmark_max_parallelism must be positive")
+    if config.finalist_materialization_parallelism <= 0:
+        raise ValueError("finalist_materialization_parallelism must be positive")
     _validate_benchmark_gpu_devices(config.search_gpu_devices)
     _validate_benchmark_gpu_devices(config.baseline_gpu_devices)
     _validate_benchmark_gpu_devices(config.benchmark_gpu_devices)
+    _validate_benchmark_gpu_devices(config.kd_gpu_devices)
     if config.finalist_top_k < 0:
         raise ValueError("finalist_top_k cannot be negative")
     if config.finalist_selection_mode not in FINALIST_SELECTION_MODES:
@@ -14009,6 +14616,20 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_benchmark_worker_failed Qwen optimizer benchmark worker failures.",
         "# TYPE slm_qwen_optimizer_benchmark_worker_failed gauge",
         f"slm_qwen_optimizer_benchmark_worker_failed {summary_metrics['summary.benchmark_worker_failed_count']}",
+        "# HELP slm_qwen_optimizer_finalist_materialization_parallelism_requested Requested finalist materialization worker parallelism.",
+        "# TYPE slm_qwen_optimizer_finalist_materialization_parallelism_requested gauge",
+        "slm_qwen_optimizer_finalist_materialization_parallelism_requested "
+        f"{summary_metrics['summary.finalist_materialization_parallelism_requested']}",
+        "# HELP slm_qwen_optimizer_finalist_materialization_parallelism_effective Effective finalist materialization worker parallelism observed in trial metrics.",
+        "# TYPE slm_qwen_optimizer_finalist_materialization_parallelism_effective gauge",
+        "slm_qwen_optimizer_finalist_materialization_parallelism_effective "
+        f"{summary_metrics['summary.finalist_materialization_parallelism_effective']}",
+        "# HELP slm_qwen_optimizer_materialization_worker_failed Qwen optimizer materialization worker failures.",
+        "# TYPE slm_qwen_optimizer_materialization_worker_failed gauge",
+        f"slm_qwen_optimizer_materialization_worker_failed {summary_metrics['summary.materialization_worker_failed_count']}",
+        "# HELP slm_qwen_optimizer_kd_gpu_devices Configured KD GPU device count.",
+        "# TYPE slm_qwen_optimizer_kd_gpu_devices gauge",
+        f"slm_qwen_optimizer_kd_gpu_devices {summary_metrics['summary.kd_gpu_device_count']}",
         "# HELP slm_qwen_optimizer_search_parallelism Effective Qwen optimizer concurrent search workers.",
         "# TYPE slm_qwen_optimizer_search_parallelism gauge",
         f"slm_qwen_optimizer_search_parallelism {summary_metrics['summary.search_parallelism']}",

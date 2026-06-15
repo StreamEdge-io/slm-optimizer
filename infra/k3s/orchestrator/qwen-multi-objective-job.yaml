@@ -59,6 +59,9 @@ spec:
               if [[ -n "${SLM_QWEN_KD_STUDENT_DEVICE:-}" ]]; then
                 kd_device_args+=(--kd-student-device "$SLM_QWEN_KD_STUDENT_DEVICE")
               fi
+              if [[ -n "${SLM_QWEN_KD_GPU_DEVICES:-}" ]]; then
+                kd_device_args+=(--kd-gpu-devices "$SLM_QWEN_KD_GPU_DEVICES")
+              fi
               kd_memory_args=()
               if [[ "${SLM_QWEN_KD_ALLOW_HIGH_MEMORY:-0}" == "1" ]]; then
                 kd_memory_args+=(--kd-allow-high-memory)
@@ -260,6 +263,7 @@ spec:
                 --kd-optimizer "$SLM_QWEN_KD_OPTIMIZER" \
                 --kd-torch-dtype "$SLM_QWEN_KD_TORCH_DTYPE" \
                 --kd-mlflow-log-interval "$SLM_QWEN_KD_MLFLOW_LOG_INTERVAL" \
+                --finalist-materialization-parallelism "$SLM_QWEN_FINALIST_MATERIALIZATION_PARALLELISM" \
                 --finalist-top-k "$SLM_QWEN_FINALIST_TOP_K" \
                 --finalist-selection-mode "$SLM_QWEN_FINALIST_SELECTION_MODE" \
                 --latency-calibration-count "$SLM_QWEN_LATENCY_CALIBRATION_COUNT" \
@@ -425,6 +429,10 @@ spec:
               value: "__KD_ALLOW_HIGH_MEMORY__"
             - name: SLM_QWEN_KD_MLFLOW_LOG_INTERVAL
               value: "__KD_MLFLOW_LOG_INTERVAL__"
+            - name: SLM_QWEN_KD_GPU_DEVICES
+              value: "__KD_GPU_DEVICES__"
+            - name: SLM_QWEN_FINALIST_MATERIALIZATION_PARALLELISM
+              value: "__FINALIST_MATERIALIZATION_PARALLELISM__"
             - name: SLM_QWEN_FINALIST_TOP_K
               value: "__FINALIST_TOP_K__"
             - name: SLM_QWEN_FINALIST_SELECTION_MODE
