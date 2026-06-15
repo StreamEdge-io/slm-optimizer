@@ -68,6 +68,8 @@ kd_optimizer="${SLM_QWEN_KD_OPTIMIZER:-sgd}"
 kd_torch_dtype="${SLM_QWEN_KD_TORCH_DTYPE:-auto}"
 kd_allow_high_memory="${SLM_QWEN_KD_ALLOW_HIGH_MEMORY:-0}"
 kd_mlflow_log_interval="${SLM_QWEN_KD_MLFLOW_LOG_INTERVAL:-1}"
+kd_gpu_devices="${SLM_QWEN_KD_GPU_DEVICES:-}"
+finalist_materialization_parallelism="${SLM_QWEN_FINALIST_MATERIALIZATION_PARALLELISM:-1}"
 finalist_top_k="${SLM_QWEN_FINALIST_TOP_K:-2}"
 finalist_selection_mode="${SLM_QWEN_FINALIST_SELECTION_MODE:-quality_first}"
 pareto_finalist_top_k="${SLM_QWEN_PARETO_FINALIST_TOP_K:-}"
@@ -166,6 +168,10 @@ validate_k3s_benchmark_gpu_devices() {
   validate_k3s_gpu_devices "$1" "$2" SLM_QWEN_BENCHMARK_GPU_DEVICES
 }
 
+validate_k3s_kd_gpu_devices() {
+  validate_k3s_gpu_devices "$1" "$2" SLM_QWEN_KD_GPU_DEVICES
+}
+
 validate_k3s_search_gpu_devices() {
   validate_k3s_gpu_devices "$1" "$2" SLM_QWEN_SEARCH_GPU_DEVICES
 }
@@ -232,6 +238,8 @@ Environment:
   SLM_QWEN_KD_TORCH_DTYPE              auto, default, float16, bfloat16, or float32. Default: auto
   SLM_QWEN_KD_ALLOW_HIGH_MEMORY        Set to 1 to allow high-memory single-GPU KD modes.
   SLM_QWEN_KD_MLFLOW_LOG_INTERVAL      Log KD loss to MLflow every N epochs and always final epoch. Default: 1
+  SLM_QWEN_KD_GPU_DEVICES              Optional comma-separated in-pod CUDA ordinals visible to each finalist materialization/KD worker.
+  SLM_QWEN_FINALIST_MATERIALIZATION_PARALLELISM Max concurrent finalist materialization/KD workers. Default: 1
   SLM_QWEN_SEARCH_GPU_DEVICES          Comma-separated in-pod CUDA ordinals for parallel search workers. Default: derived from requested GPU count
   SLM_QWEN_SEARCH_PARALLELISM          Max concurrent search trials. Default: requested GPU count
   SLM_QWEN_SEARCH_WORKERS_PER_GPU      Max search workers assigned to each configured GPU. Default: 1
@@ -330,6 +338,7 @@ if [[ "$gpu_count" =~ ^[0-9]+$ ]]; then
   validate_k3s_search_gpu_devices "$search_gpu_devices" "$gpu_count"
   validate_k3s_baseline_gpu_devices "$baseline_gpu_devices" "$gpu_count"
   validate_k3s_benchmark_gpu_devices "$benchmark_gpu_devices" "$gpu_count"
+  validate_k3s_kd_gpu_devices "$kd_gpu_devices" "$gpu_count"
 fi
 
 if [[ -z "${KUBECONFIG:-}" && -f "$HOME/.kube/config" ]]; then
@@ -459,6 +468,8 @@ sed \
   -e "s|__KD_TORCH_DTYPE__|$kd_torch_dtype|g" \
   -e "s|__KD_ALLOW_HIGH_MEMORY__|$kd_allow_high_memory|g" \
   -e "s|__KD_MLFLOW_LOG_INTERVAL__|$kd_mlflow_log_interval|g" \
+  -e "s|__KD_GPU_DEVICES__|$kd_gpu_devices|g" \
+  -e "s|__FINALIST_MATERIALIZATION_PARALLELISM__|$finalist_materialization_parallelism|g" \
   -e "s|__FINALIST_TOP_K__|$finalist_top_k|g" \
   -e "s|__FINALIST_SELECTION_MODE__|$finalist_selection_mode|g" \
   -e "s|__PARETO_FINALIST_TOP_K__|$pareto_finalist_top_k|g" \
