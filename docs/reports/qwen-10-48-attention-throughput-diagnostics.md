@@ -68,7 +68,7 @@ For the next quality run, restore the prior aggressive MLP recipe space while ke
 | Setting | Recommended value |
 | --- | --- |
 | `SLM_QWEN_WIDTH_KEEP_RATIOS` | include `0.95,0.99`; consider `0.90` only if the quality gate permits lower retention |
-| `SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET` | `mlp=2,self_attn=1` |
+| `SLM_QWEN_WIDTH_GROUP_MAX_GROUPS_PER_TRIAL_BY_TARGET` | `mlp=2;self_attn=1` |
 | `SLM_QWEN_UNIFORM_ATTENTION_WIDTH_PRUNING_ENABLED` | `1` |
 | `SLM_QWEN_LAYER_LOCAL_ATTENTION_WIDTH_PRUNING_ENABLED` | `0` |
 | `SLM_QWEN_UNIFORM_ATTENTION_HEADS_REMOVED_PER_LAYER` | `6` |
