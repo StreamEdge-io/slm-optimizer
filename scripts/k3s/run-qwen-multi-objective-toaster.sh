@@ -11,6 +11,10 @@ tasks="${SLM_QWEN_TINYBENCH_TASKS:-tinyBenchmarks}"
 device="${SLM_QWEN_MULTI_DEVICE:-cuda}"
 benchmark_iterations="${SLM_QWEN_BENCHMARK_ITERATIONS:-3}"
 benchmark_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
+skip_baseline_benchmark="${SLM_QWEN_SKIP_BASELINE_BENCHMARK:-0}"
+baseline_reuse_source_job="${SLM_QWEN_BASELINE_REUSE_SOURCE_JOB:-}"
+baseline_reuse_source_dir="${SLM_QWEN_BASELINE_REUSE_SOURCE_DIR:-}"
+baseline_reuse_mismatch_policy="${SLM_QWEN_BASELINE_REUSE_MISMATCH_POLICY:-fail}"
 search_benchmark_iterations="${SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS:-$benchmark_iterations}"
 search_benchmark_warmup_iterations="${SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS:-1}"
 search_benchmark_tokens="${SLM_QWEN_SEARCH_BENCHMARK_MAX_NEW_TOKENS:-$benchmark_tokens}"
@@ -28,6 +32,8 @@ kd_optimizer="${SLM_QWEN_KD_OPTIMIZER:-sgd}"
 kd_torch_dtype="${SLM_QWEN_KD_TORCH_DTYPE:-auto}"
 kd_allow_high_memory="${SLM_QWEN_KD_ALLOW_HIGH_MEMORY:-0}"
 kd_mlflow_log_interval="${SLM_QWEN_KD_MLFLOW_LOG_INTERVAL:-1}"
+kd_gpu_devices="${SLM_QWEN_KD_GPU_DEVICES:-}"
+finalist_materialization_parallelism="${SLM_QWEN_FINALIST_MATERIALIZATION_PARALLELISM:-1}"
 finalist_top_k="${SLM_QWEN_FINALIST_TOP_K:-3}"
 latency_calibration_count="${SLM_QWEN_LATENCY_CALIBRATION_COUNT:-3}"
 latency_calibration_pct_gap_threshold="${SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD:-2.0}"
@@ -137,6 +143,10 @@ Environment:
   SLM_QWEN_OBJECTIVE_LATENCY_WEIGHT  Positive latency objective multiplier. Default: 1.0
   SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK Set to 1 for smoke-only dense width artifact materialization.
   SLM_QWEN_BENCHMARK_ITERATIONS      Latency benchmark iterations. Default: 3
+  SLM_QWEN_SKIP_BASELINE_BENCHMARK   Set to 1 to reuse a verified previous baseline instead of measuring a new baseline. Default: 0
+  SLM_QWEN_BASELINE_REUSE_SOURCE_JOB Optional source job name recorded as baseline reuse provenance.
+  SLM_QWEN_BASELINE_REUSE_SOURCE_DIR Previous job result directory containing baseline/qwen-baseline-report.json.
+  SLM_QWEN_BASELINE_REUSE_MISMATCH_POLICY fail or warn when source compatibility does not match. Default: fail
   SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS Search proxy latency iterations. Default: SLM_QWEN_BENCHMARK_ITERATIONS
   SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS Search proxy latency warmup iterations. Default: 1
   SLM_QWEN_SEARCH_BENCHMARK_MAX_NEW_TOKENS Search proxy latency max_new_tokens. Default: SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS
@@ -154,6 +164,8 @@ Environment:
   SLM_QWEN_KD_TORCH_DTYPE            auto, default, float16, bfloat16, or float32. Default: auto
   SLM_QWEN_KD_ALLOW_HIGH_MEMORY      Set to 1 to allow high-memory single-GPU KD modes.
   SLM_QWEN_KD_MLFLOW_LOG_INTERVAL    Log KD loss to MLflow every N epochs and always final epoch. Default: 1
+  SLM_QWEN_KD_GPU_DEVICES            Optional comma-separated GPU IDs visible to each finalist materialization/KD worker.
+  SLM_QWEN_FINALIST_MATERIALIZATION_PARALLELISM Max concurrent finalist materialization/KD workers. Default: 1
   SLM_QWEN_FINALIST_TOP_K            Additional top quality finalists. Default: 3
   SLM_QWEN_LATENCY_CALIBRATION_COUNT Calibration sample count. Default: 3
   SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD Relative calibration pair-gap threshold in percentage points. Default: 2.0
@@ -334,6 +346,7 @@ args=(
   --width-group-discovery-order "$width_group_discovery_order"
   --benchmark-iterations "$benchmark_iterations"
   --benchmark-max-new-tokens "$benchmark_tokens"
+  --baseline-reuse-mismatch-policy "$baseline_reuse_mismatch_policy"
   --search-benchmark-iterations "$search_benchmark_iterations"
   --search-benchmark-warmup-iterations "$search_benchmark_warmup_iterations"
   --search-benchmark-max-new-tokens "$search_benchmark_tokens"
@@ -349,6 +362,7 @@ args=(
   --kd-optimizer "$kd_optimizer"
   --kd-torch-dtype "$kd_torch_dtype"
   --kd-mlflow-log-interval "$kd_mlflow_log_interval"
+  --finalist-materialization-parallelism "$finalist_materialization_parallelism"
   --finalist-top-k "$finalist_top_k"
   --latency-calibration-count "$latency_calibration_count"
   --latency-calibration-pct-gap-threshold "$latency_calibration_pct_gap_threshold"
@@ -378,6 +392,10 @@ if [[ -n "$kd_student_device" ]]; then
   args+=(--kd-student-device "$kd_student_device")
 fi
 
+if [[ -n "$kd_gpu_devices" ]]; then
+  args+=(--kd-gpu-devices "$kd_gpu_devices")
+fi
+
 if [[ "$kd_allow_high_memory" == "1" ]]; then
   args+=(--kd-allow-high-memory)
 fi
@@ -396,6 +414,16 @@ fi
 
 if [[ -n "$benchmark_gpu_devices" ]]; then
   args+=(--benchmark-gpu-devices "$benchmark_gpu_devices")
+fi
+
+if [[ "$skip_baseline_benchmark" == "1" ]]; then
+  args+=(--skip-baseline-benchmark)
+fi
+if [[ -n "$baseline_reuse_source_job" ]]; then
+  args+=(--baseline-reuse-source-job "$baseline_reuse_source_job")
+fi
+if [[ -n "$baseline_reuse_source_dir" ]]; then
+  args+=(--baseline-reuse-source-dir "$baseline_reuse_source_dir")
 fi
 
 if [[ "$enable_checkpoint_materialization" == "1" ]]; then

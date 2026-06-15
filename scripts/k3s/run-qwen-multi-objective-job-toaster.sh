@@ -72,6 +72,8 @@ kd_optimizer="${SLM_QWEN_KD_OPTIMIZER:-sgd}"
 kd_torch_dtype="${SLM_QWEN_KD_TORCH_DTYPE:-auto}"
 kd_allow_high_memory="${SLM_QWEN_KD_ALLOW_HIGH_MEMORY:-0}"
 kd_mlflow_log_interval="${SLM_QWEN_KD_MLFLOW_LOG_INTERVAL:-1}"
+kd_gpu_devices="${SLM_QWEN_KD_GPU_DEVICES:-}"
+finalist_materialization_parallelism="${SLM_QWEN_FINALIST_MATERIALIZATION_PARALLELISM:-1}"
 finalist_top_k="${SLM_QWEN_FINALIST_TOP_K:-2}"
 finalist_selection_mode="${SLM_QWEN_FINALIST_SELECTION_MODE:-quality_first}"
 pareto_finalist_top_k="${SLM_QWEN_PARETO_FINALIST_TOP_K:-}"
@@ -94,6 +96,10 @@ benchmark_iterations="${SLM_QWEN_BENCHMARK_ITERATIONS:-2}"
 benchmark_max_new_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
 benchmark_torch_dtype="${SLM_QWEN_BENCHMARK_TORCH_DTYPE:-auto}"
 save_baseline_artifact="${SLM_QWEN_SAVE_BASELINE_ARTIFACT:-0}"
+skip_baseline_benchmark="${SLM_QWEN_SKIP_BASELINE_BENCHMARK:-0}"
+baseline_reuse_source_job="${SLM_QWEN_BASELINE_REUSE_SOURCE_JOB:-}"
+baseline_reuse_source_dir="${SLM_QWEN_BASELINE_REUSE_SOURCE_DIR:-}"
+baseline_reuse_mismatch_policy="${SLM_QWEN_BASELINE_REUSE_MISMATCH_POLICY:-fail}"
 search_benchmark_iterations="${SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS:-$benchmark_iterations}"
 search_benchmark_warmup_iterations="${SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS:-1}"
 search_benchmark_max_new_tokens="${SLM_QWEN_SEARCH_BENCHMARK_MAX_NEW_TOKENS:-$benchmark_max_new_tokens}"
@@ -170,6 +176,10 @@ validate_k3s_benchmark_gpu_devices() {
   validate_k3s_gpu_devices "$1" "$2" SLM_QWEN_BENCHMARK_GPU_DEVICES
 }
 
+validate_k3s_kd_gpu_devices() {
+  validate_k3s_gpu_devices "$1" "$2" SLM_QWEN_KD_GPU_DEVICES
+}
+
 validate_k3s_search_gpu_devices() {
   validate_k3s_gpu_devices "$1" "$2" SLM_QWEN_SEARCH_GPU_DEVICES
 }
@@ -236,6 +246,8 @@ Environment:
   SLM_QWEN_KD_TORCH_DTYPE              auto, default, float16, bfloat16, or float32. Default: auto
   SLM_QWEN_KD_ALLOW_HIGH_MEMORY        Set to 1 to allow high-memory single-GPU KD modes.
   SLM_QWEN_KD_MLFLOW_LOG_INTERVAL      Log KD loss to MLflow every N epochs and always final epoch. Default: 1
+  SLM_QWEN_KD_GPU_DEVICES              Optional comma-separated in-pod CUDA ordinals visible to each finalist materialization/KD worker.
+  SLM_QWEN_FINALIST_MATERIALIZATION_PARALLELISM Max concurrent finalist materialization/KD workers. Default: 1
   SLM_QWEN_SEARCH_GPU_DEVICES          Comma-separated in-pod CUDA ordinals for parallel search workers. Default: derived from requested GPU count
   SLM_QWEN_SEARCH_PARALLELISM          Max concurrent search trials. Default: requested GPU count
   SLM_QWEN_SEARCH_WORKERS_PER_GPU      Max search workers assigned to each configured GPU. Default: 1
@@ -244,6 +256,10 @@ Environment:
   SLM_QWEN_BENCHMARK_GPU_DEVICES       Optional comma-separated in-pod CUDA ordinals for parallel finalist benchmarking.
   SLM_QWEN_BENCHMARK_TORCH_DTYPE       Baseline/deployment benchmark model dtype: auto, default, float16, bfloat16, or float32. Default: auto
   SLM_QWEN_SAVE_BASELINE_ARTIFACT      Set to 1 to persist a local copy of the baseline model artifact before benchmarking. Default: 0
+  SLM_QWEN_SKIP_BASELINE_BENCHMARK     Set to 1 to reuse a verified previous baseline instead of measuring a new baseline. Default: 0
+  SLM_QWEN_BASELINE_REUSE_SOURCE_JOB   Optional source job name recorded as baseline reuse provenance.
+  SLM_QWEN_BASELINE_REUSE_SOURCE_DIR   Previous job result directory containing baseline/qwen-baseline-report.json.
+  SLM_QWEN_BASELINE_REUSE_MISMATCH_POLICY fail or warn when source compatibility does not match. Default: fail
   SLM_QWEN_BENCHMARK_MAX_PARALLELISM   Max concurrent benchmark workers. Default: requested GPU count
   SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS Search proxy latency iterations. Default: SLM_QWEN_BENCHMARK_ITERATIONS
   SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS Search proxy latency warmup iterations. Default: 1
@@ -334,6 +350,7 @@ if [[ "$gpu_count" =~ ^[0-9]+$ ]]; then
   validate_k3s_search_gpu_devices "$search_gpu_devices" "$gpu_count"
   validate_k3s_baseline_gpu_devices "$baseline_gpu_devices" "$gpu_count"
   validate_k3s_benchmark_gpu_devices "$benchmark_gpu_devices" "$gpu_count"
+  validate_k3s_kd_gpu_devices "$kd_gpu_devices" "$gpu_count"
 fi
 
 if [[ -z "${KUBECONFIG:-}" && -f "$HOME/.kube/config" ]]; then
@@ -467,6 +484,8 @@ sed \
   -e "s|__KD_TORCH_DTYPE__|$kd_torch_dtype|g" \
   -e "s|__KD_ALLOW_HIGH_MEMORY__|$kd_allow_high_memory|g" \
   -e "s|__KD_MLFLOW_LOG_INTERVAL__|$kd_mlflow_log_interval|g" \
+  -e "s|__KD_GPU_DEVICES__|$kd_gpu_devices|g" \
+  -e "s|__FINALIST_MATERIALIZATION_PARALLELISM__|$finalist_materialization_parallelism|g" \
   -e "s|__FINALIST_TOP_K__|$finalist_top_k|g" \
   -e "s|__FINALIST_SELECTION_MODE__|$finalist_selection_mode|g" \
   -e "s|__PARETO_FINALIST_TOP_K__|$pareto_finalist_top_k|g" \
@@ -489,6 +508,10 @@ sed \
   -e "s|__BENCHMARK_MAX_NEW_TOKENS__|$benchmark_max_new_tokens|g" \
   -e "s|__BENCHMARK_TORCH_DTYPE__|$benchmark_torch_dtype|g" \
   -e "s|__SAVE_BASELINE_ARTIFACT__|$save_baseline_artifact|g" \
+  -e "s|__SKIP_BASELINE_BENCHMARK__|$skip_baseline_benchmark|g" \
+  -e "s|__BASELINE_REUSE_SOURCE_JOB__|$baseline_reuse_source_job|g" \
+  -e "s|__BASELINE_REUSE_SOURCE_DIR__|$baseline_reuse_source_dir|g" \
+  -e "s|__BASELINE_REUSE_MISMATCH_POLICY__|$baseline_reuse_mismatch_policy|g" \
   -e "s|__SEARCH_BENCHMARK_ITERATIONS__|$search_benchmark_iterations|g" \
   -e "s|__SEARCH_BENCHMARK_WARMUP_ITERATIONS__|$search_benchmark_warmup_iterations|g" \
   -e "s|__SEARCH_BENCHMARK_MAX_NEW_TOKENS__|$search_benchmark_max_new_tokens|g" \

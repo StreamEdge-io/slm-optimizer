@@ -131,6 +131,41 @@ The k3s Job resource defaults are intentionally configurable for toaster:
 - `SLM_QWEN_BASELINE_MAX_PARALLELISM=2` when `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT=2`
 - `SLM_QWEN_BENCHMARK_MAX_PARALLELISM=2` when `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT=2`
 
+### Reusing a verified baseline benchmark
+
+Set `SLM_QWEN_SKIP_BASELINE_BENCHMARK=1` when a new optimizer run should reuse baseline metrics from a prior job instead of re-benchmarking the unchanged baseline model. The reuse check validates the model identity, local model config hash when `config.json` is available, tinyBenchmarks settings, latency benchmark settings, torch dtype policy, baseline GPU settings, and the saved baseline benchmark contract. The default mismatch policy is `fail`; use `warn` only when the operator accepts that the new run may be compared against a non-identical baseline.
+
+Strict reuse example:
+
+```bash
+SOURCE_JOB=qwen-categorical-medium-smoke-20260610T021500Z
+HOST_OUTPUT_ROOT=/var/lib/slm-optimizer/qwen-multi-objective
+SOURCE_DIR=$HOST_OUTPUT_ROOT/$SOURCE_JOB
+RUN_ID=qwen-categorical-medium-smoke-reuse-baseline-$(date -u +%Y%m%dT%H%M%SZ)
+
+K3S_QWEN_MULTI_OBJECTIVE_JOB_NAME="$RUN_ID" \
+K3S_QWEN_MULTI_OBJECTIVE_HOST_OUTPUT_ROOT="$HOST_OUTPUT_ROOT" \
+SLM_QWEN_MULTI_RUN_ID="$RUN_ID" \
+SLM_QWEN_MULTI_ROOT="$HOST_OUTPUT_ROOT/$RUN_ID" \
+SLM_QWEN_SKIP_BASELINE_BENCHMARK=1 \
+SLM_QWEN_BASELINE_REUSE_SOURCE_JOB="$SOURCE_JOB" \
+SLM_QWEN_BASELINE_REUSE_SOURCE_DIR="$SOURCE_DIR" \
+SLM_QWEN_BASELINE_REUSE_MISMATCH_POLICY=fail \
+scripts/k3s/run-qwen-multi-objective-job-toaster.sh
+```
+
+Warning-mode reuse example:
+
+```bash
+SLM_QWEN_SKIP_BASELINE_BENCHMARK=1 \
+SLM_QWEN_BASELINE_REUSE_SOURCE_JOB="$SOURCE_JOB" \
+SLM_QWEN_BASELINE_REUSE_SOURCE_DIR="$SOURCE_DIR" \
+SLM_QWEN_BASELINE_REUSE_MISMATCH_POLICY=warn \
+scripts/k3s/run-qwen-multi-objective-job-toaster.sh
+```
+
+When reuse fails, inspect `baseline/qwen-baseline-reuse-validation.json` in the new run output. The diagnostics include a reason code, current value, source value, explanation, and remediation. Common hard-fail reasons include missing source reports, model identifier mismatch, model config hash mismatch, tinyBenchmarks task or limit mismatch, benchmark max-token mismatch, benchmark iteration mismatch, torch dtype mismatch, and baseline GPU parallelism mismatch.
+
 After a successful Job, the launcher runs `scripts/k3s/validate-qwen-multi-objective-soak-lifecycle-toaster.sh` by default. Set `K3S_QWEN_LIFECYCLE_VALIDATE=0` only for local manifest debugging when Prometheus is intentionally unavailable.
 
 ## Recommended Run Profiles
@@ -417,11 +452,14 @@ Search parallelism, baseline parallelism, and finalist benchmark parallelism are
 - `SLM_QWEN_SEARCH_GPU_DEVICES=0,1`, `SLM_QWEN_SEARCH_PARALLELISM=2`, and `SLM_QWEN_SEARCH_WORKERS_PER_GPU=1` run two Optuna search trials concurrently in the optimizer pod. The coordinator process owns Optuna suggestions, duplicate-recipe pruning, deadline/trial stop conditions, and checkpoint materialization. Worker processes each keep a resident model evaluator on their assigned in-pod CUDA ordinal and return trial results to the coordinator for MLflow/report logging.
 - `SLM_QWEN_SEARCH_WORKERS_PER_GPU` allows multiple search workers to share each configured search GPU when there is memory headroom. For example, `SLM_QWEN_SEARCH_GPU_DEVICES=0,1`, `SLM_QWEN_SEARCH_PARALLELISM=4`, and `SLM_QWEN_SEARCH_WORKERS_PER_GPU=2` derive internal worker assignments `0,1,0,1`; do not set duplicate GPU IDs in `SLM_QWEN_SEARCH_GPU_DEVICES` itself. Start with `2` only after a smoke run confirms memory headroom, because each worker keeps a resident model evaluator and excessive density can surface as worker OOM failures.
 - `SLM_QWEN_BASELINE_GPU_DEVICES=0,1` and `SLM_QWEN_BASELINE_MAX_PARALLELISM=2` run baseline tinyBenchmarks accuracy and original-model latency/throughput workers concurrently before search. When the tinyBenchmarks task list contains multiple task names, the optimizer shards those tasks across baseline workers; when the configured task is a single indivisible group such as `tinyBenchmarks`, workers run replicated baseline measurements on each GPU and the report preserves per-GPU metrics under `baseline.gpu.<device>.*`.
+- `SLM_QWEN_FINALIST_MATERIALIZATION_PARALLELISM=2` runs retained finalist materialization and KD in isolated worker subprocesses before finalist benchmarking. `SLM_QWEN_KD_GPU_DEVICES=0,1` sets the CUDA devices visible to each materialization/KD worker; leave it unset to preserve the pod's existing CUDA visibility. In v1 every materialization worker receives the same KD GPU device set, so use this only after confirming memory headroom for concurrent KD workers.
 - `SLM_QWEN_BENCHMARK_GPU_DEVICES=0,1` and `SLM_QWEN_BENCHMARK_MAX_PARALLELISM=2` benchmark retained finalist candidates concurrently after search and finalist KD complete. Use these for deployment-latency benchmarking; they do not change how many search trials run at the same time and do not change KD device placement.
 
-In lean mode, finalist KD and finalist benchmarking are isolated phases. The optimizer first materializes selected candidates and runs KD with the existing `SLM_QWEN_KD_DEVICE_STRATEGY`, `SLM_QWEN_KD_TEACHER_DEVICE`, and `SLM_QWEN_KD_STUDENT_DEVICE` settings. After a candidate is KD-complete, it is added to the benchmark-ready queue. Benchmark workers then load these finalized artifacts with one `CUDA_VISIBLE_DEVICES=<device>` assignment per worker. This lets split teacher-student KD use both visible GPUs while keeping deployment-latency measurements isolated from KD training activity.
+In lean mode, finalist KD and finalist benchmarking are isolated phases. The optimizer first materializes selected candidates and runs KD with `SLM_QWEN_KD_DEVICE_STRATEGY`, `SLM_QWEN_KD_TEACHER_DEVICE`, `SLM_QWEN_KD_STUDENT_DEVICE`, and optionally `SLM_QWEN_KD_GPU_DEVICES`. With `SLM_QWEN_FINALIST_MATERIALIZATION_PARALLELISM=1`, this phase is serial. With a value greater than one, each worker writes JSONL evidence under `materialization-worker-evidence/` and a failed worker marks only its assigned candidates as materialization failures. After candidates are KD-complete, benchmark workers load finalized artifacts with one `CUDA_VISIBLE_DEVICES=<device>` assignment per worker. This keeps deployment-latency measurements isolated from KD training activity.
 
-If `SLM_QWEN_BASELINE_GPU_DEVICES` or `SLM_QWEN_BENCHMARK_GPU_DEVICES` is unset and the k3s launcher requests more than one GPU with the corresponding max parallelism greater than one, the launcher derives `0,1,...` from `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT`. Search devices and search parallelism are also derived from `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT`, so the default two-GPU toaster Job uses `SLM_QWEN_SEARCH_GPU_DEVICES=0,1`, `SLM_QWEN_SEARCH_PARALLELISM=2`, and `SLM_QWEN_SEARCH_WORKERS_PER_GPU=1`, while an explicitly requested one-GPU pod safely uses `SLM_QWEN_SEARCH_GPU_DEVICES=0` and `SLM_QWEN_SEARCH_PARALLELISM=1`. Final reports, MLflow summary params, and Prometheus metrics expose `search_workers_per_gpu`, effective worker assignments, and per-GPU worker density so the observed run can be audited after launch.
+If `SLM_QWEN_BASELINE_GPU_DEVICES` or `SLM_QWEN_BENCHMARK_GPU_DEVICES` is unset and the k3s launcher requests more than one GPU with the corresponding max parallelism greater than one, the launcher derives `0,1,...` from `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT`. Search devices and search parallelism are also derived from `K3S_QWEN_MULTI_OBJECTIVE_GPU_COUNT`, so the default two-GPU toaster Job uses `SLM_QWEN_SEARCH_GPU_DEVICES=0,1`, `SLM_QWEN_SEARCH_PARALLELISM=2`, and `SLM_QWEN_SEARCH_WORKERS_PER_GPU=1`, while an explicitly requested one-GPU pod safely uses `SLM_QWEN_SEARCH_GPU_DEVICES=0` and `SLM_QWEN_SEARCH_PARALLELISM=1`. Final reports, MLflow summary params, and Prometheus metrics expose `search_workers_per_gpu`, effective worker assignments, per-GPU worker density, requested/effective finalist materialization parallelism, KD GPU device count, and materialization worker failures so the observed run can be audited after launch.
+
+Before launching a smoke run that exercises parallel finalist materialization, confirm there is no active Qwen optimizer job in the target namespace with `kubectl get jobs -n slm-training` and no running Qwen optimizer pod with `kubectl get pods -n slm-training`.
 Set `SLM_QWEN_ENABLE_CHECKPOINT_MATERIALIZATION=1` for long lean soaks that should periodically materialize current top candidates before the run finishes. Use `SLM_QWEN_CHECKPOINT_INTERVAL_TRIALS`, `SLM_QWEN_CHECKPOINT_INTERVAL_SECONDS`, `SLM_QWEN_CHECKPOINT_TOP_K`, and `SLM_QWEN_CHECKPOINT_RETENTION_LIMIT` to control trigger frequency, selected candidates, and retained local checkpoint generations.
 Set `SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS` for short soaks to bound `generate_until` tasks such as `tinyGSM8k`. Leave it unset when preserving the tinyBenchmarks task defaults is more important than predictable soak duration.
 `SLM_QWEN_MIN_FREE_DISK_GB` controls the minimum free disk guard. The default is `50` GiB.
@@ -578,6 +616,8 @@ SLM_QWEN_KD_STUDENT_DEVICE= \
 SLM_QWEN_KD_OPTIMIZER=sgd \
 SLM_QWEN_KD_TORCH_DTYPE=auto \
 SLM_QWEN_KD_ALLOW_HIGH_MEMORY=0 \
+SLM_QWEN_KD_GPU_DEVICES=0,1 \
+SLM_QWEN_FINALIST_MATERIALIZATION_PARALLELISM=2 \
 SLM_QWEN_FINALIST_TOP_K=2 \
 SLM_QWEN_PARETO_FINALIST_TOP_K=2 \
 SLM_QWEN_LATENCY_CALIBRATION_COUNT=2 \
