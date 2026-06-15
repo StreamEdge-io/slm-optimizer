@@ -113,6 +113,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _run_primitive_kd,
     _run_qwen_teacher_student_kd,
     _reuse_baseline_evaluation,
+    _trial_result_from_report_payload,
     _validate_kd_memory_mode,
     _validate_or_set_optuna_objective_config,
     _prometheus_metrics,
@@ -3713,6 +3714,32 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertTrue(scored.objective_quality_saturated)
         self.assertAlmostEqual(scored.objective_quality_score, 0.85)
 
+    def test_objective_priority_materialized_lean_quality_uses_benchmark_baseline_scale(self):
+        trial = QwenMultiObjectiveTrialResult(
+            trial_number=3,
+            candidate_id="candidate-3",
+            params={"depth_layers": (20,)},
+            benchmark_score=0.80,
+            latency_p95_seconds=0.50,
+            state="COMPLETE",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            metrics={"tinybenchmarks.composite_score": 0.80},
+        )
+
+        scored = _with_objective_scores(
+            QwenMultiObjectiveConfig(
+                objective_priority_mode=OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
+                objective_quality_target_retention=0.85,
+            ),
+            trial,
+            {"baseline.tinybenchmarks.composite_score": 0.80},
+        )
+
+        self.assertAlmostEqual(scored.objective_quality_retention, 1.0)
+        self.assertTrue(scored.objective_quality_saturated)
+        self.assertAlmostEqual(scored.objective_quality_score, 0.80 * 0.85)
+
     def test_objective_priority_pruned_trials_keep_selected_mode(self):
         trial = QwenMultiObjectiveTrialResult(
             trial_number=4,
@@ -4039,6 +4066,31 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         )
 
         self.assertEqual(selected, expected)
+
+    def test_replay_hydrates_persisted_objective_scores_for_selection(self):
+        payload = QwenMultiObjectiveTrialResult(
+            trial_number=7,
+            candidate_id="candidate-7",
+            params={"depth_layers": (20,), "width_keep_ratio": 1.0, "width_targets": ("mlp",)},
+            benchmark_score=0.95,
+            latency_p95_seconds=0.90,
+            objective_quality_score=0.68,
+            objective_latency_score=0.30,
+            objective_quality_retention=1.1875,
+            objective_quality_saturated=True,
+            objective_priority_mode=OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
+            state="COMPLETE",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+        ).to_dict()
+
+        hydrated = _trial_result_from_report_payload(payload)
+
+        self.assertAlmostEqual(hydrated.objective_quality_score, 0.68)
+        self.assertAlmostEqual(hydrated.objective_latency_score, 0.30)
+        self.assertAlmostEqual(hydrated.objective_quality_retention, 1.1875)
+        self.assertTrue(hydrated.objective_quality_saturated)
+        self.assertEqual(hydrated.objective_priority_mode, OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY)
 
     def test_replay_run_writes_metadata_without_rerunning_search(self):
         trial = QwenMultiObjectiveTrialResult(

@@ -1353,6 +1353,11 @@ def _trial_result_from_report_payload(payload: Mapping[str, object]) -> QwenMult
         benchmark_gpu_device=_optional_str(payload.get("benchmark_gpu_device")),
         benchmark_started_at=_optional_float(payload.get("benchmark_started_at")),
         benchmark_finished_at=_optional_float(payload.get("benchmark_finished_at")),
+        objective_quality_score=_optional_float(payload.get("objective_quality_score")),
+        objective_latency_score=_optional_float(payload.get("objective_latency_score")),
+        objective_quality_retention=_optional_float(payload.get("objective_quality_retention")),
+        objective_quality_saturated=bool(payload.get("objective_quality_saturated", False)),
+        objective_priority_mode=str(payload.get("objective_priority_mode", OBJECTIVE_PRIORITY_MODE_PARETO)),
         materialized=False,
         artifact_uri=None,
         mlflow_run_id=_optional_str(payload.get("mlflow_run_id")),
@@ -1653,7 +1658,11 @@ def _baseline_objective_quality_score_for_result(
     baseline_metrics: Mapping[str, float],
 ) -> float | None:
     if result.materialization_policy == MATERIALIZATION_POLICY_LEAN:
-        return 1.0
+        metrics = dict(result.metrics)
+        tinybench_skipped = _optional_float(metrics.get("tinybenchmarks.skipped")) == 1.0
+        has_materialized_quality = _positive_float(metrics.get("tinybenchmarks.composite_score")) is not None
+        if tinybench_skipped or not has_materialized_quality:
+            return 1.0
     return _baseline_objective_quality_score(baseline_metrics)
 
 
