@@ -3794,6 +3794,25 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         self.assertEqual(study.user_attrs[OPTUNA_OBJECTIVE_CONFIG_HASH_ATTR], _objective_config_hash(config))
 
+    def test_optuna_legacy_pareto_study_with_trials_gets_objective_config_signature(self):
+        class FakeStudy:
+            def __init__(self):
+                self.user_attrs = {}
+                self.trials = [object()]
+
+            def set_user_attr(self, key, value):
+                self.user_attrs[key] = value
+
+        config = QwenMultiObjectiveConfig(
+            optuna_storage_url="sqlite:///study.db",
+            objective_priority_mode=OBJECTIVE_PRIORITY_MODE_PARETO,
+        )
+        study = FakeStudy()
+
+        _validate_or_set_optuna_objective_config(study, config)
+
+        self.assertEqual(study.user_attrs[OPTUNA_OBJECTIVE_CONFIG_HASH_ATTR], _objective_config_hash(config))
+
     def test_optuna_stored_study_rejects_unsigned_existing_trials(self):
         class FakeStudy:
             user_attrs = {}
@@ -3805,7 +3824,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "optuna_objective_config_missing"):
             _validate_or_set_optuna_objective_config(
                 FakeStudy(),
-                QwenMultiObjectiveConfig(optuna_storage_url="sqlite:///study.db"),
+                QwenMultiObjectiveConfig(
+                    optuna_storage_url="sqlite:///study.db",
+                    objective_priority_mode=OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
+                ),
             )
 
     def test_objective_priority_artifacts_metrics_and_markdown_are_written(self):

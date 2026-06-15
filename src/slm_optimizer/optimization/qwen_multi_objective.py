@@ -1059,7 +1059,11 @@ def _validate_or_set_optuna_objective_config(study: object, config: QwenMultiObj
             f"{existing_hash} does not match current configuration {expected_hash}; use a new study_name, "
             "clear the Optuna storage, or rerun with the original objective priority settings."
         )
-    if not existing_hash and trial_count > 0:
+    if (
+        not existing_hash
+        and trial_count > 0
+        and config.objective_priority_mode != OBJECTIVE_PRIORITY_MODE_PARETO
+    ):
         raise RuntimeError(
             "optuna_objective_config_missing: existing stored study has trials but no objective configuration "
             "signature; use a new study_name or clear the Optuna storage before running objective priority modes."
