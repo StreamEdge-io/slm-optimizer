@@ -87,6 +87,17 @@ spec:
               if [[ "${SLM_QWEN_SAVE_BASELINE_ARTIFACT:-0}" == "1" ]]; then
                 baseline_artifact_args+=(--save-baseline-artifact)
               fi
+              baseline_reuse_args=()
+              if [[ "${SLM_QWEN_SKIP_BASELINE_BENCHMARK:-0}" == "1" ]]; then
+                baseline_reuse_args+=(--skip-baseline-benchmark)
+              fi
+              if [[ -n "${SLM_QWEN_BASELINE_REUSE_SOURCE_JOB:-}" ]]; then
+                baseline_reuse_args+=(--baseline-reuse-source-job "$SLM_QWEN_BASELINE_REUSE_SOURCE_JOB")
+              fi
+              if [[ -n "${SLM_QWEN_BASELINE_REUSE_SOURCE_DIR:-}" ]]; then
+                baseline_reuse_args+=(--baseline-reuse-source-dir "$SLM_QWEN_BASELINE_REUSE_SOURCE_DIR")
+              fi
+              baseline_reuse_args+=(--baseline-reuse-mismatch-policy "$SLM_QWEN_BASELINE_REUSE_MISMATCH_POLICY")
               search_gpu_args=()
               if [[ -n "${SLM_QWEN_SEARCH_GPU_DEVICES:-}" ]]; then
                 search_gpu_args+=(--search-gpu-devices "$SLM_QWEN_SEARCH_GPU_DEVICES")
@@ -284,6 +295,7 @@ spec:
                 "${baseline_gpu_args[@]}" \
                 "${benchmark_gpu_args[@]}" \
                 "${baseline_artifact_args[@]}" \
+                "${baseline_reuse_args[@]}" \
                 "${pareto_finalist_args[@]}" \
                 "${checkpoint_args[@]}" \
                 "${tinybench_args[@]}" \
@@ -477,6 +489,14 @@ spec:
               value: "__BENCHMARK_TORCH_DTYPE__"
             - name: SLM_QWEN_SAVE_BASELINE_ARTIFACT
               value: "__SAVE_BASELINE_ARTIFACT__"
+            - name: SLM_QWEN_SKIP_BASELINE_BENCHMARK
+              value: "__SKIP_BASELINE_BENCHMARK__"
+            - name: SLM_QWEN_BASELINE_REUSE_SOURCE_JOB
+              value: "__BASELINE_REUSE_SOURCE_JOB__"
+            - name: SLM_QWEN_BASELINE_REUSE_SOURCE_DIR
+              value: "__BASELINE_REUSE_SOURCE_DIR__"
+            - name: SLM_QWEN_BASELINE_REUSE_MISMATCH_POLICY
+              value: "__BASELINE_REUSE_MISMATCH_POLICY__"
             - name: SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS
               value: "__SEARCH_BENCHMARK_ITERATIONS__"
             - name: SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS

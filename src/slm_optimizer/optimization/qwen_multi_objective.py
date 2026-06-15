@@ -167,6 +167,9 @@ REPLAY_SOURCE_PRIORITIES = (
 REPLAY_SELECTION_MODE_EXPLICIT = "explicit"
 REPLAY_SELECTION_MODE_HEURISTIC = "heuristic"
 REPLAY_SELECTION_MODES = (REPLAY_SELECTION_MODE_EXPLICIT, REPLAY_SELECTION_MODE_HEURISTIC)
+BASELINE_REUSE_POLICY_FAIL = "fail"
+BASELINE_REUSE_POLICY_WARN = "warn"
+BASELINE_REUSE_MISMATCH_POLICIES = (BASELINE_REUSE_POLICY_FAIL, BASELINE_REUSE_POLICY_WARN)
 
 
 @dataclass(frozen=True)
@@ -271,6 +274,10 @@ class QwenMultiObjectiveConfig:
     benchmark_max_new_tokens: int = 16
     benchmark_torch_dtype: str = "auto"
     save_baseline_artifact: bool = False
+    skip_baseline_benchmark: bool = False
+    baseline_reuse_source_job: str | None = None
+    baseline_reuse_source_dir: Path | None = None
+    baseline_reuse_mismatch_policy: str = BASELINE_REUSE_POLICY_FAIL
     search_benchmark_iterations: int | None = None
     search_benchmark_warmup_iterations: int | None = None
     search_benchmark_max_new_tokens: int | None = None
@@ -576,6 +583,7 @@ class QwenMultiObjectiveReport:
     baseline_enabled: bool = True
     baseline_metrics: Mapping[str, float] = field(default_factory=dict)
     baseline_benchmark_contract: Mapping[str, object] = field(default_factory=dict)
+    baseline_reuse: Mapping[str, object] = field(default_factory=dict)
     model_id: str = ""
     mlflow_experiment_name: str = ""
     image_reference: str = ""
@@ -690,6 +698,7 @@ class QwenMultiObjectiveReport:
             "baseline_enabled": self.baseline_enabled,
             "baseline_metrics": dict(self.baseline_metrics),
             "baseline_benchmark_contract": dict(self.baseline_benchmark_contract),
+            "baseline_reuse": dict(self.baseline_reuse),
             "baseline_performance_summary": _baseline_performance_summary(self.baseline_metrics),
             "benchmark_equivalence_summary": _benchmark_equivalence_summary(self),
             "finalist_performance_summary": _finalist_performance_summary(self),
@@ -748,8 +757,15 @@ def run_qwen_multi_objective_optimization(
     run_config.output_dir.mkdir(parents=True, exist_ok=True)
     _ensure_min_free_disk(run_config.output_dir, run_config.min_free_disk_gb)
     _emit_optimizer_stage("baseline_evaluation", "start", run_config)
-    baseline_metrics = _run_baseline_evaluation(run_config, tinybenchmarks_runner)
-    baseline_benchmark_contract = _read_baseline_benchmark_contract(run_config.output_dir / "baseline")
+    if run_config.skip_baseline_benchmark:
+        baseline_reuse_result = _reuse_baseline_evaluation(run_config)
+        baseline_metrics = baseline_reuse_result["metrics"]
+        baseline_benchmark_contract = baseline_reuse_result["baseline_benchmark_contract"]
+        baseline_reuse = baseline_reuse_result["reuse"]
+    else:
+        baseline_metrics = _run_baseline_evaluation(run_config, tinybenchmarks_runner)
+        baseline_benchmark_contract = _read_baseline_benchmark_contract(run_config.output_dir / "baseline")
+        baseline_reuse = _measured_baseline_reuse_summary(run_config)
     _emit_optimizer_stage("baseline_evaluation", "complete", run_config)
     _emit_optimizer_stage("width_group_discovery", "start", run_config)
     resident_quality_evaluator: QwenResidentQualityEvaluator | _ResidentQualityEvaluatorInitFailure | None = None
@@ -924,6 +940,7 @@ def run_qwen_multi_objective_optimization(
         baseline_enabled=run_config.baseline_enabled,
         baseline_metrics=baseline_metrics,
         baseline_benchmark_contract=baseline_benchmark_contract,
+        baseline_reuse=baseline_reuse,
         model_id=run_config.model_id,
         mlflow_experiment_name=run_config.mlflow_experiment_name,
         image_reference=_runtime_image_reference(),
@@ -984,7 +1001,9 @@ def run_qwen_multi_objective_replay(
     source_warnings = _replay_source_config_warnings(source_payload)
     if source_warnings and replay_config.strict_source_config:
         raise RuntimeError("invalid replay source config: " + "; ".join(source_warnings))
-    replay_config_effective = _with_replay_source_width_group_map(config, source_payload, source)
+    source_model_id = _replay_source_model_id(source_payload)
+    replay_config_effective = replace(config, model_id=source_model_id) if source_model_id else config
+    replay_config_effective = _with_replay_source_width_group_map(replay_config_effective, source_payload, source)
     selected_numbers = _select_replay_trial_numbers(
         source_trials,
         replay_config,
@@ -1052,6 +1071,9 @@ def run_qwen_multi_objective_replay(
         "source_mlflow_run_id": replay_config.source_mlflow_run_id or "",
         "source_run_id": str(source_payload.get("run_id", "")),
         "source_job_name": str(source_payload.get("runtime_environment", {}).get("job", "")),
+        "source_model_id": source_model_id,
+        "requested_model_id": config.model_id,
+        "effective_model_id": replay_config_effective.model_id,
         "selection_mode": replay_config.selection_mode,
         "selected_trial_numbers": sorted(selected_numbers),
         "strict_source_config": replay_config.strict_source_config,
@@ -1261,7 +1283,7 @@ def _download_replay_trial_quality_artifacts_from_mlflow(
 
 
 def _replay_source_output_dir(replay_config: QwenReplayConfig, source: _ReplaySourceReport) -> Path | None:
-    if replay_config.source_job_dir and replay_config.source_job_dir.exists():
+    if source.source_type == "job_dir" and replay_config.source_job_dir and replay_config.source_job_dir.exists():
         return replay_config.source_job_dir
     if source.source_type == "job_dir":
         return source.report_path.parent
@@ -1343,11 +1365,34 @@ def _replay_source_config_warnings(payload: Mapping[str, object]) -> list[str]:
     warnings: list[str] = []
     if not isinstance(payload.get("run_parameters"), Mapping):
         warnings.append("missing_run_parameters")
+    if not _replay_source_model_id(payload):
+        warnings.append("missing_model_id")
     if not isinstance(payload.get("trials"), Sequence) or not payload.get("trials"):
         warnings.append("missing_trials")
     if not isinstance(payload.get("baseline_metrics"), Mapping):
         warnings.append("missing_baseline_metrics")
     return warnings
+
+
+def _replay_source_model_id(payload: Mapping[str, object]) -> str:
+    run_parameters = payload.get("run_parameters", {})
+    baseline_contract = payload.get("baseline_benchmark_contract", {})
+    candidates: list[object] = [
+        payload.get("model_id"),
+        dict(run_parameters).get("model_id") if isinstance(run_parameters, Mapping) else None,
+    ]
+    model_identity = dict(baseline_contract).get("model_identity", {}) if isinstance(baseline_contract, Mapping) else {}
+    candidates.append(dict(model_identity).get("model_id") if isinstance(model_identity, Mapping) else None)
+    for trial in payload.get("trials", ()) or ():
+        if isinstance(trial, Mapping):
+            candidates.append(dict(trial.get("recipe", {}) or {}).get("base_model_id"))
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        model_id = str(candidate).strip()
+        if model_id:
+            return model_id
+    return ""
 
 
 def _with_replay_source_width_group_map(
@@ -5226,7 +5271,7 @@ def _run_baseline_evaluation(
 
     if _use_parallel_baseline(config, tinybenchmarks_runner):
         metrics.update(_run_parallel_baseline_workers(config, baseline_materialization_report, metrics))
-        _write_baseline_report(baseline_dir, metrics)
+        _write_baseline_report(baseline_dir, metrics, config=config)
         _log_baseline_to_mlflow(config, metrics)
         return metrics
 
@@ -5290,7 +5335,7 @@ def _run_baseline_evaluation(
     except Exception:
         metrics["baseline.benchmark.failed"] = 1.0
 
-    _write_baseline_report(baseline_dir, metrics)
+    _write_baseline_report(baseline_dir, metrics, config=config)
     _log_baseline_to_mlflow(config, metrics)
     return metrics
 
@@ -5461,12 +5506,396 @@ def _append_positive(value: object, values: list[float]) -> None:
         values.append(numeric)
 
 
-def _write_baseline_report(output_dir: Path, metrics: Mapping[str, float]) -> None:
+def _write_baseline_report(
+    output_dir: Path,
+    metrics: Mapping[str, float],
+    *,
+    config: QwenMultiObjectiveConfig | None = None,
+    baseline_reuse: Mapping[str, object] | None = None,
+    baseline_benchmark_contract: Mapping[str, object] | None = None,
+) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, object] = {"schema_version": "qwen-baseline-report-v1", "metrics": dict(metrics)}
+    if config is not None:
+        payload["model_identity"] = _baseline_model_identity(config)
+        payload["benchmark_settings"] = _baseline_reuse_expected_fields(config)
+    if baseline_benchmark_contract is not None:
+        payload["baseline_benchmark_contract"] = dict(baseline_benchmark_contract)
+    if baseline_reuse is not None:
+        payload["baseline_reuse"] = dict(baseline_reuse)
     (output_dir / "qwen-baseline-report.json").write_text(
-        json.dumps({"schema_version": "qwen-baseline-report-v1", "metrics": dict(metrics)}, indent=2, sort_keys=True),
+        json.dumps(payload, indent=2, sort_keys=True),
         encoding="utf-8",
     )
+
+
+def _measured_baseline_reuse_summary(config: QwenMultiObjectiveConfig) -> dict[str, object]:
+    return {
+        "schema_version": "qwen-baseline-reuse-v1",
+        "reuse_enabled": False,
+        "baseline_skipped": False,
+        "verification_result": "measured",
+        "mismatch_policy": config.baseline_reuse_mismatch_policy,
+        "source_job": "",
+        "source_dir": "",
+        "source_report_path": "",
+        "matched_fields": [],
+        "mismatched_fields": [],
+        "reasons": [],
+    }
+
+
+def _reuse_baseline_evaluation(config: QwenMultiObjectiveConfig) -> dict[str, object]:
+    if not config.baseline_enabled:
+        return {
+            "metrics": {},
+            "baseline_benchmark_contract": {},
+            "reuse": _measured_baseline_reuse_summary(config) | {
+                "reuse_enabled": True,
+                "baseline_skipped": True,
+                "verification_result": "skipped_baseline_disabled",
+            },
+        }
+    source_dir = Path(config.baseline_reuse_source_dir) if config.baseline_reuse_source_dir else None
+    if source_dir is None:
+        validation = _baseline_reuse_validation(
+            config,
+            source_dir=Path(""),
+            source_baseline_report_path=Path(""),
+            source_report_path=Path(""),
+            source_payload={},
+            baseline_payload={},
+            metrics={},
+            baseline_contract={},
+            initial_reasons=[
+                _baseline_reuse_reason(
+                    "source_report_missing",
+                    current_value=str(config.output_dir),
+                    source_value="",
+                    explanation="Baseline reuse was requested, but no source directory was configured.",
+                    remediation="Set SLM_QWEN_BASELINE_REUSE_SOURCE_DIR to a previous optimizer job result directory or run without SLM_QWEN_SKIP_BASELINE_BENCHMARK=1.",
+                )
+            ],
+        )
+        _write_baseline_reuse_validation(config.output_dir / "baseline", validation)
+        raise RuntimeError(_baseline_reuse_failure_message(validation))
+    source_baseline_report_path = source_dir / "baseline" / "qwen-baseline-report.json"
+    source_report_path = source_dir / "qwen-multi-objective-report.json"
+    baseline_payload = _read_json_mapping(source_baseline_report_path)
+    source_payload = _read_json_mapping(source_report_path)
+    metrics = {
+        str(key): float(value)
+        for key, value in dict(baseline_payload.get("metrics", {}) or {}).items()
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+    }
+    baseline_contract = dict(
+        source_payload.get("baseline_benchmark_contract", {})
+        or baseline_payload.get("baseline_benchmark_contract", {})
+        or {}
+    )
+    validation = _baseline_reuse_validation(
+        config,
+        source_dir=source_dir,
+        source_baseline_report_path=source_baseline_report_path,
+        source_report_path=source_report_path,
+        source_payload=source_payload,
+        baseline_payload=baseline_payload,
+        metrics=metrics,
+        baseline_contract=baseline_contract,
+    )
+    _write_baseline_reuse_validation(config.output_dir / "baseline", validation)
+    unusable_source_reason_codes = {"source_report_missing", "source_baseline_metrics_missing"}
+    if any(dict(reason).get("code") in unusable_source_reason_codes for reason in validation["reasons"]):
+        raise RuntimeError(_baseline_reuse_failure_message(validation))
+    if validation["verification_result"] == "rejected" and config.baseline_reuse_mismatch_policy == BASELINE_REUSE_POLICY_FAIL:
+        raise RuntimeError(_baseline_reuse_failure_message(validation))
+    metrics = dict(metrics)
+    metrics.update(
+        {
+            "baseline.reuse.enabled": 1.0,
+            "baseline.reuse.skipped": 1.0,
+            "baseline.reuse.mismatch_count": float(len(validation["mismatched_fields"])),
+            "baseline.reuse.warning": 1.0 if validation["verification_result"] == "warning" else 0.0,
+        }
+    )
+    baseline_dir = config.output_dir / "baseline"
+    baseline_dir.mkdir(parents=True, exist_ok=True)
+    _write_baseline_report(
+        baseline_dir,
+        metrics,
+        config=config,
+        baseline_reuse=validation,
+        baseline_benchmark_contract=baseline_contract,
+    )
+    _log_baseline_to_mlflow(config, metrics)
+    return {"metrics": metrics, "baseline_benchmark_contract": baseline_contract, "reuse": validation}
+
+
+def _baseline_reuse_validation(
+    config: QwenMultiObjectiveConfig,
+    *,
+    source_dir: Path,
+    source_baseline_report_path: Path,
+    source_report_path: Path,
+    source_payload: Mapping[str, object],
+    baseline_payload: Mapping[str, object],
+    metrics: Mapping[str, float],
+    baseline_contract: Mapping[str, object],
+    initial_reasons: Sequence[Mapping[str, object]] = (),
+) -> dict[str, object]:
+    reasons = [dict(reason) for reason in initial_reasons]
+    if not source_baseline_report_path.exists():
+        reasons.append(
+            _baseline_reuse_reason(
+                "source_report_missing",
+                current_value=str(config.output_dir / "baseline" / "qwen-baseline-report.json"),
+                source_value=str(source_baseline_report_path),
+                explanation="The source job does not contain baseline/qwen-baseline-report.json, so baseline metrics cannot be reused safely.",
+                remediation="Select a completed optimizer job result directory that contains baseline/qwen-baseline-report.json.",
+            )
+        )
+    if source_baseline_report_path.exists() and not metrics:
+        reasons.append(
+            _baseline_reuse_reason(
+                "source_baseline_metrics_missing",
+                current_value="baseline metrics required",
+                source_value="empty metrics",
+                explanation="The source baseline report does not contain numeric baseline metrics for downstream baseline-relative comparisons.",
+                remediation="Select a source job with a completed baseline phase or rerun without baseline skipping.",
+            )
+        )
+    for required_metric in ("baseline.tinybenchmarks.composite_score", "baseline.latency_p95_seconds"):
+        if metrics and required_metric not in metrics:
+            reasons.append(
+                _baseline_reuse_reason(
+                    "source_baseline_metrics_missing",
+                    current_value=required_metric,
+                    source_value="missing",
+                    explanation=f"The source baseline metrics do not include {required_metric}, so reused quality or latency deltas may be invalid.",
+                    remediation="Select a source job with complete baseline quality and latency metrics.",
+                )
+            )
+    source_reuse = dict(source_payload.get("baseline_reuse", {}) or baseline_payload.get("baseline_reuse", {}) or {})
+    if str(source_reuse.get("verification_result", "")) == "warning":
+        reasons.append(
+            _baseline_reuse_reason(
+                "source_baseline_reuse_warning",
+                current_value=config.baseline_reuse_mismatch_policy,
+                source_value=source_reuse.get("verification_result", "warning"),
+                explanation="The source baseline was itself accepted under warning mode, so it cannot be promoted to a verified strict baseline.",
+                remediation="Use the original measured baseline source, rerun with a verified baseline, or explicitly set baseline reuse mismatch policy to warn.",
+            )
+        )
+    expected = _baseline_reuse_expected_fields(config)
+    actual = _baseline_reuse_source_fields(source_payload, baseline_payload)
+    matched_fields: list[str] = []
+    mismatched_fields: list[dict[str, object]] = []
+    for field_name, expected_value in expected.items():
+        actual_value = actual.get(field_name)
+        if actual_value == expected_value:
+            matched_fields.append(field_name)
+            continue
+        reason = _baseline_reuse_mismatch_reason(field_name, expected_value, actual_value)
+        reasons.append(reason)
+        mismatched_fields.append(
+            {
+                "field": field_name,
+                "current_value": expected_value,
+                "source_value": actual_value,
+                "reason_code": reason["code"],
+            }
+        )
+    contract_expected = {
+        "device": config.device,
+        "max_new_tokens": config.benchmark_max_new_tokens,
+        "benchmark_iterations": config.benchmark_iterations,
+        "requested_torch_dtype": config.benchmark_torch_dtype,
+    }
+    for field_name, expected_value in contract_expected.items():
+        actual_value = baseline_contract.get(field_name)
+        if actual_value == expected_value:
+            matched_fields.append(f"baseline_benchmark_contract.{field_name}")
+            continue
+        reason = _baseline_reuse_mismatch_reason(f"baseline_benchmark_contract.{field_name}", expected_value, actual_value)
+        reasons.append(reason)
+        mismatched_fields.append(
+            {
+                "field": f"baseline_benchmark_contract.{field_name}",
+                "current_value": expected_value,
+                "source_value": actual_value,
+                "reason_code": reason["code"],
+            }
+        )
+    rejected = bool(reasons)
+    verification_result = "matched"
+    if rejected and config.baseline_reuse_mismatch_policy == BASELINE_REUSE_POLICY_WARN:
+        verification_result = "warning"
+    elif rejected:
+        verification_result = "rejected"
+    return {
+        "schema_version": "qwen-baseline-reuse-v1",
+        "reuse_enabled": True,
+        "baseline_skipped": verification_result != "rejected" or config.baseline_reuse_mismatch_policy == BASELINE_REUSE_POLICY_WARN,
+        "verification_result": verification_result,
+        "mismatch_policy": config.baseline_reuse_mismatch_policy,
+        "source_job": config.baseline_reuse_source_job or "",
+        "source_dir": str(source_dir),
+        "source_report_path": str(source_baseline_report_path),
+        "source_run_report_path": str(source_report_path),
+        "matched_fields": matched_fields,
+        "mismatched_fields": mismatched_fields,
+        "reasons": reasons,
+        "baseline_benchmark_contract": dict(baseline_contract),
+    }
+
+
+def _baseline_reuse_expected_fields(config: QwenMultiObjectiveConfig) -> dict[str, object]:
+    return {
+        "model_id": config.model_id,
+        "local_files_only": config.local_files_only,
+        "model_config_hash": _model_config_hash(config.model_id),
+        "tinybenchmarks_tasks": list(config.tinybenchmarks_tasks),
+        "tinybenchmarks_limit": config.tinybenchmarks_limit,
+        "tinybenchmarks_generation_max_tokens": config.tinybenchmarks_generation_max_tokens,
+        "benchmark_iterations": config.benchmark_iterations,
+        "benchmark_max_new_tokens": config.benchmark_max_new_tokens,
+        "benchmark_torch_dtype": config.benchmark_torch_dtype,
+        "baseline_gpu_devices": list(config.baseline_gpu_devices),
+        "baseline_max_parallelism": config.baseline_max_parallelism,
+    }
+
+
+def _baseline_model_identity(config: QwenMultiObjectiveConfig) -> dict[str, object]:
+    return {
+        "model_id": config.model_id,
+        "local_files_only": config.local_files_only,
+        "model_config_hash": _model_config_hash(config.model_id),
+        "resolved_source_dir": str(Path(config.model_id).resolve()) if Path(config.model_id).exists() else config.model_id,
+    }
+
+
+def _baseline_reuse_source_fields(
+    source_payload: Mapping[str, object],
+    baseline_payload: Mapping[str, object],
+) -> dict[str, object]:
+    run_parameters = dict(source_payload.get("run_parameters", {}) or {})
+    model_identity = dict(baseline_payload.get("model_identity", {}) or {})
+    benchmark_settings = dict(baseline_payload.get("benchmark_settings", {}) or {})
+    return {
+        "model_id": source_payload.get("model_id", model_identity.get("model_id")),
+        "local_files_only": run_parameters.get("local_files_only", model_identity.get("local_files_only")),
+        "model_config_hash": model_identity.get("model_config_hash"),
+        "tinybenchmarks_tasks": run_parameters.get("tinybenchmarks_tasks", benchmark_settings.get("tinybenchmarks_tasks")),
+        "tinybenchmarks_limit": run_parameters.get("tinybenchmarks_limit", benchmark_settings.get("tinybenchmarks_limit")),
+        "tinybenchmarks_generation_max_tokens": run_parameters.get(
+            "tinybenchmarks_generation_max_tokens",
+            benchmark_settings.get("tinybenchmarks_generation_max_tokens"),
+        ),
+        "benchmark_iterations": run_parameters.get("benchmark_iterations", benchmark_settings.get("benchmark_iterations")),
+        "benchmark_max_new_tokens": run_parameters.get(
+            "benchmark_max_new_tokens",
+            benchmark_settings.get("benchmark_max_new_tokens"),
+        ),
+        "benchmark_torch_dtype": run_parameters.get("benchmark_torch_dtype", benchmark_settings.get("benchmark_torch_dtype")),
+        "baseline_gpu_devices": run_parameters.get("baseline_gpu_devices", benchmark_settings.get("baseline_gpu_devices")),
+        "baseline_max_parallelism": run_parameters.get(
+            "baseline_max_parallelism",
+            benchmark_settings.get("baseline_max_parallelism"),
+        ),
+    }
+
+
+def _baseline_reuse_mismatch_reason(field_name: str, current_value: object, source_value: object) -> dict[str, object]:
+    code = field_name.replace("baseline_benchmark_contract.", "").replace(".", "_") + "_mismatch"
+    if field_name == "model_id":
+        code = "model_id_mismatch"
+        why = "Baseline quality and latency are model-specific; reusing a different base model invalidates candidate deltas."
+    elif field_name == "local_files_only":
+        code = "local_files_policy_mismatch"
+        why = "Different local/download model resolution policies can load different revisions of the same model identifier."
+    elif field_name == "model_config_hash":
+        code = "model_config_hash_mismatch"
+        why = "The model config hash differs or is unavailable, so architecture/config equivalence cannot be verified."
+    elif "tinybenchmarks_tasks" in field_name:
+        code = "tinybenchmarks_tasks_mismatch"
+        why = "Baseline quality depends on the evaluated tinyBenchmarks task set."
+    elif "tinybenchmarks_limit" in field_name:
+        code = "tinybenchmarks_limit_mismatch"
+        why = "Baseline quality can change when the tinyBenchmarks sample limit changes."
+    elif "tinybenchmarks_generation_max_tokens" in field_name:
+        code = "tinybenchmarks_generation_max_tokens_mismatch"
+        why = "Generated-answer quality can change when the tinyBenchmarks token budget changes."
+    elif "benchmark_iterations" in field_name:
+        code = "benchmark_iterations_mismatch"
+        why = "Latency stability and p95 estimates depend on the measured iteration count."
+    elif "max_new_tokens" in field_name or "benchmark_max_new_tokens" in field_name:
+        code = "benchmark_max_tokens_mismatch"
+        why = "Baseline latency is generation-complete latency and depends on token budget."
+    elif "baseline_gpu" in field_name or "baseline_max_parallelism" in field_name:
+        code = "baseline_parallelism_semantics_mismatch"
+        why = "Parallel baseline aggregation semantics can differ across GPU assignment and worker-count settings."
+    else:
+        why = "The source baseline setting does not match the current job setting."
+    return _baseline_reuse_reason(
+        code,
+        current_value=current_value,
+        source_value=source_value,
+        explanation=f"{field_name} mismatch. {why}",
+        remediation="Select a source job with matching baseline model and benchmark settings or rerun without SLM_QWEN_SKIP_BASELINE_BENCHMARK=1.",
+    )
+
+
+def _baseline_reuse_reason(
+    code: str,
+    *,
+    current_value: object,
+    source_value: object,
+    explanation: str,
+    remediation: str,
+) -> dict[str, object]:
+    return {
+        "code": code,
+        "current_value": current_value,
+        "source_value": source_value,
+        "explanation": explanation,
+        "remediation": remediation,
+    }
+
+
+def _baseline_reuse_failure_message(validation: Mapping[str, object]) -> str:
+    reasons = list(validation.get("reasons", ()) or ())
+    if not reasons:
+        return "baseline reuse rejected"
+    first = dict(reasons[0])
+    return (
+        f"baseline reuse rejected: {first.get('code', 'unknown')}."
+        f" current={first.get('current_value')!r}; source={first.get('source_value')!r}."
+        f" {first.get('explanation', '')}"
+        f" {first.get('remediation', '')}"
+    )
+
+
+def _write_baseline_reuse_validation(baseline_dir: Path, validation: Mapping[str, object]) -> None:
+    baseline_dir.mkdir(parents=True, exist_ok=True)
+    (baseline_dir / "qwen-baseline-reuse-validation.json").write_text(
+        json.dumps(dict(validation), indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+
+
+def _read_json_mapping(path: Path) -> dict[str, object]:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return dict(payload) if isinstance(payload, Mapping) else {}
+
+
+def _model_config_hash(model_id: str) -> str:
+    config_path = Path(model_id) / "config.json"
+    if not config_path.exists() or not config_path.is_file():
+        return ""
+    return hashlib.sha256(config_path.read_bytes()).hexdigest()
 
 
 BENCHMARK_EQUIVALENCE_FIELDS = (
@@ -8805,6 +9234,31 @@ def main(argv: list[str] | None = None) -> int:
         help="Persist a copy of the baseline model artifact before benchmarking. Default: disabled.",
     )
     parser.add_argument(
+        "--skip-baseline-benchmark",
+        action="store_true",
+        default=os.environ.get("SLM_QWEN_SKIP_BASELINE_BENCHMARK", "0") == "1",
+        help="Reuse a verified previous baseline report instead of running baseline quality and latency benchmarks.",
+    )
+    parser.add_argument(
+        "--baseline-reuse-source-job",
+        default=os.environ.get("SLM_QWEN_BASELINE_REUSE_SOURCE_JOB"),
+        help="Optional previous optimizer job name used as baseline reuse provenance.",
+    )
+    parser.add_argument(
+        "--baseline-reuse-source-dir",
+        type=Path,
+        default=Path(os.environ["SLM_QWEN_BASELINE_REUSE_SOURCE_DIR"])
+        if os.environ.get("SLM_QWEN_BASELINE_REUSE_SOURCE_DIR")
+        else None,
+        help="Previous optimizer job result directory containing baseline/qwen-baseline-report.json.",
+    )
+    parser.add_argument(
+        "--baseline-reuse-mismatch-policy",
+        choices=BASELINE_REUSE_MISMATCH_POLICIES,
+        default=os.environ.get("SLM_QWEN_BASELINE_REUSE_MISMATCH_POLICY", BASELINE_REUSE_POLICY_FAIL),
+        help="Baseline reuse mismatch policy: fail or warn. Default: fail.",
+    )
+    parser.add_argument(
         "--baseline-gpu-devices",
         default=os.environ.get("SLM_QWEN_BASELINE_GPU_DEVICES", ""),
         help="Optional comma-separated GPU identifiers for parallel baseline accuracy and latency benchmarking.",
@@ -9332,6 +9786,10 @@ def main(argv: list[str] | None = None) -> int:
             benchmark_max_new_tokens=args.benchmark_max_new_tokens,
             benchmark_torch_dtype=args.benchmark_torch_dtype,
             save_baseline_artifact=args.save_baseline_artifact,
+            skip_baseline_benchmark=args.skip_baseline_benchmark,
+            baseline_reuse_source_job=args.baseline_reuse_source_job,
+            baseline_reuse_source_dir=args.baseline_reuse_source_dir,
+            baseline_reuse_mismatch_policy=args.baseline_reuse_mismatch_policy,
             search_benchmark_iterations=args.search_benchmark_iterations,
             search_benchmark_warmup_iterations=args.search_benchmark_warmup_iterations,
             search_benchmark_max_new_tokens=args.search_benchmark_max_new_tokens,
@@ -9870,6 +10328,10 @@ def _log_baseline_to_mlflow(config: QwenMultiObjectiveConfig, metrics: Mapping[s
                 "benchmark_max_new_tokens": str(config.benchmark_max_new_tokens),
                 "benchmark_torch_dtype": config.benchmark_torch_dtype,
                 "save_baseline_artifact": str(config.save_baseline_artifact).lower(),
+                "skip_baseline_benchmark": str(config.skip_baseline_benchmark).lower(),
+                "baseline_reuse_source_job": config.baseline_reuse_source_job or "",
+                "baseline_reuse_source_dir": str(config.baseline_reuse_source_dir or ""),
+                "baseline_reuse_mismatch_policy": config.baseline_reuse_mismatch_policy,
             }
         )
         mlflow.log_metrics(dict(metrics))
@@ -9882,6 +10344,8 @@ def _log_baseline_to_mlflow(config: QwenMultiObjectiveConfig, metrics: Mapping[s
                 "slm.candidate_id": "baseline-original",
                 "slm.run_type": "baseline",
                 "slm.stage": "qwen_baseline",
+                "slm.baseline.reuse.enabled": str(config.skip_baseline_benchmark).lower(),
+                "slm.baseline.reuse.source_job": config.baseline_reuse_source_job or "",
             }
         )
 
@@ -10015,6 +10479,14 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "baseline_gpu_devices": ",".join(report.baseline_gpu_devices),
         "baseline_max_parallelism": str(report.baseline_max_parallelism),
         "baseline_enabled": str(report.baseline_enabled).lower(),
+        "skip_baseline_benchmark": str(report.run_parameters.get("skip_baseline_benchmark", False)).lower(),
+        "baseline_reuse_source_job": str(report.baseline_reuse.get("source_job", "")),
+        "baseline_reuse_source_dir": str(report.baseline_reuse.get("source_dir", "")),
+        "baseline_reuse_mismatch_policy": str(report.baseline_reuse.get("mismatch_policy", "")),
+        "baseline_reuse_verification_result": str(report.baseline_reuse.get("verification_result", "")),
+        "baseline_reuse_reason_codes": _mlflow_param_value(
+            [str(reason.get("code", "")) for reason in list(report.baseline_reuse.get("reasons", ()) or [])]
+        ),
         "benchmark_gpu_devices": ",".join(report.benchmark_gpu_devices),
         "benchmark_max_parallelism": str(report.benchmark_max_parallelism),
         "finalist_materialization_parallelism": str(report.finalist_materialization_parallelism),
@@ -10175,6 +10647,7 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
     uniform_totals = _attention_width_mode_summary_totals(report, "uniform_all_layer_attention")
     layer_local_totals = _attention_width_mode_summary_totals(report, "layer_local_structural_attention")
     benchmark_equivalence = _benchmark_equivalence_summary(report)
+    baseline_reuse = dict(report.baseline_reuse or {})
     metrics = {
         "summary.trial_count": float(report.trial_count),
         "summary.completed_count": float(report.completed_count),
@@ -10193,6 +10666,10 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
         "summary.benchmark_equivalence_baseline_parallel_mismatch_count": float(
             benchmark_equivalence.get("baseline_parallel_contract_mismatch_count", 0) or 0
         ),
+        "summary.baseline_reuse_enabled": float(bool(baseline_reuse.get("reuse_enabled", False))),
+        "summary.baseline_reuse_skipped": float(bool(baseline_reuse.get("baseline_skipped", False))),
+        "summary.baseline_reuse_mismatch_count": float(len(baseline_reuse.get("mismatched_fields", ()) or ())),
+        "summary.baseline_reuse_warning": float(str(baseline_reuse.get("verification_result", "")) == "warning"),
         "summary.fail_hard_on_candidate_failures": float(report.fail_hard_on_candidate_failures),
         "summary.pruned_count": float(report.pruned_count),
         "summary.unique_candidate_count": float(report.unique_candidate_count),
@@ -11424,6 +11901,11 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "baseline_gpu_devices": list(config.baseline_gpu_devices),
         "baseline_max_parallelism": config.baseline_max_parallelism,
         "baseline_enabled": config.baseline_enabled,
+        "local_files_only": config.local_files_only,
+        "skip_baseline_benchmark": config.skip_baseline_benchmark,
+        "baseline_reuse_source_job": config.baseline_reuse_source_job or "",
+        "baseline_reuse_source_dir": str(config.baseline_reuse_source_dir or ""),
+        "baseline_reuse_mismatch_policy": config.baseline_reuse_mismatch_policy,
         "benchmark_iterations": config.benchmark_iterations,
         "benchmark_max_new_tokens": config.benchmark_max_new_tokens,
         "benchmark_torch_dtype": config.benchmark_torch_dtype,
@@ -11436,6 +11918,7 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "finalist_materialization_parallelism": config.finalist_materialization_parallelism,
         "kd_gpu_devices": list(config.kd_gpu_devices),
         "tinybenchmarks_tasks": list(config.tinybenchmarks_tasks),
+        "tinybenchmarks_limit": config.tinybenchmarks_limit,
         "tinybenchmarks_generation_max_tokens": config.tinybenchmarks_generation_max_tokens,
         "checkpoint_materialization_enabled": config.checkpoint_materialization_enabled,
         "checkpoint_interval_trials": config.checkpoint_interval_trials,
@@ -13302,6 +13785,12 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
         f"| benchmark resolved torch dtype | {_format_report_value(baseline_contract.get('resolved_torch_dtype'))} |",
         f"| benchmark prompt hash | {_format_report_value(baseline_contract.get('prompt_hash'))} |",
         f"| save baseline artifact | {_format_report_value(report.run_parameters.get('save_baseline_artifact'))} |",
+        f"| baseline reuse enabled | {_format_report_value(report.baseline_reuse.get('reuse_enabled', False))} |",
+        f"| baseline skipped by reuse | {_format_report_value(report.baseline_reuse.get('baseline_skipped', False))} |",
+        f"| baseline reuse verification | {_format_report_value(report.baseline_reuse.get('verification_result'))} |",
+        f"| baseline reuse source job | {_format_report_value(report.baseline_reuse.get('source_job'))} |",
+        f"| baseline reuse source dir | {_format_report_value(report.baseline_reuse.get('source_dir'))} |",
+        f"| baseline reuse mismatch policy | {_format_report_value(report.baseline_reuse.get('mismatch_policy'))} |",
         f"| throughput tokens/sec | {_format_report_value(baseline['throughput_tokens_per_second'])} |",
         f"| GPU memory model loaded MB | {_format_report_value(baseline['gpu_memory_model_loaded_mb'])} |",
         f"| GPU memory model load delta MB | {_format_report_value(baseline['gpu_memory_model_load_delta_mb'])} |",
@@ -13311,23 +13800,45 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
         f"| heldout loss | {_format_report_value(baseline['heldout_loss'])} |",
         f"| perplexity | {_format_report_value(baseline['perplexity'])} |",
         "",
-        "## Benchmark Equivalence",
+        "### Baseline Reuse Diagnostics",
         "",
-        "| Field | Value |",
-        "| --- | --- |",
-        f"| equivalent | {_format_report_value(benchmark_equivalence.get('equivalent'))} |",
-        f"| checked candidates | {_format_report_value(benchmark_equivalence.get('checked_candidate_count'))} |",
-        f"| equivalent candidates | {_format_report_value(benchmark_equivalence.get('equivalent_candidate_count'))} |",
-        f"| contract mismatches | {_format_report_value(benchmark_equivalence.get('mismatch_count'))} |",
-        f"| missing contracts | {_format_report_value(benchmark_equivalence.get('missing_contract_count'))} |",
-        f"| parallel baseline contract mismatches | {_format_report_value(benchmark_equivalence.get('baseline_parallel_contract_mismatch_count'))} |",
-        f"| compared fields | {_format_report_value(benchmark_equivalence.get('compared_fields'))} |",
-        "",
-        "## Finalists",
-        "",
-        "| Trial | Candidate | Set | Selection | Confirmation | Deploy rank | Intervention | Quality validated | Accuracy | Accuracy/base | Search p95 | Deployment p95 | Max tokens | Iterations | Warmup | Latency/base | Throughput | Throughput/base | KD recovery | KD loss initial | KD loss final |",
-        "| ---: | --- | --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Reason | Current | Source | Explanation | Remediation |",
+        "| --- | --- | --- | --- | --- |",
     ]
+    for reason in list(report.baseline_reuse.get("reasons", ()) or ()):
+        reason_dict = dict(reason)
+        lines.append(
+            "| {code} | {current} | {source} | {explanation} | {remediation} |".format(
+                code=_format_report_value(reason_dict.get("code")),
+                current=_format_report_value(reason_dict.get("current_value")),
+                source=_format_report_value(reason_dict.get("source_value")),
+                explanation=_format_report_value(reason_dict.get("explanation")),
+                remediation=_format_report_value(reason_dict.get("remediation")),
+            )
+        )
+    if not report.baseline_reuse.get("reasons"):
+        lines.append("| none | | | baseline measured or reuse verified | |")
+    lines.extend(
+        [
+            "",
+            "## Benchmark Equivalence",
+            "",
+            "| Field | Value |",
+            "| --- | --- |",
+            f"| equivalent | {_format_report_value(benchmark_equivalence.get('equivalent'))} |",
+            f"| checked candidates | {_format_report_value(benchmark_equivalence.get('checked_candidate_count'))} |",
+            f"| equivalent candidates | {_format_report_value(benchmark_equivalence.get('equivalent_candidate_count'))} |",
+            f"| contract mismatches | {_format_report_value(benchmark_equivalence.get('mismatch_count'))} |",
+            f"| missing contracts | {_format_report_value(benchmark_equivalence.get('missing_contract_count'))} |",
+            f"| parallel baseline contract mismatches | {_format_report_value(benchmark_equivalence.get('baseline_parallel_contract_mismatch_count'))} |",
+            f"| compared fields | {_format_report_value(benchmark_equivalence.get('compared_fields'))} |",
+            "",
+            "## Finalists",
+            "",
+            "| Trial | Candidate | Set | Selection | Confirmation | Deploy rank | Intervention | Quality validated | Accuracy | Accuracy/base | Search p95 | Deployment p95 | Max tokens | Iterations | Warmup | Latency/base | Throughput | Throughput/base | KD recovery | KD loss initial | KD loss final |",
+            "| ---: | --- | --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
     for row in finalists:
         lines.append(
             "| {trial_number} | {candidate_id} | {membership} | {selection_reason} | {confirmation} | {deploy_rank} | {pruning_intervention} | {quality_validated} | {accuracy} | {accuracy_base} | {search_latency} | {deployment_latency} | {max_tokens} | {iterations} | {warmup_iterations} | {latency_base} | {throughput} | {throughput_base} | {kd_recovery} | {kd_initial} | {kd_final} |".format(
@@ -13779,6 +14290,8 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("search_benchmark_max_new_tokens must be positive")
     if config.benchmark_torch_dtype not in BENCHMARK_TORCH_DTYPES:
         raise ValueError(f"benchmark_torch_dtype must be one of {', '.join(BENCHMARK_TORCH_DTYPES)}")
+    if config.baseline_reuse_mismatch_policy not in BASELINE_REUSE_MISMATCH_POLICIES:
+        raise ValueError(f"baseline_reuse_mismatch_policy must be one of {', '.join(BASELINE_REUSE_MISMATCH_POLICIES)}")
     if config.search_parallelism <= 0:
         raise ValueError("search_parallelism must be positive")
     if config.search_workers_per_gpu <= 0:
@@ -14610,6 +15123,18 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_benchmark_equivalence_baseline_parallel_mismatches Parallel baseline worker benchmark contract mismatches.",
         "# TYPE slm_qwen_optimizer_benchmark_equivalence_baseline_parallel_mismatches gauge",
         f"slm_qwen_optimizer_benchmark_equivalence_baseline_parallel_mismatches {summary_metrics['summary.benchmark_equivalence_baseline_parallel_mismatch_count']}",
+        "# HELP slm_qwen_optimizer_baseline_reuse_enabled Baseline reuse was requested for this run.",
+        "# TYPE slm_qwen_optimizer_baseline_reuse_enabled gauge",
+        f"slm_qwen_optimizer_baseline_reuse_enabled {summary_metrics['summary.baseline_reuse_enabled']}",
+        "# HELP slm_qwen_optimizer_baseline_reuse_skipped Baseline evaluation was skipped and reused from a source run.",
+        "# TYPE slm_qwen_optimizer_baseline_reuse_skipped gauge",
+        f"slm_qwen_optimizer_baseline_reuse_skipped {summary_metrics['summary.baseline_reuse_skipped']}",
+        "# HELP slm_qwen_optimizer_baseline_reuse_mismatches Baseline reuse compatibility mismatches.",
+        "# TYPE slm_qwen_optimizer_baseline_reuse_mismatches gauge",
+        f"slm_qwen_optimizer_baseline_reuse_mismatches {summary_metrics['summary.baseline_reuse_mismatch_count']}",
+        "# HELP slm_qwen_optimizer_baseline_reuse_warning Baseline reuse proceeded under warning-only mismatch policy.",
+        "# TYPE slm_qwen_optimizer_baseline_reuse_warning gauge",
+        f"slm_qwen_optimizer_baseline_reuse_warning {summary_metrics['summary.baseline_reuse_warning']}",
         "# HELP slm_qwen_optimizer_pruned Qwen optimizer pruned trials.",
         "# TYPE slm_qwen_optimizer_pruned gauge",
         f"slm_qwen_optimizer_pruned {summary_metrics['summary.pruned_count']}",

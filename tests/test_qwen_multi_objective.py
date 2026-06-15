@@ -50,6 +50,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _AdaptiveRejectDecision,
     _AdaptiveRejectLearningState,
     _AdaptiveSearchWeightState,
+    _ReplaySourceReport,
     _adaptive_reject_distribution_rows,
     _adaptive_reject_learning_summary,
     _adaptive_search_weight_rows,
@@ -107,6 +108,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _run_parameters,
     _run_primitive_kd,
     _run_qwen_teacher_student_kd,
+    _reuse_baseline_evaluation,
     _validate_kd_memory_mode,
     _prometheus_metrics,
     _prepare_replay_quality_dir,
@@ -114,6 +116,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _rank_trials,
     _record_qwen_recipe,
     _resolve_replay_source_report,
+    _replay_source_output_dir,
     _result_with_adaptive_reject_decision,
     _pruning_intervention_summary_with_channel_counts,
     _structured_width_budget,
@@ -3795,6 +3798,87 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(params["replay.selection_mode"], REPLAY_SELECTION_MODE_EXPLICIT)
         self.assertEqual(materialization_source_output_dirs, [source_dir])
 
+    def test_replay_run_materializes_with_source_model_id(self):
+        trial = QwenMultiObjectiveTrialResult(
+            trial_number=6,
+            candidate_id="candidate-6",
+            params={"depth_layers": (20,), "width_keep_ratio": 1.0, "width_targets": ("mlp",)},
+            benchmark_score=0.75,
+            latency_p95_seconds=0.35,
+            state="COMPLETE",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            metrics={"tinybenchmarks.composite_score": 0.75, "search.latency_p95_seconds": 0.35},
+        )
+        source_report = qwen_report_with_trials(
+            [trial],
+            model_id="source-qwen-model",
+            baseline_metrics={"baseline.tinybenchmarks.composite_score": 0.80, "baseline.latency_p95_seconds": 0.50},
+            run_parameters={"model_id": "source-qwen-model", "finalist_top_k": 1},
+        )
+        materialization_model_ids = []
+
+        def fake_materialize(config, ranked, tinybenchmarks_runner, baseline_metrics, source_output_dir=None):
+            materialization_model_ids.append(config.model_id)
+            return tuple(
+                replace(item, materialized=item.finalist_candidate, artifact_uri="s3://replay/candidate-6")
+                if item.finalist_candidate
+                else item
+                for item in ranked
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source_dir = root / "source"
+            output_dir = root / "replay"
+            _write_reports(source_dir, source_report, ())
+            with mock.patch(
+                "slm_optimizer.optimization.qwen_multi_objective._materialize_lean_finalists",
+                side_effect=fake_materialize,
+            ):
+                replay_report = run_qwen_multi_objective_replay(
+                    QwenMultiObjectiveConfig(
+                        run_id="qwen-replay-source",
+                        output_dir=output_dir,
+                        model_id="current-qwen-model",
+                        finalist_top_k=1,
+                        pareto_finalist_top_k=0,
+                    ),
+                    QwenReplayConfig(
+                        enabled=True,
+                        source_priority=REPLAY_SOURCE_PRIORITY_JOB_DIR_ONLY,
+                        source_job_dir=source_dir,
+                        selection_mode=REPLAY_SELECTION_MODE_EXPLICIT,
+                        trial_numbers=(6,),
+                    ),
+                )
+            payload = json.loads((output_dir / "qwen-multi-objective-report.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(materialization_model_ids, ["source-qwen-model"])
+        self.assertEqual(replay_report.model_id, "source-qwen-model")
+        self.assertEqual(payload["replay_metadata"]["source_model_id"], "source-qwen-model")
+        self.assertEqual(payload["replay_metadata"]["requested_model_id"], "current-qwen-model")
+        self.assertEqual(payload["replay_metadata"]["effective_model_id"], "source-qwen-model")
+
+    def test_replay_source_output_dir_ignores_job_dir_for_mlflow_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            job_dir = root / "job"
+            mlflow_dir = root / "mlflow"
+            job_dir.mkdir()
+            mlflow_dir.mkdir()
+            source_dir = _replay_source_output_dir(
+                QwenReplayConfig(
+                    enabled=True,
+                    source_priority=REPLAY_SOURCE_PRIORITY_MLFLOW_THEN_JOB_DIR,
+                    source_job_dir=job_dir,
+                    source_mlflow_run_id="mlflow-run",
+                ),
+                _ReplaySourceReport(source_type="mlflow", report_path=mlflow_dir / "qwen-multi-objective-report.json"),
+            )
+
+        self.assertIsNone(source_dir)
+
     def test_prepare_replay_quality_dir_copies_source_without_mutating_it(self):
         trial = QwenMultiObjectiveTrialResult(
             trial_number=7,
@@ -5606,6 +5690,356 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertFalse(fake_logits.non_blocking)
         self.assertIsNotNone(latency)
         self.assertGreaterEqual(latency, 0.0)
+
+    def _write_reusable_baseline_source(
+        self,
+        source_dir: Path,
+        *,
+        benchmark_max_new_tokens: int = 16,
+        benchmark_iterations: int = 3,
+        benchmark_device: str = "cpu",
+    ) -> None:
+        baseline_dir = source_dir / "baseline"
+        baseline_dir.mkdir(parents=True, exist_ok=True)
+        metrics = {
+            "baseline.tinybenchmarks.composite_score": 0.91,
+            "baseline.objective.benchmark_score": 0.91,
+            "baseline.latency_p95_seconds": 0.42,
+            "baseline.latency_p50_seconds": 0.31,
+            "baseline.tokens_per_second": 123.0,
+        }
+        baseline_contract = {
+            "device": benchmark_device,
+            "max_new_tokens": benchmark_max_new_tokens,
+            "benchmark_iterations": benchmark_iterations,
+            "requested_torch_dtype": "auto",
+            "latency_semantics": "generation_complete",
+        }
+        benchmark_settings = {
+            "model_id": "Qwen/Qwen2-1.5B",
+            "local_files_only": True,
+            "model_config_hash": "",
+            "tinybenchmarks_tasks": ["tinyBenchmarks"],
+            "tinybenchmarks_limit": None,
+            "tinybenchmarks_generation_max_tokens": None,
+            "benchmark_iterations": benchmark_iterations,
+            "benchmark_max_new_tokens": benchmark_max_new_tokens,
+            "benchmark_torch_dtype": "auto",
+            "baseline_gpu_devices": [],
+            "baseline_max_parallelism": 1,
+        }
+        (baseline_dir / "qwen-baseline-report.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "qwen-baseline-report-v1",
+                    "metrics": metrics,
+                    "model_identity": {
+                        "model_id": "Qwen/Qwen2-1.5B",
+                        "local_files_only": True,
+                        "model_config_hash": "",
+                    },
+                    "benchmark_settings": benchmark_settings,
+                    "baseline_benchmark_contract": baseline_contract,
+                },
+                indent=2,
+                sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
+        (source_dir / "qwen-multi-objective-report.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "qwen-multi-objective-report-v1",
+                    "model_id": "Qwen/Qwen2-1.5B",
+                    "run_parameters": benchmark_settings,
+                    "baseline_benchmark_contract": baseline_contract,
+                },
+                indent=2,
+                sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
+
+    def test_reuse_baseline_evaluation_loads_verified_source_metrics(self):
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
+            source_dir = Path(source)
+            self._write_reusable_baseline_source(source_dir)
+            result = _reuse_baseline_evaluation(
+                QwenMultiObjectiveConfig(
+                    output_dir=Path(output),
+                    device="cpu",
+                    skip_baseline_benchmark=True,
+                    baseline_reuse_source_job="source-job",
+                    baseline_reuse_source_dir=source_dir,
+                )
+            )
+            validation = json.loads(
+                (Path(output) / "baseline" / "qwen-baseline-reuse-validation.json").read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(result["metrics"]["baseline.tinybenchmarks.composite_score"], 0.91)
+        self.assertEqual(result["metrics"]["baseline.reuse.skipped"], 1.0)
+        self.assertEqual(result["baseline_benchmark_contract"]["max_new_tokens"], 16)
+        self.assertEqual(result["reuse"]["verification_result"], "matched")
+        self.assertEqual(result["reuse"]["source_job"], "source-job")
+        self.assertEqual(validation["verification_result"], "matched")
+        self.assertFalse(validation["mismatched_fields"])
+
+    def test_reuse_baseline_evaluation_fails_with_descriptive_reason_on_mismatch(self):
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
+            source_dir = Path(source)
+            self._write_reusable_baseline_source(source_dir, benchmark_max_new_tokens=16)
+            with self.assertRaisesRegex(RuntimeError, "benchmark_max_tokens_mismatch.*64.*16.*token budget"):
+                _reuse_baseline_evaluation(
+                    QwenMultiObjectiveConfig(
+                        output_dir=Path(output),
+                        device="cpu",
+                        benchmark_max_new_tokens=64,
+                        skip_baseline_benchmark=True,
+                        baseline_reuse_source_dir=source_dir,
+                    )
+                )
+            validation = json.loads(
+                (Path(output) / "baseline" / "qwen-baseline-reuse-validation.json").read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(validation["verification_result"], "rejected")
+        self.assertTrue(
+            any(reason["code"] == "benchmark_max_tokens_mismatch" for reason in validation["reasons"])
+        )
+        self.assertTrue(validation["mismatched_fields"])
+
+    def test_reuse_baseline_evaluation_rejects_different_benchmark_device(self):
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
+            source_dir = Path(source)
+            self._write_reusable_baseline_source(source_dir, benchmark_device="cpu")
+            with self.assertRaisesRegex(RuntimeError, "device_mismatch.*cuda.*cpu"):
+                _reuse_baseline_evaluation(
+                    QwenMultiObjectiveConfig(
+                        output_dir=Path(output),
+                        device="cuda",
+                        skip_baseline_benchmark=True,
+                        baseline_reuse_source_dir=source_dir,
+                    )
+                )
+            validation = json.loads(
+                (Path(output) / "baseline" / "qwen-baseline-reuse-validation.json").read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(validation["verification_result"], "rejected")
+        self.assertTrue(
+            any(reason["code"] == "device_mismatch" for reason in validation["reasons"])
+        )
+        self.assertTrue(
+            any(field["field"] == "baseline_benchmark_contract.device" for field in validation["mismatched_fields"])
+        )
+
+    def test_reuse_baseline_evaluation_fails_with_descriptive_reason_when_source_report_missing(self):
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
+            source_dir = Path(source)
+            with self.assertRaisesRegex(RuntimeError, "source_report_missing.*qwen-baseline-report.json"):
+                _reuse_baseline_evaluation(
+                    QwenMultiObjectiveConfig(
+                        output_dir=Path(output),
+                        device="cpu",
+                        skip_baseline_benchmark=True,
+                        baseline_reuse_source_dir=source_dir,
+                    )
+                )
+            validation = json.loads(
+                (Path(output) / "baseline" / "qwen-baseline-reuse-validation.json").read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(validation["verification_result"], "rejected")
+        self.assertTrue(any(reason["code"] == "source_report_missing" for reason in validation["reasons"]))
+
+    def test_reuse_baseline_evaluation_warn_policy_still_fails_when_source_report_missing(self):
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
+            source_dir = Path(source)
+            with self.assertRaisesRegex(RuntimeError, "source_report_missing.*qwen-baseline-report.json"):
+                _reuse_baseline_evaluation(
+                    QwenMultiObjectiveConfig(
+                        output_dir=Path(output),
+                        device="cpu",
+                        skip_baseline_benchmark=True,
+                        baseline_reuse_source_dir=source_dir,
+                        baseline_reuse_mismatch_policy="warn",
+                    )
+                )
+
+    def test_reuse_baseline_evaluation_fails_with_descriptive_reason_when_metrics_missing(self):
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
+            source_dir = Path(source)
+            self._write_reusable_baseline_source(source_dir)
+            baseline_report = source_dir / "baseline" / "qwen-baseline-report.json"
+            payload = json.loads(baseline_report.read_text(encoding="utf-8"))
+            payload["metrics"] = {}
+            baseline_report.write_text(json.dumps(payload), encoding="utf-8")
+
+            with self.assertRaisesRegex(RuntimeError, "source_baseline_metrics_missing.*baseline metrics"):
+                _reuse_baseline_evaluation(
+                    QwenMultiObjectiveConfig(
+                        output_dir=Path(output),
+                        device="cpu",
+                        skip_baseline_benchmark=True,
+                        baseline_reuse_source_dir=source_dir,
+                    )
+                )
+            validation = json.loads(
+                (Path(output) / "baseline" / "qwen-baseline-reuse-validation.json").read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(validation["verification_result"], "rejected")
+        self.assertTrue(
+            any(reason["code"] == "source_baseline_metrics_missing" for reason in validation["reasons"])
+        )
+
+    def test_reuse_baseline_evaluation_warn_policy_still_fails_when_metrics_missing(self):
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
+            source_dir = Path(source)
+            self._write_reusable_baseline_source(source_dir)
+            baseline_report = source_dir / "baseline" / "qwen-baseline-report.json"
+            payload = json.loads(baseline_report.read_text(encoding="utf-8"))
+            payload["metrics"] = {}
+            baseline_report.write_text(json.dumps(payload), encoding="utf-8")
+
+            with self.assertRaisesRegex(RuntimeError, "source_baseline_metrics_missing.*baseline metrics"):
+                _reuse_baseline_evaluation(
+                    QwenMultiObjectiveConfig(
+                        output_dir=Path(output),
+                        device="cpu",
+                        skip_baseline_benchmark=True,
+                        baseline_reuse_source_dir=source_dir,
+                        baseline_reuse_mismatch_policy="warn",
+                    )
+                )
+
+    def test_reuse_baseline_evaluation_warn_policy_records_mismatch_and_continues(self):
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
+            source_dir = Path(source)
+            self._write_reusable_baseline_source(source_dir, benchmark_iterations=3)
+            result = _reuse_baseline_evaluation(
+                QwenMultiObjectiveConfig(
+                    output_dir=Path(output),
+                    device="cpu",
+                    benchmark_iterations=5,
+                    skip_baseline_benchmark=True,
+                    baseline_reuse_source_dir=source_dir,
+                    baseline_reuse_mismatch_policy="warn",
+                )
+            )
+
+        self.assertEqual(result["reuse"]["verification_result"], "warning")
+        self.assertEqual(result["metrics"]["baseline.reuse.warning"], 1.0)
+        self.assertGreater(result["metrics"]["baseline.reuse.mismatch_count"], 0.0)
+
+    def test_reuse_baseline_evaluation_rejects_warning_source_under_strict_policy(self):
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as warning_output, tempfile.TemporaryDirectory() as strict_output:
+            source_dir = Path(source)
+            warning_dir = Path(warning_output)
+            self._write_reusable_baseline_source(source_dir, benchmark_iterations=3)
+            _reuse_baseline_evaluation(
+                QwenMultiObjectiveConfig(
+                    output_dir=warning_dir,
+                    device="cpu",
+                    benchmark_iterations=5,
+                    skip_baseline_benchmark=True,
+                    baseline_reuse_source_dir=source_dir,
+                    baseline_reuse_mismatch_policy="warn",
+                )
+            )
+
+            with self.assertRaisesRegex(RuntimeError, "source_baseline_reuse_warning"):
+                _reuse_baseline_evaluation(
+                    QwenMultiObjectiveConfig(
+                        output_dir=Path(strict_output),
+                        device="cpu",
+                        benchmark_iterations=5,
+                        skip_baseline_benchmark=True,
+                        baseline_reuse_source_dir=warning_dir,
+                    )
+                )
+            validation = json.loads(
+                (Path(strict_output) / "baseline" / "qwen-baseline-reuse-validation.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+
+        self.assertEqual(validation["verification_result"], "rejected")
+        self.assertTrue(any(reason["code"] == "source_baseline_reuse_warning" for reason in validation["reasons"]))
+
+    def test_reuse_baseline_evaluation_propagates_warning_source_under_warn_policy(self):
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as warning_output, tempfile.TemporaryDirectory() as next_output:
+            source_dir = Path(source)
+            warning_dir = Path(warning_output)
+            self._write_reusable_baseline_source(source_dir, benchmark_iterations=3)
+            _reuse_baseline_evaluation(
+                QwenMultiObjectiveConfig(
+                    output_dir=warning_dir,
+                    device="cpu",
+                    benchmark_iterations=5,
+                    skip_baseline_benchmark=True,
+                    baseline_reuse_source_dir=source_dir,
+                    baseline_reuse_mismatch_policy="warn",
+                )
+            )
+            result = _reuse_baseline_evaluation(
+                QwenMultiObjectiveConfig(
+                    output_dir=Path(next_output),
+                    device="cpu",
+                    benchmark_iterations=5,
+                    skip_baseline_benchmark=True,
+                    baseline_reuse_source_dir=warning_dir,
+                    baseline_reuse_mismatch_policy="warn",
+                )
+            )
+
+        self.assertEqual(result["reuse"]["verification_result"], "warning")
+        self.assertTrue(any(reason["code"] == "source_baseline_reuse_warning" for reason in result["reuse"]["reasons"]))
+
+    def test_cli_accepts_baseline_reuse_settings_from_environment_and_args(self):
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "SLM_QWEN_SKIP_BASELINE_BENCHMARK": "1",
+                "SLM_QWEN_BASELINE_REUSE_SOURCE_JOB": "source-env",
+                "SLM_QWEN_BASELINE_REUSE_SOURCE_DIR": "/tmp/source-env",
+                "SLM_QWEN_BASELINE_REUSE_MISMATCH_POLICY": "warn",
+            },
+        ), mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(["--run-id", "baseline-reuse-env", "--deterministic-smoke"])
+
+        self.assertEqual(exit_code, 0)
+        config = run_mock.call_args.args[0]
+        self.assertTrue(config.skip_baseline_benchmark)
+        self.assertEqual(config.baseline_reuse_source_job, "source-env")
+        self.assertEqual(config.baseline_reuse_source_dir, Path("/tmp/source-env"))
+        self.assertEqual(config.baseline_reuse_mismatch_policy, "warn")
+
+        with mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(
+                [
+                    "--run-id",
+                    "baseline-reuse-cli",
+                    "--deterministic-smoke",
+                    "--skip-baseline-benchmark",
+                    "--baseline-reuse-source-job",
+                    "source-cli",
+                    "--baseline-reuse-source-dir",
+                    "/tmp/source-cli",
+                    "--baseline-reuse-mismatch-policy",
+                    "fail",
+                ]
+            )
+
+        self.assertEqual(exit_code, 0)
+        config = run_mock.call_args.args[0]
+        self.assertTrue(config.skip_baseline_benchmark)
+        self.assertEqual(config.baseline_reuse_source_job, "source-cli")
+        self.assertEqual(config.baseline_reuse_source_dir, Path("/tmp/source-cli"))
+        self.assertEqual(config.baseline_reuse_mismatch_policy, "fail")
 
     def test_cli_latency_calibration_can_be_disabled_and_count_configured(self):
         with mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
