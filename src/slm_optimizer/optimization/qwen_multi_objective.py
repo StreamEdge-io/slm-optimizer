@@ -156,6 +156,8 @@ OBJECTIVE_PRIORITY_MODES = (
     OBJECTIVE_PRIORITY_MODE_PARETO,
     OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
 )
+OPTUNA_OBJECTIVE_CONFIG_HASH_ATTR = "slm.objective_config_sha256"
+OPTUNA_OBJECTIVE_CONFIG_JSON_ATTR = "slm.objective_config_json"
 
 
 @dataclass(frozen=True)
@@ -982,6 +984,56 @@ def _trial_objective_latency_score(result: QwenMultiObjectiveTrialResult) -> flo
     if result.objective_latency_score is not None:
         return float(result.objective_latency_score)
     return float(result.latency_p95_seconds)
+
+
+def _objective_config_payload(config: QwenMultiObjectiveConfig) -> dict[str, object]:
+    return {
+        "schema_version": "qwen-objective-config-v1",
+        "objective_priority_mode": config.objective_priority_mode,
+        "objective_quality_target_retention": config.objective_quality_target_retention,
+        "objective_quality_weight": float(config.objective_quality_weight),
+        "objective_latency_weight": float(config.objective_latency_weight),
+        "materialization_policy": config.materialization_policy,
+    }
+
+
+def _objective_config_hash(config: QwenMultiObjectiveConfig) -> str:
+    encoded = json.dumps(_objective_config_payload(config), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _optuna_study_trial_count(study: object) -> int:
+    get_trials = getattr(study, "get_trials", None)
+    if callable(get_trials):
+        try:
+            return len(get_trials(deepcopy=False))
+        except TypeError:
+            return len(get_trials())
+    return len(getattr(study, "trials", ()) or ())
+
+
+def _validate_or_set_optuna_objective_config(study: object, config: QwenMultiObjectiveConfig) -> None:
+    if not config.optuna_storage_url:
+        return
+    expected_hash = _objective_config_hash(config)
+    expected_payload = _objective_config_payload(config)
+    user_attrs = dict(getattr(study, "user_attrs", {}) or {})
+    existing_hash = str(user_attrs.get(OPTUNA_OBJECTIVE_CONFIG_HASH_ATTR, "") or "")
+    if existing_hash and existing_hash != expected_hash:
+        raise RuntimeError(
+            "optuna_objective_config_mismatch: existing stored study objective configuration "
+            f"{existing_hash} does not match current configuration {expected_hash}; use a new study_name, "
+            "clear the Optuna storage, or rerun with the original objective priority settings."
+        )
+    if not existing_hash and _optuna_study_trial_count(study) > 0:
+        raise RuntimeError(
+            "optuna_objective_config_missing: existing stored study has trials but no objective configuration "
+            "signature; use a new study_name or clear the Optuna storage before running objective priority modes."
+        )
+    set_user_attr = getattr(study, "set_user_attr", None)
+    if callable(set_user_attr):
+        set_user_attr(OPTUNA_OBJECTIVE_CONFIG_HASH_ATTR, expected_hash)
+        set_user_attr(OPTUNA_OBJECTIVE_CONFIG_JSON_ATTR, json.dumps(expected_payload, sort_keys=True))
 
 
 def _with_objective_scores(
@@ -7031,6 +7083,7 @@ def _run_optuna_trials(
         storage=config.optuna_storage_url,
         load_if_exists=bool(config.optuna_storage_url),
     )
+    _validate_or_set_optuna_objective_config(study, config)
     duplicate_candidate_count = 0
     exhausted_search_space = False
 
