@@ -32,6 +32,8 @@ kd_optimizer="${SLM_QWEN_KD_OPTIMIZER:-sgd}"
 kd_torch_dtype="${SLM_QWEN_KD_TORCH_DTYPE:-auto}"
 kd_allow_high_memory="${SLM_QWEN_KD_ALLOW_HIGH_MEMORY:-0}"
 kd_mlflow_log_interval="${SLM_QWEN_KD_MLFLOW_LOG_INTERVAL:-1}"
+kd_gpu_devices="${SLM_QWEN_KD_GPU_DEVICES:-}"
+finalist_materialization_parallelism="${SLM_QWEN_FINALIST_MATERIALIZATION_PARALLELISM:-1}"
 finalist_top_k="${SLM_QWEN_FINALIST_TOP_K:-3}"
 latency_calibration_count="${SLM_QWEN_LATENCY_CALIBRATION_COUNT:-3}"
 latency_calibration_pct_gap_threshold="${SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD:-2.0}"
@@ -154,6 +156,8 @@ Environment:
   SLM_QWEN_KD_TORCH_DTYPE            auto, default, float16, bfloat16, or float32. Default: auto
   SLM_QWEN_KD_ALLOW_HIGH_MEMORY      Set to 1 to allow high-memory single-GPU KD modes.
   SLM_QWEN_KD_MLFLOW_LOG_INTERVAL    Log KD loss to MLflow every N epochs and always final epoch. Default: 1
+  SLM_QWEN_KD_GPU_DEVICES            Optional comma-separated GPU IDs visible to each finalist materialization/KD worker.
+  SLM_QWEN_FINALIST_MATERIALIZATION_PARALLELISM Max concurrent finalist materialization/KD workers. Default: 1
   SLM_QWEN_FINALIST_TOP_K            Additional top quality finalists. Default: 3
   SLM_QWEN_LATENCY_CALIBRATION_COUNT Calibration sample count. Default: 3
   SLM_QWEN_LATENCY_CALIBRATION_PCT_GAP_THRESHOLD Relative calibration pair-gap threshold in percentage points. Default: 2.0
@@ -347,6 +351,7 @@ args=(
   --kd-optimizer "$kd_optimizer"
   --kd-torch-dtype "$kd_torch_dtype"
   --kd-mlflow-log-interval "$kd_mlflow_log_interval"
+  --finalist-materialization-parallelism "$finalist_materialization_parallelism"
   --finalist-top-k "$finalist_top_k"
   --latency-calibration-count "$latency_calibration_count"
   --latency-calibration-pct-gap-threshold "$latency_calibration_pct_gap_threshold"
@@ -370,6 +375,10 @@ fi
 
 if [[ -n "$kd_student_device" ]]; then
   args+=(--kd-student-device "$kd_student_device")
+fi
+
+if [[ -n "$kd_gpu_devices" ]]; then
+  args+=(--kd-gpu-devices "$kd_gpu_devices")
 fi
 
 if [[ "$kd_allow_high_memory" == "1" ]]; then
