@@ -2180,17 +2180,12 @@ def _materialize_lean_finalists(
     if _use_parallel_finalist_materialization(config, tinybenchmarks_runner, len(work)):
         materialized_results = _materialize_lean_finalists_parallel(config, work, baseline_metrics)
     else:
-        materialized_results = {
-            index: _materialize_lean_calibration_candidate(
-                config,
-                result,
-                tinybenchmarks_runner,
-                retain_artifact=retain_artifact,
-                baseline_metrics=baseline_metrics,
-                skip_benchmark=True,
-            )
-            for index, result, retain_artifact in work
-        }
+        materialized_results = _materialize_lean_finalists_serial(
+            config,
+            work,
+            tinybenchmarks_runner,
+            baseline_metrics,
+        )
     benchmark_ready: list[tuple[int, QwenMultiObjectiveTrialResult, bool]] = []
     for index, _, retain_artifact in work:
         materialized = materialized_results[index]
@@ -2227,6 +2222,35 @@ def _use_parallel_finalist_materialization(
         and _effective_finalist_materialization_parallelism(config, candidate_count) > 1
         and tinybenchmarks_runner is run_tinybenchmarks
     )
+
+
+def _materialize_lean_finalists_serial(
+    config: QwenMultiObjectiveConfig,
+    work: Sequence[tuple[int, QwenMultiObjectiveTrialResult, bool]],
+    tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport],
+    baseline_metrics: Mapping[str, float],
+) -> dict[int, QwenMultiObjectiveTrialResult]:
+    previous = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if config.kd_gpu_devices:
+        os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(config.kd_gpu_devices)
+    try:
+        return {
+            index: _materialize_lean_calibration_candidate(
+                config,
+                result,
+                tinybenchmarks_runner,
+                retain_artifact=retain_artifact,
+                baseline_metrics=baseline_metrics,
+                skip_benchmark=True,
+            )
+            for index, result, retain_artifact in work
+        }
+    finally:
+        if config.kd_gpu_devices:
+            if previous is None:
+                os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            else:
+                os.environ["CUDA_VISIBLE_DEVICES"] = previous
 
 
 def _use_parallel_benchmarking(

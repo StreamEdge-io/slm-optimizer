@@ -6,6 +6,7 @@ import unittest
 import csv
 import json
 import io
+import os
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -6310,6 +6311,56 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(env["OMP_NUM_THREADS"], "1")
         self.assertIn("--materialization-request-path", popen_mock.call_args.args[0])
         self.assertEqual(worker["worker_count"], 2)
+
+    def test_serial_finalist_materialization_sets_kd_gpu_visibility(self):
+        result = QwenMultiObjectiveTrialResult(
+            trial_number=12,
+            candidate_id="candidate-serial-materialization",
+            params={},
+            benchmark_score=0.9,
+            latency_p95_seconds=0.2,
+            state="COMPLETE",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            finalist_candidate=True,
+        )
+
+        def materialize_side_effect(*args, **kwargs):
+            self.assertEqual(os.environ.get("CUDA_VISIBLE_DEVICES"), "0,1")
+            return result
+
+        def benchmark_side_effect(*args, **kwargs):
+            return result
+
+        previous = os.environ.get("CUDA_VISIBLE_DEVICES")
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
+            "os.environ",
+            {"CUDA_VISIBLE_DEVICES": "7"},
+            clear=False,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._materialize_lean_calibration_candidate",
+            side_effect=materialize_side_effect,
+        ) as materialize_mock, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._benchmark_materialized_lean_calibration_candidate",
+            side_effect=benchmark_side_effect,
+        ):
+            ranked = _materialize_lean_finalists(
+                QwenMultiObjectiveConfig(
+                    run_id="serial-kd-gpu",
+                    output_dir=Path(directory),
+                    kd_gpu_devices=("0", "1"),
+                    finalist_materialization_parallelism=1,
+                    latency_calibration_enabled=False,
+                ),
+                (result,),
+                lambda _: mock.MagicMock(),
+                {},
+            )
+
+            self.assertEqual(os.environ.get("CUDA_VISIBLE_DEVICES"), "7")
+        self.assertEqual(os.environ.get("CUDA_VISIBLE_DEVICES"), previous)
+        self.assertEqual(materialize_mock.call_count, 1)
+        self.assertEqual(ranked[0].candidate_id, result.candidate_id)
 
     def test_cli_accepts_parallel_baseline_and_benchmark_settings_from_environment(self):
         with mock.patch.dict(
