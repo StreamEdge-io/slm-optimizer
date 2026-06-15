@@ -4610,6 +4610,9 @@ def _reuse_baseline_evaluation(config: QwenMultiObjectiveConfig) -> dict[str, ob
         baseline_contract=baseline_contract,
     )
     _write_baseline_reuse_validation(config.output_dir / "baseline", validation)
+    unusable_source_reason_codes = {"source_report_missing", "source_baseline_metrics_missing"}
+    if any(dict(reason).get("code") in unusable_source_reason_codes for reason in validation["reasons"]):
+        raise RuntimeError(_baseline_reuse_failure_message(validation))
     if validation["verification_result"] == "rejected" and config.baseline_reuse_mismatch_policy == BASELINE_REUSE_POLICY_FAIL:
         raise RuntimeError(_baseline_reuse_failure_message(validation))
     metrics = dict(metrics)

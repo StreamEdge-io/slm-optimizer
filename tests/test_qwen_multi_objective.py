@@ -5441,6 +5441,20 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(validation["verification_result"], "rejected")
         self.assertTrue(any(reason["code"] == "source_report_missing" for reason in validation["reasons"]))
 
+    def test_reuse_baseline_evaluation_warn_policy_still_fails_when_source_report_missing(self):
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
+            source_dir = Path(source)
+            with self.assertRaisesRegex(RuntimeError, "source_report_missing.*qwen-baseline-report.json"):
+                _reuse_baseline_evaluation(
+                    QwenMultiObjectiveConfig(
+                        output_dir=Path(output),
+                        device="cpu",
+                        skip_baseline_benchmark=True,
+                        baseline_reuse_source_dir=source_dir,
+                        baseline_reuse_mismatch_policy="warn",
+                    )
+                )
+
     def test_reuse_baseline_evaluation_fails_with_descriptive_reason_when_metrics_missing(self):
         with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
             source_dir = Path(source)
@@ -5467,6 +5481,26 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertTrue(
             any(reason["code"] == "source_baseline_metrics_missing" for reason in validation["reasons"])
         )
+
+    def test_reuse_baseline_evaluation_warn_policy_still_fails_when_metrics_missing(self):
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
+            source_dir = Path(source)
+            self._write_reusable_baseline_source(source_dir)
+            baseline_report = source_dir / "baseline" / "qwen-baseline-report.json"
+            payload = json.loads(baseline_report.read_text(encoding="utf-8"))
+            payload["metrics"] = {}
+            baseline_report.write_text(json.dumps(payload), encoding="utf-8")
+
+            with self.assertRaisesRegex(RuntimeError, "source_baseline_metrics_missing.*baseline metrics"):
+                _reuse_baseline_evaluation(
+                    QwenMultiObjectiveConfig(
+                        output_dir=Path(output),
+                        device="cpu",
+                        skip_baseline_benchmark=True,
+                        baseline_reuse_source_dir=source_dir,
+                        baseline_reuse_mismatch_policy="warn",
+                    )
+                )
 
     def test_reuse_baseline_evaluation_warn_policy_records_mismatch_and_continues(self):
         with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
