@@ -5001,7 +5001,41 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         )
 
         resident_evaluator = FakeResidentQualityEvaluator(quality_results)
-        with tempfile.TemporaryDirectory() as directory, mock.patch(
+        class RunContext:
+            def __init__(self, run_id):
+                self.info = types.SimpleNamespace(run_id=run_id)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, traceback):
+                return None
+
+        class FakeMlflow:
+            def __init__(self):
+                self.created_run_ids = []
+                self.set_tracking_uri = mock.MagicMock()
+                self.set_experiment = mock.MagicMock()
+                self.log_params = mock.MagicMock()
+                self.log_metrics = mock.MagicMock()
+                self.set_tags = mock.MagicMock()
+                self.log_artifact = mock.MagicMock()
+                self.log_artifacts = mock.MagicMock()
+                self.start_run = mock.MagicMock(side_effect=self._start_run)
+
+            def _start_run(self, **kwargs):
+                run_id = kwargs.get("run_id")
+                if run_id is None:
+                    run_id = f"mlflow-run-{len(self.created_run_ids)}"
+                    self.created_run_ids.append(run_id)
+                return RunContext(run_id)
+
+        fake_mlflow = FakeMlflow()
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
+            sys.modules,
+            {"mlflow": fake_mlflow},
+        ), mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective.QwenResidentQualityEvaluator.from_config",
             return_value=resident_evaluator,
         ), mock.patch(
@@ -5022,6 +5056,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     checkpoint_materialization_enabled=False,
                     baseline_enabled=False,
                     use_optuna=False,
+                    mlflow_tracking_uri="http://mlflow.example:5000",
                 ),
                 tinybenchmarks_runner=fake_tinybenchmarks,
             )
@@ -5042,6 +5077,22 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(report.trials[0].metrics["objective.raw_latency_p95_seconds"], 0.25)
         self.assertEqual(report.trials[0].metrics["objective.quality_score"], 0.9)
         self.assertEqual(report.trials[0].metrics["objective.latency_score"], 0.25)
+        objective_tag_payloads = [
+            call.args[0] for call in fake_mlflow.set_tags.call_args_list if "slm.objective.quality_saturated" in call.args[0]
+        ]
+        self.assertIn(
+            {
+                "slm.objective.priority_mode": OBJECTIVE_PRIORITY_MODE_PARETO,
+                "slm.objective.quality_saturated": "false",
+            },
+            objective_tag_payloads,
+        )
+        objective_run_ids = [
+            call.kwargs.get("run_id")
+            for call in fake_mlflow.start_run.call_args_list
+            if call.kwargs.get("run_id") == report.trials[0].mlflow_run_id
+        ]
+        self.assertGreaterEqual(len(objective_run_ids), 2)
 
     def test_checkpoint_materialization_is_disabled_by_default(self):
         quality_results = [fake_quality_report(loss_regression) for loss_regression in (0.01, 0.02)]

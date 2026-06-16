@@ -4896,10 +4896,12 @@ def _benchmark_materialized_lean_calibration_candidate(
             benchmark_gpu_device=benchmark_gpu_device,
             kd_loss_curve=kd_loss_curve,
         )
-        return replace(
+        benchmarked_result = replace(
             benchmarked_result,
             mlflow_run_id=mlflow_run_id or result.mlflow_run_id,
         )
+        _log_objective_scores_to_mlflow(config, benchmarked_result)
+        return benchmarked_result
     except Exception as exc:
         failure_modes.append(str(exc))
         metrics.update(
