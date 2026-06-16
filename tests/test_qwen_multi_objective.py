@@ -4122,9 +4122,18 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         )
 
         materialization_source_output_dirs = []
+        materialization_objective_configs = []
 
         def fake_materialize(config, ranked, tinybenchmarks_runner, baseline_metrics, source_output_dir=None):
             materialization_source_output_dirs.append(source_output_dir)
+            materialization_objective_configs.append(
+                (
+                    config.objective_priority_mode,
+                    config.objective_quality_target_retention,
+                    config.objective_quality_weight,
+                    config.objective_latency_weight,
+                )
+            )
             return tuple(
                 replace(item, materialized=item.finalist_candidate, artifact_uri="s3://replay/candidate-5")
                 if item.finalist_candidate
@@ -4176,6 +4185,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(params["objective_quality_weight"], "1.25")
         self.assertEqual(params["objective_latency_weight"], "2.0")
         self.assertEqual(materialization_source_output_dirs, [source_dir])
+        self.assertEqual(
+            materialization_objective_configs,
+            [(OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY, 0.85, 1.25, 2.0)],
+        )
 
     def test_replay_run_materializes_with_source_model_id(self):
         trial = QwenMultiObjectiveTrialResult(
