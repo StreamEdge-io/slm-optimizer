@@ -3582,7 +3582,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             output_dir = Path(directory)
-            _write_reports(output_dir, report, _compute_pareto_front([trial]))
+            _write_reports(output_dir, report, _compute_pareto_front(report.trials))
             final_report = json.loads((output_dir / "qwen-multi-objective-report.json").read_text(encoding="utf-8"))
             analysis = json.loads((output_dir / "qwen-latency-calibration-analysis.json").read_text(encoding="utf-8"))
             pairs_csv = (output_dir / "qwen-latency-calibration-pairs.csv").read_text(encoding="utf-8")
