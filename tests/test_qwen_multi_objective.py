@@ -3793,6 +3793,22 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         )
 
         self.assertEqual(_objective_config_hash(base), _objective_config_hash(changed_ignored_knobs))
+        self.assertEqual(
+            _objective_config_hash(base, {"baseline.tinybenchmarks.composite_score": 0.8}),
+            _objective_config_hash(changed_ignored_knobs, {"baseline.tinybenchmarks.composite_score": 0.9}),
+        )
+
+    def test_optuna_quality_saturated_signature_includes_baseline_quality_scale(self):
+        config = QwenMultiObjectiveConfig(
+            optuna_storage_url="sqlite:///study.db",
+            objective_priority_mode=OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
+            objective_quality_target_retention=0.85,
+        )
+
+        self.assertNotEqual(
+            _objective_config_hash(config, {"baseline.tinybenchmarks.composite_score": 0.8}),
+            _objective_config_hash(config, {"baseline.tinybenchmarks.composite_score": 0.9}),
+        )
 
     def test_optuna_stored_study_rejects_mismatched_objective_config(self):
         class FakeStudy:
@@ -3812,6 +3828,36 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     optuna_storage_url="sqlite:///study.db",
                     objective_priority_mode=OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
                 ),
+            )
+
+    def test_optuna_stored_study_rejects_mismatched_baseline_quality_scale(self):
+        class FakeStudy:
+            def __init__(self):
+                config = QwenMultiObjectiveConfig(
+                    optuna_storage_url="sqlite:///study.db",
+                    objective_priority_mode=OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
+                    objective_quality_target_retention=0.85,
+                )
+                self.user_attrs = {
+                    OPTUNA_OBJECTIVE_CONFIG_HASH_ATTR: _objective_config_hash(
+                        config,
+                        {"baseline.tinybenchmarks.composite_score": 0.8},
+                    )
+                }
+                self.trials = [object()]
+
+            def set_user_attr(self, key, value):
+                self.user_attrs[key] = value
+
+        with self.assertRaisesRegex(RuntimeError, "optuna_objective_config_mismatch"):
+            _validate_or_set_optuna_objective_config(
+                FakeStudy(),
+                QwenMultiObjectiveConfig(
+                    optuna_storage_url="sqlite:///study.db",
+                    objective_priority_mode=OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
+                    objective_quality_target_retention=0.85,
+                ),
+                {"baseline.tinybenchmarks.composite_score": 0.9},
             )
 
     def test_optuna_empty_stored_study_allows_objective_config_resignature(self):

@@ -1562,7 +1562,10 @@ def _trial_objective_latency_score(result: QwenMultiObjectiveTrialResult) -> flo
     return float(result.latency_p95_seconds)
 
 
-def _objective_config_payload(config: QwenMultiObjectiveConfig) -> dict[str, object]:
+def _objective_config_payload(
+    config: QwenMultiObjectiveConfig,
+    baseline_metrics: Mapping[str, float] | None = None,
+) -> dict[str, object]:
     payload: dict[str, object] = {
         "schema_version": "qwen-objective-config-v1",
         "objective_priority_mode": config.objective_priority_mode,
@@ -1574,13 +1577,21 @@ def _objective_config_payload(config: QwenMultiObjectiveConfig) -> dict[str, obj
                 "objective_quality_target_retention": config.objective_quality_target_retention,
                 "objective_quality_weight": float(config.objective_quality_weight),
                 "objective_latency_weight": float(config.objective_latency_weight),
+                "objective_baseline_quality_score": _baseline_objective_quality_score(baseline_metrics or {}),
             }
         )
     return payload
 
 
-def _objective_config_hash(config: QwenMultiObjectiveConfig) -> str:
-    encoded = json.dumps(_objective_config_payload(config), sort_keys=True, separators=(",", ":")).encode("utf-8")
+def _objective_config_hash(
+    config: QwenMultiObjectiveConfig,
+    baseline_metrics: Mapping[str, float] | None = None,
+) -> str:
+    encoded = json.dumps(
+        _objective_config_payload(config, baseline_metrics),
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -1594,11 +1605,15 @@ def _optuna_study_trial_count(study: object) -> int:
     return len(getattr(study, "trials", ()) or ())
 
 
-def _validate_or_set_optuna_objective_config(study: object, config: QwenMultiObjectiveConfig) -> None:
+def _validate_or_set_optuna_objective_config(
+    study: object,
+    config: QwenMultiObjectiveConfig,
+    baseline_metrics: Mapping[str, float] | None = None,
+) -> None:
     if not config.optuna_storage_url:
         return
-    expected_hash = _objective_config_hash(config)
-    expected_payload = _objective_config_payload(config)
+    expected_hash = _objective_config_hash(config, baseline_metrics)
+    expected_payload = _objective_config_payload(config, baseline_metrics)
     user_attrs = dict(getattr(study, "user_attrs", {}) or {})
     existing_hash = str(user_attrs.get(OPTUNA_OBJECTIVE_CONFIG_HASH_ATTR, "") or "")
     trial_count = _optuna_study_trial_count(study)
@@ -8570,7 +8585,7 @@ def _run_optuna_trials(
         storage=config.optuna_storage_url,
         load_if_exists=bool(config.optuna_storage_url),
     )
-    _validate_or_set_optuna_objective_config(study, config)
+    _validate_or_set_optuna_objective_config(study, config, baseline_metrics)
     duplicate_candidate_count = 0
     exhausted_search_space = False
 
