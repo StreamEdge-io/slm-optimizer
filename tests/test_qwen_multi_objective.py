@@ -4106,8 +4106,19 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         )
         source_report = qwen_report_with_trials(
             [trial],
+            objective_priority_mode=OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
+            objective_quality_target_retention=0.85,
+            objective_quality_weight=1.25,
+            objective_latency_weight=2.0,
             baseline_metrics={"baseline.tinybenchmarks.composite_score": 0.80, "baseline.latency_p95_seconds": 0.50},
-            run_parameters={"finalist_top_k": 3, "benchmark_max_new_tokens": 16},
+            run_parameters={
+                "finalist_top_k": 3,
+                "benchmark_max_new_tokens": 16,
+                "objective_priority_mode": OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
+                "objective_quality_target_retention": 0.85,
+                "objective_quality_weight": 1.25,
+                "objective_latency_weight": 2.0,
+            },
         )
 
         materialization_source_output_dirs = []
@@ -4150,12 +4161,20 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             params = _mlflow_summary_params(replay_report)
 
         self.assertEqual(replay_report.stop_reason, "replay_materialization_complete")
+        self.assertEqual(payload["objective_priority_mode"], OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY)
+        self.assertEqual(payload["objective_quality_target_retention"], 0.85)
+        self.assertEqual(payload["objective_quality_weight"], 1.25)
+        self.assertEqual(payload["objective_latency_weight"], 2.0)
         self.assertEqual(payload["replay_metadata"]["run_type"], "replay")
         self.assertEqual(payload["replay_metadata"]["selection_mode"], REPLAY_SELECTION_MODE_EXPLICIT)
         self.assertEqual(payload["replay_metadata"]["selected_trial_numbers"], [5])
         self.assertIn("## Replay", summary_md)
         self.assertEqual(params["replay.run_type"], "replay")
         self.assertEqual(params["replay.selection_mode"], REPLAY_SELECTION_MODE_EXPLICIT)
+        self.assertEqual(params["objective_priority_mode"], OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY)
+        self.assertEqual(params["objective_quality_target_retention"], "0.85")
+        self.assertEqual(params["objective_quality_weight"], "1.25")
+        self.assertEqual(params["objective_latency_weight"], "2.0")
         self.assertEqual(materialization_source_output_dirs, [source_dir])
 
     def test_replay_run_materializes_with_source_model_id(self):

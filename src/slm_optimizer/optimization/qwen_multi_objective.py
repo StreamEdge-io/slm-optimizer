@@ -1128,6 +1128,28 @@ def run_qwen_multi_objective_replay(
         "user_overrides": _replay_user_overrides(source_run_parameters, _run_parameters(replay_config_effective)),
         "baseline_decision": "source_reused",
     }
+    objective_priority_mode = str(
+        source_payload.get("objective_priority_mode")
+        or source_run_parameters.get("objective_priority_mode")
+        or replay_config_effective.objective_priority_mode
+    )
+    objective_quality_target_retention = _optional_float(
+        source_payload.get("objective_quality_target_retention")
+        if source_payload.get("objective_quality_target_retention") is not None
+        else source_run_parameters.get("objective_quality_target_retention")
+    )
+    if objective_quality_target_retention is None:
+        objective_quality_target_retention = replay_config_effective.objective_quality_target_retention
+    objective_quality_weight = _optional_float(
+        source_payload.get("objective_quality_weight")
+        if source_payload.get("objective_quality_weight") is not None
+        else source_run_parameters.get("objective_quality_weight")
+    )
+    objective_latency_weight = _optional_float(
+        source_payload.get("objective_latency_weight")
+        if source_payload.get("objective_latency_weight") is not None
+        else source_run_parameters.get("objective_latency_weight")
+    )
     report = QwenMultiObjectiveReport(
         run_id=config.run_id,
         study_name=config.study_name,
@@ -1146,6 +1168,18 @@ def run_qwen_multi_objective_replay(
         stop_reason="replay_materialization_complete",
         wall_clock_seconds=wall_clock_seconds,
         materialization_policy=replay_config_effective.materialization_policy,
+        objective_priority_mode=objective_priority_mode,
+        objective_quality_target_retention=objective_quality_target_retention,
+        objective_quality_weight=(
+            float(objective_quality_weight)
+            if objective_quality_weight is not None
+            else float(replay_config_effective.objective_quality_weight)
+        ),
+        objective_latency_weight=(
+            float(objective_latency_weight)
+            if objective_latency_weight is not None
+            else float(replay_config_effective.objective_latency_weight)
+        ),
         finalist_top_k=replay_config_effective.finalist_top_k,
         finalist_selection_mode=replay_config_effective.finalist_selection_mode,
         search_gpu_devices=replay_config_effective.search_gpu_devices,
