@@ -9,16 +9,31 @@ This document explains the Qwen optimization search process from structural widt
 | 0.1 | 2026-06-07 | Issue #365 / implementation PR | Codex implementation from issue requirements | Initial architecture document and maintenance contract for Qwen optimization search. | 1-8 |
 | 0.2 | 2026-06-11 | Issue #386 / implementation PR | Codex implementation from structural validation failure diagnosis | Documented global MLP structural recipes and the rejection of raw per-layer MLP choices under `hf_structural`. | 2-6 |
 | 0.3 | 2026-06-15 | Issue #408 / PR #413 | Codex implementation from materialization replay requirements | Documented materialization replay semantics for completed-run report resolution, finalist re-selection, source trial artifacts, and source-model provenance. | 8 and reporting/materialization |
+| 0.4 | 2026-06-15 | Issue #407 / PR #412 | Codex implementation from objective-priority controls | Documented objective priority modes, lean proxy quality scaling, and scoring of completed and pruned trials before Optuna/NSGA-II ranking and reporting. | 7-8 |
 
 ## Scope
 
-The current Qwen optimizer is a multi-objective search over candidate pruning recipes. The objective tuple is:
+The current Qwen optimizer is a multi-objective search over candidate pruning recipes. By default, `objective_priority_mode=pareto` keeps the raw objective tuple:
 
 ```text
 (benchmark_score, latency_p95_seconds)
 ```
 
 Optuna maximizes `benchmark_score` and minimizes `latency_p95_seconds`. The production path uses Optuna's `NSGAIISampler`, where NSGA means Non-dominated Sorting Genetic Algorithm. NSGA-II maintains a population of candidate trials, ranks candidates by Pareto dominance, and uses crowding distance to preserve diversity along the quality-latency frontier.
+
+When `objective_priority_mode=quality_saturated_latency`, the optimizer still collects and reports the raw benchmark and latency metrics, but it returns a transformed objective tuple to Optuna and NSGA-II:
+
+```text
+(objective_quality_score, objective_latency_score)
+```
+
+The quality component is saturated at:
+
+```text
+baseline_objective_quality_score * objective_quality_target_retention
+```
+
+and then multiplied by `objective_quality_weight`. The latency component is `latency_p95_seconds * objective_latency_weight`. This mode intentionally stops rewarding quality after the configured target retention is met, which lets latency dominate ranking among candidates that satisfy the quality floor. Reports and Pareto artifacts keep raw `benchmark_score` and `latency_p95_seconds` separate from `objective_quality_score` and `objective_latency_score` so dashboards and downstream analysis do not confuse transformed objective units with measured runtime latency.
 
 The optimizer must generalize beyond one Qwen configuration. Model-specific facts such as Qwen GQA structure are used as legality checks, not as hard-coded preferences for good recipes. The search should discover useful patterns through measured quality and latency results while avoiding recipes that cannot produce real structural artifacts.
 
@@ -307,6 +322,10 @@ Important runtime settings:
 - `SLM_QWEN_OPTUNA_STORAGE_URL`
 - `SLM_QWEN_SEARCH_PARALLELISM`
 - `SLM_QWEN_SEARCH_GPU_DEVICES`
+- `SLM_QWEN_OBJECTIVE_PRIORITY_MODE`
+- `SLM_QWEN_OBJECTIVE_QUALITY_TARGET_RETENTION`
+- `SLM_QWEN_OBJECTIVE_QUALITY_WEIGHT`
+- `SLM_QWEN_OBJECTIVE_LATENCY_WEIGHT`
 - `SLM_QWEN_ADAPTIVE_REJECT_LEARNING_ENABLED`
 - `SLM_QWEN_ADAPTIVE_REJECT_PRUNING_ENABLED`
 
@@ -322,6 +341,14 @@ Quality impact:
 
 - NSGA-II can succeed when the catalog has reusable structure, enough population diversity, and enough trials to revisit promising regions.
 - NSGA-II can fail when the catalog is effectively random labels, when half the catalog is never sampled in a fixed trial budget, or when legal but poor candidates dominate early generations.
+
+Objective priority impact:
+
+- In `pareto` mode, completed and pruned trials are scored with the raw `(benchmark_score, latency_p95_seconds)` tuple before Optuna ranking, reporting, and MLflow logging.
+- In `quality_saturated_latency` mode, completed and pruned trials are scored with the saturated weighted objective tuple before Optuna ranking, reporting, and MLflow logging.
+- Lean search uses a proxy baseline quality score of `1.0` until a finalist has final TinyBenchmarks. After final TinyBenchmarks are available, finalist rescoring refreshes objective metrics and MLflow tags using the real baseline scale.
+- Persistent Optuna studies store an objective configuration signature that includes the priority mode, materialization policy, and for `quality_saturated_latency`, the target retention, quality weight, latency weight, and baseline quality scale. Resume is rejected when the stored signature is incompatible with the requested run configuration.
+- Replay hydrates objective settings and objective scores from the source report before selection and materialization so replay uses the same ranking semantics as the original run.
 
 The current Qwen multi-objective path uses a small bounded population relative to trial count. Population size controls how many candidates participate in each generation. With a population of 8 and 5000 trials, the sampler can run many generations but only sees recipes it actually samples. If the catalog contains 10000 recipe bundles and the job runs 5000 trials, at least half the catalog will never be directly evaluated. Which unseen candidates are skipped is influenced by the sampler and seed; it is not proof that skipped candidates are bad.
 

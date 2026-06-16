@@ -730,6 +730,19 @@ Replay uses current code defaults plus source report configuration context and e
 
 Replay job names should include `replay`, for example `qwen-replay-<source-job>-<timestamp>`. Replay reports and MLflow summary tags include `slm.run_type=replay`, source run/job identifiers, source report path, selection mode, selected trial numbers, source config warnings, and baseline reuse decision.
 
+## Objective priority controls
+
+The optimizer uses Optuna with NSGA-II for two objectives: maximize quality and minimize latency. The default objective mode is `pareto`, which sends the raw search quality score and raw search p95 latency to NSGA-II. This preserves historical behavior and keeps existing quality/latency comparisons stable.
+
+Use `SLM_QWEN_OBJECTIVE_PRIORITY_MODE=quality_saturated_latency` when the run should stop rewarding quality after a baseline-relative retention target and spend more search pressure on latency. In this mode, set `SLM_QWEN_OBJECTIVE_QUALITY_TARGET_RETENTION`, for example `0.85`, so quality is capped at `baseline_quality * target_retention` before the value is returned to NSGA-II. This makes candidates above the target retention comparable on latency instead of continuing to dominate solely because of small quality gains.
+
+Optional multipliers are available:
+
+- `SLM_QWEN_OBJECTIVE_QUALITY_WEIGHT` scales the transformed quality objective. Default: `1.0`.
+- `SLM_QWEN_OBJECTIVE_LATENCY_WEIGHT` scales the transformed latency objective. Default: `1.0`.
+
+Positive scaling alone does not change Pareto dominance in NSGA-II; the quality saturation target is the primary mechanism for shifting the search toward lower latency once quality is good enough. The final reports preserve raw `benchmark_score` and `latency_p95_seconds` and add `objective_quality_score`, `objective_latency_score`, `objective_quality_retention`, `objective_quality_saturated`, and `objective_priority_mode` to trial artifacts. MLflow summary params/metrics and Prometheus gauges expose the configured mode, weights, target retention, and saturated-trial count.
+
 ## Width-group importance scoring
 
 Width-group discovery can attach deterministic local importance scores to dependency-safe width groups before search. This is separate from raw channel pruning: Optuna still selects dependency-safe groups, and scoring only changes which discovered groups are exposed to the search space.

@@ -65,6 +65,10 @@ depth_layer_min="${SLM_QWEN_DEPTH_LAYER_MIN:-20}"
 depth_layer_max="${SLM_QWEN_DEPTH_LAYER_MAX:-26}"
 depth_layer_counts="${SLM_QWEN_DEPTH_LAYER_COUNTS:-1,2}"
 materialization_policy="${SLM_QWEN_MATERIALIZATION_POLICY:-lean}"
+objective_priority_mode="${SLM_QWEN_OBJECTIVE_PRIORITY_MODE:-pareto}"
+objective_quality_target_retention="${SLM_QWEN_OBJECTIVE_QUALITY_TARGET_RETENTION:-}"
+objective_quality_weight="${SLM_QWEN_OBJECTIVE_QUALITY_WEIGHT:-1.0}"
+objective_latency_weight="${SLM_QWEN_OBJECTIVE_LATENCY_WEIGHT:-1.0}"
 max_loss_regression="${SLM_QWEN_MAX_LOSS_REGRESSION:-0.05}"
 kd_mode="${SLM_QWEN_KD_MODE:-qwen-teacher-student}"
 kd_epochs="${SLM_QWEN_KD_EPOCHS:-100}"
@@ -480,6 +484,10 @@ sed \
   -e "s|__DEPTH_LAYER_MAX__|$depth_layer_max|g" \
   -e "s|__DEPTH_LAYER_COUNTS__|$depth_layer_counts|g" \
   -e "s|__MATERIALIZATION_POLICY__|$materialization_policy|g" \
+  -e "s|__OBJECTIVE_PRIORITY_MODE__|$objective_priority_mode|g" \
+  -e "s|__OBJECTIVE_QUALITY_TARGET_RETENTION__|$objective_quality_target_retention|g" \
+  -e "s|__OBJECTIVE_QUALITY_WEIGHT__|$objective_quality_weight|g" \
+  -e "s|__OBJECTIVE_LATENCY_WEIGHT__|$objective_latency_weight|g" \
   -e "s|__MAX_LOSS_REGRESSION__|$max_loss_regression|g" \
   -e "s|__KD_MODE__|$kd_mode|g" \
   -e "s|__KD_EPOCHS__|$kd_epochs|g" \
