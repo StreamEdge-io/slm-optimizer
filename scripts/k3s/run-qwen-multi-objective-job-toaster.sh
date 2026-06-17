@@ -65,6 +65,8 @@ depth_layer_min="${SLM_QWEN_DEPTH_LAYER_MIN:-20}"
 depth_layer_max="${SLM_QWEN_DEPTH_LAYER_MAX:-26}"
 depth_layer_counts="${SLM_QWEN_DEPTH_LAYER_COUNTS:-1,2}"
 materialization_policy="${SLM_QWEN_MATERIALIZATION_POLICY:-lean}"
+per_trial_kd_enabled="${SLM_QWEN_PER_TRIAL_KD_ENABLED:-0}"
+per_trial_tinybenchmarks_enabled="${SLM_QWEN_PER_TRIAL_TINYBENCHMARKS_ENABLED:-0}"
 objective_priority_mode="${SLM_QWEN_OBJECTIVE_PRIORITY_MODE:-pareto}"
 objective_quality_target_retention="${SLM_QWEN_OBJECTIVE_QUALITY_TARGET_RETENTION:-}"
 objective_quality_weight="${SLM_QWEN_OBJECTIVE_QUALITY_WEIGHT:-1.0}"
@@ -315,6 +317,8 @@ Environment:
   SLM_QWEN_DEPTH_LAYER_MAX              Optional depth layer maximum index.
   SLM_QWEN_DEPTH_LAYER_COUNTS           Optional comma-separated depth removal window sizes (e.g. 1,2).
   SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK  Dense fallback for smoke materialization. Default: 0
+  SLM_QWEN_PER_TRIAL_KD_ENABLED        Set to 1 to run KD for accepted per-trial candidates. Default: 0
+  SLM_QWEN_PER_TRIAL_TINYBENCHMARKS_ENABLED Set to 1 to run tinyBenchmarks for accepted per-trial candidates. Default: 0
 USAGE
 }
 
@@ -484,6 +488,8 @@ sed \
   -e "s|__DEPTH_LAYER_MAX__|$depth_layer_max|g" \
   -e "s|__DEPTH_LAYER_COUNTS__|$depth_layer_counts|g" \
   -e "s|__MATERIALIZATION_POLICY__|$materialization_policy|g" \
+  -e "s|__PER_TRIAL_KD_ENABLED__|$per_trial_kd_enabled|g" \
+  -e "s|__PER_TRIAL_TINYBENCHMARKS_ENABLED__|$per_trial_tinybenchmarks_enabled|g" \
   -e "s|__OBJECTIVE_PRIORITY_MODE__|$objective_priority_mode|g" \
   -e "s|__OBJECTIVE_QUALITY_TARGET_RETENTION__|$objective_quality_target_retention|g" \
   -e "s|__OBJECTIVE_QUALITY_WEIGHT__|$objective_quality_weight|g" \
