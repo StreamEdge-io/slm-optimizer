@@ -14,7 +14,9 @@ from slm_optimizer.optimization.qwen_quality_search import (
     QwenPruningMaskSpec,
     QwenQualitySearchConfig,
     QwenResidentQualityEvaluator,
+    _heldout_prompt_hash,
     apply_qwen_pruning_masks,
+    load_qwen_heldout_prompts,
     run_qwen_quality_search,
 )
 from slm_optimizer.optimization.qwen_width_pruning import discover_qwen_width_pruning_groups
@@ -122,6 +124,63 @@ class TinyTokenizer:
 
 
 class QwenQualitySearchTests(unittest.TestCase):
+    def test_text_heldout_prompt_file_is_deduped_counted_and_hashed(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_quality_search._require_hf_runtime",
+            return_value=(torch, TinyTokenizer, TinyQwen),
+        ):
+            prompt_file = Path(directory) / "heldout.txt"
+            prompt_file.write_text("Alpha prompt\nBeta prompt\nAlpha prompt\n", encoding="utf-8")
+            report = run_qwen_quality_search(
+                QwenQualitySearchConfig(
+                    run_id="quality-search-text-prompts",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    heldout_prompt_file=prompt_file,
+                    candidates=(QwenPruningMaskSpec(candidate_id="accepted", width_keep_ratio=1.0),),
+                )
+            )
+            payload = json.loads((Path(directory) / "qwen-quality-search-report.json").read_text(encoding="utf-8"))
+
+        expected_hash = _heldout_prompt_hash(("Alpha prompt", "Beta prompt"))
+        self.assertEqual(report.heldout_prompt_count, 2)
+        self.assertEqual(report.heldout_prompt_hash, expected_hash)
+        self.assertEqual(payload["heldout_prompt_count"], 2)
+        self.assertEqual(payload["heldout_prompt_hash"], expected_hash)
+        self.assertEqual(payload["prompt_cache"]["heldout_prompt_duplicate_count"], 1)
+        self.assertEqual(payload["prompt_cache"]["heldout_prompt_file"], str(prompt_file))
+
+    def test_json_heldout_prompt_file_is_auto_detected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            prompt_file = Path(directory) / "heldout.json"
+            prompt_file.write_text(json.dumps({"prompts": ["Json prompt one", "Json prompt two"]}), encoding="utf-8")
+
+            prompts, metadata = load_qwen_heldout_prompts(prompt_file)
+
+        self.assertEqual(prompts, ("Json prompt one", "Json prompt two"))
+        self.assertEqual(metadata["heldout_prompt_count"], 2)
+        self.assertEqual(metadata["heldout_prompt_format"], "json")
+        self.assertEqual(metadata["heldout_prompt_hash"], _heldout_prompt_hash(prompts))
+
+    def test_missing_heldout_prompt_file_is_hard_startup_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, "heldout prompt file does not exist"):
+                run_qwen_quality_search(
+                    QwenQualitySearchConfig(
+                        output_dir=Path(directory),
+                        device="cpu",
+                        heldout_prompt_file=Path(directory) / "missing.txt",
+                    )
+                )
+
+    def test_invalid_heldout_prompt_file_is_hard_startup_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            prompt_file = Path(directory) / "heldout.json"
+            prompt_file.write_text(json.dumps({"prompts": ["valid", 42]}), encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "heldout prompt 1 must be a string"):
+                load_qwen_heldout_prompts(prompt_file)
+
     def test_pruning_masks_apply_and_restore_without_reloading_model(self):
         model = TinyQwen(losses=[1.0])
         spec = QwenPruningMaskSpec(
@@ -222,6 +281,36 @@ class QwenQualitySearchTests(unittest.TestCase):
         self.assertTrue(report.prompt_cache["benchmark_prompts_reused"])
         self.assertEqual(len(report.candidates), 2)
 
+    def test_resident_quality_search_recomputes_base_loss_for_new_heldout_prompts(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_quality_search._require_hf_runtime",
+            return_value=(torch, TinyTokenizer, TinyQwen),
+        ):
+            evaluator = QwenResidentQualityEvaluator.from_config(
+                QwenQualitySearchConfig(
+                    run_id="quality-search-base-loss",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    local_files_only=True,
+                )
+            )
+            prompt_file = Path(directory) / "heldout.txt"
+            prompt_file.write_text("new heldout prompt\n", encoding="utf-8")
+            report = evaluator.evaluate(
+                QwenQualitySearchConfig(
+                    run_id="quality-search-base-loss",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    local_files_only=True,
+                    heldout_prompt_file=prompt_file,
+                    candidates=(QwenPruningMaskSpec(candidate_id="candidate-a", width_keep_ratio=1.0),),
+                )
+            )
+
+        self.assertFalse(report.prompt_cache["heldout_prompts_reused"])
+        self.assertEqual(report.base_heldout_loss, 1.03)
+        self.assertEqual(report.heldout_prompt_count, 1)
+
     def test_reject_latency_sampling_can_benchmark_rejected_candidates(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch(
             "slm_optimizer.optimization.qwen_quality_search._require_hf_runtime",
@@ -279,9 +368,12 @@ class QwenQualitySearchTests(unittest.TestCase):
         mlflow.set_experiment.assert_called_once_with("qwen-quality-search-test")
         mlflow.start_run.assert_called_once()
         logged_metrics = mlflow.log_metrics.call_args.args[0]
+        logged_params = mlflow.log_params.call_args.args[0]
         self.assertEqual(logged_metrics["quality.accepted"], 1.0)
         self.assertIn("search.latency_p95_seconds", logged_metrics)
         self.assertEqual(logged_metrics["search.benchmark_iterations"], 3.0)
+        self.assertEqual(logged_params["heldout_prompt_count"], "3")
+        self.assertEqual(logged_params["heldout_prompt_hash"], report.heldout_prompt_hash)
         self.assertEqual(report.candidates[0].mlflow["run_id"], "mlflow-candidate-1")
 
     def test_caller_owned_mlflow_mode_returns_payload_without_creating_run(self):

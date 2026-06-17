@@ -191,6 +191,10 @@ spec:
               fi
               objective_args+=(--objective-quality-weight "$SLM_QWEN_OBJECTIVE_QUALITY_WEIGHT")
               objective_args+=(--objective-latency-weight "$SLM_QWEN_OBJECTIVE_LATENCY_WEIGHT")
+              heldout_prompt_args=()
+              if [[ -n "${SLM_QWEN_HELDOUT_PROMPT_FILE:-}" ]]; then
+                heldout_prompt_args+=(--heldout-prompt-file "$SLM_QWEN_HELDOUT_PROMPT_FILE")
+              fi
               replay_args=()
               if [[ "${SLM_QWEN_REPLAY_ENABLED:-0}" == "1" || -n "${SLM_QWEN_REPLAY_SOURCE_JOB_DIR:-}" || -n "${SLM_QWEN_REPLAY_SOURCE_MLFLOW_RUN_ID:-}" || -n "${SLM_QWEN_REPLAY_TRIAL_NUMBERS:-}" ]]; then
                 replay_args+=(--enable-replay-materialization)
@@ -323,6 +327,7 @@ spec:
                 "${width_group_args[@]}" \
                 "${depth_args[@]}" \
                 "${objective_args[@]}" \
+                "${heldout_prompt_args[@]}" \
                 "${replay_args[@]}" \
                 "${deadline_args[@]}"
 
@@ -454,6 +459,8 @@ spec:
               value: "__PER_TRIAL_TINYBENCHMARKS_ENABLED__"
             - name: SLM_QWEN_MAX_LOSS_REGRESSION
               value: "__MAX_LOSS_REGRESSION__"
+            - name: SLM_QWEN_HELDOUT_PROMPT_FILE
+              value: "__HELDOUT_PROMPT_FILE__"
             - name: SLM_QWEN_KD_MODE
               value: "__KD_MODE__"
             - name: SLM_QWEN_KD_EPOCHS

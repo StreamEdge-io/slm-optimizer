@@ -6,10 +6,11 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import random
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -30,6 +31,7 @@ MLFLOW_LOGGING_STANDALONE = "standalone"
 MLFLOW_LOGGING_CALLER_OWNED = "caller-owned"
 MLFLOW_LOGGING_MODES = (MLFLOW_LOGGING_STANDALONE, MLFLOW_LOGGING_CALLER_OWNED)
 WIDTH_MASK_METADATA_ARTIFACT = "width-mask-metadata.json"
+HELDOUT_PROMPT_HASH_ALGORITHM = "sha256"
 DEFAULT_HELDOUT_PROMPTS = (
     "Structured pruning removes redundant transformer capacity while preserving task quality.",
     "Knowledge distillation transfers behavior from a larger teacher into a smaller student model.",
@@ -76,6 +78,12 @@ class QwenQualitySearchConfig:
     device: str = "cuda"
     max_loss_regression: float = 0.05
     heldout_prompts: tuple[str, ...] = DEFAULT_HELDOUT_PROMPTS
+    heldout_prompt_file: Path | None = field(
+        default_factory=lambda: Path(os.environ["SLM_QWEN_HELDOUT_PROMPT_FILE"])
+        if os.environ.get("SLM_QWEN_HELDOUT_PROMPT_FILE")
+        else None
+    )
+    heldout_prompt_metadata: Mapping[str, object] = field(default_factory=dict)
     benchmark_prompts: tuple[str, ...] = DEFAULT_BENCHMARK_PROMPTS
     benchmark_warmup_iterations: int = 1
     benchmark_iterations: int = 3
@@ -167,6 +175,10 @@ class QwenQualitySearchReport:
     candidates: tuple[QwenCandidateQualityResult, ...]
     width_pruning_group_map: Mapping[str, object] | None = None
     prompt_cache: Mapping[str, object] = field(default_factory=dict)
+    heldout_prompt_count: int = 0
+    heldout_prompt_hash: str = ""
+    heldout_prompt_source: str = ""
+    heldout_prompt_file: str = ""
     failure_modes: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
@@ -184,6 +196,10 @@ class QwenQualitySearchReport:
             "candidates": [candidate.to_dict() for candidate in self.candidates],
             "width_pruning_group_map": dict(self.width_pruning_group_map) if self.width_pruning_group_map else None,
             "prompt_cache": dict(self.prompt_cache),
+            "heldout_prompt_count": self.heldout_prompt_count,
+            "heldout_prompt_hash": self.heldout_prompt_hash,
+            "heldout_prompt_source": self.heldout_prompt_source,
+            "heldout_prompt_file": self.heldout_prompt_file,
             "failure_modes": list(self.failure_modes),
         }
 
@@ -237,6 +253,7 @@ class QwenResidentQualityEvaluator:
 
     @classmethod
     def from_config(cls, config: QwenQualitySearchConfig) -> "QwenResidentQualityEvaluator":
+        config = _resolve_quality_prompt_config(config)
         _validate_quality_config(config)
         torch, tokenizer_cls, model_cls = _require_hf_runtime()
         device = _resolve_device(torch, config.device)
@@ -295,14 +312,27 @@ class QwenResidentQualityEvaluator:
         )
 
     def evaluate(self, config: QwenQualitySearchConfig) -> QwenQualitySearchReport:
+        config = _resolve_quality_prompt_config(config)
         _validate_quality_config(config)
         start = time.monotonic()
         config.output_dir.mkdir(parents=True, exist_ok=True)
         for candidate in config.candidates:
             candidate.validate()
 
-        max_loss = self.base_loss * config.max_candidate_loss
         heldout_batch = self._heldout_batch_for(config)
+        base_loss = self.base_loss
+        base_perplexity = self.base_perplexity
+        if heldout_batch is not self.heldout_batch:
+            base_loss = _heldout_next_token_loss(
+                self.torch,
+                self.model,
+                self.tokenizer,
+                config.heldout_prompts,
+                self.device,
+                prompt_batch=heldout_batch,
+            )
+            base_perplexity = _perplexity(base_loss)
+        max_loss = base_loss * config.max_candidate_loss
         benchmark_batch = self._benchmark_batch_for(config)
         results: list[QwenCandidateQualityResult] = []
         for candidate in config.candidates:
@@ -322,7 +352,7 @@ class QwenResidentQualityEvaluator:
                     prompt_batch=heldout_batch,
                 )
                 candidate_perplexity = _perplexity(candidate_loss)
-                loss_regression = (candidate_loss - self.base_loss) / self.base_loss if self.base_loss else math.inf
+                loss_regression = (candidate_loss - base_loss) / base_loss if base_loss else math.inf
                 accepted = candidate_loss <= max_loss
                 search_latency_skipped = False
                 search_latency_skip_reason = ""
@@ -349,7 +379,7 @@ class QwenResidentQualityEvaluator:
                     mlflow_payload = _log_candidate_to_mlflow(
                         config,
                         candidate,
-                        base_loss=self.base_loss,
+                        base_loss=base_loss,
                         candidate_loss=candidate_loss,
                         candidate_perplexity=candidate_perplexity,
                         loss_regression=loss_regression,
@@ -389,8 +419,8 @@ class QwenResidentQualityEvaluator:
             model_id=config.model_id,
             device=self.device,
             local_files_only=config.local_files_only,
-            base_heldout_loss=round(self.base_loss, 6),
-            base_perplexity=round(self.base_perplexity, 6),
+            base_heldout_loss=round(base_loss, 6),
+            base_perplexity=round(base_perplexity, 6),
             max_loss_regression=config.max_loss_regression,
             accepted_count=sum(1 for result in results if result.accepted),
             rejected_count=sum(1 for result in results if not result.accepted),
@@ -401,8 +431,11 @@ class QwenResidentQualityEvaluator:
                 "heldout_prompts_reused": heldout_batch is self.heldout_batch,
                 "benchmark_prompts_reused": benchmark_batch is self.benchmark_batch,
                 "heldout_prompt_count": len(config.heldout_prompts),
+                "heldout_prompt_hash": _heldout_prompt_hash(config.heldout_prompts),
                 "benchmark_prompt_count": len(config.benchmark_prompts),
+                **_heldout_prompt_report_metadata(config),
             },
+            **_heldout_prompt_report_fields(config),
         )
         _write_report(config.output_dir, report)
         return report
@@ -434,7 +467,7 @@ class QwenResidentQualityEvaluator:
 def run_qwen_quality_search(config: QwenQualitySearchConfig | None = None) -> QwenQualitySearchReport:
     """Load Qwen once, run masked candidates, and log accepted candidates."""
 
-    search_config = config or QwenQualitySearchConfig()
+    search_config = _resolve_quality_prompt_config(config or QwenQualitySearchConfig())
     start = time.monotonic()
     search_config.output_dir.mkdir(parents=True, exist_ok=True)
     _validate_quality_config(search_config)
@@ -518,6 +551,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="cuda")
     parser.add_argument("--allow-downloads", action="store_true")
     parser.add_argument("--max-loss-regression", type=float, default=0.05)
+    parser.add_argument(
+        "--heldout-prompt-file",
+        type=Path,
+        default=Path(os.environ["SLM_QWEN_HELDOUT_PROMPT_FILE"])
+        if os.environ.get("SLM_QWEN_HELDOUT_PROMPT_FILE")
+        else None,
+        help="Optional .txt or .json held-out prompt file. Defaults to built-in prompts when unset.",
+    )
     parser.add_argument("--benchmark-iterations", type=int, default=3)
     parser.add_argument("--benchmark-max-new-tokens", type=int, default=16)
     parser.add_argument("--reject-latency-sample-rate", type=float, default=0.0)
@@ -532,6 +573,7 @@ def main(argv: list[str] | None = None) -> int:
             device=args.device,
             local_files_only=not args.allow_downloads,
             max_loss_regression=args.max_loss_regression,
+            heldout_prompt_file=args.heldout_prompt_file,
             benchmark_iterations=args.benchmark_iterations,
             benchmark_max_new_tokens=args.benchmark_max_new_tokens,
             reject_latency_sample_rate=args.reject_latency_sample_rate,
@@ -658,6 +700,126 @@ def _should_benchmark_rejected_candidate(config: QwenQualitySearchConfig, candid
     return bucket < sample_rate
 
 
+def load_qwen_heldout_prompts(path: str | Path) -> tuple[tuple[str, ...], Mapping[str, object]]:
+    """Load, normalize, dedupe, and hash user-supplied held-out prompts."""
+
+    prompt_path = Path(path)
+    if not prompt_path.exists():
+        raise ValueError(f"heldout prompt file does not exist: {prompt_path}")
+    if not prompt_path.is_file():
+        raise ValueError(f"heldout prompt path is not a file: {prompt_path}")
+
+    suffix = prompt_path.suffix.lower()
+    if suffix == ".txt":
+        raw_prompts: Sequence[object] = prompt_path.read_text(encoding="utf-8").splitlines()
+        prompt_format = "txt"
+    elif suffix == ".json":
+        try:
+            payload = json.loads(prompt_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"heldout prompt JSON is invalid: {prompt_path}: {exc}") from exc
+        raw_prompts = _json_prompt_sequence(payload, prompt_path)
+        prompt_format = "json"
+    else:
+        raise ValueError(f"unsupported heldout prompt file extension: {prompt_path.suffix}; expected .txt or .json")
+
+    prompts, metadata = _normalize_heldout_prompts(
+        raw_prompts,
+        source="file",
+        source_path=str(prompt_path),
+        source_format=prompt_format,
+    )
+    return prompts, metadata
+
+
+def _json_prompt_sequence(payload: object, prompt_path: Path) -> Sequence[object]:
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, Mapping):
+        for key in ("prompts", "heldout_prompts", "held_out_prompts"):
+            value = payload.get(key)
+            if value is not None:
+                if not isinstance(value, list):
+                    raise ValueError(f"heldout prompt JSON field {key!r} must be a list: {prompt_path}")
+                return value
+    raise ValueError("heldout prompt JSON must be a list of strings or an object with a prompts list")
+
+
+def _normalize_heldout_prompts(
+    prompts: Sequence[object],
+    *,
+    source: str,
+    source_path: str = "",
+    source_format: str = "config",
+) -> tuple[tuple[str, ...], Mapping[str, object]]:
+    normalized: list[str] = []
+    seen: set[str] = set()
+    duplicate_count = 0
+    for index, prompt in enumerate(prompts):
+        if not isinstance(prompt, str):
+            raise ValueError(f"heldout prompt {index} must be a string")
+        normalized_prompt = prompt.strip()
+        if not normalized_prompt:
+            raise ValueError(f"heldout prompt {index} cannot be empty")
+        if normalized_prompt in seen:
+            duplicate_count += 1
+            continue
+        seen.add(normalized_prompt)
+        normalized.append(normalized_prompt)
+    if not normalized:
+        raise ValueError("heldout prompts cannot be empty")
+    prompt_tuple = tuple(normalized)
+    return prompt_tuple, {
+        "heldout_prompt_source": source,
+        "heldout_prompt_file": source_path,
+        "heldout_prompt_format": source_format,
+        "heldout_prompt_count": len(prompt_tuple),
+        "heldout_prompt_hash": _heldout_prompt_hash(prompt_tuple),
+        "heldout_prompt_hash_algorithm": HELDOUT_PROMPT_HASH_ALGORITHM,
+        "heldout_prompt_duplicate_count": duplicate_count,
+    }
+
+
+def _heldout_prompt_hash(prompts: Sequence[str]) -> str:
+    payload = json.dumps(tuple(prompts), ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _resolve_quality_prompt_config(
+    config: QwenQualitySearchConfig,
+    *,
+    require_heldout_prompt_file: bool = False,
+) -> QwenQualitySearchConfig:
+    if config.heldout_prompt_file is not None:
+        prompts, metadata = load_qwen_heldout_prompts(config.heldout_prompt_file)
+    elif require_heldout_prompt_file:
+        raise ValueError("heldout_prompt_file is required when lean quality search is enabled")
+    else:
+        prompts, metadata = _normalize_heldout_prompts(
+            tuple(config.heldout_prompts),
+            source="config",
+        )
+    return replace(config, heldout_prompts=prompts, heldout_prompt_metadata=metadata)
+
+
+def _heldout_prompt_report_metadata(config: QwenQualitySearchConfig) -> dict[str, object]:
+    metadata = dict(config.heldout_prompt_metadata or {})
+    if metadata:
+        return metadata
+    _, generated = _normalize_heldout_prompts(tuple(config.heldout_prompts), source="config")
+    return dict(generated)
+
+
+def _heldout_prompt_report_fields(config: QwenQualitySearchConfig) -> dict[str, object]:
+    metadata = _heldout_prompt_report_metadata(config)
+    return {
+        "heldout_prompt_count": int(metadata.get("heldout_prompt_count", len(config.heldout_prompts))),
+        "heldout_prompt_hash": str(metadata.get("heldout_prompt_hash", _heldout_prompt_hash(config.heldout_prompts))),
+        "heldout_prompt_source": str(metadata.get("heldout_prompt_source", "")),
+        "heldout_prompt_file": str(metadata.get("heldout_prompt_file", "")),
+    }
+
+
 def _log_candidate_to_mlflow(
     config: QwenQualitySearchConfig,
     candidate: QwenPruningMaskSpec,
@@ -675,12 +837,14 @@ def _log_candidate_to_mlflow(
         f"{config.artifact_root.rstrip('/')}/{config.mlflow_experiment_name}/{config.run_id}/"
         f"quality-search/{candidate.candidate_id}"
     )
+    prompt_metadata = _heldout_prompt_report_metadata(config)
     if not config.mlflow_tracking_uri:
         return {
             "tracking_enabled": False,
             "planned_experiment": config.mlflow_experiment_name,
             "artifact_uri": artifact_uri,
             "width_mask_metadata_artifact": WIDTH_MASK_METADATA_ARTIFACT,
+            **prompt_metadata,
         }
     if config.mlflow_logging_mode == MLFLOW_LOGGING_CALLER_OWNED:
         return {
@@ -689,6 +853,7 @@ def _log_candidate_to_mlflow(
             "planned_experiment": config.mlflow_experiment_name,
             "artifact_uri": artifact_uri,
             "width_mask_metadata_artifact": WIDTH_MASK_METADATA_ARTIFACT,
+            **prompt_metadata,
         }
 
     try:
@@ -712,6 +877,10 @@ def _log_candidate_to_mlflow(
                 "width_group_ids": ",".join(candidate.width_group_ids),
                 "width_mask_metadata_artifact": WIDTH_MASK_METADATA_ARTIFACT,
                 "artifact_uri": artifact_uri,
+                "heldout_prompt_count": str(prompt_metadata["heldout_prompt_count"]),
+                "heldout_prompt_hash": str(prompt_metadata["heldout_prompt_hash"]),
+                "heldout_prompt_source": str(prompt_metadata["heldout_prompt_source"]),
+                "heldout_prompt_file": str(prompt_metadata["heldout_prompt_file"]),
                 **width_mask_summary,
             }
         )
@@ -747,6 +916,7 @@ def _log_candidate_to_mlflow(
             "run_id": run.info.run_id,
             "artifact_uri": artifact_uri,
             "width_mask_metadata_artifact": WIDTH_MASK_METADATA_ARTIFACT,
+            **prompt_metadata,
         }
 
 
@@ -1035,6 +1205,8 @@ def _failure_report(
         rejected_count=0,
         wall_clock_seconds=round(time.monotonic() - start, 6),
         candidates=(),
+        prompt_cache=_heldout_prompt_report_metadata(config),
+        **_heldout_prompt_report_fields(config),
         failure_modes=failure_modes,
     )
     _write_report(config.output_dir, report)

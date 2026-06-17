@@ -54,6 +54,8 @@ from .qwen_quality_search import (
     QwenPruningMaskSpec,
     QwenQualitySearchConfig,
     QwenResidentQualityEvaluator,
+    _heldout_prompt_hash,
+    _resolve_quality_prompt_config,
     _require_hf_runtime,
     run_qwen_quality_search,
 )
@@ -278,6 +280,13 @@ class QwenMultiObjectiveConfig:
     objective_latency_weight: float = 1.0
     search_space: QwenMultiObjectiveSearchSpace = QwenMultiObjectiveSearchSpace()
     max_loss_regression: float = 0.05
+    heldout_prompt_file: Path | None = field(
+        default_factory=lambda: Path(os.environ["SLM_QWEN_HELDOUT_PROMPT_FILE"])
+        if os.environ.get("SLM_QWEN_HELDOUT_PROMPT_FILE")
+        else None
+    )
+    heldout_prompts: tuple[str, ...] = ()
+    heldout_prompt_metadata: Mapping[str, object] = field(default_factory=dict)
     tinybenchmarks_tasks: tuple[str, ...] = DEFAULT_TINYBENCHMARK_TASKS
     tinybenchmarks_limit: int | None = None
     tinybenchmarks_batch_size: str = "auto"
@@ -797,7 +806,7 @@ def run_qwen_multi_objective_optimization(
 ) -> QwenMultiObjectiveReport:
     """Run per-trial Qwen optimization and write aggregate Pareto artifacts."""
 
-    run_config = config or QwenMultiObjectiveConfig()
+    run_config = _with_multi_objective_heldout_prompts(config or QwenMultiObjectiveConfig())
     _validate_config(run_config)
     start = time.monotonic()
     run_config.output_dir.mkdir(parents=True, exist_ok=True)
@@ -2443,6 +2452,37 @@ def _width_group_score_sort_value(score: float | None) -> float:
     return -float(score)
 
 
+def _with_multi_objective_heldout_prompts(config: QwenMultiObjectiveConfig) -> QwenMultiObjectiveConfig:
+    prompt_config = QwenQualitySearchConfig(
+        heldout_prompts=config.heldout_prompts or DEFAULT_HELDOUT_PROMPTS,
+        heldout_prompt_file=config.heldout_prompt_file,
+        heldout_prompt_metadata=config.heldout_prompt_metadata,
+    )
+    resolved = _resolve_quality_prompt_config(
+        prompt_config,
+        require_heldout_prompt_file=config.materialization_policy == MATERIALIZATION_POLICY_LEAN,
+    )
+    return replace(
+        config,
+        heldout_prompts=resolved.heldout_prompts,
+        heldout_prompt_file=resolved.heldout_prompt_file,
+        heldout_prompt_metadata=resolved.heldout_prompt_metadata,
+    )
+
+
+def _multi_objective_heldout_prompt_metadata(config: QwenMultiObjectiveConfig) -> dict[str, object]:
+    metadata = dict(config.heldout_prompt_metadata or {})
+    if metadata:
+        return metadata
+    return {
+        "heldout_prompt_source": "config",
+        "heldout_prompt_file": "" if config.heldout_prompt_file is None else str(config.heldout_prompt_file),
+        "heldout_prompt_count": len(config.heldout_prompts),
+        "heldout_prompt_hash": _heldout_prompt_hash(config.heldout_prompts),
+        "heldout_prompt_duplicate_count": 0,
+    }
+
+
 def _resident_quality_evaluator_for_lean(config: QwenMultiObjectiveConfig) -> QwenResidentQualityEvaluator:
     discovery_ratio = min(_all_width_keep_ratios(config.search_space))
     evaluator_config = QwenQualitySearchConfig(
@@ -2452,6 +2492,9 @@ def _resident_quality_evaluator_for_lean(config: QwenMultiObjectiveConfig) -> Qw
         local_files_only=config.local_files_only,
         device=config.device,
         max_loss_regression=config.max_loss_regression,
+        heldout_prompts=config.heldout_prompts,
+        heldout_prompt_file=config.heldout_prompt_file,
+        heldout_prompt_metadata=config.heldout_prompt_metadata,
         benchmark_iterations=_effective_search_benchmark_iterations(config),
         benchmark_warmup_iterations=_effective_search_benchmark_warmup_iterations(config),
         benchmark_max_new_tokens=_effective_search_benchmark_max_new_tokens(config),
@@ -2672,6 +2715,7 @@ def run_qwen_multi_objective_trial(
     artifact_uri: str | None = None
     metrics: dict[str, float] = {}
     recipe = _candidate_recipe(candidate_id, params, config, architecture=architecture)
+    prompt_metadata = _multi_objective_heldout_prompt_metadata(config)
     failure_stage = "quality_search"
 
     try:
@@ -2682,6 +2726,9 @@ def run_qwen_multi_objective_trial(
             local_files_only=config.local_files_only,
             device=config.device,
             max_loss_regression=config.max_loss_regression,
+            heldout_prompts=config.heldout_prompts,
+            heldout_prompt_file=config.heldout_prompt_file,
+            heldout_prompt_metadata=config.heldout_prompt_metadata,
             benchmark_iterations=_effective_search_benchmark_iterations(config),
             benchmark_warmup_iterations=_effective_search_benchmark_warmup_iterations(config),
             benchmark_max_new_tokens=_effective_search_benchmark_max_new_tokens(config),
@@ -2717,6 +2764,7 @@ def run_qwen_multi_objective_trial(
                         "quality.max_loss_regression": float(config.max_loss_regression),
                         "quality.heldout_loss": float(rejected_candidate.heldout_loss),
                         "quality.perplexity": float(rejected_candidate.perplexity),
+                        "quality.heldout_prompt_count": float(prompt_metadata.get("heldout_prompt_count", 0)),
                         "search.wall_clock_seconds": float(getattr(quality_report, "wall_clock_seconds", 0.0)),
                         "search.latency_skipped": 1.0
                         if bool(getattr(rejected_candidate, "search_latency_skipped", False))
@@ -2747,6 +2795,7 @@ def run_qwen_multi_objective_trial(
                 "quality.max_loss_regression": float(config.max_loss_regression),
                 "quality.heldout_loss": float(accepted_candidate.heldout_loss),
                 "quality.perplexity": float(accepted_candidate.perplexity),
+                "quality.heldout_prompt_count": float(prompt_metadata.get("heldout_prompt_count", 0)),
                 "search.wall_clock_seconds": float(getattr(quality_report, "wall_clock_seconds", 0.0)),
                 "search.latency_p50_seconds": float(accepted_candidate.search_latency_p50_seconds),
                 "search.latency_p95_seconds": float(accepted_candidate.search_latency_p95_seconds),
@@ -5571,7 +5620,10 @@ def _run_baseline_evaluation(
         return {}
     baseline_dir = config.output_dir / "baseline"
     baseline_dir.mkdir(parents=True, exist_ok=True)
-    metrics: dict[str, float] = {}
+    prompt_metadata = _multi_objective_heldout_prompt_metadata(config)
+    metrics: dict[str, float] = {
+        "baseline.heldout_prompt_count": float(prompt_metadata.get("heldout_prompt_count", 0)),
+    }
 
     try:
         quality_report = run_qwen_quality_search(
@@ -5582,6 +5634,9 @@ def _run_baseline_evaluation(
                 local_files_only=config.local_files_only,
                 device=config.device,
                 max_loss_regression=config.max_loss_regression,
+                heldout_prompts=config.heldout_prompts,
+                heldout_prompt_file=config.heldout_prompt_file,
+                heldout_prompt_metadata=config.heldout_prompt_metadata,
                 benchmark_iterations=config.benchmark_iterations,
                 benchmark_max_new_tokens=config.benchmark_max_new_tokens,
                 candidates=(QwenPruningMaskSpec(candidate_id="baseline-original", depth_layers=(), width_keep_ratio=1.0),),
@@ -5931,6 +5986,7 @@ def _measured_baseline_reuse_summary(config: QwenMultiObjectiveConfig) -> dict[s
 
 
 def _reuse_baseline_evaluation(config: QwenMultiObjectiveConfig) -> dict[str, object]:
+    config = _with_multi_objective_heldout_prompts(config)
     if not config.baseline_enabled:
         return {
             "metrics": {},
@@ -6135,10 +6191,13 @@ def _baseline_reuse_validation(
 
 
 def _baseline_reuse_expected_fields(config: QwenMultiObjectiveConfig) -> dict[str, object]:
+    prompt_metadata = _multi_objective_heldout_prompt_metadata(config)
     return {
         "model_id": config.model_id,
         "local_files_only": config.local_files_only,
         "model_config_hash": _model_config_hash(config.model_id),
+        "heldout_prompt_hash": str(prompt_metadata.get("heldout_prompt_hash", "")),
+        "heldout_prompt_count": int(prompt_metadata.get("heldout_prompt_count", 0)),
         "tinybenchmarks_tasks": list(config.tinybenchmarks_tasks),
         "tinybenchmarks_limit": config.tinybenchmarks_limit,
         "tinybenchmarks_generation_max_tokens": config.tinybenchmarks_generation_max_tokens,
@@ -6170,6 +6229,14 @@ def _baseline_reuse_source_fields(
         "model_id": source_payload.get("model_id", model_identity.get("model_id")),
         "local_files_only": run_parameters.get("local_files_only", model_identity.get("local_files_only")),
         "model_config_hash": model_identity.get("model_config_hash"),
+        "heldout_prompt_hash": run_parameters.get(
+            "heldout_prompt_hash",
+            benchmark_settings.get("heldout_prompt_hash"),
+        ),
+        "heldout_prompt_count": run_parameters.get(
+            "heldout_prompt_count",
+            benchmark_settings.get("heldout_prompt_count"),
+        ),
         "tinybenchmarks_tasks": run_parameters.get("tinybenchmarks_tasks", benchmark_settings.get("tinybenchmarks_tasks")),
         "tinybenchmarks_limit": run_parameters.get("tinybenchmarks_limit", benchmark_settings.get("tinybenchmarks_limit")),
         "tinybenchmarks_generation_max_tokens": run_parameters.get(
@@ -6204,6 +6271,12 @@ def _baseline_reuse_mismatch_reason(field_name: str, current_value: object, sour
     elif "tinybenchmarks_tasks" in field_name:
         code = "tinybenchmarks_tasks_mismatch"
         why = "Baseline quality depends on the evaluated tinyBenchmarks task set."
+    elif "heldout_prompt_hash" in field_name:
+        code = "heldout_prompt_hash_mismatch"
+        why = "Baseline heldout loss depends on the exact normalized heldout prompt set."
+    elif "heldout_prompt_count" in field_name:
+        code = "heldout_prompt_count_mismatch"
+        why = "Baseline heldout loss depends on the number of normalized heldout prompts."
     elif "tinybenchmarks_limit" in field_name:
         code = "tinybenchmarks_limit_mismatch"
         why = "Baseline quality can change when the tinyBenchmarks sample limit changes."
@@ -9604,6 +9677,14 @@ def main(argv: list[str] | None = None) -> int:
         default=float(os.environ.get("SLM_QWEN_MAX_LOSS_REGRESSION", "0.05")),
         help="Maximum accepted heldout loss/perplexity regression for search-time quality gates. Default: 0.05",
     )
+    parser.add_argument(
+        "--heldout-prompt-file",
+        type=Path,
+        default=Path(os.environ["SLM_QWEN_HELDOUT_PROMPT_FILE"])
+        if os.environ.get("SLM_QWEN_HELDOUT_PROMPT_FILE")
+        else None,
+        help="Required .txt or .json held-out prompt file when lean materialization quality search is enabled.",
+    )
     parser.add_argument("--tinybenchmarks-tasks", default=",".join(DEFAULT_TINYBENCHMARK_TASKS))
     parser.add_argument("--tinybenchmarks-limit", type=int)
     parser.add_argument("--tinybenchmarks-generation-max-tokens", type=int)
@@ -10197,6 +10278,7 @@ def main(argv: list[str] | None = None) -> int:
             objective_quality_weight=args.objective_quality_weight,
             objective_latency_weight=args.objective_latency_weight,
             max_loss_regression=args.max_loss_regression,
+            heldout_prompt_file=args.heldout_prompt_file,
             search_space_efficiency_strict=args.strict_search_space_efficiency,
             search_space_efficiency_duplicate_pruned_rate_warning=(
                 args.search_space_efficiency_duplicate_pruned_rate_warning
@@ -10673,6 +10755,9 @@ def _log_trial_to_mlflow(
                 "architecture.descriptor_schema_version": architecture_descriptor.get("schema_version", ""),
                 "architecture.trial_number": "" if trial_number is None else str(trial_number),
                 "base_model_id": config.model_id,
+                "heldout_prompt_count": str(_multi_objective_heldout_prompt_metadata(config).get("heldout_prompt_count", "")),
+                "heldout_prompt_hash": str(_multi_objective_heldout_prompt_metadata(config).get("heldout_prompt_hash", "")),
+                "heldout_prompt_file": str(_multi_objective_heldout_prompt_metadata(config).get("heldout_prompt_file", "")),
                 "tinybenchmarks.tasks": ",".join(config.tinybenchmarks_tasks),
                 "materialization_policy": config.materialization_policy,
                 "kd.mode": config.kd_mode,
@@ -10802,6 +10887,7 @@ def _log_baseline_to_mlflow(config: QwenMultiObjectiveConfig, metrics: Mapping[s
     mlflow.set_tracking_uri(config.mlflow_tracking_uri)
     mlflow.set_experiment(config.mlflow_experiment_name)
     job_name = config.job_name or config.run_id
+    prompt_metadata = _multi_objective_heldout_prompt_metadata(config)
     with mlflow.start_run(run_name="baseline-original"):
         mlflow.log_params(
             {
@@ -10810,6 +10896,9 @@ def _log_baseline_to_mlflow(config: QwenMultiObjectiveConfig, metrics: Mapping[s
                 "optimizer.job_name": job_name,
                 "candidate_id": "baseline-original",
                 "base_model_id": config.model_id,
+                "heldout_prompt_count": str(prompt_metadata.get("heldout_prompt_count", "")),
+                "heldout_prompt_hash": str(prompt_metadata.get("heldout_prompt_hash", "")),
+                "heldout_prompt_file": str(prompt_metadata.get("heldout_prompt_file", "")),
                 "tinybenchmarks.tasks": ",".join(config.tinybenchmarks_tasks),
                 "benchmark_iterations": str(config.benchmark_iterations),
                 "benchmark_max_new_tokens": str(config.benchmark_max_new_tokens),
@@ -10964,6 +11053,9 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "per_trial_kd_enabled": str(report.per_trial_kd_enabled).lower(),
         "per_trial_tinybenchmarks_enabled": str(report.per_trial_tinybenchmarks_enabled).lower(),
         "max_loss_regression": str(report.run_parameters.get("max_loss_regression", "")),
+        "heldout_prompt_count": str(report.run_parameters.get("heldout_prompt_count", "")),
+        "heldout_prompt_hash": str(report.run_parameters.get("heldout_prompt_hash", "")),
+        "heldout_prompt_file": str(report.run_parameters.get("heldout_prompt_file", "")),
         "finalist_top_k": str(report.finalist_top_k),
         "finalist_selection_mode": report.finalist_selection_mode,
         "search_gpu_devices": ",".join(report.search_gpu_devices),
@@ -12364,6 +12456,7 @@ def _adaptive_search_scope_payload(config: QwenMultiObjectiveConfig) -> dict[str
 
 
 def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
+    prompt_metadata = _multi_objective_heldout_prompt_metadata(config)
     return {
         "trial_count": config.trial_count,
         "completed_trial_deadline": config.run_until or "",
@@ -12375,6 +12468,11 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "objective_quality_weight": config.objective_quality_weight,
         "objective_latency_weight": config.objective_latency_weight,
         "max_loss_regression": config.max_loss_regression,
+        "heldout_prompt_file": str(prompt_metadata.get("heldout_prompt_file", "")),
+        "heldout_prompt_source": str(prompt_metadata.get("heldout_prompt_source", "")),
+        "heldout_prompt_count": int(prompt_metadata.get("heldout_prompt_count", 0)),
+        "heldout_prompt_hash": str(prompt_metadata.get("heldout_prompt_hash", "")),
+        "heldout_prompt_duplicate_count": int(prompt_metadata.get("heldout_prompt_duplicate_count", 0)),
         "finalist_top_k": config.finalist_top_k,
         "finalist_selection_mode": config.finalist_selection_mode,
         "pareto_finalist_top_k": config.pareto_finalist_top_k,
@@ -14326,6 +14424,8 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
         f"| benchmark torch dtype policy | {_format_report_value(report.run_parameters.get('benchmark_torch_dtype'))} |",
         f"| benchmark resolved torch dtype | {_format_report_value(baseline_contract.get('resolved_torch_dtype'))} |",
         f"| benchmark prompt hash | {_format_report_value(baseline_contract.get('prompt_hash'))} |",
+        f"| heldout prompt count | {_format_report_value(report.run_parameters.get('heldout_prompt_count'))} |",
+        f"| heldout prompt hash | {_format_report_value(report.run_parameters.get('heldout_prompt_hash'))} |",
         f"| save baseline artifact | {_format_report_value(report.run_parameters.get('save_baseline_artifact'))} |",
         f"| baseline reuse enabled | {_format_report_value(report.baseline_reuse.get('reuse_enabled', False))} |",
         f"| baseline skipped by reuse | {_format_report_value(report.baseline_reuse.get('baseline_skipped', False))} |",
@@ -14690,6 +14790,8 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             f"| objective quality weight | {_format_report_value(report.objective_quality_weight)} |",
             f"| objective latency weight | {_format_report_value(report.objective_latency_weight)} |",
             f"| max loss regression | {_format_report_value(report.run_parameters.get('max_loss_regression'))} |",
+            f"| heldout prompt count | {_format_report_value(report.run_parameters.get('heldout_prompt_count'))} |",
+            f"| heldout prompt hash | {_format_report_value(report.run_parameters.get('heldout_prompt_hash'))} |",
             f"| KD mode / epochs | {report.kd_mode}/{report.kd_epochs} |",
             f"| search GPUs / parallelism | {','.join(report.search_gpu_devices)}/{report.search_parallelism} |",
             f"| search workers per GPU | {report.search_workers_per_gpu} |",

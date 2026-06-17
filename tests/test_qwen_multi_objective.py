@@ -158,6 +158,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     sample_qwen_multi_objective_params,
 )
 from slm_optimizer.optimization.qwen_tinybenchmarks import TinyBenchmarksReport, TinyBenchmarksTaskScore, run_tinybenchmarks
+from slm_optimizer.optimization.qwen_quality_search import _heldout_prompt_hash
 from slm_optimizer.optimization.qwen_width_pruning import (
     DISCOVERY_VERSION,
     QwenWidthPruningGroup,
@@ -484,6 +485,24 @@ class FakeResidentQualityEvaluator:
 
 
 class QwenMultiObjectiveTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._heldout_prompt_tmp = tempfile.TemporaryDirectory()
+        cls.heldout_prompt_file = Path(cls._heldout_prompt_tmp.name) / "heldout.txt"
+        cls.heldout_prompt_file.write_text("multi objective heldout prompt\n", encoding="utf-8")
+        cls._previous_heldout_prompt_env = os.environ.get("SLM_QWEN_HELDOUT_PROMPT_FILE")
+        os.environ["SLM_QWEN_HELDOUT_PROMPT_FILE"] = str(cls.heldout_prompt_file)
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._previous_heldout_prompt_env is None:
+            os.environ.pop("SLM_QWEN_HELDOUT_PROMPT_FILE", None)
+        else:
+            os.environ["SLM_QWEN_HELDOUT_PROMPT_FILE"] = cls._previous_heldout_prompt_env
+        cls._heldout_prompt_tmp.cleanup()
+        super().tearDownClass()
+
     def setUp(self):
         baseline_patch = mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective._run_baseline_evaluation",
@@ -6375,9 +6394,19 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         benchmark_max_new_tokens: int = 16,
         benchmark_iterations: int = 3,
         benchmark_device: str = "cpu",
+        heldout_prompt_hash: str | None = None,
+        heldout_prompt_count: int | None = None,
     ) -> None:
         baseline_dir = source_dir / "baseline"
         baseline_dir.mkdir(parents=True, exist_ok=True)
+        if heldout_prompt_hash is None or heldout_prompt_count is None:
+            prompts = tuple(
+                prompt.strip()
+                for prompt in self.heldout_prompt_file.read_text(encoding="utf-8").splitlines()
+                if prompt.strip()
+            )
+            heldout_prompt_hash = _heldout_prompt_hash(prompts)
+            heldout_prompt_count = len(prompts)
         metrics = {
             "baseline.tinybenchmarks.composite_score": 0.91,
             "baseline.objective.benchmark_score": 0.91,
@@ -6396,6 +6425,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             "model_id": "Qwen/Qwen2-1.5B",
             "local_files_only": True,
             "model_config_hash": "",
+            "heldout_prompt_hash": heldout_prompt_hash,
+            "heldout_prompt_count": heldout_prompt_count,
             "tinybenchmarks_tasks": ["tinyBenchmarks"],
             "tinybenchmarks_limit": None,
             "tinybenchmarks_generation_max_tokens": None,
@@ -6461,6 +6492,58 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(result["reuse"]["source_job"], "source-job")
         self.assertEqual(validation["verification_result"], "matched")
         self.assertFalse(validation["mismatched_fields"])
+
+    def test_reuse_baseline_evaluation_accepts_matching_heldout_prompt_metadata(self):
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
+            source_dir = Path(source)
+            self._write_reusable_baseline_source(source_dir)
+            result = _reuse_baseline_evaluation(
+                QwenMultiObjectiveConfig(
+                    output_dir=Path(output),
+                    device="cpu",
+                    skip_baseline_benchmark=True,
+                    baseline_reuse_source_dir=source_dir,
+                )
+            )
+
+        self.assertEqual(result["reuse"]["verification_result"], "matched")
+        self.assertIn("heldout_prompt_hash", result["reuse"]["matched_fields"])
+        self.assertIn("heldout_prompt_count", result["reuse"]["matched_fields"])
+
+    def test_reuse_baseline_evaluation_rejects_mismatched_heldout_prompt_metadata(self):
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
+            source_dir = Path(source)
+            self._write_reusable_baseline_source(
+                source_dir,
+                heldout_prompt_hash="different-heldout-hash",
+                heldout_prompt_count=99,
+            )
+            with self.assertRaisesRegex(RuntimeError, "heldout_prompt_hash_mismatch"):
+                _reuse_baseline_evaluation(
+                    QwenMultiObjectiveConfig(
+                        output_dir=Path(output),
+                        device="cpu",
+                        skip_baseline_benchmark=True,
+                        baseline_reuse_source_dir=source_dir,
+                    )
+                )
+            validation = json.loads(
+                (Path(output) / "baseline" / "qwen-baseline-reuse-validation.json").read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(validation["verification_result"], "rejected")
+        self.assertTrue(
+            any(reason["code"] == "heldout_prompt_hash_mismatch" for reason in validation["reasons"])
+        )
+        self.assertTrue(
+            any(reason["code"] == "heldout_prompt_count_mismatch" for reason in validation["reasons"])
+        )
+        self.assertTrue(
+            any(field["field"] == "heldout_prompt_hash" for field in validation["mismatched_fields"])
+        )
+        self.assertTrue(
+            any(field["field"] == "heldout_prompt_count" for field in validation["mismatched_fields"])
+        )
 
     def test_reuse_baseline_evaluation_fails_with_descriptive_reason_on_mismatch(self):
         with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
@@ -9645,6 +9728,18 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(classification, "model_optimization_runtime_failure")
         self.assertEqual(category, "model_optimization_runtime")
 
+    def test_lean_multi_objective_requires_heldout_prompt_file_at_startup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, "heldout_prompt_file is required"):
+                run_qwen_multi_objective_optimization(
+                    QwenMultiObjectiveConfig(
+                        output_dir=Path(directory),
+                        materialization_policy=MATERIALIZATION_POLICY_LEAN,
+                        heldout_prompt_file=None,
+                    ),
+                    tinybenchmarks_runner=mock.MagicMock(),
+                )
+
     def test_summary_mlflow_and_prometheus_metrics_include_lean_state(self):
         benchmark_contract = {
             "schema_version": "qwen-generation-benchmark-contract-v1",
@@ -9758,6 +9853,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "search_benchmark_max_new_tokens": 16,
                 "finalist_materialization_parallelism": 2,
                 "kd_gpu_devices": ["0", "1"],
+                "heldout_prompt_count": 2,
+                "heldout_prompt_hash": "heldout-hash",
+                "heldout_prompt_file": "/tmp/heldout.txt",
             },
             trials=(trial,),
         )
@@ -9815,6 +9913,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(params["finalist_materialization_parallelism"], "2")
         self.assertEqual(params["kd_gpu_devices"], "0,1")
         self.assertEqual(params["baseline_benchmark_contract_prompt_hash"], "abc123")
+        self.assertEqual(params["heldout_prompt_count"], "2")
+        self.assertEqual(params["heldout_prompt_hash"], "heldout-hash")
+        self.assertEqual(params["heldout_prompt_file"], "/tmp/heldout.txt")
         self.assertEqual(params["trial.0.benchmark_contract_prompt_hash"], "abc123")
         self.assertEqual(params["benchmark_equivalence.equivalent"], "true")
         self.assertEqual(params["pareto_finalist_top_k"], "1")
@@ -9862,6 +9963,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(payload["trials"][0]["kd_timing"]["kd.wall_clock_seconds"], 12.5)
         self.assertTrue(payload["benchmark_equivalence_summary"]["equivalent"])
         self.assertEqual(payload["baseline_benchmark_contract"]["prompt_hash"], "abc123")
+        self.assertEqual(payload["run_parameters"]["heldout_prompt_count"], 2)
+        self.assertEqual(payload["run_parameters"]["heldout_prompt_hash"], "heldout-hash")
         self.assertEqual(payload["trials"][0]["benchmark_contract"]["prompt_hash"], "abc123")
         self.assertEqual(payload["generation_latency_summary"][0]["latency_semantics"], "generation_complete")
         self.assertEqual(payload["search_workers_per_gpu"], 2)
