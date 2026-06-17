@@ -10,6 +10,7 @@ This document explains the Qwen optimization search process from structural widt
 | 0.2 | 2026-06-11 | Issue #386 / implementation PR | Codex implementation from structural validation failure diagnosis | Documented global MLP structural recipes and the rejection of raw per-layer MLP choices under `hf_structural`. | 2-6 |
 | 0.3 | 2026-06-15 | Issue #408 / PR #413 | Codex implementation from materialization replay requirements | Documented materialization replay semantics for completed-run report resolution, finalist re-selection, source trial artifacts, and source-model provenance. | 8 and reporting/materialization |
 | 0.4 | 2026-06-15 | Issue #407 / PR #412 | Codex implementation from objective-priority controls | Documented objective priority modes, lean proxy quality scaling, and scoring of completed and pruned trials before Optuna/NSGA-II ranking and reporting. | 7-8 |
+| 0.5 | 2026-06-17 | Issue #416 / PR #423 | Codex implementation from parallel per-trial materialization requirements | Documented that eligible Optuna search worker pools now support both `lean` and `per-trial` materialization while preserving lean resident evaluator reuse only inside lean workers. | 8 |
 
 ## Scope
 
@@ -341,6 +342,15 @@ Quality impact:
 
 - NSGA-II can succeed when the catalog has reusable structure, enough population diversity, and enough trials to revisit promising regions.
 - NSGA-II can fail when the catalog is effectively random labels, when half the catalog is never sampled in a fixed trial budget, or when legal but poor candidates dominate early generations.
+
+Parallel search execution:
+
+- The search worker pool is used when Optuna is enabled, `SLM_QWEN_SEARCH_GPU_DEVICES` contains one or more devices, the effective search parallelism for the trial count is greater than 1, and the default `run_tinybenchmarks` runner is in use.
+- Both `materialization_policy=lean` and `materialization_policy=per-trial` can use this worker pool. The coordinator performs the width-pruning preflight before dispatch, then schedules Optuna trial params to workers assigned from `search_gpu_devices`.
+- Each search worker sets `CUDA_VISIBLE_DEVICES` to its assigned search GPU before executing the trial path and restores the previous value when the worker exits. Worker assignment metrics and logs continue to identify worker index, GPU device, start time, end time, and worker wall-clock seconds.
+- Lean workers initialize and reuse a resident quality evaluator inside each worker process so multiple trials on the same worker can share the loaded lean evaluator. The coordinator does not keep a resident lean evaluator for parallel lean search.
+- Per-trial workers do not instantiate the lean resident evaluator. They execute the normal per-trial lifecycle independently with `resident_quality_evaluator=None`, so per-trial materialization, benchmarking, KD, and tinyBenchmarks behavior remains owned by each trial run.
+- Deterministic non-Optuna search remains serial through the coordinator path. Parallel search dispatch is an Optuna execution behavior, not a separate runtime flag.
 
 Objective priority impact:
 
