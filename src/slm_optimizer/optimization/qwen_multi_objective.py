@@ -5898,6 +5898,7 @@ def _measured_baseline_reuse_summary(config: QwenMultiObjectiveConfig) -> dict[s
 
 
 def _reuse_baseline_evaluation(config: QwenMultiObjectiveConfig) -> dict[str, object]:
+    config = _with_multi_objective_heldout_prompts(config)
     if not config.baseline_enabled:
         return {
             "metrics": {},
@@ -6102,10 +6103,13 @@ def _baseline_reuse_validation(
 
 
 def _baseline_reuse_expected_fields(config: QwenMultiObjectiveConfig) -> dict[str, object]:
+    prompt_metadata = _multi_objective_heldout_prompt_metadata(config)
     return {
         "model_id": config.model_id,
         "local_files_only": config.local_files_only,
         "model_config_hash": _model_config_hash(config.model_id),
+        "heldout_prompt_hash": str(prompt_metadata.get("heldout_prompt_hash", "")),
+        "heldout_prompt_count": int(prompt_metadata.get("heldout_prompt_count", 0)),
         "tinybenchmarks_tasks": list(config.tinybenchmarks_tasks),
         "tinybenchmarks_limit": config.tinybenchmarks_limit,
         "tinybenchmarks_generation_max_tokens": config.tinybenchmarks_generation_max_tokens,
@@ -6137,6 +6141,14 @@ def _baseline_reuse_source_fields(
         "model_id": source_payload.get("model_id", model_identity.get("model_id")),
         "local_files_only": run_parameters.get("local_files_only", model_identity.get("local_files_only")),
         "model_config_hash": model_identity.get("model_config_hash"),
+        "heldout_prompt_hash": run_parameters.get(
+            "heldout_prompt_hash",
+            benchmark_settings.get("heldout_prompt_hash"),
+        ),
+        "heldout_prompt_count": run_parameters.get(
+            "heldout_prompt_count",
+            benchmark_settings.get("heldout_prompt_count"),
+        ),
         "tinybenchmarks_tasks": run_parameters.get("tinybenchmarks_tasks", benchmark_settings.get("tinybenchmarks_tasks")),
         "tinybenchmarks_limit": run_parameters.get("tinybenchmarks_limit", benchmark_settings.get("tinybenchmarks_limit")),
         "tinybenchmarks_generation_max_tokens": run_parameters.get(
@@ -6171,6 +6183,12 @@ def _baseline_reuse_mismatch_reason(field_name: str, current_value: object, sour
     elif "tinybenchmarks_tasks" in field_name:
         code = "tinybenchmarks_tasks_mismatch"
         why = "Baseline quality depends on the evaluated tinyBenchmarks task set."
+    elif "heldout_prompt_hash" in field_name:
+        code = "heldout_prompt_hash_mismatch"
+        why = "Baseline heldout loss depends on the exact normalized heldout prompt set."
+    elif "heldout_prompt_count" in field_name:
+        code = "heldout_prompt_count_mismatch"
+        why = "Baseline heldout loss depends on the number of normalized heldout prompts."
     elif "tinybenchmarks_limit" in field_name:
         code = "tinybenchmarks_limit_mismatch"
         why = "Baseline quality can change when the tinyBenchmarks sample limit changes."
