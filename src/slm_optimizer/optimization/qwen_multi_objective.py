@@ -13814,10 +13814,8 @@ def _quality_calibration_analysis(report: QwenMultiObjectiveReport) -> dict[str,
 def _quality_calibration_sample_rows(report: QwenMultiObjectiveReport) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     for trial in sorted(report.trials, key=lambda item: item.trial_number):
-        if _optional_float(trial.metrics.get("tinybenchmarks.skipped")) == 1.0:
-            continue
-        search_proxy = _quality_proxy_score_for_calibration(trial.metrics)
         materialized_quality = _optional_float(trial.metrics.get("tinybenchmarks.composite_score"))
+        search_proxy = _quality_proxy_score_for_calibration(trial.metrics)
         if search_proxy is None or materialized_quality is None:
             continue
         rows.append(

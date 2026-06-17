@@ -3547,12 +3547,13 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         materialization_policy: str = MATERIALIZATION_POLICY_LEAN,
         include_quality_proxy: bool = True,
         per_trial_tinybenchmarks_enabled: bool = False,
+        tinybenchmarks_skipped: float = 0.0,
     ) -> QwenMultiObjectiveReport:
         trials = []
         for index, (search_proxy, materialized_quality) in enumerate(pairs):
             metrics = {
                 "tinybenchmarks.composite_score": materialized_quality,
-                "tinybenchmarks.skipped": 0.0,
+                "tinybenchmarks.skipped": tinybenchmarks_skipped,
             }
             if include_quality_proxy:
                 metrics["quality.proxy_score"] = search_proxy
@@ -3907,6 +3908,26 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertAlmostEqual(summary["directional_agreement_rate"], 1.0)
         self.assertEqual([row["search_quality_proxy_score"] for row in analysis["samples"]], [0.95, 0.9, 0.8])
         self.assertTrue(all(row["materialized"] == 1 for row in analysis["samples"]))
+
+    def test_quality_calibration_includes_lean_calibrated_samples_with_stale_skipped_flag(self):
+        report = self._quality_calibration_report(
+            ((0.95, 0.70), (0.90, 0.65), (0.80, 0.55)),
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            tinybenchmarks_skipped=1.0,
+        )
+
+        analysis = _quality_calibration_analysis(report)
+        summary = analysis["summary"]
+
+        self.assertEqual(summary["sample_count"], 3)
+        self.assertEqual(summary["pair_count"], 3)
+        self.assertEqual(summary["calibration_health_status"], "strong")
+        self.assertAlmostEqual(summary["rank_correlation"], 1.0)
+        self.assertAlmostEqual(summary["directional_agreement_rate"], 1.0)
+        self.assertEqual(
+            [row["materialized_tinybenchmarks_quality_score"] for row in analysis["samples"]],
+            [0.70, 0.65, 0.55],
+        )
 
     def test_quality_calibration_outputs_exclude_mismatched_unit_absolute_error_and_r_squared(self):
         report = self._quality_calibration_report(((0.95, 0.70), (0.90, 0.65), (0.80, 0.55)))
