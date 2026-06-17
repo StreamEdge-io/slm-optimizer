@@ -117,6 +117,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _validate_kd_memory_mode,
     _validate_or_set_optuna_objective_config,
     _prometheus_metrics,
+    _qwen_search_worker_main,
     _prepare_replay_quality_dir,
     _pruning_intervention_summary,
     _rank_trials,
@@ -2426,19 +2427,32 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "width_group_score_top_k_per_bucket"):
             _validate_config(QwenMultiObjectiveConfig(width_group_score_top_k_per_bucket=0))
 
-    def test_parallel_search_does_not_keep_coordinator_resident_evaluator(self):
+    def test_lean_parallel_search_reaches_worker_pool_without_coordinator_resident(self):
+        class FakeSampler:
+            def __init__(self, population_size, seed):
+                self.population_size = population_size
+                self.seed = seed
+
+        fake_optuna = types.SimpleNamespace(
+            samplers=types.SimpleNamespace(NSGAIISampler=FakeSampler),
+            create_study=mock.MagicMock(return_value=types.SimpleNamespace()),
+        )
+
         with tempfile.TemporaryDirectory() as directory, mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective._run_baseline_evaluation",
             return_value={},
+        ), mock.patch.dict(sys.modules, {"optuna": fake_optuna}), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._materialize_lean_finalists",
+            side_effect=lambda config, ranked, tinybenchmarks_runner, baseline_metrics: tuple(ranked),
         ), mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective._with_width_pruning_group_preflight",
             side_effect=lambda config: config,
         ) as preflight_mock, mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective._resident_quality_evaluator_for_lean"
         ) as resident_mock, mock.patch(
-            "slm_optimizer.optimization.qwen_multi_objective._run_optuna_trials",
+            "slm_optimizer.optimization.qwen_multi_objective._run_optuna_trials_parallel",
             return_value=(0, False),
-        ):
+        ) as parallel_mock:
             report = run_qwen_multi_objective_optimization(
                 QwenMultiObjectiveConfig(
                     run_id="parallel-no-parent-resident",
@@ -2458,6 +2472,134 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(report.search_parallelism, 2)
         preflight_mock.assert_called_once()
         resident_mock.assert_not_called()
+        parallel_mock.assert_called_once()
+        self.assertEqual(parallel_mock.call_args.args[0].materialization_policy, MATERIALIZATION_POLICY_LEAN)
+
+    def test_per_trial_parallel_search_reaches_worker_pool_without_coordinator_resident(self):
+        class FakeSampler:
+            def __init__(self, population_size, seed):
+                self.population_size = population_size
+                self.seed = seed
+
+        fake_optuna = types.SimpleNamespace(
+            samplers=types.SimpleNamespace(NSGAIISampler=FakeSampler),
+            create_study=mock.MagicMock(return_value=types.SimpleNamespace()),
+        )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._run_baseline_evaluation",
+            return_value={},
+        ), mock.patch.dict(sys.modules, {"optuna": fake_optuna}), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._with_width_pruning_group_preflight",
+            side_effect=lambda config: config,
+        ) as preflight_mock, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._resident_quality_evaluator_for_lean"
+        ) as resident_mock, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._run_optuna_trials_parallel",
+            return_value=(0, False),
+        ) as parallel_mock:
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="per-trial-parallel-worker-pool",
+                    output_dir=Path(directory),
+                    device="cuda",
+                    trial_count=2,
+                    use_optuna=True,
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    search_gpu_devices=("0", "1"),
+                    search_parallelism=2,
+                    min_free_disk_gb=0.0,
+                ),
+                tinybenchmarks_runner=run_tinybenchmarks,
+            )
+
+        self.assertEqual(report.materialization_policy, MATERIALIZATION_POLICY_PER_TRIAL)
+        self.assertEqual(report.search_gpu_devices, ("0", "1"))
+        self.assertEqual(report.search_parallelism, 2)
+        preflight_mock.assert_called_once()
+        resident_mock.assert_not_called()
+        parallel_mock.assert_called_once()
+        self.assertEqual(parallel_mock.call_args.args[0].materialization_policy, MATERIALIZATION_POLICY_PER_TRIAL)
+
+    def test_per_trial_search_worker_pins_gpu_without_resident_evaluator(self):
+        class LocalQueue:
+            def __init__(self, items=()):
+                self.items = list(items)
+
+            def get(self):
+                return self.items.pop(0)
+
+            def put(self, item):
+                self.items.append(item)
+
+        config = QwenMultiObjectiveConfig(
+            run_id="per-trial-worker",
+            device="cuda",
+            trial_count=1,
+            materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+        )
+        result = QwenMultiObjectiveTrialResult(
+            trial_number=0,
+            candidate_id="trial-0",
+            params={"depth_layer": 20},
+            benchmark_score=0.8,
+            latency_p95_seconds=0.5,
+            state="COMPLETE",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+            metrics={},
+        )
+        task_queue = LocalQueue(
+            (
+                {
+                    "trial_number": 0,
+                    "params": {"depth_layer": 20},
+                    "baseline_metrics": {},
+                    "adaptive_reject_decision": None,
+                },
+                None,
+            )
+        )
+        result_queue = LocalQueue()
+
+        def fake_run_trial(
+            trial_number,
+            params,
+            worker_config,
+            *,
+            tinybenchmarks_runner,
+            resident_quality_evaluator,
+            baseline_metrics,
+            adaptive_reject_decision,
+        ):
+            self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "GPU-1")
+            self.assertEqual(trial_number, 0)
+            self.assertEqual(params, {"depth_layer": 20})
+            self.assertIs(worker_config, config)
+            self.assertIs(tinybenchmarks_runner, run_tinybenchmarks)
+            self.assertIsNone(resident_quality_evaluator)
+            self.assertEqual(baseline_metrics, {})
+            self.assertIsNone(adaptive_reject_decision)
+            return result
+
+        with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "outer"}), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._resident_quality_evaluator_for_lean"
+        ) as resident_mock, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._run_trial_with_resident_quality_evaluator",
+            side_effect=fake_run_trial,
+        ) as run_trial_mock:
+            _qwen_search_worker_main(config, 3, "GPU-1", task_queue, result_queue)
+            restored_cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
+
+        resident_mock.assert_not_called()
+        run_trial_mock.assert_called_once()
+        self.assertEqual(restored_cuda_visible_devices, "outer")
+        self.assertEqual(len(result_queue.items), 1)
+        message = result_queue.items[0]
+        self.assertEqual(message["worker_index"], 3)
+        self.assertEqual(message["gpu_device"], "GPU-1")
+        self.assertEqual(message["trial_number"], 0)
+        self.assertIs(message["result"], result)
 
     def test_free_disk_guard_fails_early_with_diagnostic_report(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch(
