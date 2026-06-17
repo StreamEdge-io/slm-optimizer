@@ -2835,11 +2835,13 @@ def run_qwen_multi_objective_trial(
             {
                 "per_trial.kd.enabled": 1.0 if config.per_trial_kd_enabled else 0.0,
                 "per_trial.kd.ran": 0.0,
+                "per_trial.kd.failed": 0.0,
                 "per_trial.kd.skipped": 1.0,
                 "per_trial.tinybenchmarks.enabled": 1.0
                 if config.per_trial_tinybenchmarks_enabled
                 else 0.0,
                 "per_trial.tinybenchmarks.ran": 0.0,
+                "per_trial.tinybenchmarks.failed": 0.0,
                 "per_trial.tinybenchmarks.skipped": 1.0,
             }
         )
@@ -2864,9 +2866,11 @@ def run_qwen_multi_objective_trial(
         )
         if config.per_trial_kd_enabled:
             failure_stage = "kd"
-            metrics.update(_run_candidate_kd(config, candidate_manifest.candidate_dir, pre_benchmark_result))
             metrics["per_trial.kd.ran"] = 1.0
+            metrics["per_trial.kd.failed"] = 1.0
             metrics["per_trial.kd.skipped"] = 0.0
+            metrics.update(_run_candidate_kd(config, candidate_manifest.candidate_dir, pre_benchmark_result))
+            metrics["per_trial.kd.failed"] = 0.0
             kd_loss_curve = _read_candidate_kd_loss_curve(candidate_manifest.candidate_dir)
         else:
             metrics.update(
@@ -2878,6 +2882,9 @@ def run_qwen_multi_objective_trial(
 
         if config.per_trial_tinybenchmarks_enabled:
             failure_stage = "tinybenchmarks"
+            metrics["per_trial.tinybenchmarks.ran"] = 1.0
+            metrics["per_trial.tinybenchmarks.failed"] = 1.0
+            metrics["per_trial.tinybenchmarks.skipped"] = 0.0
             tinybench_report = tinybenchmarks_runner(
                 TinyBenchmarksConfig(
                     run_id=f"{config.run_id}-{candidate_id}",
@@ -2898,8 +2905,7 @@ def run_qwen_multi_objective_trial(
             metrics.update(tinybench_report.mlflow_metrics())
             metrics.update(
                 {
-                    "per_trial.tinybenchmarks.ran": 1.0,
-                    "per_trial.tinybenchmarks.skipped": 0.0,
+                    "per_trial.tinybenchmarks.failed": 0.0,
                     "tinybenchmarks.skipped": 0.0,
                     "objective.quality_source.search_proxy": 0.0,
                     "objective.quality_source.tinybenchmarks": 1.0,
@@ -11164,12 +11170,18 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
         "summary.per_trial_kd_ran_count": float(
             sum(1 for trial in report.trials if trial.metrics.get("per_trial.kd.ran") == 1.0)
         ),
+        "summary.per_trial_kd_failed_count": float(
+            sum(1 for trial in report.trials if trial.metrics.get("per_trial.kd.failed") == 1.0)
+        ),
         "summary.per_trial_kd_skipped_count": float(
             sum(1 for trial in report.trials if trial.metrics.get("per_trial.kd.skipped") == 1.0)
         ),
         "summary.per_trial_tinybenchmarks_enabled": float(report.per_trial_tinybenchmarks_enabled),
         "summary.per_trial_tinybenchmarks_ran_count": float(
             sum(1 for trial in report.trials if trial.metrics.get("per_trial.tinybenchmarks.ran") == 1.0)
+        ),
+        "summary.per_trial_tinybenchmarks_failed_count": float(
+            sum(1 for trial in report.trials if trial.metrics.get("per_trial.tinybenchmarks.failed") == 1.0)
         ),
         "summary.per_trial_tinybenchmarks_skipped_count": float(
             sum(1 for trial in report.trials if trial.metrics.get("per_trial.tinybenchmarks.skipped") == 1.0)

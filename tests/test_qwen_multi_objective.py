@@ -2906,9 +2906,11 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             metrics={
                 "per_trial.kd.enabled": 0.0,
                 "per_trial.kd.ran": 0.0,
+                "per_trial.kd.failed": 0.0,
                 "per_trial.kd.skipped": 1.0,
                 "per_trial.tinybenchmarks.enabled": 0.0,
                 "per_trial.tinybenchmarks.ran": 0.0,
+                "per_trial.tinybenchmarks.failed": 0.0,
                 "per_trial.tinybenchmarks.skipped": 1.0,
             },
         )
@@ -2930,9 +2932,11 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(params["per_trial_tinybenchmarks_enabled"], "false")
         self.assertEqual(metrics["summary.per_trial_kd_enabled"], 0.0)
         self.assertEqual(metrics["summary.per_trial_kd_ran_count"], 0.0)
+        self.assertEqual(metrics["summary.per_trial_kd_failed_count"], 0.0)
         self.assertEqual(metrics["summary.per_trial_kd_skipped_count"], 1.0)
         self.assertEqual(metrics["summary.per_trial_tinybenchmarks_enabled"], 0.0)
         self.assertEqual(metrics["summary.per_trial_tinybenchmarks_ran_count"], 0.0)
+        self.assertEqual(metrics["summary.per_trial_tinybenchmarks_failed_count"], 0.0)
         self.assertEqual(metrics["summary.per_trial_tinybenchmarks_skipped_count"], 1.0)
 
     def test_default_lean_policy_materializes_only_finalists_after_search(self):
@@ -9531,7 +9535,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         tags = fake_mlflow.set_tags.call_args.args[0]
         self.assertEqual(trial.state, "FAIL")
         self.assertEqual(trial.metrics["per_trial.kd.enabled"], 1.0)
-        self.assertEqual(trial.metrics["per_trial.kd.skipped"], 1.0)
+        self.assertEqual(trial.metrics["per_trial.kd.ran"], 1.0)
+        self.assertEqual(trial.metrics["per_trial.kd.failed"], 1.0)
+        self.assertEqual(trial.metrics["per_trial.kd.skipped"], 0.0)
         self.assertEqual(trial.failure_details["stage"], "kd")
         self.assertEqual(trial.failure_details["classification"], "kd_failure")
         self.assertEqual(trial.failure_details["category"], "kd")
@@ -9540,6 +9546,98 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(tags["slm.failure.classification"], "kd_failure")
         self.assertEqual(tags["slm.failure.category"], "kd")
         fake_mlflow.log_dict.assert_any_call(trial.failure_details, "failure-details.json")
+
+        report = qwen_report_with_trials(
+            (trial,),
+            materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+            per_trial_kd_enabled=True,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            summary_metrics = _mlflow_summary_metrics(Path(directory), report)
+        self.assertEqual(summary_metrics["summary.per_trial_kd_ran_count"], 1.0)
+        self.assertEqual(summary_metrics["summary.per_trial_kd_failed_count"], 1.0)
+        self.assertEqual(summary_metrics["summary.per_trial_kd_skipped_count"], 0.0)
+
+    def test_per_trial_tinybenchmarks_failure_counts_attempted_failed_not_skipped(self):
+        fake_run = mock.MagicMock()
+        fake_run.info.run_id = "tinybench-run"
+        fake_run.__enter__.return_value = fake_run
+        fake_mlflow = types.SimpleNamespace(
+            set_tracking_uri=mock.MagicMock(),
+            set_experiment=mock.MagicMock(),
+            start_run=mock.MagicMock(return_value=fake_run),
+            log_params=mock.MagicMock(),
+            log_metrics=mock.MagicMock(),
+            set_tags=mock.MagicMock(),
+            log_dict=mock.MagicMock(),
+        )
+        candidate_dir = Path(tempfile.gettempdir()) / "qwen-tinybench-failure-candidate"
+        manifest = types.SimpleNamespace(candidate_dir=candidate_dir, artifact_uri="s3://candidate")
+        materialization_result = types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
+        params = {
+            "depth_layer": 20,
+            "depth_layers": (20,),
+            "depth_removed_layer_count": 1,
+            "width_keep_ratio": 0.95,
+            "width_targets": ("self_attn",),
+            "recipe_id": "tinybench-failure",
+        }
+
+        def tinybenchmarks_runner(config):
+            return TinyBenchmarksReport(
+                run_id=config.run_id,
+                model_path=config.model_path,
+                tasks=config.tasks,
+                benchmark_score=0.0,
+                task_scores=(),
+                raw_results_path=str(config.output_dir / "raw.json"),
+                failure_modes=("tinybenchmarks runner failed",),
+            )
+
+        with mock.patch.dict(sys.modules, {"mlflow": fake_mlflow}), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+            return_value=fake_quality_report(0.01),
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            return_value=materialization_result,
+        ):
+            trial = run_qwen_multi_objective_trial(
+                7,
+                params,
+                QwenMultiObjectiveConfig(
+                    run_id="tinybench-failure",
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    per_trial_tinybenchmarks_enabled=True,
+                    mlflow_tracking_uri="http://mlflow",
+                ),
+                tinybenchmarks_runner=tinybenchmarks_runner,
+            )
+
+        tags = fake_mlflow.set_tags.call_args.args[0]
+        self.assertEqual(trial.state, "FAIL")
+        self.assertEqual(trial.metrics["per_trial.tinybenchmarks.enabled"], 1.0)
+        self.assertEqual(trial.metrics["per_trial.tinybenchmarks.ran"], 1.0)
+        self.assertEqual(trial.metrics["per_trial.tinybenchmarks.failed"], 1.0)
+        self.assertEqual(trial.metrics["per_trial.tinybenchmarks.skipped"], 0.0)
+        self.assertEqual(trial.failure_details["stage"], "tinybenchmarks")
+        self.assertEqual(trial.failure_details["classification"], "tinybenchmarks_failure")
+        self.assertEqual(trial.failure_details["category"], "tinybenchmarks")
+        self.assertEqual(tags["slm.trial.state"], "FAIL")
+        self.assertEqual(tags["slm.trial.failed"], "true")
+        self.assertEqual(tags["slm.failure.classification"], "tinybenchmarks_failure")
+        self.assertEqual(tags["slm.failure.category"], "tinybenchmarks")
+        fake_mlflow.log_dict.assert_any_call(trial.failure_details, "failure-details.json")
+
+        report = qwen_report_with_trials(
+            (trial,),
+            materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+            per_trial_tinybenchmarks_enabled=True,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            summary_metrics = _mlflow_summary_metrics(Path(directory), report)
+        self.assertEqual(summary_metrics["summary.per_trial_tinybenchmarks_ran_count"], 1.0)
+        self.assertEqual(summary_metrics["summary.per_trial_tinybenchmarks_failed_count"], 1.0)
+        self.assertEqual(summary_metrics["summary.per_trial_tinybenchmarks_skipped_count"], 0.0)
 
     def test_quality_search_benchmark_text_does_not_override_failure_stage(self):
         classification, category = _classify_trial_failure("benchmark_iterations must be positive", stage="quality_search")
