@@ -94,6 +94,7 @@ objective_priority_mode="${SLM_QWEN_OBJECTIVE_PRIORITY_MODE:-pareto}"
 objective_quality_target_retention="${SLM_QWEN_OBJECTIVE_QUALITY_TARGET_RETENTION:-}"
 objective_quality_weight="${SLM_QWEN_OBJECTIVE_QUALITY_WEIGHT:-1.0}"
 objective_latency_weight="${SLM_QWEN_OBJECTIVE_LATENCY_WEIGHT:-1.0}"
+heldout_prompt_file="${SLM_QWEN_HELDOUT_PROMPT_FILE:-}"
 namespace="${K3S_MLFLOW_NAMESPACE:-mlflow}"
 secret_name="${K3S_MLFLOW_SECRET_NAME:-mlflow-stack-secrets}"
 mlflow_port="${K3S_MLFLOW_PORT:-15000}"
@@ -121,6 +122,7 @@ Environment:
   SLM_QWEN_REPLAY_STRICT_SOURCE_CONFIG Set to 1 to fail on missing/invalid source config.
   SLM_QWEN_OPTUNA_STORAGE_URL        Optional Optuna storage URL. Defaults to in-memory study.
   SLM_QWEN_MULTI_TRIALS              Trial count. Default: 2
+  SLM_QWEN_HELDOUT_PROMPT_FILE       Required .txt/.json held-out prompt file for lean quality search.
   SLM_QWEN_TINYBENCH_TASKS           tinyBenchmarks task group/list. Default: tinyBenchmarks
   SLM_QWEN_TINYBENCH_LIMIT           Optional lm-eval limit for quick smoke.
   SLM_QWEN_TINYBENCH_GENERATION_MAX_TOKENS Optional max generated tokens for tinyBenchmarks generate_until tasks.
@@ -400,6 +402,10 @@ fi
 
 if [[ -n "$objective_quality_target_retention" ]]; then
   args+=(--objective-quality-target-retention "$objective_quality_target_retention")
+fi
+
+if [[ -n "$heldout_prompt_file" ]]; then
+  args+=(--heldout-prompt-file "$heldout_prompt_file")
 fi
 
 if [[ -n "$kd_student_device" ]]; then

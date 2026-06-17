@@ -70,6 +70,7 @@ objective_quality_target_retention="${SLM_QWEN_OBJECTIVE_QUALITY_TARGET_RETENTIO
 objective_quality_weight="${SLM_QWEN_OBJECTIVE_QUALITY_WEIGHT:-1.0}"
 objective_latency_weight="${SLM_QWEN_OBJECTIVE_LATENCY_WEIGHT:-1.0}"
 max_loss_regression="${SLM_QWEN_MAX_LOSS_REGRESSION:-0.05}"
+heldout_prompt_file="${SLM_QWEN_HELDOUT_PROMPT_FILE:-}"
 kd_mode="${SLM_QWEN_KD_MODE:-qwen-teacher-student}"
 kd_epochs="${SLM_QWEN_KD_EPOCHS:-100}"
 kd_device_strategy="${SLM_QWEN_KD_DEVICE_STRATEGY:-auto}"
@@ -489,6 +490,7 @@ sed \
   -e "s|__OBJECTIVE_QUALITY_WEIGHT__|$objective_quality_weight|g" \
   -e "s|__OBJECTIVE_LATENCY_WEIGHT__|$objective_latency_weight|g" \
   -e "s|__MAX_LOSS_REGRESSION__|$max_loss_regression|g" \
+  -e "s|__HELDOUT_PROMPT_FILE__|$heldout_prompt_file|g" \
   -e "s|__KD_MODE__|$kd_mode|g" \
   -e "s|__KD_EPOCHS__|$kd_epochs|g" \
   -e "s|__KD_DEVICE_STRATEGY__|$kd_device_strategy|g" \
