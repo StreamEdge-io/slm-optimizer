@@ -70,6 +70,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _launch_materialization_worker_subprocess,
     _latency_calibration_analysis,
     _latency_calibration_pair_rows,
+    _quality_calibration_analysis,
     _baseline_worker_task_batches,
     _CheckpointTrigger,
     _align_qwen_kd_logits_and_mask,
@@ -3680,6 +3681,90 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             trials=trials,
         )
 
+    def _quality_calibration_report(
+        self,
+        pairs: tuple[tuple[float, float], ...],
+        *,
+        materialized: bool = True,
+        materialization_policy: str = MATERIALIZATION_POLICY_LEAN,
+        include_quality_proxy: bool = True,
+        per_trial_tinybenchmarks_enabled: bool = False,
+        tinybenchmarks_skipped: float = 0.0,
+    ) -> QwenMultiObjectiveReport:
+        trials = []
+        for index, (search_proxy, materialized_quality) in enumerate(pairs):
+            metrics = {
+                "tinybenchmarks.composite_score": materialized_quality,
+                "tinybenchmarks.skipped": tinybenchmarks_skipped,
+            }
+            if include_quality_proxy:
+                metrics["quality.proxy_score"] = search_proxy
+            else:
+                metrics["quality.loss_regression"] = 1.0 - search_proxy
+            if per_trial_tinybenchmarks_enabled:
+                metrics.update(
+                    {
+                        "per_trial.tinybenchmarks.enabled": 1.0,
+                        "per_trial.tinybenchmarks.ran": 1.0,
+                        "per_trial.tinybenchmarks.skipped": 0.0,
+                        "objective.quality_source.search_proxy": 0.0,
+                        "objective.quality_source.tinybenchmarks": 1.0,
+                    }
+                )
+            trials.append(
+                QwenMultiObjectiveTrialResult(
+                    trial_number=index,
+                    candidate_id=f"candidate-{index}",
+                    params={"depth_layer": 20, "width_targets": ("mlp",), "width_keep_ratio": 1.0},
+                    benchmark_score=materialized_quality,
+                    latency_p95_seconds=0.1 + index * 0.01,
+                    state="COMPLETE",
+                    pareto_candidate=index == 0,
+                    materialization_policy=materialization_policy,
+                    finalist_candidate=index == 0,
+                    materialized=materialized,
+                    metrics=metrics,
+                )
+            )
+        trials = tuple(trials)
+        return QwenMultiObjectiveReport(
+            run_id="quality-calibration",
+            study_name="quality-calibration",
+            directions=("maximize", "minimize"),
+            trial_count=len(trials),
+            completed_count=len(trials),
+            failed_count=0,
+            pareto_count=1 if trials else 0,
+            unique_candidate_count=len(trials),
+            duplicate_candidate_count=0,
+            duplicate_pruned_count=0,
+            pruned_count=0,
+            exhausted_search_space=False,
+            requested_duration_seconds=None,
+            effective_duration_gate=None,
+            stop_reason="trial_count_reached",
+            wall_clock_seconds=1.0,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            finalist_top_k=1,
+            search_gpu_devices=(),
+            search_parallelism=1,
+            baseline_gpu_devices=(),
+            baseline_max_parallelism=1,
+            benchmark_gpu_devices=(),
+            benchmark_max_parallelism=1,
+            pareto_finalist_top_k=1,
+            kd_mode=KD_MODE_DISABLED,
+            kd_epochs=0,
+            pareto_retained_count=1 if trials else 0,
+            pareto_skipped_count=0,
+            extra_quality_finalist_count=0,
+            latency_calibration_enabled=True,
+            latency_calibration_count=max(1, len(trials)),
+            per_trial_tinybenchmarks_enabled=per_trial_tinybenchmarks_enabled,
+            run_parameters={},
+            trials=trials,
+        )
+
     def test_latency_calibration_analysis_detects_perfect_proportionality(self):
         report = self._latency_calibration_report(((0.1, 0.2), (0.2, 0.4), (0.3, 0.6)))
 
@@ -3902,6 +3987,132 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("slm_qwen_optimizer_latency_calibration_weak 0.0", prometheus)
         self.assertIn('slm_qwen_optimizer_latency_calibration_health_status{status="strong"} 1.0', prometheus)
         self.assertIn("slm_qwen_optimizer_latency_calibration_min_r_squared 0.25", prometheus)
+
+    def test_quality_calibration_analysis_detects_aligned_ordering(self):
+        report = self._quality_calibration_report(((0.95, 0.70), (0.90, 0.65), (0.80, 0.55)))
+
+        summary = _quality_calibration_analysis(report)["summary"]
+
+        self.assertEqual(summary["sample_count"], 3)
+        self.assertEqual(summary["pair_count"], 3)
+        self.assertEqual(summary["direction_comparable_pair_count"], 3)
+        self.assertEqual(summary["same_direction_pair_count"], 3)
+        self.assertAlmostEqual(summary["rank_correlation"], 1.0)
+        self.assertAlmostEqual(summary["directional_agreement_rate"], 1.0)
+        self.assertEqual(summary["interpretation"], "strong_ordering_alignment")
+        self.assertEqual(summary["calibration_health_status"], "strong")
+        self.assertFalse(summary["weak_calibration"])
+
+    def test_quality_calibration_analysis_detects_inverted_ordering(self):
+        report = self._quality_calibration_report(((0.95, 0.55), (0.90, 0.65), (0.80, 0.70)))
+
+        summary = _quality_calibration_analysis(report)["summary"]
+
+        self.assertAlmostEqual(summary["rank_correlation"], -1.0)
+        self.assertAlmostEqual(summary["directional_agreement_rate"], 0.0)
+        self.assertEqual(summary["interpretation"], "weak_directional_agreement")
+        self.assertEqual(summary["calibration_health_status"], "weak")
+        self.assertTrue(summary["weak_calibration"])
+        self.assertIn("directional_agreement_rate_below_threshold", summary["calibration_health_reasons"])
+        self.assertIn("rank_correlation_below_threshold", summary["calibration_health_reasons"])
+
+    def test_quality_calibration_analysis_handles_insufficient_samples(self):
+        report = self._quality_calibration_report(((0.95, 0.70),))
+
+        summary = _quality_calibration_analysis(report)["summary"]
+
+        self.assertEqual(summary["sample_count"], 1)
+        self.assertEqual(summary["pair_count"], 0)
+        self.assertTrue(summary["insufficient_samples"])
+        self.assertIsNone(summary["rank_correlation"])
+        self.assertIsNone(summary["directional_agreement_rate"])
+        self.assertEqual(summary["interpretation"], "insufficient_samples")
+        self.assertEqual(summary["calibration_health_status"], "insufficient")
+        self.assertFalse(summary["weak_calibration"])
+        self.assertTrue(summary["calibration_health_warning"])
+        self.assertEqual(summary["calibration_health_reasons"], ["insufficient_quality_calibration_samples"])
+
+    def test_quality_calibration_includes_per_trial_tinybenchmarks_samples_without_persisted_proxy(self):
+        report = self._quality_calibration_report(
+            ((0.95, 0.70), (0.90, 0.65), (0.80, 0.55)),
+            materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+            include_quality_proxy=False,
+            per_trial_tinybenchmarks_enabled=True,
+        )
+
+        analysis = _quality_calibration_analysis(report)
+        summary = analysis["summary"]
+
+        self.assertEqual(summary["sample_count"], 3)
+        self.assertEqual(summary["pair_count"], 3)
+        self.assertEqual(summary["calibration_health_status"], "strong")
+        self.assertAlmostEqual(summary["rank_correlation"], 1.0)
+        self.assertAlmostEqual(summary["directional_agreement_rate"], 1.0)
+        self.assertEqual([row["search_quality_proxy_score"] for row in analysis["samples"]], [0.95, 0.9, 0.8])
+        self.assertTrue(all(row["materialized"] == 1 for row in analysis["samples"]))
+
+    def test_quality_calibration_includes_lean_calibrated_samples_with_stale_skipped_flag(self):
+        report = self._quality_calibration_report(
+            ((0.95, 0.70), (0.90, 0.65), (0.80, 0.55)),
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            tinybenchmarks_skipped=1.0,
+        )
+
+        analysis = _quality_calibration_analysis(report)
+        summary = analysis["summary"]
+
+        self.assertEqual(summary["sample_count"], 3)
+        self.assertEqual(summary["pair_count"], 3)
+        self.assertEqual(summary["calibration_health_status"], "strong")
+        self.assertAlmostEqual(summary["rank_correlation"], 1.0)
+        self.assertAlmostEqual(summary["directional_agreement_rate"], 1.0)
+        self.assertEqual(
+            [row["materialized_tinybenchmarks_quality_score"] for row in analysis["samples"]],
+            [0.70, 0.65, 0.55],
+        )
+
+    def test_quality_calibration_outputs_exclude_mismatched_unit_absolute_error_and_r_squared(self):
+        report = self._quality_calibration_report(((0.95, 0.70), (0.90, 0.65), (0.80, 0.55)))
+
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            _write_reports(output_dir, report, _compute_pareto_front(report.trials))
+            final_report = json.loads((output_dir / "qwen-multi-objective-report.json").read_text(encoding="utf-8"))
+            analysis = json.loads((output_dir / "qwen-quality-calibration-analysis.json").read_text(encoding="utf-8"))
+            summary_csv = (output_dir / "qwen-quality-calibration-summary.csv").read_text(encoding="utf-8")
+            pairs_csv = (output_dir / "qwen-quality-calibration-pairs.csv").read_text(encoding="utf-8")
+            summary_md = (output_dir / "qwen-finalist-summary.md").read_text(encoding="utf-8")
+            metrics = _mlflow_summary_metrics(output_dir, report)
+            params = _mlflow_summary_params(report)
+            prometheus = _prometheus_metrics(output_dir, report)
+
+        self.assertIn("qwen-quality-calibration-analysis.json", final_report["quality_calibration_artifacts"].values())
+        self.assertIn("qwen-quality-calibration-summary.csv", final_report["quality_calibration_artifacts"].values())
+        self.assertEqual(final_report["quality_calibration_analysis_summary"]["calibration_health_status"], "strong")
+        self.assertEqual(analysis["summary"]["metric_policy"], "ordering_only_mismatched_units")
+        self.assertEqual(analysis["summary"]["calibration_health_status"], "strong")
+        self.assertIn("calibration_health_status", summary_csv)
+        self.assertIn("strong", summary_csv)
+        self.assertIn("search_quality_proxy_delta", pairs_csv)
+        self.assertIn("materialized_tinybenchmarks_quality_delta", pairs_csv)
+        self.assertIn("direction_comparable", pairs_csv)
+        quality_section = summary_md.split("## Quality Calibration Ordering", 1)[1].split(
+            "## Adaptive Reject Learning", 1
+        )[0]
+        self.assertIn("| health status | strong |", quality_section)
+        self.assertIn("ordering_only_mismatched_units", quality_section)
+        self.assertAlmostEqual(metrics["quality.calibration.rank_correlation"], 1.0)
+        self.assertAlmostEqual(metrics["quality.calibration.directional_agreement_rate"], 1.0)
+        self.assertEqual(params["quality_calibration_health_status"], "strong")
+        self.assertIn("slm_qwen_optimizer_quality_calibration_weak 0.0", prometheus)
+        self.assertIn('slm_qwen_optimizer_quality_calibration_health_status{status="strong"} 1.0', prometheus)
+        forbidden_fragments = ("r_squared", "absolute_error", "mean_absolute")
+        quality_metric_names = [key for key in metrics if key.startswith("quality.calibration.")]
+        for fragment in forbidden_fragments:
+            self.assertNotIn(fragment, json.dumps(analysis["summary"], sort_keys=True).lower())
+            self.assertNotIn(fragment, pairs_csv.lower())
+            self.assertNotIn(fragment.replace("_", " "), quality_section.lower())
+            self.assertFalse(any(fragment in key for key in quality_metric_names))
 
     def test_objective_priority_default_preserves_raw_objective_values(self):
         trial = QwenMultiObjectiveTrialResult(
