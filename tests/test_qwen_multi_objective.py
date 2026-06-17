@@ -3936,7 +3936,22 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             _objective_config_hash(changed_ignored_knobs, {"baseline.tinybenchmarks.composite_score": 0.9}),
         )
 
-    def test_optuna_objective_config_signature_includes_per_trial_stage_toggles(self):
+    def test_optuna_lean_objective_config_signature_ignores_per_trial_stage_toggles(self):
+        base = QwenMultiObjectiveConfig(
+            optuna_storage_url="sqlite:///study.db",
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+        )
+
+        self.assertEqual(
+            _objective_config_hash(base),
+            _objective_config_hash(replace(base, per_trial_kd_enabled=True)),
+        )
+        self.assertEqual(
+            _objective_config_hash(base),
+            _objective_config_hash(replace(base, per_trial_tinybenchmarks_enabled=True)),
+        )
+
+    def test_optuna_per_trial_objective_config_signature_includes_stage_toggles(self):
         base = QwenMultiObjectiveConfig(
             optuna_storage_url="sqlite:///study.db",
             materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,

@@ -1580,9 +1580,14 @@ def _objective_config_payload(
         "schema_version": "qwen-objective-config-v1",
         "objective_priority_mode": config.objective_priority_mode,
         "materialization_policy": config.materialization_policy,
-        "per_trial_kd_enabled": bool(config.per_trial_kd_enabled),
-        "per_trial_tinybenchmarks_enabled": bool(config.per_trial_tinybenchmarks_enabled),
     }
+    if config.materialization_policy == MATERIALIZATION_POLICY_PER_TRIAL:
+        payload.update(
+            {
+                "per_trial_kd_enabled": bool(config.per_trial_kd_enabled),
+                "per_trial_tinybenchmarks_enabled": bool(config.per_trial_tinybenchmarks_enabled),
+            }
+        )
     if config.objective_priority_mode == OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY:
         payload.update(
             {
