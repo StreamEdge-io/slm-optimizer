@@ -50,6 +50,9 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     QwenReplayConfig,
     QwenStructuredWidthGroupChoice,
     BENCHMARK_WORKER_THREAD_ENV,
+    BENCHMARK_ISOLATION_CACHE_CLEAR,
+    BENCHMARK_ISOLATION_FULL_UNLOAD,
+    BENCHMARK_ISOLATION_NONE,
     _AdaptiveRejectDecision,
     _AdaptiveRejectLearningState,
     _AdaptiveSearchWeightState,
@@ -90,6 +93,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _mlflow_params_without_immutable_conflicts,
     _mlflow_summary_params,
     _parse_benchmark_gpu_devices,
+    _parse_benchmark_isolation_mode,
     _parse_baseline_gpu_devices,
     _parse_discovery_order,
     _parse_kd_gpu_devices,
@@ -147,6 +151,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _select_finalist_trial_numbers,
     _select_replay_trial_numbers,
     _search_worker_gpu_assignments,
+    _should_apply_benchmark_isolation,
     _use_parallel_benchmarking,
     _use_parallel_baseline,
     _use_parallel_search,
@@ -10736,6 +10741,274 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             {"layer3.mlp.channel12": 2, "layer3.mlp.channel34": 1},
         )
         self.assertEqual(intervention, "depth layers 3; width mlp keep 0.99 groups 12 (2 ch), 34 (1 ch)")
+
+
+class QwenBenchmarkIsolationTests(unittest.TestCase):
+    def test_benchmark_isolation_mode_parsing_and_default(self):
+        self.assertEqual(QwenMultiObjectiveConfig().benchmark_isolation_mode, BENCHMARK_ISOLATION_NONE)
+        self.assertEqual(_parse_benchmark_isolation_mode("cache-clear"), BENCHMARK_ISOLATION_CACHE_CLEAR)
+        self.assertEqual(_parse_benchmark_isolation_mode("FULL_UNLOAD"), BENCHMARK_ISOLATION_FULL_UNLOAD)
+        with self.assertRaisesRegex(ValueError, "benchmark_isolation_mode"):
+            _parse_benchmark_isolation_mode("process_restart")
+        self.assertFalse(_should_apply_benchmark_isolation(QwenMultiObjectiveConfig(), trial_number=0))
+
+    def test_benchmark_isolation_sampling_interval_and_rate_are_deterministic(self):
+        interval_config = QwenMultiObjectiveConfig(
+            run_id="isolation-interval",
+            benchmark_isolation_mode=BENCHMARK_ISOLATION_CACHE_CLEAR,
+            benchmark_isolation_interval_trials=2,
+            benchmark_isolation_sample_rate=1.0,
+        )
+        self.assertTrue(_should_apply_benchmark_isolation(interval_config, trial_number=0))
+        self.assertFalse(_should_apply_benchmark_isolation(interval_config, trial_number=1))
+        self.assertTrue(_should_apply_benchmark_isolation(interval_config, trial_number=2))
+
+        disabled_config = replace(interval_config, benchmark_isolation_sample_rate=0.0)
+        self.assertFalse(_should_apply_benchmark_isolation(disabled_config, trial_number=0))
+
+        sampled_config = replace(
+            interval_config,
+            run_id="isolation-sampled",
+            benchmark_isolation_interval_trials=1,
+            benchmark_isolation_sample_rate=0.5,
+        )
+        first = [_should_apply_benchmark_isolation(sampled_config, trial_number=index) for index in range(20)]
+        second = [_should_apply_benchmark_isolation(sampled_config, trial_number=index) for index in range(20)]
+        self.assertEqual(first, second)
+        self.assertIn(True, first)
+        self.assertIn(False, first)
+
+    def test_per_trial_benchmark_isolation_metrics_are_recorded(self):
+        quality_result = types.SimpleNamespace(
+            failure_modes=(),
+            accepted_count=1,
+            base_heldout_loss=1.0,
+            base_perplexity=2.7,
+            wall_clock_seconds=1.0,
+            candidates=(
+                types.SimpleNamespace(
+                    accepted=True,
+                    loss_regression=0.0,
+                    heldout_loss=1.0,
+                    perplexity=2.7,
+                    search_latency_p50_seconds=0.3,
+                    search_latency_p95_seconds=0.4,
+                    search_tokens_per_second=100.0,
+                    search_benchmark_iterations=3,
+                    search_benchmark_warmup_iterations=1,
+                    search_generated_tokens=64,
+                ),
+            ),
+        )
+        candidate_manifest = types.SimpleNamespace(
+            candidate_dir=Path("/tmp/candidate"),
+            artifact_uri="s3://candidate",
+            pruning={},
+            quality={"loss_regression": 0.0},
+            validation={"latency_claim_ready": True},
+        )
+        materialization_result = types.SimpleNamespace(
+            materialized_count=1,
+            skipped_candidates=(),
+            candidates=(candidate_manifest,),
+        )
+        benchmark_result = types.SimpleNamespace(
+            failed_count=0,
+            candidates=(
+                types.SimpleNamespace(
+                    latency_p50_seconds=0.2,
+                    latency_p95_seconds=0.25,
+                    tokens_per_second=80.0,
+                    generated_tokens=128,
+                    gpu_memory_allocated_mb=1000.0,
+                    gpu_memory_peak_mb=1200.0,
+                    gpu_memory_model_loaded_mb=1100.0,
+                    gpu_memory_model_load_delta_mb=1000.0,
+                    gpu_memory_generation_peak_delta_mb=100.0,
+                    gpu_memory_reserved_mb=1300.0,
+                    load_time_seconds=1.0,
+                    quality={"loss_regression": 0.0},
+                    benchmark_contract={
+                        "prompt_hash": "abc123",
+                        "max_new_tokens": 16,
+                        "benchmark_iterations": 3,
+                        "warmup_iterations": 1,
+                    },
+                ),
+            ),
+        )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+            return_value=quality_result,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            return_value=materialization_result,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+            return_value=benchmark_result,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._clear_cuda_cache_for_benchmark",
+            return_value=(False, False),
+        ):
+            result = run_qwen_multi_objective_trial(
+                0,
+                {
+                    "depth_layers": (),
+                    "width_keep_ratio": 1.0,
+                    "width_targets": ("self_attn", "mlp"),
+                    "width_group_ids": (),
+                },
+                QwenMultiObjectiveConfig(
+                    run_id="isolation-trial",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    benchmark_isolation_mode=BENCHMARK_ISOLATION_CACHE_CLEAR,
+                    benchmark_isolation_interval_trials=1,
+                    benchmark_isolation_sample_rate=1.0,
+                    mlflow_tracking_uri=None,
+                    min_free_disk_gb=0.0,
+                ),
+            )
+
+        self.assertEqual(result.benchmark_isolation_mode, BENCHMARK_ISOLATION_CACHE_CLEAR)
+        self.assertTrue(result.benchmark_isolation_applied)
+        self.assertEqual(result.metrics["benchmark.isolation.applied"], 1.0)
+        self.assertEqual(result.metrics["benchmark.isolation.cache_clear"], 1.0)
+        self.assertEqual(result.metrics["benchmark.isolation.full_unload"], 0.0)
+
+    def test_benchmark_isolation_report_and_mlflow_output(self):
+        trial = QwenMultiObjectiveTrialResult(
+            trial_number=0,
+            candidate_id="trial-0",
+            params={"depth_layer": 20},
+            benchmark_score=0.8,
+            latency_p95_seconds=0.25,
+            state="COMPLETE",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+            benchmark_isolation_mode=BENCHMARK_ISOLATION_FULL_UNLOAD,
+            benchmark_isolation_applied=True,
+            materialized=True,
+            artifact_uri="s3://candidate",
+            metrics={
+                "benchmark.isolation.applied": 1.0,
+                "benchmark.isolation.cache_clear": 1.0,
+                "benchmark.isolation.full_unload": 1.0,
+                "benchmark.isolation.interval_trials": 3.0,
+                "benchmark.isolation.sample_rate": 0.5,
+                "deployment.latency_p95_seconds": 0.25,
+            },
+            benchmark_contract={"prompt_hash": "abc123"},
+        )
+        report = QwenMultiObjectiveReport(
+            run_id="isolation-report",
+            study_name="isolation-report",
+            directions=("maximize", "minimize"),
+            trial_count=1,
+            completed_count=1,
+            failed_count=0,
+            pareto_count=1,
+            unique_candidate_count=1,
+            duplicate_candidate_count=0,
+            duplicate_pruned_count=0,
+            pruned_count=0,
+            exhausted_search_space=False,
+            requested_duration_seconds=None,
+            effective_duration_gate=None,
+            stop_reason="trial_count_reached",
+            wall_clock_seconds=1.0,
+            materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+            finalist_top_k=1,
+            search_gpu_devices=(),
+            search_parallelism=1,
+            baseline_gpu_devices=(),
+            baseline_max_parallelism=1,
+            benchmark_gpu_devices=(),
+            benchmark_max_parallelism=1,
+            pareto_finalist_top_k=None,
+            kd_mode=KD_MODE_DISABLED,
+            kd_epochs=0,
+            pareto_retained_count=1,
+            pareto_skipped_count=0,
+            extra_quality_finalist_count=0,
+            latency_calibration_enabled=False,
+            latency_calibration_count=0,
+            benchmark_isolation_mode=BENCHMARK_ISOLATION_FULL_UNLOAD,
+            benchmark_isolation_interval_trials=3,
+            benchmark_isolation_sample_rate=0.5,
+            run_parameters={
+                "benchmark_iterations": 3,
+                "benchmark_max_new_tokens": 16,
+                "benchmark_isolation_mode": BENCHMARK_ISOLATION_FULL_UNLOAD,
+                "benchmark_isolation_interval_trials": 3,
+                "benchmark_isolation_sample_rate": 0.5,
+            },
+            trials=(trial,),
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            _write_reports(output_dir, report, ())
+            payload = json.loads((output_dir / "qwen-multi-objective-report.json").read_text(encoding="utf-8"))
+            with (output_dir / "qwen-multi-objective-trials.csv").open(encoding="utf-8") as handle:
+                csv_row = next(csv.DictReader(handle))
+            tradeoff = json.loads((output_dir / "qwen-ranked-tradeoff-table.json").read_text(encoding="utf-8"))
+            prometheus = (output_dir / "qwen-optimizer-metrics.prom").read_text(encoding="utf-8")
+            summary_metrics = _mlflow_summary_metrics(output_dir, report)
+
+        params = _mlflow_summary_params(report)
+        self.assertEqual(payload["benchmark_isolation_mode"], BENCHMARK_ISOLATION_FULL_UNLOAD)
+        self.assertTrue(payload["trials"][0]["benchmark_isolation_applied"])
+        self.assertEqual(csv_row["benchmark_isolation_mode"], BENCHMARK_ISOLATION_FULL_UNLOAD)
+        self.assertEqual(csv_row["benchmark_isolation_applied"], "True")
+        self.assertEqual(tradeoff[0]["benchmark_isolation_interval_trials"], 3.0)
+        self.assertEqual(params["benchmark_isolation_mode"], BENCHMARK_ISOLATION_FULL_UNLOAD)
+        self.assertEqual(params["trial.0.benchmark_isolation_applied"], "true")
+        self.assertEqual(summary_metrics["summary.benchmark_isolation_applied_count"], 1.0)
+        self.assertEqual(summary_metrics["summary.benchmark_isolation_full_unload_count"], 1.0)
+        self.assertIn('slm_qwen_optimizer_benchmark_isolation_mode{mode="full_unload"} 1.0', prometheus)
+        self.assertIn("slm_qwen_optimizer_benchmark_isolation_applied 1.0", prometheus)
+
+    def test_trial_mlflow_records_benchmark_isolation_mode_and_application(self):
+        fake_run = mock.MagicMock()
+        fake_run.info.run_id = "trial-run"
+        fake_run.__enter__.return_value = fake_run
+        fake_mlflow = types.SimpleNamespace(
+            set_tracking_uri=mock.MagicMock(),
+            set_experiment=mock.MagicMock(),
+            start_run=mock.MagicMock(return_value=fake_run),
+            log_params=mock.MagicMock(),
+            log_metrics=mock.MagicMock(),
+            set_tags=mock.MagicMock(),
+        )
+
+        with mock.patch.dict(sys.modules, {"mlflow": fake_mlflow}):
+            run_id = _log_trial_to_mlflow(
+                QwenMultiObjectiveConfig(
+                    run_id="isolation-mlflow",
+                    benchmark_isolation_mode=BENCHMARK_ISOLATION_CACHE_CLEAR,
+                    benchmark_isolation_interval_trials=2,
+                    benchmark_isolation_sample_rate=0.5,
+                    mlflow_tracking_uri="http://mlflow",
+                ),
+                "trial-0",
+                {"depth_layer": 20},
+                {"benchmark.isolation.applied": 1.0},
+                "s3://candidate",
+                (),
+                trial_number=0,
+            )
+
+        params = fake_mlflow.log_params.call_args.args[0]
+        tags = fake_mlflow.set_tags.call_args.args[0]
+        self.assertEqual(run_id, "trial-run")
+        self.assertEqual(params["benchmark.isolation_mode"], BENCHMARK_ISOLATION_CACHE_CLEAR)
+        self.assertEqual(params["benchmark.isolation_interval_trials"], "2")
+        self.assertEqual(params["benchmark.isolation_sample_rate"], "0.5")
+        self.assertEqual(tags["slm.benchmark.isolation_mode"], BENCHMARK_ISOLATION_CACHE_CLEAR)
+        self.assertEqual(tags["slm.benchmark.isolation_applied"], "true")
 
 
 class QwenBaselineMetricsTests(unittest.TestCase):

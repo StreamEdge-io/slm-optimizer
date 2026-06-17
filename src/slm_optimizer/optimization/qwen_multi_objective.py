@@ -82,6 +82,14 @@ FAILED_TRIAL_LATENCY_P95_SECONDS = 999999.0
 MATERIALIZATION_POLICY_LEAN = "lean"
 MATERIALIZATION_POLICY_PER_TRIAL = "per-trial"
 MATERIALIZATION_POLICIES = (MATERIALIZATION_POLICY_LEAN, MATERIALIZATION_POLICY_PER_TRIAL)
+BENCHMARK_ISOLATION_NONE = "none"
+BENCHMARK_ISOLATION_CACHE_CLEAR = "cache_clear"
+BENCHMARK_ISOLATION_FULL_UNLOAD = "full_unload"
+BENCHMARK_ISOLATION_MODES = (
+    BENCHMARK_ISOLATION_NONE,
+    BENCHMARK_ISOLATION_CACHE_CLEAR,
+    BENCHMARK_ISOLATION_FULL_UNLOAD,
+)
 FINALIST_SELECTION_QUALITY_FIRST = "quality_first"
 FINALIST_SELECTION_LATENCY_FIRST = "latency_first"
 FINALIST_SELECTION_THROUGHPUT_FIRST = "throughput_first"
@@ -294,6 +302,9 @@ class QwenMultiObjectiveConfig:
     benchmark_iterations: int = 3
     benchmark_max_new_tokens: int = 16
     benchmark_torch_dtype: str = "auto"
+    benchmark_isolation_mode: str = BENCHMARK_ISOLATION_NONE
+    benchmark_isolation_interval_trials: int = 1
+    benchmark_isolation_sample_rate: float = 1.0
     save_baseline_artifact: bool = False
     skip_baseline_benchmark: bool = False
     baseline_reuse_source_job: str | None = None
@@ -484,6 +495,8 @@ class QwenMultiObjectiveTrialResult:
     benchmark_gpu_device: str | None = None
     benchmark_started_at: float | None = None
     benchmark_finished_at: float | None = None
+    benchmark_isolation_mode: str = BENCHMARK_ISOLATION_NONE
+    benchmark_isolation_applied: bool = False
     pareto_finalist_retained: bool = False
     pareto_finalist_skipped: bool = False
     extra_quality_finalist: bool = False
@@ -524,6 +537,8 @@ class QwenMultiObjectiveTrialResult:
             "benchmark_gpu_device": self.benchmark_gpu_device,
             "benchmark_started_at": self.benchmark_started_at,
             "benchmark_finished_at": self.benchmark_finished_at,
+            "benchmark_isolation_mode": self.benchmark_isolation_mode,
+            "benchmark_isolation_applied": self.benchmark_isolation_applied,
             "pareto_finalist_retained": self.pareto_finalist_retained,
             "pareto_finalist_skipped": self.pareto_finalist_skipped,
             "extra_quality_finalist": self.extra_quality_finalist,
@@ -606,6 +621,9 @@ class QwenMultiObjectiveReport:
     extra_quality_finalist_count: int
     latency_calibration_enabled: bool
     latency_calibration_count: int
+    benchmark_isolation_mode: str = BENCHMARK_ISOLATION_NONE
+    benchmark_isolation_interval_trials: int = 1
+    benchmark_isolation_sample_rate: float = 1.0
     per_trial_kd_enabled: bool = False
     per_trial_tinybenchmarks_enabled: bool = False
     objective_priority_mode: str = OBJECTIVE_PRIORITY_MODE_PARETO
@@ -719,6 +737,9 @@ class QwenMultiObjectiveReport:
             "baseline_max_parallelism": self.baseline_max_parallelism,
             "benchmark_gpu_devices": list(self.benchmark_gpu_devices),
             "benchmark_max_parallelism": self.benchmark_max_parallelism,
+            "benchmark_isolation_mode": self.benchmark_isolation_mode,
+            "benchmark_isolation_interval_trials": self.benchmark_isolation_interval_trials,
+            "benchmark_isolation_sample_rate": self.benchmark_isolation_sample_rate,
             "finalist_materialization_parallelism": self.finalist_materialization_parallelism,
             "kd_gpu_devices": list(self.kd_gpu_devices),
             "pareto_finalist_top_k": self.pareto_finalist_top_k,
@@ -976,6 +997,9 @@ def run_qwen_multi_objective_optimization(
         baseline_max_parallelism=run_config.baseline_max_parallelism,
         benchmark_gpu_devices=run_config.benchmark_gpu_devices,
         benchmark_max_parallelism=run_config.benchmark_max_parallelism,
+        benchmark_isolation_mode=run_config.benchmark_isolation_mode,
+        benchmark_isolation_interval_trials=run_config.benchmark_isolation_interval_trials,
+        benchmark_isolation_sample_rate=run_config.benchmark_isolation_sample_rate,
         finalist_materialization_parallelism=run_config.finalist_materialization_parallelism,
         kd_gpu_devices=run_config.kd_gpu_devices,
         pareto_finalist_top_k=run_config.pareto_finalist_top_k,
@@ -1215,6 +1239,9 @@ def run_qwen_multi_objective_replay(
         baseline_max_parallelism=replay_config_effective.baseline_max_parallelism,
         benchmark_gpu_devices=replay_config_effective.benchmark_gpu_devices,
         benchmark_max_parallelism=replay_config_effective.benchmark_max_parallelism,
+        benchmark_isolation_mode=replay_config_effective.benchmark_isolation_mode,
+        benchmark_isolation_interval_trials=replay_config_effective.benchmark_isolation_interval_trials,
+        benchmark_isolation_sample_rate=replay_config_effective.benchmark_isolation_sample_rate,
         pareto_finalist_top_k=replay_config_effective.pareto_finalist_top_k,
         kd_mode=replay_config_effective.kd_mode,
         kd_epochs=replay_config_effective.kd_epochs,
@@ -1413,6 +1440,8 @@ def _trial_result_from_report_payload(payload: Mapping[str, object]) -> QwenMult
         benchmark_gpu_device=_optional_str(payload.get("benchmark_gpu_device")),
         benchmark_started_at=_optional_float(payload.get("benchmark_started_at")),
         benchmark_finished_at=_optional_float(payload.get("benchmark_finished_at")),
+        benchmark_isolation_mode=str(payload.get("benchmark_isolation_mode", BENCHMARK_ISOLATION_NONE)),
+        benchmark_isolation_applied=bool(payload.get("benchmark_isolation_applied", False)),
         objective_quality_score=_optional_float(payload.get("objective_quality_score")),
         objective_latency_score=_optional_float(payload.get("objective_latency_score")),
         objective_quality_retention=_optional_float(payload.get("objective_quality_retention")),
@@ -2642,6 +2671,8 @@ def _rank_trials(
             benchmark_gpu_device=result.benchmark_gpu_device,
             benchmark_started_at=result.benchmark_started_at,
             benchmark_finished_at=result.benchmark_finished_at,
+            benchmark_isolation_mode=result.benchmark_isolation_mode,
+            benchmark_isolation_applied=result.benchmark_isolation_applied,
             pareto_finalist_retained=result.trial_number in retained_pareto_numbers,
             pareto_finalist_skipped=result.trial_number in pareto_numbers and result.trial_number not in retained_pareto_numbers,
             extra_quality_finalist=result.trial_number in finalist_numbers and result.trial_number not in pareto_numbers,
@@ -2972,6 +3003,7 @@ def run_qwen_multi_objective_trial(
             )
 
         failure_stage = "benchmark"
+        metrics.update(_benchmark_isolation_metrics(config, trial_number=trial_number))
         benchmark_report = benchmark_qwen_candidates(
             QwenCandidateBenchmarkConfig(
                 run_id=f"{config.run_id}-{candidate_id}",
@@ -3039,6 +3071,8 @@ def run_qwen_multi_objective_trial(
             recipe=recipe,
             metrics=metrics,
             benchmark_contract=dict(getattr(benchmark, "benchmark_contract", {}) or {}),
+            benchmark_isolation_mode=config.benchmark_isolation_mode,
+            benchmark_isolation_applied=metrics.get("benchmark.isolation.applied") == 1.0,
             architecture_hash=str(architecture["hash"]),
             architecture_hash_suffix=str(architecture["hash_suffix"]),
             architecture_descriptor=dict(architecture["descriptor"]),
@@ -3094,6 +3128,8 @@ def run_qwen_multi_objective_trial(
             mlflow_run_id=mlflow_run_id,
             recipe=recipe,
             metrics=metrics,
+            benchmark_isolation_mode=config.benchmark_isolation_mode,
+            benchmark_isolation_applied=metrics.get("benchmark.isolation.applied") == 1.0,
             failure_modes=tuple(failure_modes),
             failure_details=failure_details,
             architecture_hash=str(architecture["hash"]),
@@ -5392,6 +5428,107 @@ def _release_kd_cuda_memory(torch: object, *devices: str) -> None:
                     cuda.ipc_collect()
         except Exception:
             continue
+
+
+def _benchmark_isolation_metrics(
+    config: QwenMultiObjectiveConfig,
+    *,
+    trial_number: int,
+) -> dict[str, float]:
+    mode = _parse_benchmark_isolation_mode(config.benchmark_isolation_mode)
+    applied = _should_apply_benchmark_isolation(config, trial_number=trial_number)
+    metrics = {
+        "benchmark.isolation.mode.none": 1.0 if mode == BENCHMARK_ISOLATION_NONE else 0.0,
+        "benchmark.isolation.mode.cache_clear": 1.0 if mode == BENCHMARK_ISOLATION_CACHE_CLEAR else 0.0,
+        "benchmark.isolation.mode.full_unload": 1.0 if mode == BENCHMARK_ISOLATION_FULL_UNLOAD else 0.0,
+        "benchmark.isolation.applied": 1.0 if applied else 0.0,
+        "benchmark.isolation.interval_trials": float(config.benchmark_isolation_interval_trials),
+        "benchmark.isolation.sample_rate": float(config.benchmark_isolation_sample_rate),
+        "benchmark.isolation.cache_clear": 0.0,
+        "benchmark.isolation.full_unload": 0.0,
+        "benchmark.isolation.cuda_available": 0.0,
+        "benchmark.isolation.warmup_ran": 0.0,
+        "benchmark.isolation.wall_clock_seconds": 0.0,
+    }
+    if not applied:
+        return metrics
+
+    started = time.monotonic()
+    if mode == BENCHMARK_ISOLATION_FULL_UNLOAD:
+        gc.collect()
+        metrics["benchmark.isolation.full_unload"] = 1.0
+    cuda_available, warmup_ran = _clear_cuda_cache_for_benchmark(config, warm_context=True)
+    metrics["benchmark.isolation.cache_clear"] = 1.0
+    metrics["benchmark.isolation.cuda_available"] = 1.0 if cuda_available else 0.0
+    metrics["benchmark.isolation.warmup_ran"] = 1.0 if warmup_ran else 0.0
+    metrics["benchmark.isolation.wall_clock_seconds"] = round(time.monotonic() - started, 6)
+    return metrics
+
+
+def _should_apply_benchmark_isolation(config: QwenMultiObjectiveConfig, *, trial_number: int) -> bool:
+    mode = _parse_benchmark_isolation_mode(config.benchmark_isolation_mode)
+    if mode == BENCHMARK_ISOLATION_NONE:
+        return False
+    if config.benchmark_isolation_sample_rate <= 0.0:
+        return False
+    interval = int(config.benchmark_isolation_interval_trials)
+    interval_applies = interval <= 1 or trial_number % interval == 0
+    if config.benchmark_isolation_sample_rate >= 1.0:
+        return interval_applies
+    return interval_applies and _benchmark_isolation_sampled_by_rate(
+        config.run_id,
+        trial_number=trial_number,
+        sample_rate=config.benchmark_isolation_sample_rate,
+    )
+
+
+def _benchmark_isolation_sampled_by_rate(run_id: str, *, trial_number: int, sample_rate: float) -> bool:
+    if sample_rate <= 0.0:
+        return False
+    if sample_rate >= 1.0:
+        return True
+    digest = hashlib.sha256(f"{run_id}:{trial_number}:benchmark-isolation".encode("utf-8")).digest()
+    value = int.from_bytes(digest[:8], "big") / float(1 << 64)
+    return value < sample_rate
+
+
+def _clear_cuda_cache_for_benchmark(
+    config: QwenMultiObjectiveConfig,
+    *,
+    warm_context: bool,
+) -> tuple[bool, bool]:
+    try:
+        import torch
+    except ImportError:
+        return False, False
+    cuda = getattr(torch, "cuda", None)
+    if cuda is None:
+        return False, False
+    try:
+        if not cuda.is_available():
+            return False, False
+    except Exception:
+        return False, False
+    device = config.device if str(config.device).startswith("cuda") else "cuda"
+    warmup_ran = False
+    try:
+        with cuda.device(device):
+            cuda.empty_cache()
+            if hasattr(cuda, "ipc_collect"):
+                cuda.ipc_collect()
+            if warm_context:
+                try:
+                    probe = torch.empty(1, device=device)
+                    if hasattr(cuda, "synchronize"):
+                        cuda.synchronize()
+                    del probe
+                    warmup_ran = True
+                except Exception:
+                    warmup_ran = False
+            cuda.empty_cache()
+    except Exception:
+        return True, warmup_ran
+    return True, warmup_ran
 
 
 def _run_primitive_kd(
@@ -9734,6 +9871,26 @@ def main(argv: list[str] | None = None) -> int:
         help="Torch dtype for baseline and deployment benchmark model loading. Default: auto.",
     )
     parser.add_argument(
+        "--benchmark-isolation-mode",
+        choices=BENCHMARK_ISOLATION_MODES,
+        default=_parse_benchmark_isolation_mode(
+            os.environ.get("SLM_QWEN_BENCHMARK_ISOLATION_MODE", BENCHMARK_ISOLATION_NONE)
+        ),
+        help="Per-trial deployment benchmark isolation mode. Default: none.",
+    )
+    parser.add_argument(
+        "--benchmark-isolation-interval-trials",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_BENCHMARK_ISOLATION_INTERVAL_TRIALS", "1")),
+        help="Apply benchmark isolation every N per-trial deployment benchmarks. Default: 1.",
+    )
+    parser.add_argument(
+        "--benchmark-isolation-sample-rate",
+        type=float,
+        default=float(os.environ.get("SLM_QWEN_BENCHMARK_ISOLATION_SAMPLE_RATE", "1.0")),
+        help="Deterministic per-trial benchmark isolation sample rate in [0.0, 1.0]. Default: 1.0.",
+    )
+    parser.add_argument(
         "--save-baseline-artifact",
         action="store_true",
         default=os.environ.get("SLM_QWEN_SAVE_BASELINE_ARTIFACT", "0") == "1",
@@ -10312,6 +10469,9 @@ def main(argv: list[str] | None = None) -> int:
             benchmark_iterations=args.benchmark_iterations,
             benchmark_max_new_tokens=args.benchmark_max_new_tokens,
             benchmark_torch_dtype=args.benchmark_torch_dtype,
+            benchmark_isolation_mode=args.benchmark_isolation_mode,
+            benchmark_isolation_interval_trials=args.benchmark_isolation_interval_trials,
+            benchmark_isolation_sample_rate=args.benchmark_isolation_sample_rate,
             save_baseline_artifact=args.save_baseline_artifact,
             skip_baseline_benchmark=args.skip_baseline_benchmark,
             baseline_reuse_source_job=args.baseline_reuse_source_job,
@@ -10553,6 +10713,13 @@ def _parse_kd_gpu_devices(value: str) -> tuple[str, ...]:
     return devices
 
 
+def _parse_benchmark_isolation_mode(value: str) -> str:
+    mode = str(value or BENCHMARK_ISOLATION_NONE).strip().lower().replace("-", "_")
+    if mode not in BENCHMARK_ISOLATION_MODES:
+        raise ValueError(f"benchmark_isolation_mode must be one of {', '.join(BENCHMARK_ISOLATION_MODES)}")
+    return mode
+
+
 def _validate_benchmark_gpu_devices(devices: Sequence[str]) -> None:
     seen: set[str] = set()
     for device in devices:
@@ -10760,6 +10927,9 @@ def _log_trial_to_mlflow(
                 "heldout_prompt_file": str(_multi_objective_heldout_prompt_metadata(config).get("heldout_prompt_file", "")),
                 "tinybenchmarks.tasks": ",".join(config.tinybenchmarks_tasks),
                 "materialization_policy": config.materialization_policy,
+                "benchmark.isolation_mode": config.benchmark_isolation_mode,
+                "benchmark.isolation_interval_trials": str(config.benchmark_isolation_interval_trials),
+                "benchmark.isolation_sample_rate": str(config.benchmark_isolation_sample_rate),
                 "kd.mode": config.kd_mode,
                 "kd.epochs": str(config.kd_epochs),
                 "kd.device_strategy": config.kd_device_strategy,
@@ -10820,6 +10990,8 @@ def _log_trial_to_mlflow(
             "slm.stage": "qwen_multi_objective",
             "slm.materialization_policy": config.materialization_policy,
             "slm.benchmark.gpu_device": benchmark_gpu_device or "",
+            "slm.benchmark.isolation_mode": config.benchmark_isolation_mode,
+            "slm.benchmark.isolation_applied": str(metrics.get("benchmark.isolation.applied", 0.0) == 1.0).lower(),
             "slm.artifact.candidate": artifact_uri or "",
             "slm.failure_modes": "|".join(failure_modes),
             **_trial_status_tags(state=trial_state, failure_details=normalized_failure_details),
@@ -11076,6 +11248,9 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         ),
         "benchmark_gpu_devices": ",".join(report.benchmark_gpu_devices),
         "benchmark_max_parallelism": str(report.benchmark_max_parallelism),
+        "benchmark_isolation_mode": report.benchmark_isolation_mode,
+        "benchmark_isolation_interval_trials": str(report.benchmark_isolation_interval_trials),
+        "benchmark_isolation_sample_rate": str(report.benchmark_isolation_sample_rate),
         "finalist_materialization_parallelism": str(report.finalist_materialization_parallelism),
         "kd_gpu_devices": ",".join(report.kd_gpu_devices),
         "benchmark_torch_dtype": str(report.run_parameters.get("benchmark_torch_dtype", "")),
@@ -11205,6 +11380,8 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         params[f"{prefix}.search_gpu_device"] = trial.search_gpu_device or ""
         params[f"{prefix}.search_worker_index"] = "" if trial.search_worker_index is None else str(trial.search_worker_index)
         params[f"{prefix}.benchmark_gpu_device"] = trial.benchmark_gpu_device or ""
+        params[f"{prefix}.benchmark_isolation_mode"] = trial.benchmark_isolation_mode
+        params[f"{prefix}.benchmark_isolation_applied"] = str(trial.benchmark_isolation_applied).lower()
         params[f"{prefix}.pareto_finalist_retained"] = str(trial.pareto_finalist_retained).lower()
         params[f"{prefix}.pareto_finalist_skipped"] = str(trial.pareto_finalist_skipped).lower()
         params[f"{prefix}.extra_quality_finalist"] = str(trial.extra_quality_finalist).lower()
@@ -11278,6 +11455,24 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
         "summary.per_trial_tinybenchmarks_skipped_count": float(
             sum(1 for trial in report.trials if trial.metrics.get("per_trial.tinybenchmarks.skipped") == 1.0)
         ),
+        "summary.benchmark_isolation_applied_count": float(
+            sum(1 for trial in report.trials if trial.metrics.get("benchmark.isolation.applied") == 1.0)
+        ),
+        "summary.benchmark_isolation_cache_clear_count": float(
+            sum(1 for trial in report.trials if trial.metrics.get("benchmark.isolation.cache_clear") == 1.0)
+        ),
+        "summary.benchmark_isolation_full_unload_count": float(
+            sum(1 for trial in report.trials if trial.metrics.get("benchmark.isolation.full_unload") == 1.0)
+        ),
+        "summary.benchmark_isolation_mode_none": 1.0
+        if report.benchmark_isolation_mode == BENCHMARK_ISOLATION_NONE
+        else 0.0,
+        "summary.benchmark_isolation_mode_cache_clear": 1.0
+        if report.benchmark_isolation_mode == BENCHMARK_ISOLATION_CACHE_CLEAR
+        else 0.0,
+        "summary.benchmark_isolation_mode_full_unload": 1.0
+        if report.benchmark_isolation_mode == BENCHMARK_ISOLATION_FULL_UNLOAD
+        else 0.0,
         "summary.objective_quality_weight": float(report.objective_quality_weight),
         "summary.objective_latency_weight": float(report.objective_latency_weight),
         "summary.objective_quality_target_retention": float(report.objective_quality_target_retention or 0.0),
@@ -12534,6 +12729,9 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "benchmark_iterations": config.benchmark_iterations,
         "benchmark_max_new_tokens": config.benchmark_max_new_tokens,
         "benchmark_torch_dtype": config.benchmark_torch_dtype,
+        "benchmark_isolation_mode": config.benchmark_isolation_mode,
+        "benchmark_isolation_interval_trials": config.benchmark_isolation_interval_trials,
+        "benchmark_isolation_sample_rate": config.benchmark_isolation_sample_rate,
         "save_baseline_artifact": config.save_baseline_artifact,
         "search_benchmark_iterations": _effective_search_benchmark_iterations(config),
         "search_benchmark_warmup_iterations": _effective_search_benchmark_warmup_iterations(config),
@@ -12910,6 +13108,10 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "benchmark_gpu_device",
                 "benchmark_started_at",
                 "benchmark_finished_at",
+                "benchmark_isolation_mode",
+                "benchmark_isolation_applied",
+                "benchmark_isolation_interval_trials",
+                "benchmark_isolation_sample_rate",
                 "pareto_finalist_retained",
                 "pareto_finalist_skipped",
                 "extra_quality_finalist",
@@ -13005,6 +13207,12 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "benchmark_gpu_device": trial.benchmark_gpu_device or "",
                     "benchmark_started_at": trial.benchmark_started_at or "",
                     "benchmark_finished_at": trial.benchmark_finished_at or "",
+                    "benchmark_isolation_mode": trial.benchmark_isolation_mode,
+                    "benchmark_isolation_applied": trial.benchmark_isolation_applied,
+                    "benchmark_isolation_interval_trials": trial.metrics.get(
+                        "benchmark.isolation.interval_trials", ""
+                    ),
+                    "benchmark_isolation_sample_rate": trial.metrics.get("benchmark.isolation.sample_rate", ""),
                     "pareto_finalist_retained": trial.pareto_finalist_retained,
                     "pareto_finalist_skipped": trial.pareto_finalist_skipped,
                     "extra_quality_finalist": trial.extra_quality_finalist,
@@ -13113,6 +13321,10 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
             "benchmark_gpu_device": trial.benchmark_gpu_device,
             "benchmark_started_at": trial.benchmark_started_at,
             "benchmark_finished_at": trial.benchmark_finished_at,
+            "benchmark_isolation_mode": trial.benchmark_isolation_mode,
+            "benchmark_isolation_applied": trial.benchmark_isolation_applied,
+            "benchmark_isolation_interval_trials": trial.metrics.get("benchmark.isolation.interval_trials"),
+            "benchmark_isolation_sample_rate": trial.metrics.get("benchmark.isolation.sample_rate"),
             "pareto_finalist_retained": trial.pareto_finalist_retained,
             "pareto_finalist_skipped": trial.pareto_finalist_skipped,
             "extra_quality_finalist": trial.extra_quality_finalist,
@@ -14799,6 +15011,7 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
             f"| search worker GPU density | {_format_report_value(search_density)} |",
             f"| baseline GPUs / parallelism | {','.join(report.baseline_gpu_devices)}/{report.baseline_max_parallelism} |",
             f"| benchmark GPUs / parallelism | {','.join(report.benchmark_gpu_devices)}/{report.benchmark_max_parallelism} |",
+            f"| benchmark isolation mode / interval / sample rate | {report.benchmark_isolation_mode}/{report.benchmark_isolation_interval_trials}/{report.benchmark_isolation_sample_rate} |",
             f"| KD GPUs / finalist materialization parallelism | {','.join(report.kd_gpu_devices)}/{report.finalist_materialization_parallelism} |",
             "",
             "## Width Search Materialization Policy",
@@ -14938,6 +15151,11 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("search_benchmark_max_new_tokens must be positive")
     if config.benchmark_torch_dtype not in BENCHMARK_TORCH_DTYPES:
         raise ValueError(f"benchmark_torch_dtype must be one of {', '.join(BENCHMARK_TORCH_DTYPES)}")
+    _parse_benchmark_isolation_mode(config.benchmark_isolation_mode)
+    if config.benchmark_isolation_interval_trials <= 0:
+        raise ValueError("benchmark_isolation_interval_trials must be positive")
+    if not 0.0 <= config.benchmark_isolation_sample_rate <= 1.0:
+        raise ValueError("benchmark_isolation_sample_rate must be in [0.0, 1.0]")
     if config.objective_priority_mode not in OBJECTIVE_PRIORITY_MODES:
         raise ValueError(f"objective_priority_mode must be one of {', '.join(OBJECTIVE_PRIORITY_MODES)}")
     if config.objective_quality_target_retention is not None and config.objective_quality_target_retention <= 0.0:
@@ -15746,6 +15964,24 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_calibrated Qwen optimizer calibrated candidates.",
         "# TYPE slm_qwen_optimizer_calibrated gauge",
         f"slm_qwen_optimizer_calibrated {summary_metrics['summary.calibrated_count']}",
+        "# HELP slm_qwen_optimizer_benchmark_isolation_mode Configured per-trial deployment benchmark isolation mode.",
+        "# TYPE slm_qwen_optimizer_benchmark_isolation_mode gauge",
+        *[
+            (
+                f'slm_qwen_optimizer_benchmark_isolation_mode{{mode="{_prometheus_label_value(mode)}"}} '
+                f"{1.0 if report.benchmark_isolation_mode == mode else 0.0}"
+            )
+            for mode in BENCHMARK_ISOLATION_MODES
+        ],
+        "# HELP slm_qwen_optimizer_benchmark_isolation_applied Per-trial deployment benchmark isolation applications.",
+        "# TYPE slm_qwen_optimizer_benchmark_isolation_applied gauge",
+        f"slm_qwen_optimizer_benchmark_isolation_applied {summary_metrics['summary.benchmark_isolation_applied_count']}",
+        "# HELP slm_qwen_optimizer_benchmark_isolation_cache_clear Per-trial deployment cache-clear isolation applications.",
+        "# TYPE slm_qwen_optimizer_benchmark_isolation_cache_clear gauge",
+        f"slm_qwen_optimizer_benchmark_isolation_cache_clear {summary_metrics['summary.benchmark_isolation_cache_clear_count']}",
+        "# HELP slm_qwen_optimizer_benchmark_isolation_full_unload Per-trial deployment full-unload isolation applications.",
+        "# TYPE slm_qwen_optimizer_benchmark_isolation_full_unload gauge",
+        f"slm_qwen_optimizer_benchmark_isolation_full_unload {summary_metrics['summary.benchmark_isolation_full_unload_count']}",
         "# HELP slm_qwen_optimizer_latency_calibration_weak Weak latency proxy calibration indicator.",
         "# TYPE slm_qwen_optimizer_latency_calibration_weak gauge",
         f"slm_qwen_optimizer_latency_calibration_weak {summary_metrics.get('latency.calibration.weak_calibration', 0.0)}",
@@ -16253,6 +16489,8 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
                 f"slm_qwen_optimizer_trial_finalist{{{labels}}} {1.0 if trial.finalist_candidate else 0.0}",
                 f"slm_qwen_optimizer_trial_materialized{{{labels}}} {1.0 if trial.materialized else 0.0}",
                 f"slm_qwen_optimizer_trial_calibrated{{{labels}}} {1.0 if 'deployment.latency_p95_seconds' in trial.metrics else 0.0}",
+                f"slm_qwen_optimizer_trial_benchmark_isolation_applied{{{labels}}} "
+                f"{float(trial.metrics.get('benchmark.isolation.applied', 0.0))}",
                 f"slm_qwen_optimizer_trial_checkpoint_materialized{{{labels}}} "
                 f"{float(trial.metrics.get('checkpoint.materialized', 0.0))}",
             ]

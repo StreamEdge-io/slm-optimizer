@@ -214,6 +214,34 @@ export SLM_QWEN_BENCHMARK_GPU_DEVICES=0,1
 export SLM_QWEN_BENCHMARK_MAX_PARALLELISM=2
 ```
 
+## Per-trial benchmark isolation
+
+Per-trial materialization runs can isolate deployment latency benchmarks with `SLM_QWEN_BENCHMARK_ISOLATION_MODE`. The default is `none`, which keeps the cheap path for high-volume search. Isolation only applies to per-trial deployment benchmarks; lean finalist calibration keeps its existing behavior.
+
+| mode | cost band | behavior | recommended use |
+| --- | --- | --- | --- |
+| `none` | lowest | No extra pre-benchmark cleanup beyond normal benchmark warmup. | Default for large searches and 2x24GB runs where full unload cost is not justified. |
+| `cache_clear` | low | Clears CUDA allocator cache, runs a short CUDA context warmup, then benchmarks without an intentional full model unload/reload cycle. | Use for routine per-trial validation when allocator residue is a concern but 12-18 seconds per trial is too expensive. |
+| `full_unload` | highest | Runs the strongest pre-benchmark cleanup boundary before the benchmark helper reloads the materialized model. | Use for small confirmation runs, suspected memory contamination, or final comparisons where benchmark rigor is more important than throughput. |
+
+Sampled application is controlled by:
+
+```bash
+export SLM_QWEN_BENCHMARK_ISOLATION_MODE=cache_clear
+export SLM_QWEN_BENCHMARK_ISOLATION_INTERVAL_TRIALS=5
+export SLM_QWEN_BENCHMARK_ISOLATION_SAMPLE_RATE=1.0
+```
+
+This applies isolation on trial numbers `0, 5, 10, ...`. For deterministic sampling across all per-trial deployment benchmarks, keep the interval at `1` and set a sample rate:
+
+```bash
+export SLM_QWEN_BENCHMARK_ISOLATION_MODE=full_unload
+export SLM_QWEN_BENCHMARK_ISOLATION_INTERVAL_TRIALS=1
+export SLM_QWEN_BENCHMARK_ISOLATION_SAMPLE_RATE=0.10
+```
+
+The sampler is deterministic for a given run ID and trial number. Reports and MLflow record `benchmark_isolation_mode`, `benchmark_isolation_interval_trials`, `benchmark_isolation_sample_rate`, and per-trial `benchmark_isolation_applied`; Prometheus textfile output includes aggregate applied/cache-clear/full-unload counts.
+
 For throughput-biased quality materialization, override search parallelism after the common block:
 
 ```bash
