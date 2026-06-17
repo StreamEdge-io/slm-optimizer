@@ -1580,6 +1580,8 @@ def _objective_config_payload(
         "schema_version": "qwen-objective-config-v1",
         "objective_priority_mode": config.objective_priority_mode,
         "materialization_policy": config.materialization_policy,
+        "per_trial_kd_enabled": bool(config.per_trial_kd_enabled),
+        "per_trial_tinybenchmarks_enabled": bool(config.per_trial_tinybenchmarks_enabled),
     }
     if config.objective_priority_mode == OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY:
         payload.update(
@@ -1723,11 +1725,16 @@ def _baseline_objective_quality_score_for_result(
     result: QwenMultiObjectiveTrialResult,
     baseline_metrics: Mapping[str, float],
 ) -> float | None:
+    metrics = dict(result.metrics)
     if result.materialization_policy == MATERIALIZATION_POLICY_LEAN:
-        metrics = dict(result.metrics)
         tinybench_skipped = _optional_float(metrics.get("tinybenchmarks.skipped")) == 1.0
         has_materialized_quality = _positive_float(metrics.get("tinybenchmarks.composite_score")) is not None
         if tinybench_skipped or not has_materialized_quality:
+            return 1.0
+    if result.materialization_policy == MATERIALIZATION_POLICY_PER_TRIAL:
+        tinybench_skipped = _optional_float(metrics.get("tinybenchmarks.skipped")) == 1.0
+        quality_source_proxy = _optional_float(metrics.get("objective.quality_source.search_proxy")) == 1.0
+        if tinybench_skipped and quality_source_proxy:
             return 1.0
     return _baseline_objective_quality_score(baseline_metrics)
 

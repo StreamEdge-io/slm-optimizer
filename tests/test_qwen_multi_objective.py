@@ -3821,6 +3821,37 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertTrue(scored.objective_quality_saturated)
         self.assertAlmostEqual(scored.objective_quality_score, 0.85)
 
+    def test_objective_priority_per_trial_skipped_tinybenchmarks_uses_proxy_scale(self):
+        trial = QwenMultiObjectiveTrialResult(
+            trial_number=3,
+            candidate_id="candidate-3",
+            params={"depth_layers": (20,)},
+            benchmark_score=0.95,
+            latency_p95_seconds=0.50,
+            state="COMPLETE",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+            metrics={
+                "tinybenchmarks.skipped": 1.0,
+                "tinybenchmarks.skipped_per_trial_disabled": 1.0,
+                "objective.quality_source.search_proxy": 1.0,
+                "objective.quality_source.tinybenchmarks": 0.0,
+            },
+        )
+
+        scored = _with_objective_scores(
+            QwenMultiObjectiveConfig(
+                objective_priority_mode=OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY,
+                objective_quality_target_retention=0.85,
+            ),
+            trial,
+            {"baseline.tinybenchmarks.composite_score": 0.80},
+        )
+
+        self.assertAlmostEqual(scored.objective_quality_retention, 0.95)
+        self.assertTrue(scored.objective_quality_saturated)
+        self.assertAlmostEqual(scored.objective_quality_score, 0.85)
+
     def test_objective_priority_materialized_lean_quality_uses_benchmark_baseline_scale(self):
         trial = QwenMultiObjectiveTrialResult(
             trial_number=3,
@@ -3903,6 +3934,21 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(
             _objective_config_hash(base, {"baseline.tinybenchmarks.composite_score": 0.8}),
             _objective_config_hash(changed_ignored_knobs, {"baseline.tinybenchmarks.composite_score": 0.9}),
+        )
+
+    def test_optuna_objective_config_signature_includes_per_trial_stage_toggles(self):
+        base = QwenMultiObjectiveConfig(
+            optuna_storage_url="sqlite:///study.db",
+            materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+        )
+
+        self.assertNotEqual(
+            _objective_config_hash(base),
+            _objective_config_hash(replace(base, per_trial_kd_enabled=True)),
+        )
+        self.assertNotEqual(
+            _objective_config_hash(base),
+            _objective_config_hash(replace(base, per_trial_tinybenchmarks_enabled=True)),
         )
 
     def test_optuna_quality_saturated_signature_includes_baseline_quality_scale(self):
