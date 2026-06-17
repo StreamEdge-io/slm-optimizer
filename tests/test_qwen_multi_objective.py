@@ -3544,26 +3544,46 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         pairs: tuple[tuple[float, float], ...],
         *,
         materialized: bool = True,
+        materialization_policy: str = MATERIALIZATION_POLICY_LEAN,
+        include_quality_proxy: bool = True,
+        per_trial_tinybenchmarks_enabled: bool = False,
     ) -> QwenMultiObjectiveReport:
-        trials = tuple(
-            QwenMultiObjectiveTrialResult(
-                trial_number=index,
-                candidate_id=f"candidate-{index}",
-                params={"depth_layer": 20, "width_targets": ("mlp",), "width_keep_ratio": 1.0},
-                benchmark_score=materialized_quality,
-                latency_p95_seconds=0.1 + index * 0.01,
-                state="COMPLETE",
-                pareto_candidate=index == 0,
-                materialization_policy=MATERIALIZATION_POLICY_LEAN,
-                finalist_candidate=index == 0,
-                materialized=materialized,
-                metrics={
-                    "quality.proxy_score": search_proxy,
-                    "tinybenchmarks.composite_score": materialized_quality,
-                },
+        trials = []
+        for index, (search_proxy, materialized_quality) in enumerate(pairs):
+            metrics = {
+                "tinybenchmarks.composite_score": materialized_quality,
+                "tinybenchmarks.skipped": 0.0,
+            }
+            if include_quality_proxy:
+                metrics["quality.proxy_score"] = search_proxy
+            else:
+                metrics["quality.loss_regression"] = 1.0 - search_proxy
+            if per_trial_tinybenchmarks_enabled:
+                metrics.update(
+                    {
+                        "per_trial.tinybenchmarks.enabled": 1.0,
+                        "per_trial.tinybenchmarks.ran": 1.0,
+                        "per_trial.tinybenchmarks.skipped": 0.0,
+                        "objective.quality_source.search_proxy": 0.0,
+                        "objective.quality_source.tinybenchmarks": 1.0,
+                    }
+                )
+            trials.append(
+                QwenMultiObjectiveTrialResult(
+                    trial_number=index,
+                    candidate_id=f"candidate-{index}",
+                    params={"depth_layer": 20, "width_targets": ("mlp",), "width_keep_ratio": 1.0},
+                    benchmark_score=materialized_quality,
+                    latency_p95_seconds=0.1 + index * 0.01,
+                    state="COMPLETE",
+                    pareto_candidate=index == 0,
+                    materialization_policy=materialization_policy,
+                    finalist_candidate=index == 0,
+                    materialized=materialized,
+                    metrics=metrics,
+                )
             )
-            for index, (search_proxy, materialized_quality) in enumerate(pairs)
-        )
+        trials = tuple(trials)
         return QwenMultiObjectiveReport(
             run_id="quality-calibration",
             study_name="quality-calibration",
@@ -3597,6 +3617,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             extra_quality_finalist_count=0,
             latency_calibration_enabled=True,
             latency_calibration_count=max(1, len(trials)),
+            per_trial_tinybenchmarks_enabled=per_trial_tinybenchmarks_enabled,
             run_parameters={},
             trials=trials,
         )
@@ -3867,6 +3888,25 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertFalse(summary["weak_calibration"])
         self.assertTrue(summary["calibration_health_warning"])
         self.assertEqual(summary["calibration_health_reasons"], ["insufficient_quality_calibration_samples"])
+
+    def test_quality_calibration_includes_per_trial_tinybenchmarks_samples_without_persisted_proxy(self):
+        report = self._quality_calibration_report(
+            ((0.95, 0.70), (0.90, 0.65), (0.80, 0.55)),
+            materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+            include_quality_proxy=False,
+            per_trial_tinybenchmarks_enabled=True,
+        )
+
+        analysis = _quality_calibration_analysis(report)
+        summary = analysis["summary"]
+
+        self.assertEqual(summary["sample_count"], 3)
+        self.assertEqual(summary["pair_count"], 3)
+        self.assertEqual(summary["calibration_health_status"], "strong")
+        self.assertAlmostEqual(summary["rank_correlation"], 1.0)
+        self.assertAlmostEqual(summary["directional_agreement_rate"], 1.0)
+        self.assertEqual([row["search_quality_proxy_score"] for row in analysis["samples"]], [0.95, 0.9, 0.8])
+        self.assertTrue(all(row["materialized"] == 1 for row in analysis["samples"]))
 
     def test_quality_calibration_outputs_exclude_mismatched_unit_absolute_error_and_r_squared(self):
         report = self._quality_calibration_report(((0.95, 0.70), (0.90, 0.65), (0.80, 0.55)))

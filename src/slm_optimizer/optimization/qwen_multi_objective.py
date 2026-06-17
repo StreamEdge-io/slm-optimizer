@@ -2799,6 +2799,7 @@ def run_qwen_multi_objective_trial(
                 "quality.max_loss_regression": float(config.max_loss_regression),
                 "quality.heldout_loss": float(accepted_candidate.heldout_loss),
                 "quality.perplexity": float(accepted_candidate.perplexity),
+                "quality.proxy_score": quality_proxy_score,
                 "quality.heldout_prompt_count": float(prompt_metadata.get("heldout_prompt_count", 0)),
                 "search.wall_clock_seconds": float(getattr(quality_report, "wall_clock_seconds", 0.0)),
                 "search.latency_p50_seconds": float(accepted_candidate.search_latency_p50_seconds),
@@ -13815,7 +13816,7 @@ def _quality_calibration_sample_rows(report: QwenMultiObjectiveReport) -> list[d
     for trial in sorted(report.trials, key=lambda item: item.trial_number):
         if _optional_float(trial.metrics.get("tinybenchmarks.skipped")) == 1.0:
             continue
-        search_proxy = _optional_float(trial.metrics.get("quality.proxy_score"))
+        search_proxy = _quality_proxy_score_for_calibration(trial.metrics)
         materialized_quality = _optional_float(trial.metrics.get("tinybenchmarks.composite_score"))
         if search_proxy is None or materialized_quality is None:
             continue
@@ -13832,6 +13833,16 @@ def _quality_calibration_sample_rows(report: QwenMultiObjectiveReport) -> list[d
             }
         )
     return rows
+
+
+def _quality_proxy_score_for_calibration(metrics: Mapping[str, object]) -> float | None:
+    stored_proxy = _optional_float(metrics.get("quality.proxy_score"))
+    if stored_proxy is not None:
+        return stored_proxy
+    loss_regression = _optional_float(metrics.get("quality.loss_regression"))
+    if loss_regression is None:
+        return None
+    return max(0.0, 1.0 - loss_regression)
 
 
 def _quality_calibration_pair_rows(
