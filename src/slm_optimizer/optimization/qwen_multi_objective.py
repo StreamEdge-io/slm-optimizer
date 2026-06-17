@@ -327,6 +327,8 @@ class QwenMultiObjectiveConfig:
     mlflow_tracking_uri: str | None = None
     mlflow_experiment_name: str = "qwen-multi-objective"
     materialization_policy: str = MATERIALIZATION_POLICY_LEAN
+    per_trial_kd_enabled: bool = False
+    per_trial_tinybenchmarks_enabled: bool = False
     kd_mode: str = KD_MODE_QWEN_TEACHER_STUDENT
     kd_epochs: int = 100
     kd_device_strategy: str = KD_DEVICE_STRATEGY_AUTO
@@ -595,6 +597,8 @@ class QwenMultiObjectiveReport:
     extra_quality_finalist_count: int
     latency_calibration_enabled: bool
     latency_calibration_count: int
+    per_trial_kd_enabled: bool = False
+    per_trial_tinybenchmarks_enabled: bool = False
     objective_priority_mode: str = OBJECTIVE_PRIORITY_MODE_PARETO
     objective_quality_target_retention: float | None = None
     objective_quality_weight: float = 1.0
@@ -671,6 +675,8 @@ class QwenMultiObjectiveReport:
             "stop_reason": self.stop_reason,
             "wall_clock_seconds": self.wall_clock_seconds,
             "materialization_policy": self.materialization_policy,
+            "per_trial_kd_enabled": self.per_trial_kd_enabled,
+            "per_trial_tinybenchmarks_enabled": self.per_trial_tinybenchmarks_enabled,
             "finalist_top_k": self.finalist_top_k,
             "objective_priority_mode": self.objective_priority_mode,
             "objective_quality_target_retention": self.objective_quality_target_retention,
@@ -946,6 +952,8 @@ def run_qwen_multi_objective_optimization(
         stop_reason=_stop_reason(run_config, start, deadline_gate, len(ranked), exhausted_search_space),
         wall_clock_seconds=wall_clock_seconds,
         materialization_policy=run_config.materialization_policy,
+        per_trial_kd_enabled=run_config.per_trial_kd_enabled,
+        per_trial_tinybenchmarks_enabled=run_config.per_trial_tinybenchmarks_enabled,
         finalist_top_k=run_config.finalist_top_k,
         objective_priority_mode=run_config.objective_priority_mode,
         objective_quality_target_retention=run_config.objective_quality_target_retention,
@@ -1183,6 +1191,8 @@ def run_qwen_multi_objective_replay(
         stop_reason="replay_materialization_complete",
         wall_clock_seconds=wall_clock_seconds,
         materialization_policy=replay_config_effective.materialization_policy,
+        per_trial_kd_enabled=replay_config_effective.per_trial_kd_enabled,
+        per_trial_tinybenchmarks_enabled=replay_config_effective.per_trial_tinybenchmarks_enabled,
         objective_priority_mode=replay_config_effective.objective_priority_mode,
         objective_quality_target_retention=replay_config_effective.objective_quality_target_retention,
         objective_quality_weight=replay_config_effective.objective_quality_weight,
@@ -2711,6 +2721,8 @@ def run_qwen_multi_objective_trial(
         if accepted_candidate is None:
             raise RuntimeError("accepted_candidate_missing")
 
+        quality_proxy_score = max(0.0, 1.0 - float(accepted_candidate.loss_regression))
+        search_latency = float(accepted_candidate.search_latency_p95_seconds)
         metrics.update(
             {
                 "materialization.policy.lean": 1.0
@@ -2734,8 +2746,6 @@ def run_qwen_multi_objective_trial(
         )
 
         if config.materialization_policy == MATERIALIZATION_POLICY_LEAN:
-            quality_proxy_score = max(0.0, 1.0 - float(accepted_candidate.loss_regression))
-            search_latency = float(accepted_candidate.search_latency_p95_seconds)
             metrics.update(
                 {
                     "objective.benchmark_score": quality_proxy_score,
@@ -2809,28 +2819,90 @@ def run_qwen_multi_objective_trial(
         candidate_manifest = materialization_report.candidates[0]
         artifact_uri = candidate_manifest.artifact_uri
         kd_loss_curve: tuple[float, ...] = ()
-        if tinybenchmarks_runner is run_tinybenchmarks:
-            failure_stage = "kd"
-            metrics.update(_run_candidate_kd(config, candidate_manifest.candidate_dir, result))
-            kd_loss_curve = _read_candidate_kd_loss_curve(candidate_manifest.candidate_dir)
-
-        failure_stage = "tinybenchmarks"
-        tinybench_report = tinybenchmarks_runner(
-            TinyBenchmarksConfig(
-                run_id=f"{config.run_id}-{candidate_id}",
-                model_path=str(candidate_manifest.candidate_dir),
-                output_dir=tinybench_dir,
-                tasks=config.tinybenchmarks_tasks,
-                device=config.device,
-                batch_size=config.tinybenchmarks_batch_size,
-                local_files_only=config.local_files_only,
-                limit=config.tinybenchmarks_limit,
-                generation_max_tokens=config.tinybenchmarks_generation_max_tokens,
-                torch_dtype=config.benchmark_torch_dtype,
-            )
+        metrics.update(
+            {
+                "per_trial.kd.enabled": 1.0 if config.per_trial_kd_enabled else 0.0,
+                "per_trial.kd.ran": 0.0,
+                "per_trial.kd.skipped": 1.0,
+                "per_trial.tinybenchmarks.enabled": 1.0
+                if config.per_trial_tinybenchmarks_enabled
+                else 0.0,
+                "per_trial.tinybenchmarks.ran": 0.0,
+                "per_trial.tinybenchmarks.skipped": 1.0,
+            }
         )
-        if tinybench_report.failure_modes:
-            raise RuntimeError(";".join(tinybench_report.failure_modes))
+        pre_benchmark_result = QwenMultiObjectiveTrialResult(
+            trial_number=trial_number,
+            candidate_id=candidate_id,
+            params=dict(params),
+            benchmark_score=quality_proxy_score,
+            latency_p95_seconds=search_latency,
+            state="COMPLETE",
+            pareto_candidate=False,
+            materialization_policy=config.materialization_policy,
+            finalist_candidate=False,
+            materialized=True,
+            artifact_uri=artifact_uri,
+            recipe=recipe,
+            metrics=metrics,
+            failure_details={},
+            architecture_hash=str(architecture["hash"]),
+            architecture_hash_suffix=str(architecture["hash_suffix"]),
+            architecture_descriptor=dict(architecture["descriptor"]),
+        )
+        if config.per_trial_kd_enabled:
+            failure_stage = "kd"
+            metrics.update(_run_candidate_kd(config, candidate_manifest.candidate_dir, pre_benchmark_result))
+            metrics["per_trial.kd.ran"] = 1.0
+            metrics["per_trial.kd.skipped"] = 0.0
+            kd_loss_curve = _read_candidate_kd_loss_curve(candidate_manifest.candidate_dir)
+        else:
+            metrics.update(
+                {
+                    "kd.enabled": 0.0,
+                    "kd.skipped_per_trial_disabled": 1.0,
+                }
+            )
+
+        if config.per_trial_tinybenchmarks_enabled:
+            failure_stage = "tinybenchmarks"
+            tinybench_report = tinybenchmarks_runner(
+                TinyBenchmarksConfig(
+                    run_id=f"{config.run_id}-{candidate_id}",
+                    model_path=str(candidate_manifest.candidate_dir),
+                    output_dir=tinybench_dir,
+                    tasks=config.tinybenchmarks_tasks,
+                    device=config.device,
+                    batch_size=config.tinybenchmarks_batch_size,
+                    local_files_only=config.local_files_only,
+                    limit=config.tinybenchmarks_limit,
+                    generation_max_tokens=config.tinybenchmarks_generation_max_tokens,
+                    torch_dtype=config.benchmark_torch_dtype,
+                )
+            )
+            if tinybench_report.failure_modes:
+                raise RuntimeError(";".join(tinybench_report.failure_modes))
+            benchmark_score = float(tinybench_report.benchmark_score)
+            metrics.update(tinybench_report.mlflow_metrics())
+            metrics.update(
+                {
+                    "per_trial.tinybenchmarks.ran": 1.0,
+                    "per_trial.tinybenchmarks.skipped": 0.0,
+                    "tinybenchmarks.skipped": 0.0,
+                    "objective.quality_source.search_proxy": 0.0,
+                    "objective.quality_source.tinybenchmarks": 1.0,
+                }
+            )
+        else:
+            benchmark_score = quality_proxy_score
+            metrics.update(
+                {
+                    "tinybenchmarks.skipped": 1.0,
+                    "tinybenchmarks.skipped_per_trial_disabled": 1.0,
+                    "objective.quality_source.search_proxy": 1.0,
+                    "objective.quality_source.tinybenchmarks": 0.0,
+                }
+            )
 
         failure_stage = "benchmark"
         benchmark_report = benchmark_qwen_candidates(
@@ -2851,8 +2923,6 @@ def run_qwen_multi_objective_trial(
         if benchmark_report.failed_count:
             raise RuntimeError(";".join(_benchmark_report_failure_modes(benchmark_report)))
         benchmark = benchmark_report.candidates[0]
-        benchmark_score = float(tinybench_report.benchmark_score)
-        metrics.update(tinybench_report.mlflow_metrics())
         metrics.update(_deployment_benchmark_metrics(benchmark))
         metrics.update(_candidate_materialization_metrics(candidate_manifest))
         metrics.update(
@@ -10034,6 +10104,22 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("SLM_QWEN_MATERIALIZATION_POLICY", MATERIALIZATION_POLICY_LEAN),
     )
     parser.add_argument(
+        "--per-trial-kd-enabled",
+        "--enable-per-trial-kd",
+        dest="per_trial_kd_enabled",
+        action="store_true",
+        default=os.environ.get("SLM_QWEN_PER_TRIAL_KD_ENABLED", "0") == "1",
+        help="Run KD for accepted per-trial materialized candidates. Default: disabled.",
+    )
+    parser.add_argument(
+        "--per-trial-tinybenchmarks-enabled",
+        "--enable-per-trial-tinybenchmarks",
+        dest="per_trial_tinybenchmarks_enabled",
+        action="store_true",
+        default=os.environ.get("SLM_QWEN_PER_TRIAL_TINYBENCHMARKS_ENABLED", "0") == "1",
+        help="Run tinyBenchmarks for accepted per-trial materialized candidates. Default: disabled.",
+    )
+    parser.add_argument(
         "--kd-mode",
         choices=KD_MODES,
         default=os.environ.get("SLM_QWEN_KD_MODE", KD_MODE_QWEN_TEACHER_STUDENT),
@@ -10168,6 +10254,8 @@ def main(argv: list[str] | None = None) -> int:
             mlflow_tracking_uri=args.mlflow_tracking_uri,
             mlflow_experiment_name=args.mlflow_experiment_name,
             materialization_policy=args.materialization_policy,
+            per_trial_kd_enabled=args.per_trial_kd_enabled,
+            per_trial_tinybenchmarks_enabled=args.per_trial_tinybenchmarks_enabled,
             kd_mode=args.kd_mode,
             kd_epochs=args.kd_epochs,
             kd_device_strategy=args.kd_device_strategy,
@@ -10855,6 +10943,8 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "deployment_confirmed_finalist_ranking_enabled": str(
             calibration_summary.get("deployment_confirmed_finalist_ranking_enabled", False)
         ).lower(),
+        "per_trial_kd_enabled": str(report.per_trial_kd_enabled).lower(),
+        "per_trial_tinybenchmarks_enabled": str(report.per_trial_tinybenchmarks_enabled).lower(),
         "max_loss_regression": str(report.run_parameters.get("max_loss_regression", "")),
         "finalist_top_k": str(report.finalist_top_k),
         "finalist_selection_mode": report.finalist_selection_mode,
@@ -11058,6 +11148,20 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
         "summary.baseline_reuse_mismatch_count": float(len(baseline_reuse.get("mismatched_fields", ()) or ())),
         "summary.baseline_reuse_warning": float(str(baseline_reuse.get("verification_result", "")) == "warning"),
         "summary.fail_hard_on_candidate_failures": float(report.fail_hard_on_candidate_failures),
+        "summary.per_trial_kd_enabled": float(report.per_trial_kd_enabled),
+        "summary.per_trial_kd_ran_count": float(
+            sum(1 for trial in report.trials if trial.metrics.get("per_trial.kd.ran") == 1.0)
+        ),
+        "summary.per_trial_kd_skipped_count": float(
+            sum(1 for trial in report.trials if trial.metrics.get("per_trial.kd.skipped") == 1.0)
+        ),
+        "summary.per_trial_tinybenchmarks_enabled": float(report.per_trial_tinybenchmarks_enabled),
+        "summary.per_trial_tinybenchmarks_ran_count": float(
+            sum(1 for trial in report.trials if trial.metrics.get("per_trial.tinybenchmarks.ran") == 1.0)
+        ),
+        "summary.per_trial_tinybenchmarks_skipped_count": float(
+            sum(1 for trial in report.trials if trial.metrics.get("per_trial.tinybenchmarks.skipped") == 1.0)
+        ),
         "summary.objective_quality_weight": float(report.objective_quality_weight),
         "summary.objective_latency_weight": float(report.objective_latency_weight),
         "summary.objective_quality_target_retention": float(report.objective_quality_target_retention or 0.0),
@@ -12261,6 +12365,8 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         ),
         "latency_calibration_min_r_squared": config.latency_calibration_min_r_squared,
         "deployment_confirmed_finalist_ranking_enabled": config.deployment_confirmed_finalist_ranking_enabled,
+        "per_trial_kd_enabled": config.per_trial_kd_enabled,
+        "per_trial_tinybenchmarks_enabled": config.per_trial_tinybenchmarks_enabled,
         "width_materialization_policy": config.width_materialization_policy,
         "width_group_search_mode": config.search_space.width_group_search_mode,
         "width_recipe_bundle_catalog_summary": _width_recipe_bundle_catalog_summary(config.search_space),

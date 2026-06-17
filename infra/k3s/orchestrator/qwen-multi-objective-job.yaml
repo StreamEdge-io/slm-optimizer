@@ -66,6 +66,13 @@ spec:
               if [[ "${SLM_QWEN_KD_ALLOW_HIGH_MEMORY:-0}" == "1" ]]; then
                 kd_memory_args+=(--kd-allow-high-memory)
               fi
+              per_trial_stage_args=()
+              if [[ "${SLM_QWEN_PER_TRIAL_KD_ENABLED:-0}" == "1" ]]; then
+                per_trial_stage_args+=(--per-trial-kd-enabled)
+              fi
+              if [[ "${SLM_QWEN_PER_TRIAL_TINYBENCHMARKS_ENABLED:-0}" == "1" ]]; then
+                per_trial_stage_args+=(--per-trial-tinybenchmarks-enabled)
+              fi
               if [[ "${SLM_QWEN_DISABLE_LATENCY_CALIBRATION:-0}" == "1" ]]; then
                 latency_calibration_args=(--disable-latency-calibration)
               else
@@ -297,6 +304,7 @@ spec:
                 --mlflow-tracking-uri "$MLFLOW_TRACKING_URI" \
                 --mlflow-experiment-name "$SLM_QWEN_MULTI_EXPERIMENT" \
                 "${allow_width_dense_fallback_args[@]}" \
+                "${per_trial_stage_args[@]}" \
                 "${kd_device_args[@]}" \
                 "${kd_memory_args[@]}" \
                 "${latency_calibration_args[@]}" \
@@ -440,6 +448,10 @@ spec:
               value: "__DEPTH_LAYER_COUNTS__"
             - name: SLM_QWEN_MATERIALIZATION_POLICY
               value: "__MATERIALIZATION_POLICY__"
+            - name: SLM_QWEN_PER_TRIAL_KD_ENABLED
+              value: "__PER_TRIAL_KD_ENABLED__"
+            - name: SLM_QWEN_PER_TRIAL_TINYBENCHMARKS_ENABLED
+              value: "__PER_TRIAL_TINYBENCHMARKS_ENABLED__"
             - name: SLM_QWEN_MAX_LOSS_REGRESSION
               value: "__MAX_LOSS_REGRESSION__"
             - name: SLM_QWEN_KD_MODE

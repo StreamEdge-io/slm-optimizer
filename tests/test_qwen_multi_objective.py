@@ -2812,6 +2812,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     trial_count=2,
                     use_optuna=False,
                     materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    per_trial_tinybenchmarks_enabled=True,
                 ),
                 tinybenchmarks_runner=fake_tinybenchmarks,
             )
@@ -2821,12 +2822,118 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             pareto_written = pareto_path.exists()
 
         self.assertEqual(report.completed_count, 2)
+        self.assertTrue(report.per_trial_tinybenchmarks_enabled)
         self.assertEqual(report.trials[0].benchmark_score, 0.75)
         self.assertEqual(report.trials[0].latency_p95_seconds, 0.42)
+        self.assertEqual(report.trials[0].metrics["per_trial.tinybenchmarks.enabled"], 1.0)
+        self.assertEqual(report.trials[0].metrics["per_trial.tinybenchmarks.ran"], 1.0)
+        self.assertEqual(report.trials[0].metrics["objective.quality_source.tinybenchmarks"], 1.0)
         self.assertEqual(report.materialization_policy, MATERIALIZATION_POLICY_PER_TRIAL)
         self.assertEqual(report.trials[0].materialization_policy, MATERIALIZATION_POLICY_PER_TRIAL)
         self.assertTrue(report_written)
         self.assertTrue(pareto_written)
+
+    def test_per_trial_defaults_skip_kd_and_tinybenchmarks_but_keep_deployment_latency(self):
+        params = {
+            "depth_layer": 20,
+            "depth_layers": (20,),
+            "depth_removed_layer_count": 1,
+            "width_keep_ratio": 0.95,
+            "width_targets": ("self_attn",),
+            "recipe_id": "default-skip",
+        }
+        manifest = types.SimpleNamespace(candidate_dir=Path("/tmp/candidate"), artifact_uri="s3://candidate")
+        materialization_result = types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
+        benchmark_candidate = types.SimpleNamespace(
+            latency_p95_seconds=0.42,
+            tokens_per_second=80.0,
+            quality={"loss_regression": 0.01},
+        )
+        benchmark_result = types.SimpleNamespace(failed_count=0, candidates=(benchmark_candidate,))
+        tinybenchmarks_runner = mock.MagicMock()
+
+        with mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+            return_value=fake_quality_report(0.01),
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            return_value=materialization_result,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+            return_value=benchmark_result,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._run_candidate_kd"
+        ) as kd_mock:
+            trial = run_qwen_multi_objective_trial(
+                0,
+                params,
+                QwenMultiObjectiveConfig(
+                    run_id="default-skip",
+                    device="cpu",
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                ),
+                tinybenchmarks_runner=tinybenchmarks_runner,
+            )
+
+        tinybenchmarks_runner.assert_not_called()
+        kd_mock.assert_not_called()
+        self.assertEqual(trial.state, "COMPLETE")
+        self.assertTrue(trial.materialized)
+        self.assertEqual(trial.benchmark_score, 0.99)
+        self.assertEqual(trial.latency_p95_seconds, 0.42)
+        self.assertEqual(trial.metrics["objective.latency_source.deployment"], 1.0)
+        self.assertEqual(trial.metrics["objective.quality_source.search_proxy"], 1.0)
+        self.assertEqual(trial.metrics["per_trial.kd.enabled"], 0.0)
+        self.assertEqual(trial.metrics["per_trial.kd.skipped"], 1.0)
+        self.assertEqual(trial.metrics["per_trial.tinybenchmarks.enabled"], 0.0)
+        self.assertEqual(trial.metrics["per_trial.tinybenchmarks.skipped"], 1.0)
+        self.assertEqual(trial.metrics["tinybenchmarks.skipped_per_trial_disabled"], 1.0)
+
+    def test_per_trial_stage_state_is_reported_to_summary_mlflow_metrics(self):
+        trial = QwenMultiObjectiveTrialResult(
+            trial_number=0,
+            candidate_id="trial-0",
+            params={"depth_layer": 20},
+            benchmark_score=0.99,
+            latency_p95_seconds=0.42,
+            state="COMPLETE",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+            finalist_candidate=False,
+            materialized=True,
+            artifact_uri="s3://candidate",
+            recipe={"candidate_id": "trial-0"},
+            metrics={
+                "per_trial.kd.enabled": 0.0,
+                "per_trial.kd.ran": 0.0,
+                "per_trial.kd.skipped": 1.0,
+                "per_trial.tinybenchmarks.enabled": 0.0,
+                "per_trial.tinybenchmarks.ran": 0.0,
+                "per_trial.tinybenchmarks.skipped": 1.0,
+            },
+        )
+        report = qwen_report_with_trials(
+            (trial,),
+            materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+            per_trial_kd_enabled=False,
+            per_trial_tinybenchmarks_enabled=False,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            metrics = _mlflow_summary_metrics(Path(directory), report)
+        params = _mlflow_summary_params(report)
+        payload = report.to_dict()
+
+        self.assertFalse(payload["per_trial_kd_enabled"])
+        self.assertFalse(payload["per_trial_tinybenchmarks_enabled"])
+        self.assertEqual(params["per_trial_kd_enabled"], "false")
+        self.assertEqual(params["per_trial_tinybenchmarks_enabled"], "false")
+        self.assertEqual(metrics["summary.per_trial_kd_enabled"], 0.0)
+        self.assertEqual(metrics["summary.per_trial_kd_ran_count"], 0.0)
+        self.assertEqual(metrics["summary.per_trial_kd_skipped_count"], 1.0)
+        self.assertEqual(metrics["summary.per_trial_tinybenchmarks_enabled"], 0.0)
+        self.assertEqual(metrics["summary.per_trial_tinybenchmarks_ran_count"], 0.0)
+        self.assertEqual(metrics["summary.per_trial_tinybenchmarks_skipped_count"], 1.0)
 
     def test_default_lean_policy_materializes_only_finalists_after_search(self):
         quality_results = [fake_quality_report(loss_regression) for loss_regression in (0.01, 0.02, 0.03)]
@@ -5938,6 +6045,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "SLM_QWEN_KD_MLFLOW_LOG_INTERVAL": "4",
                 "SLM_QWEN_KD_GPU_DEVICES": "0,1",
                 "SLM_QWEN_FINALIST_MATERIALIZATION_PARALLELISM": "2",
+                "SLM_QWEN_PER_TRIAL_KD_ENABLED": "1",
+                "SLM_QWEN_PER_TRIAL_TINYBENCHMARKS_ENABLED": "1",
             },
         ), mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
             run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
@@ -5953,6 +6062,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.kd_mlflow_log_interval, 4)
         self.assertEqual(config.kd_gpu_devices, ("0", "1"))
         self.assertEqual(config.finalist_materialization_parallelism, 2)
+        self.assertTrue(config.per_trial_kd_enabled)
+        self.assertTrue(config.per_trial_tinybenchmarks_enabled)
 
         with mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
             run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
@@ -5978,6 +6089,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     "--kd-allow-high-memory",
                     "--kd-mlflow-log-interval",
                     "2",
+                    "--per-trial-kd-enabled",
+                    "--per-trial-tinybenchmarks-enabled",
                 ]
             )
 
@@ -5991,12 +6104,16 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.kd_torch_dtype, "default")
         self.assertTrue(config.kd_allow_high_memory)
         self.assertEqual(config.kd_mlflow_log_interval, 2)
+        self.assertTrue(config.per_trial_kd_enabled)
+        self.assertTrue(config.per_trial_tinybenchmarks_enabled)
 
     def test_default_kd_mode_is_qwen_teacher_student(self):
         config = QwenMultiObjectiveConfig()
 
         self.assertEqual(config.kd_mode, KD_MODE_QWEN_TEACHER_STUDENT)
         self.assertEqual(config.kd_epochs, 100)
+        self.assertFalse(config.per_trial_kd_enabled)
+        self.assertFalse(config.per_trial_tinybenchmarks_enabled)
 
     def test_kd_device_resolution_splits_auto_when_two_cuda_devices_are_visible(self):
         teacher_device, student_device = _resolve_kd_devices(
@@ -9345,12 +9462,15 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 QwenMultiObjectiveConfig(
                     run_id="kd-failure",
                     materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    per_trial_kd_enabled=True,
                     mlflow_tracking_uri="http://mlflow",
                 ),
             )
 
         tags = fake_mlflow.set_tags.call_args.args[0]
         self.assertEqual(trial.state, "FAIL")
+        self.assertEqual(trial.metrics["per_trial.kd.enabled"], 1.0)
+        self.assertEqual(trial.metrics["per_trial.kd.skipped"], 1.0)
         self.assertEqual(trial.failure_details["stage"], "kd")
         self.assertEqual(trial.failure_details["classification"], "kd_failure")
         self.assertEqual(trial.failure_details["category"], "kd")
@@ -10365,6 +10485,7 @@ class QwenBaselineMetricsTests(unittest.TestCase):
                     trial_count=1,
                     use_optuna=False,
                     materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    per_trial_tinybenchmarks_enabled=True,
                     min_free_disk_gb=0.0,
                     tinybenchmarks_generation_max_tokens=64,
                 ),

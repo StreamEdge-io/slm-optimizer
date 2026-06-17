@@ -1028,6 +1028,8 @@ Ranking and finalist selection conclude successfully when the Pareto front is co
 
 `finalist_materialization` runs only in lean mode and concludes successfully when selected finalists are materialized, finalist KD has completed or been skipped according to `SLM_QWEN_KD_MODE`, KD-complete candidates have been handed to the benchmark-ready queue, tinyBenchmarks and deployment latency benchmarking are attempted by benchmark workers or the serial fallback, retained finalist artifacts are preserved, non-finalist calibration materializations are cleaned up, failures are attached to affected trial results, and `finalist_materialization complete` is emitted. In per-trial mode this stage is skipped because candidates were already materialized during trial execution.
 
+Per-trial mode defaults to materialization plus deployment latency benchmarking only for accepted trials. `SLM_QWEN_PER_TRIAL_KD_ENABLED=0` and `SLM_QWEN_PER_TRIAL_TINYBENCHMARKS_ENABLED=0` skip per-trial KD and tinyBenchmarks by default. Set either variable to `1`, or pass `--per-trial-kd-enabled` / `--per-trial-tinybenchmarks-enabled`, only when a per-trial run needs those stages. When per-trial tinyBenchmarks are skipped, `objective.benchmark_score` remains the search quality proxy and `objective.latency_p95_seconds` still comes from the materialized deployment benchmark.
+
 `reporting` concludes successfully when the final report, Pareto/trade-off artifacts, Prometheus metrics, and MLflow summary are written, `reporting complete` is emitted, and the command returns a `QwenMultiObjectiveReport`.
 
 ## CLI and Kubernetes Job exit-code contract
@@ -1157,6 +1159,14 @@ Summary MLflow runs include `slm.run_status`, `slm.failed_count`, `slm.completed
 - `deployment.latency_p95_delta_percent`
 - `objective.latency_source.search_masked`
 - `objective.latency_source.deployment`
+- `objective.quality_source.search_proxy`
+- `objective.quality_source.tinybenchmarks`
+- `per_trial.kd.enabled`
+- `per_trial.kd.ran`
+- `per_trial.kd.skipped`
+- `per_trial.tinybenchmarks.enabled`
+- `per_trial.tinybenchmarks.ran`
+- `per_trial.tinybenchmarks.skipped`
 - `latency.calibration.search_to_deployment_error_seconds`
 - `latency.calibration.search_to_deployment_error_percent`
 - `latency.calibration.search_to_deployment_rank_correlation`
