@@ -236,6 +236,42 @@ class QwenRuntimeImageTests(unittest.TestCase):
         self.assertIn("/opt/bin/buildctl debug workers", result.stdout)
         self.assertIn("runtime verification command: skipped", result.stdout)
 
+    def test_containerd_build_script_printed_image_round_trips_with_short_sha_override(self):
+        generated = subprocess.run(
+            [
+                str(CONTAINERD_BUILD_SCRIPT),
+                "--image",
+                "example/runtime:test",
+                "--short-sha",
+                "abc123",
+                "--timestamp",
+                "20260618T190000Z",
+                "--print-image",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+        round_tripped = subprocess.run(
+            [
+                str(CONTAINERD_BUILD_SCRIPT),
+                "--image",
+                generated,
+                "--short-sha",
+                "abc123",
+                "--timestamp",
+                "20260618T190000Z",
+                "--print-image",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+        self.assertEqual(generated, "example/runtime:test-abc123-20260618T190000Z")
+        self.assertEqual(round_tripped, generated)
+
     def test_containerd_verify_only_does_not_require_nerdctl(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             fake_k3s = Path(tmpdir) / "k3s"

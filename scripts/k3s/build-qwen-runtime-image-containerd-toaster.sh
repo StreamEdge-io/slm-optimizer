@@ -177,7 +177,7 @@ short_sha="${short_sha:-${SLM_QWEN_RUNTIME_SHORT_SHA:-$(git -C "$repo_root" rev-
 stamp="${stamp:-${SLM_QWEN_RUNTIME_TIMESTAMP:-$(date -u +%Y%m%dT%H%M%SZ)}}"
 image_prefix="${image_prefix:-${SLM_QWEN_RUNTIME_IMAGE:-}}"
 image_prefix="${image_prefix:-${image_repository}:${image_name}}"
-if [[ "$image_prefix" =~ -[0-9a-fA-F]{7,40}-[0-9]{8}T[0-9]{6}Z$ ]]; then
+if [[ "$image_prefix" =~ -[0-9a-fA-F]{1,40}-[0-9]{8}T[0-9]{6}Z$ ]]; then
   image="$image_prefix"
 else
   image="${image_prefix}-${short_sha}-${stamp}"
