@@ -12,6 +12,7 @@ nerdctl_bin="${SLM_QWEN_NERDCTL_BIN:-nerdctl}"
 k3s_bin="${SLM_QWEN_K3S_BIN:-/usr/local/bin/k3s}"
 sudo_bin="${SLM_QWEN_SUDO_BIN:-sudo}"
 verify_image="${SLM_QWEN_RUNTIME_VERIFY:-1}"
+nerdctl_use_sudo="${SLM_QWEN_NERDCTL_USE_SUDO:-}"
 dry_run=0
 print_image=0
 verify_only=0
@@ -32,6 +33,7 @@ Environment:
   SLM_QWEN_CONTAINERD_ADDRESS         k3s containerd socket. Default: /run/k3s/containerd/containerd.sock
   SLM_QWEN_CONTAINERD_NAMESPACE       containerd namespace visible to k3s. Default: k8s.io
   SLM_QWEN_NERDCTL_BIN                nerdctl binary. Default: nerdctl
+  SLM_QWEN_NERDCTL_USE_SUDO           Set to 0 to run nerdctl without sudo. Default: mirrors k3s ctr sudo policy.
   SLM_QWEN_K3S_BIN                    k3s binary used for verification. Default: /usr/local/bin/k3s
   SLM_QWEN_SUDO_BIN                   sudo binary used for k3s ctr verification. Default: sudo
   SLM_QWEN_K3S_CTR_NO_SUDO            Set to 1 to run k3s ctr without sudo.
@@ -76,9 +78,29 @@ if ((print_image)); then
   exit 0
 fi
 
+if [[ "${SLM_QWEN_K3S_CTR_NO_SUDO:-0}" == "1" ]]; then
+  ctr_cmd=("$k3s_bin" ctr --address "$containerd_address" --namespace "$containerd_namespace")
+else
+  ctr_cmd=("$sudo_bin" -n "$k3s_bin" ctr --address "$containerd_address" --namespace "$containerd_namespace")
+fi
+
+if [[ -z "$nerdctl_use_sudo" ]]; then
+  if [[ "${SLM_QWEN_K3S_CTR_NO_SUDO:-0}" == "1" ]]; then
+    nerdctl_use_sudo=0
+  else
+    nerdctl_use_sudo=1
+  fi
+fi
+
+if [[ "$nerdctl_use_sudo" == "1" ]]; then
+  nerdctl_cmd=("$sudo_bin" -n "$nerdctl_bin")
+else
+  nerdctl_cmd=("$nerdctl_bin")
+fi
+
 created="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 build_cmd=(
-  "$nerdctl_bin"
+  "${nerdctl_cmd[@]}"
   --address "$containerd_address"
   --namespace "$containerd_namespace"
   build
@@ -91,15 +113,9 @@ build_cmd=(
   "$repo_root"
 )
 
-if [[ "${SLM_QWEN_K3S_CTR_NO_SUDO:-0}" == "1" ]]; then
-  ctr_cmd=("$k3s_bin" ctr --address "$containerd_address" --namespace "$containerd_namespace")
-else
-  ctr_cmd=("$sudo_bin" -n "$k3s_bin" ctr --address "$containerd_address" --namespace "$containerd_namespace")
-fi
-
 image_list_cmd=("${ctr_cmd[@]}" images ls)
 verify_import_cmd=(
-  "$nerdctl_bin"
+  "${nerdctl_cmd[@]}"
   --address "$containerd_address"
   --namespace "$containerd_namespace"
   run
@@ -127,6 +143,10 @@ require_command() {
 verify_prereqs() {
   require_command "$nerdctl_bin" \
     "Install pinned nerdctl/BuildKit tooling on toaster or set SLM_QWEN_NERDCTL_BIN to its path."
+  if [[ "$nerdctl_use_sudo" == "1" ]]; then
+    require_command "$sudo_bin" \
+      "Install sudo or set SLM_QWEN_NERDCTL_USE_SUDO=0 and SLM_QWEN_K3S_CTR_NO_SUDO=1 when direct socket access is permitted."
+  fi
   if [[ ! -S "$containerd_address" ]]; then
     printf 'containerd socket does not exist: %s\n' "$containerd_address" >&2
     printf 'Set SLM_QWEN_CONTAINERD_ADDRESS to the k3s containerd socket path.\n' >&2
