@@ -87,6 +87,8 @@ class QwenRuntimeImageTests(unittest.TestCase):
         runbook = QUALITY_SEARCH_RUNBOOK.read_text(encoding="utf-8")
 
         self.assertIn("SLM_QWEN_RUNTIME_IMAGE=slm-optimizer:local", runbook)
+        self.assertIn("scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh", runbook)
+        self.assertNotIn("docker save slm-optimizer:local", runbook)
         self.assertIn("static quality-search manifest", runbook)
 
     def test_containerd_build_script_uses_nerdctl_and_avoids_docker_transfer(self):
