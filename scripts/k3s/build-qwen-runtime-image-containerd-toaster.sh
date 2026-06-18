@@ -6,6 +6,8 @@ containerfile="${SLM_QWEN_RUNTIME_CONTAINERFILE:-$repo_root/infra/images/slm-opt
 base_image="${SLM_QWEN_RUNTIME_BASE_IMAGE:-vllm/vllm-openai:v0.21.0}"
 install_extras="${SLM_QWEN_RUNTIME_INSTALL_EXTRAS:-nas,tracking,benchmarks}"
 image_repository="${SLM_QWEN_RUNTIME_IMAGE_REPOSITORY:-slm-optimizer}"
+image_name="${SLM_QWEN_RUNTIME_IMAGE_NAME:-qwen-runtime}"
+image_prefix="${SLM_QWEN_RUNTIME_IMAGE_PREFIX:-}"
 containerd_address="${SLM_QWEN_CONTAINERD_ADDRESS:-/run/k3s/containerd/containerd.sock}"
 containerd_namespace="${SLM_QWEN_CONTAINERD_NAMESPACE:-k8s.io}"
 nerdctl_bin="${SLM_QWEN_NERDCTL_BIN:-nerdctl}"
@@ -28,6 +30,9 @@ Build the tracked Qwen optimizer runtime image directly into toaster k3s contain
 
 Options:
   --image IMAGE                 Full image reference. Overrides repository/tag defaults.
+                                The script appends -<short-sha>-<timestamp>.
+  --short-sha SHA               Override the git short SHA used in the generated tag suffix.
+  --timestamp STAMP             Override the UTC timestamp used in the generated tag suffix.
   --base-image IMAGE            Runtime base image.
   --install-extras EXTRAS       Editable install extras.
   --containerfile PATH          Containerfile path.
@@ -50,8 +55,12 @@ Options:
 
 Environment:
   SLM_QWEN_RUNTIME_IMAGE              Full image reference. Overrides repository/tag defaults.
+                                      The script appends -<short-sha>-<timestamp>.
   SLM_QWEN_RUNTIME_IMAGE_REPOSITORY   Image repository when full image is not set. Default: slm-optimizer
-  SLM_QWEN_RUNTIME_IMAGE_TAG          Image tag when full image is not set. Default: qwen-runtime-<short-sha>-<UTC stamp>
+  SLM_QWEN_RUNTIME_IMAGE_NAME         Image name/tag prefix when full image is not set. Default: qwen-runtime
+  SLM_QWEN_RUNTIME_IMAGE_PREFIX       Explicit image prefix before suffix. Overrides repository/name defaults.
+  SLM_QWEN_RUNTIME_SHORT_SHA          Short SHA suffix override. Default: git HEAD short SHA.
+  SLM_QWEN_RUNTIME_TIMESTAMP          Timestamp suffix override. Default: current UTC stamp.
   SLM_QWEN_RUNTIME_BASE_IMAGE         Runtime base image. Default: vllm/vllm-openai:v0.21.0
   SLM_QWEN_RUNTIME_INSTALL_EXTRAS     Editable install extras. Default: nas,tracking,benchmarks
   SLM_QWEN_RUNTIME_CONTAINERFILE      Containerfile path. Default: infra/images/slm-optimizer-qwen-runtime.Containerfile
@@ -74,7 +83,15 @@ USAGE
 while (($#)); do
   case "$1" in
     --image)
-      image="${2:?--image requires a value}"
+      image_prefix="${2:?--image requires a value}"
+      shift
+      ;;
+    --short-sha)
+      short_sha="${2:?--short-sha requires a value}"
+      shift
+      ;;
+    --timestamp)
+      stamp="${2:?--timestamp requires a value}"
       shift
       ;;
     --base-image)
@@ -156,10 +173,15 @@ while (($#)); do
   shift
 done
 
-short_sha="$(git -C "$repo_root" rev-parse --short=12 HEAD)"
-stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-image_tag="${SLM_QWEN_RUNTIME_IMAGE_TAG:-qwen-runtime-${short_sha}-${stamp}}"
-image="${image:-${SLM_QWEN_RUNTIME_IMAGE:-${image_repository}:${image_tag}}}"
+short_sha="${short_sha:-${SLM_QWEN_RUNTIME_SHORT_SHA:-$(git -C "$repo_root" rev-parse --short=12 HEAD)}}"
+stamp="${stamp:-${SLM_QWEN_RUNTIME_TIMESTAMP:-$(date -u +%Y%m%dT%H%M%SZ)}}"
+image_prefix="${image_prefix:-${SLM_QWEN_RUNTIME_IMAGE:-}}"
+image_prefix="${image_prefix:-${image_repository}:${image_name}}"
+if [[ "$image_prefix" =~ -[0-9a-fA-F]{7,40}-[0-9]{8}T[0-9]{6}Z$ ]]; then
+  image="$image_prefix"
+else
+  image="${image_prefix}-${short_sha}-${stamp}"
+fi
 
 if ((print_image)); then
   printf '%s\n' "$image"
@@ -296,6 +318,9 @@ list_exact_image_ref() {
 
 printf 'Building Qwen runtime image directly into k3s containerd:\n'
 printf '  image: %s\n' "$image"
+printf '  image prefix: %s\n' "$image_prefix"
+printf '  image suffix short SHA: %s\n' "$short_sha"
+printf '  image suffix timestamp: %s\n' "$stamp"
 printf '  containerfile: %s\n' "$containerfile"
 printf '  base image: %s\n' "$base_image"
 printf '  install extras: %s\n' "$install_extras"

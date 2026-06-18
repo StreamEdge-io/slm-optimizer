@@ -145,7 +145,10 @@ class QwenRuntimeImageTests(unittest.TestCase):
         self.assertIn("buildctl", script)
         self.assertIn("debug workers", script)
         self.assertIn("SLM_QWEN_K3S_CTR_NO_SUDO", script)
+        self.assertIn('image="${image_prefix}-${short_sha}-${stamp}"', script)
         self.assertIn("--image", script)
+        self.assertIn("--short-sha", script)
+        self.assertIn("--timestamp", script)
         self.assertIn("--base-image", script)
         self.assertIn("--install-extras", script)
         self.assertIn("--containerd-address", script)
@@ -189,6 +192,10 @@ class QwenRuntimeImageTests(unittest.TestCase):
                 "--dry-run",
                 "--image",
                 "example/runtime:test",
+                "--short-sha",
+                "abc123",
+                "--timestamp",
+                "20260618T190000Z",
                 "--base-image",
                 "example/base:1",
                 "--install-extras",
@@ -213,7 +220,10 @@ class QwenRuntimeImageTests(unittest.TestCase):
             text=True,
         )
 
-        self.assertIn("image: example/runtime:test", result.stdout)
+        self.assertIn("image: example/runtime:test-abc123-20260618T190000Z", result.stdout)
+        self.assertIn("image prefix: example/runtime:test", result.stdout)
+        self.assertIn("image suffix short SHA: abc123", result.stdout)
+        self.assertIn("image suffix timestamp: 20260618T190000Z", result.stdout)
         self.assertIn("base image: example/base:1", result.stdout)
         self.assertIn("install extras: nas", result.stdout)
         self.assertIn("containerd address: /tmp/example-containerd.sock", result.stdout)
@@ -221,6 +231,7 @@ class QwenRuntimeImageTests(unittest.TestCase):
         self.assertIn("k3s ctr uses sudo: 0", result.stdout)
         self.assertIn("nerdctl uses sudo: 0", result.stdout)
         self.assertIn("buildctl uses sudo: 0", result.stdout)
+        self.assertIn("-t example/runtime:test-abc123-20260618T190000Z", result.stdout)
         self.assertIn("/opt/bin/nerdctl --address /tmp/example-containerd.sock --namespace example-ns build", result.stdout)
         self.assertIn("/opt/bin/buildctl debug workers", result.stdout)
         self.assertIn("runtime verification command: skipped", result.stdout)
@@ -233,8 +244,8 @@ class QwenRuntimeImageTests(unittest.TestCase):
             containerd_socket.bind(str(fake_socket))
             fake_k3s.write_text(
                 "#!/usr/bin/env bash\n"
-                "printf 'slm-optimizer:test-old application/vnd.oci.image.manifest.v1+json sha256:old 1 MiB linux/amd64 -\\n'\n"
-                "printf 'slm-optimizer:test application/vnd.oci.image.manifest.v1+json sha256:test 1 MiB linux/amd64 -\\n'\n",
+                "printf 'slm-optimizer:test-abc123-20260618T190000Z-old application/vnd.oci.image.manifest.v1+json sha256:old 1 MiB linux/amd64 -\\n'\n"
+                "printf 'slm-optimizer:test-abc123-20260618T190000Z application/vnd.oci.image.manifest.v1+json sha256:test 1 MiB linux/amd64 -\\n'\n",
                 encoding="utf-8",
             )
             fake_k3s.chmod(0o755)
@@ -247,6 +258,8 @@ class QwenRuntimeImageTests(unittest.TestCase):
                     "SLM_QWEN_K3S_BIN": str(fake_k3s),
                     "SLM_QWEN_K3S_CTR_NO_SUDO": "1",
                     "SLM_QWEN_NERDCTL_BIN": str(Path(tmpdir) / "missing-nerdctl"),
+                    "SLM_QWEN_RUNTIME_SHORT_SHA": "abc123",
+                    "SLM_QWEN_RUNTIME_TIMESTAMP": "20260618T190000Z",
                 }
             )
             try:
@@ -260,8 +273,8 @@ class QwenRuntimeImageTests(unittest.TestCase):
             finally:
                 containerd_socket.close()
 
-        self.assertIn("slm-optimizer:test", result.stdout)
-        self.assertNotIn("slm-optimizer:test-old", result.stdout)
+        self.assertIn("slm-optimizer:test-abc123-20260618T190000Z", result.stdout)
+        self.assertNotIn("slm-optimizer:test-abc123-20260618T190000Z-old", result.stdout)
 
     def test_containerd_build_script_runs_buildkit_preflight_before_build(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -275,7 +288,7 @@ class QwenRuntimeImageTests(unittest.TestCase):
             fake_k3s.write_text(
                 "#!/usr/bin/env bash\n"
                 f"printf 'k3s %s\\n' \"$*\" >> {trace}\n"
-                "printf 'slm-optimizer:test application/vnd.oci.image.manifest.v1+json sha256:test 1 MiB linux/amd64 -\\n'\n",
+                "printf 'slm-optimizer:test-abc123-20260618T190000Z application/vnd.oci.image.manifest.v1+json sha256:test 1 MiB linux/amd64 -\\n'\n",
                 encoding="utf-8",
             )
             fake_nerdctl.write_text(
@@ -299,6 +312,10 @@ class QwenRuntimeImageTests(unittest.TestCase):
                         str(CONTAINERD_BUILD_SCRIPT),
                         "--image",
                         "slm-optimizer:test",
+                        "--short-sha",
+                        "abc123",
+                        "--timestamp",
+                        "20260618T190000Z",
                         "--containerd-address",
                         str(fake_socket),
                         "--k3s-bin",
@@ -320,7 +337,7 @@ class QwenRuntimeImageTests(unittest.TestCase):
             finally:
                 containerd_socket.close()
 
-        self.assertIn("Built Qwen runtime image in k3s containerd: slm-optimizer:test", result.stdout)
+        self.assertIn("Built Qwen runtime image in k3s containerd: slm-optimizer:test-abc123-20260618T190000Z", result.stdout)
         self.assertIn("buildctl debug workers", trace_lines)
         self.assertTrue(any(line.startswith("nerdctl --address") and " build " in line for line in trace_lines))
         self.assertLess(

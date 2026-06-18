@@ -65,15 +65,12 @@ The toaster validation image is built from the tracked runtime recipe in `infra/
 Use an immutable tag. Do not use `latest`.
 
 ```bash
-SHORT_SHA="$(git rev-parse --short=12 HEAD)"
-STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-IMAGE="slm-optimizer:qwen-runtime-${SHORT_SHA}-${STAMP}"
-
-SLM_QWEN_RUNTIME_IMAGE="$IMAGE" scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh
+IMAGE="$(scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh --image slm-optimizer:qwen-runtime --print-image)"
+scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh --image "$IMAGE"
 sudo -n /usr/local/bin/k3s ctr --address /run/k3s/containerd/containerd.sock --namespace k8s.io images ls | rg "$IMAGE"
 ```
 
-The containerd-native helper defaults to the `vllm/vllm-openai:v0.21.0` base image, installs `.[nas,tracking,benchmarks]`, sets `PYTHONPATH=/workspace/slm-optimizer/src`, targets `/run/k3s/containerd/containerd.sock` in namespace `k8s.io`, and verifies `import slm_optimizer` inside the built image. Override `SLM_QWEN_RUNTIME_IMAGE`, `SLM_QWEN_RUNTIME_BASE_IMAGE`, `SLM_QWEN_RUNTIME_INSTALL_EXTRAS`, `SLM_QWEN_CONTAINERD_ADDRESS`, or `SLM_QWEN_CONTAINERD_NAMESPACE` only when intentionally validating a different runtime contract. The equivalent flags are `--image`, `--base-image`, `--install-extras`, `--containerd-address`, and `--containerd-namespace`.
+The containerd-native helper defaults to the `vllm/vllm-openai:v0.21.0` base image, installs `.[nas,tracking,benchmarks]`, sets `PYTHONPATH=/workspace/slm-optimizer/src`, targets `/run/k3s/containerd/containerd.sock` in namespace `k8s.io`, and verifies `import slm_optimizer` inside the built image. `--image` is an image prefix; the helper appends `-<short-sha>-<UTC timestamp>` and prints the exact image reference. The printed reference can be passed back to `--image` without adding another suffix. Use `--short-sha` and `--timestamp` only when a reproducible suffix is required. Override `SLM_QWEN_RUNTIME_IMAGE`, `SLM_QWEN_RUNTIME_BASE_IMAGE`, `SLM_QWEN_RUNTIME_INSTALL_EXTRAS`, `SLM_QWEN_CONTAINERD_ADDRESS`, or `SLM_QWEN_CONTAINERD_NAMESPACE` only when intentionally validating a different runtime contract. The equivalent flags are `--image`, `--base-image`, `--install-extras`, `--containerd-address`, and `--containerd-namespace`.
 
 The older `scripts/k3s/build-qwen-runtime-image-toaster.sh` Docker build helper remains available only as an explicit fallback when containerd-native tooling is unavailable. The Docker transfer path that uses `docker save ... | k3s ctr images import -` is deprecated for the large toaster Qwen runtime image because it has hung on the vLLM/optimizer image layer chain. To intentionally use the fallback, set `SLM_QWEN_ALLOW_DEPRECATED_DOCKER_IMAGE_BUILD=1` or pass `--allow-deprecated-docker-build`, and record why the containerd-native path could not be used.
 
@@ -84,7 +81,7 @@ Use this checklist when a toaster job needs a fresh Qwen runtime image.
 1. Dry-run the tracked build command:
 
 ```bash
-IMAGE="slm-optimizer:qwen-runtime-$(git rev-parse --short=12 HEAD)-$(date -u +%Y%m%dT%H%M%SZ)"
+IMAGE="$(scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh --image slm-optimizer:qwen-runtime --print-image)"
 scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh --image "$IMAGE" --dry-run
 ```
 
@@ -124,7 +121,7 @@ These commands are for diagnostics when the script reports a failed preflight. `
 
 ```bash
 scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh \
-  --image "slm-optimizer:qwen-runtime-custom-$(date -u +%Y%m%dT%H%M%SZ)" \
+  --image "slm-optimizer:qwen-runtime-custom" \
   --base-image "vllm/vllm-openai:v0.21.0" \
   --install-extras "nas,tracking,benchmarks"
 ```
@@ -135,7 +132,7 @@ Use flags for one-off invocations. Use the `SLM_QWEN_RUNTIME_IMAGE`, `SLM_QWEN_R
 
 ```bash
 scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh \
-  --image "$IMAGE" \
+  --image "slm-optimizer:qwen-runtime" \
   --containerd-address "/run/k3s/containerd/containerd.sock" \
   --containerd-namespace "k8s.io" \
   --k3s-bin "/usr/local/bin/k3s" \
