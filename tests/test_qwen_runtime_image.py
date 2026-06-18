@@ -30,6 +30,8 @@ class QwenRuntimeImageTests(unittest.TestCase):
 
         for pattern in [
             ".env",
+            ".env*",
+            ".envrc",
             "*.pem",
             "*.key",
             "*.kubeconfig",
