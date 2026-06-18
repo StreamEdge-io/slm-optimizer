@@ -7,6 +7,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 CONTAINERFILE = REPO_ROOT / "infra/images/slm-optimizer-qwen-runtime.Containerfile"
 BUILD_SCRIPT = REPO_ROOT / "scripts/k3s/build-qwen-runtime-image-toaster.sh"
 RUNBOOK = REPO_ROOT / "docs/runbooks/qwen-multi-objective-tinybenchmarks.md"
+QUALITY_SEARCH_RUNBOOK = REPO_ROOT / "docs/runbooks/qwen-quality-search.md"
 
 
 class QwenRuntimeImageTests(unittest.TestCase):
@@ -53,6 +54,12 @@ class QwenRuntimeImageTests(unittest.TestCase):
 
         self.assertIn("scripts/k3s/build-qwen-runtime-image-toaster.sh", runbook)
         self.assertIn("infra/images/slm-optimizer-qwen-runtime.Containerfile", runbook)
+
+    def test_quality_search_runbook_builds_static_manifest_image_tag(self):
+        runbook = QUALITY_SEARCH_RUNBOOK.read_text(encoding="utf-8")
+
+        self.assertIn("SLM_QWEN_RUNTIME_IMAGE=slm-optimizer:local", runbook)
+        self.assertIn("static quality-search manifest", runbook)
 
 
 if __name__ == "__main__":
