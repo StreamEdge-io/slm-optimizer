@@ -43,6 +43,7 @@ class QwenRuntimeImageTests(unittest.TestCase):
             ".aws",
             ".config/gcloud",
             ".pypirc",
+            ".netrc",
             ".streamlit/secrets.toml",
             "*credentials*",
             "*secret*",
@@ -152,6 +153,7 @@ class QwenRuntimeImageTests(unittest.TestCase):
             containerd_socket.bind(str(fake_socket))
             fake_k3s.write_text(
                 "#!/usr/bin/env bash\n"
+                "printf 'slm-optimizer:test-old application/vnd.oci.image.manifest.v1+json sha256:old 1 MiB linux/amd64 -\\n'\n"
                 "printf 'slm-optimizer:test application/vnd.oci.image.manifest.v1+json sha256:test 1 MiB linux/amd64 -\\n'\n",
                 encoding="utf-8",
             )
@@ -179,6 +181,7 @@ class QwenRuntimeImageTests(unittest.TestCase):
                 containerd_socket.close()
 
         self.assertIn("slm-optimizer:test", result.stdout)
+        self.assertNotIn("slm-optimizer:test-old", result.stdout)
 
 
 if __name__ == "__main__":
