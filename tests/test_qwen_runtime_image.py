@@ -39,6 +39,7 @@ class QwenRuntimeImageTests(unittest.TestCase):
             ".aws",
             ".config/gcloud",
             ".pypirc",
+            ".netrc",
             ".streamlit/secrets.toml",
             "*credentials*",
             "*secret*",

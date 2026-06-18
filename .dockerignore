@@ -39,6 +39,7 @@ kubeconfig
 .azure
 .config/gcloud
 .pypirc
+.netrc
 .streamlit/secrets.toml
 credentials
 credentials.json
