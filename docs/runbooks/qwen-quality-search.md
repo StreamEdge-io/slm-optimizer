@@ -64,4 +64,12 @@ The manifest uses:
 - resource limit `nvidia.com/gpu: 1`
 - in-cluster MLflow service URL `http://mlflow.mlflow.svc.cluster.local:5000`
 
-The manifest expects an image named `slm-optimizer:local` that contains this repository plus the `hf` and `tracking` optional dependencies. Until that runtime image is built, the host-level toaster command above is the live GPU validation path and the Kubernetes manifest is server-dry-run validated.
+The static manifest expects an image named `slm-optimizer:local` that contains this repository plus the needed optional dependencies. Build that exact tag for this manifest, or update the manifest before applying it:
+
+```bash
+SLM_QWEN_RUNTIME_IMAGE=slm-optimizer:local scripts/k3s/build-qwen-runtime-image-toaster.sh
+docker save slm-optimizer:local | sudo k3s ctr images import -
+sudo k3s ctr images ls | rg 'slm-optimizer:local'
+```
+
+The image recipe lives at `infra/images/slm-optimizer-qwen-runtime.Containerfile` and defaults to the vLLM runtime base plus `.[nas,tracking,benchmarks]`. The multi-objective launcher supports immutable image tags through `K3S_QWEN_MULTI_OBJECTIVE_IMAGE`, but this static quality-search manifest does not consume the runtime helper's default immutable tag automatically. This Docker import path is retained here only because the static manifest predates the containerd-native image lifecycle.
