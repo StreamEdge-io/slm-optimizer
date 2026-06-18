@@ -76,6 +76,7 @@ class QwenRuntimeImageTests(unittest.TestCase):
         self.assertIn("scripts/k3s/build-qwen-runtime-image-toaster.sh", runbook)
         self.assertIn("scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh", runbook)
         self.assertIn("infra/images/slm-optimizer-qwen-runtime.Containerfile", runbook)
+        self.assertIn("--address /run/k3s/containerd/containerd.sock --namespace k8s.io images ls", runbook)
 
     def test_quality_search_runbook_builds_static_manifest_image_tag(self):
         runbook = QUALITY_SEARCH_RUNBOOK.read_text(encoding="utf-8")
@@ -93,6 +94,7 @@ class QwenRuntimeImageTests(unittest.TestCase):
         self.assertIn("SLM_QWEN_CONTAINERD_NAMESPACE", script)
         self.assertIn("k8s.io", script)
         self.assertIn("SLM_QWEN_NERDCTL_BIN", script)
+        self.assertIn("SLM_QWEN_NERDCTL_USE_SUDO", script)
         self.assertIn("nerdctl", script)
         self.assertIn("SLM_QWEN_K3S_CTR_NO_SUDO", script)
         self.assertIn("missing required command", script)
@@ -111,6 +113,7 @@ class QwenRuntimeImageTests(unittest.TestCase):
         )
 
         self.assertIn("nerdctl", result.stdout)
+        self.assertIn("sudo -n nerdctl", result.stdout)
         self.assertIn("--address /run/k3s/containerd/containerd.sock", result.stdout)
         self.assertIn("--namespace k8s.io", result.stdout)
         self.assertIn(str(CONTAINERFILE), result.stdout)
