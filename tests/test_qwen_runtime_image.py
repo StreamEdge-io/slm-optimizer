@@ -75,6 +75,12 @@ class QwenRuntimeImageTests(unittest.TestCase):
         self.assertIn("scripts/k3s/build-qwen-runtime-image-toaster.sh", runbook)
         self.assertIn("scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh", runbook)
         self.assertIn("infra/images/slm-optimizer-qwen-runtime.Containerfile", runbook)
+        self.assertIn("### Containerd-native image lifecycle", runbook)
+        self.assertIn("Confirm prerequisites on toaster", runbook)
+        self.assertIn("--verify-only", runbook)
+        self.assertIn("K3S_QWEN_MULTI_OBJECTIVE_IMAGE_PULL_POLICY=IfNotPresent", runbook)
+        self.assertIn("Clean up duplicate or obsolete local image copies", runbook)
+        self.assertIn("Current toaster validation on June 18, 2026", runbook)
 
     def test_containerd_build_script_uses_nerdctl_and_avoids_docker_transfer(self):
         script = CONTAINERD_BUILD_SCRIPT.read_text(encoding="utf-8")
