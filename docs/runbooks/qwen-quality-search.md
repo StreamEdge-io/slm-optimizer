@@ -64,4 +64,4 @@ The manifest uses:
 - resource limit `nvidia.com/gpu: 1`
 - in-cluster MLflow service URL `http://mlflow.mlflow.svc.cluster.local:5000`
 
-The manifest expects an image named `slm-optimizer:local` that contains this repository plus the `hf` and `tracking` optional dependencies. Until that runtime image is built, the host-level toaster command above is the live GPU validation path and the Kubernetes manifest is server-dry-run validated.
+The manifest expects an image named `slm-optimizer:local` that contains this repository plus the needed optional dependencies. Build the tracked Qwen runtime image with `scripts/k3s/build-qwen-runtime-image-toaster.sh`; the image recipe lives at `infra/images/slm-optimizer-qwen-runtime.Containerfile` and defaults to the vLLM runtime base plus `.[nas,tracking,benchmarks]`.

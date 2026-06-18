@@ -58,35 +58,25 @@ For compatibility testing of the original per-trial path, set:
 
 Use the k3s Job launcher for toaster soak validation. This path runs the optimizer inside a pod with `runtimeClassName: nvidia`, requests `nvidia.com/gpu`, uses in-cluster MLflow/MinIO services, and reads MinIO keys from the namespace-local `Secret/slm-training/mlflow-stack-secrets`.
 
-### Interim image build
+### Tracked runtime image build
 
-The current toaster validation image is built with an inline Dockerfile because this repository does not yet have a tracked Dockerfile or build script for the k3s runtime image. Issue #318 tracks replacing this interim process with a checked-in Dockerfile, Containerfile, or build script: <https://github.com/StreamEdge-io/slm-optimizer/issues/318>.
+The toaster validation image is built from the tracked runtime recipe in `infra/images/slm-optimizer-qwen-runtime.Containerfile`. Use `scripts/k3s/build-qwen-runtime-image-toaster.sh` so the tag, base image, install extras, and import smoke check are consistent across Qwen validation jobs.
 
 Use an immutable tag. Do not use `latest`.
 
 ```bash
 SHORT_SHA="$(git rev-parse --short=12 HEAD)"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-IMAGE="slm-optimizer:qwen-full-smoke-${SHORT_SHA}-${STAMP}"
+IMAGE="slm-optimizer:qwen-runtime-${SHORT_SHA}-${STAMP}"
 
-docker build -t "$IMAGE" -f - . <<'DOCKERFILE'
-FROM vllm/vllm-openai:v0.21.0
-WORKDIR /workspace/slm-optimizer
-COPY . /workspace/slm-optimizer
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends git \
-    && rm -rf /var/lib/apt/lists/* \
-    && python3 -m pip install --no-cache-dir --ignore-installed "blinker>=1.9" \
-    && python3 -m pip install --no-cache-dir -e ".[nas,tracking,benchmarks]"
-ENV PYTHONPATH=/workspace/slm-optimizer/src
-ENTRYPOINT ["sleep"]
-CMD ["infinity"]
-DOCKERFILE
-
-docker image inspect "$IMAGE"
+SLM_QWEN_RUNTIME_IMAGE="$IMAGE" scripts/k3s/build-qwen-runtime-image-toaster.sh
 docker save "$IMAGE" | sudo k3s ctr images import -
 sudo k3s ctr images ls | rg "$IMAGE"
 ```
+
+The build helper defaults to the `vllm/vllm-openai:v0.21.0` base image, installs `.[nas,tracking,benchmarks]`, sets `PYTHONPATH=/workspace/slm-optimizer/src`, and verifies `import slm_optimizer` inside the built image. Override `SLM_QWEN_RUNTIME_IMAGE`, `SLM_QWEN_RUNTIME_BASE_IMAGE`, or `SLM_QWEN_RUNTIME_INSTALL_EXTRAS` only when intentionally validating a different runtime contract.
+
+Issue #426 tracks the follow-on containerd-native build path that avoids Docker tar export entirely.
 
 Before launching the Job, run the MLflow stack deploy path from 12.11 so the MinIO-only client Secret is synced into the training namespace:
 

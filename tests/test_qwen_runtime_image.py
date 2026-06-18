@@ -1,0 +1,59 @@
+import subprocess
+import unittest
+from pathlib import Path
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CONTAINERFILE = REPO_ROOT / "infra/images/slm-optimizer-qwen-runtime.Containerfile"
+BUILD_SCRIPT = REPO_ROOT / "scripts/k3s/build-qwen-runtime-image-toaster.sh"
+RUNBOOK = REPO_ROOT / "docs/runbooks/qwen-multi-objective-tinybenchmarks.md"
+
+
+class QwenRuntimeImageTests(unittest.TestCase):
+    def test_tracked_containerfile_matches_qwen_runtime_contract(self):
+        containerfile = CONTAINERFILE.read_text(encoding="utf-8")
+
+        self.assertIn("ARG SLM_OPTIMIZER_BASE_IMAGE=vllm/vllm-openai:v0.21.0", containerfile)
+        self.assertIn("FROM ${SLM_OPTIMIZER_BASE_IMAGE}", containerfile)
+        self.assertIn("WORKDIR /workspace/slm-optimizer", containerfile)
+        self.assertIn("COPY . /workspace/slm-optimizer", containerfile)
+        self.assertIn('python3 -m pip install --no-cache-dir --ignore-installed "blinker>=1.9"', containerfile)
+        self.assertIn('python3 -m pip install --no-cache-dir -e ".[${SLM_OPTIMIZER_EXTRAS}]"', containerfile)
+        self.assertIn("ENV PYTHONPATH=/workspace/slm-optimizer/src", containerfile)
+        self.assertIn('ENTRYPOINT ["sleep"]', containerfile)
+        self.assertIn('CMD ["infinity"]', containerfile)
+
+    def test_build_script_uses_tracked_containerfile_and_immutable_default_tag(self):
+        script = BUILD_SCRIPT.read_text(encoding="utf-8")
+
+        self.assertIn("infra/images/slm-optimizer-qwen-runtime.Containerfile", script)
+        self.assertIn("qwen-runtime-${short_sha}-${stamp}", script)
+        self.assertIn("--build-arg", script)
+        self.assertIn("SLM_OPTIMIZER_BASE_IMAGE=$base_image", script)
+        self.assertIn("SLM_OPTIMIZER_EXTRAS=$install_extras", script)
+        self.assertIn("docker image inspect", script)
+        self.assertIn("import slm_optimizer", script)
+        self.assertNotIn("docker save", script)
+
+    def test_build_script_shell_syntax_and_dry_run(self):
+        subprocess.run(["bash", "-n", str(BUILD_SCRIPT)], check=True)
+        result = subprocess.run(
+            [str(BUILD_SCRIPT), "--dry-run"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+        self.assertIn("docker build", result.stdout)
+        self.assertIn(str(CONTAINERFILE), result.stdout)
+        self.assertIn("vllm/vllm-openai:v0.21.0", result.stdout)
+
+    def test_runbook_points_to_tracked_build_script(self):
+        runbook = RUNBOOK.read_text(encoding="utf-8")
+
+        self.assertIn("scripts/k3s/build-qwen-runtime-image-toaster.sh", runbook)
+        self.assertIn("infra/images/slm-optimizer-qwen-runtime.Containerfile", runbook)
+
+
+if __name__ == "__main__":
+    unittest.main()
