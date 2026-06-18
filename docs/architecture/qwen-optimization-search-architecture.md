@@ -11,6 +11,7 @@ This document explains the Qwen optimization search process from structural widt
 | 0.3 | 2026-06-15 | Issue #408 / PR #413 | Codex implementation from materialization replay requirements | Documented materialization replay semantics for completed-run report resolution, finalist re-selection, source trial artifacts, and source-model provenance. | 8 and reporting/materialization |
 | 0.4 | 2026-06-15 | Issue #407 / PR #412 | Codex implementation from objective-priority controls | Documented objective priority modes, lean proxy quality scaling, and scoring of completed and pruned trials before Optuna/NSGA-II ranking and reporting. | 7-8 |
 | 0.5 | 2026-06-17 | Issue #416 / PR #423 | Codex implementation from parallel per-trial materialization requirements | Documented that eligible Optuna search worker pools now support both `lean` and `per-trial` materialization while preserving lean resident evaluator reuse only inside lean workers. | 8 |
+| 0.6 | 2026-06-18 | Issue #417 / PR #425 | Codex implementation from benchmark isolation requirements | Documented per-trial deployment benchmark isolation mode, deterministic sampling controls, CUDA device resolution, and applied/not-applied reporting semantics. | 8 and reporting |
 
 ## Scope
 
@@ -329,6 +330,9 @@ Important runtime settings:
 - `SLM_QWEN_OBJECTIVE_LATENCY_WEIGHT`
 - `SLM_QWEN_ADAPTIVE_REJECT_LEARNING_ENABLED`
 - `SLM_QWEN_ADAPTIVE_REJECT_PRUNING_ENABLED`
+- `SLM_QWEN_BENCHMARK_ISOLATION_MODE`
+- `SLM_QWEN_BENCHMARK_ISOLATION_INTERVAL_TRIALS`
+- `SLM_QWEN_BENCHMARK_ISOLATION_SAMPLE_RATE`
 
 Failure modes:
 
@@ -351,6 +355,15 @@ Parallel search execution:
 - Lean workers initialize and reuse a resident quality evaluator inside each worker process so multiple trials on the same worker can share the loaded lean evaluator. The coordinator does not keep a resident lean evaluator for parallel lean search.
 - Per-trial workers do not instantiate the lean resident evaluator. They execute the normal per-trial lifecycle independently with `resident_quality_evaluator=None`, so per-trial materialization, benchmarking, KD, and tinyBenchmarks behavior remains owned by each trial run.
 - Deterministic non-Optuna search remains serial through the coordinator path. Parallel search dispatch is an Optuna execution behavior, not a separate runtime flag.
+
+Benchmark isolation controls:
+
+- Per-trial deployment benchmarks can request isolation with `SLM_QWEN_BENCHMARK_ISOLATION_MODE`. The canonical mode values are `none`, `cache_clear`, and `full_unload`; accepted aliases are normalized before reporting.
+- The default `none` mode leaves benchmark execution on the cheap path and records no per-trial isolation application.
+- `cache_clear` performs CUDA allocator cleanup and a short CUDA warmup before the deployment benchmark only when the benchmark device resolves to CUDA. It does not allocate a CUDA warmup tensor for explicit CPU benchmarks or CPU-only `device=auto` smoke runs.
+- `full_unload` preserves the strongest per-trial isolation behavior by adding host garbage collection before the CUDA cache cleanup path, but it is still reported as applied only when CUDA cleanup can run.
+- `SLM_QWEN_BENCHMARK_ISOLATION_INTERVAL_TRIALS` and `SLM_QWEN_BENCHMARK_ISOLATION_SAMPLE_RATE` deterministically sample which per-trial deployment benchmarks request isolation for a given run ID and trial number.
+- Reports, MLflow, and Prometheus separate configured mode from application. They record the canonical configured mode plus per-trial `benchmark.isolation.applied`, `benchmark.isolation.cache_clear`, and `benchmark.isolation.full_unload` metrics so CPU-only or CUDA-unavailable runs do not inflate applied isolation counts.
 
 Objective priority impact:
 

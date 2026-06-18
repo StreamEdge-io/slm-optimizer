@@ -282,6 +282,9 @@ spec:
                 --benchmark-iterations "$SLM_QWEN_BENCHMARK_ITERATIONS" \
                 --benchmark-max-new-tokens "$SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS" \
                 --benchmark-torch-dtype "$SLM_QWEN_BENCHMARK_TORCH_DTYPE" \
+                --benchmark-isolation-mode "$SLM_QWEN_BENCHMARK_ISOLATION_MODE" \
+                --benchmark-isolation-interval-trials "$SLM_QWEN_BENCHMARK_ISOLATION_INTERVAL_TRIALS" \
+                --benchmark-isolation-sample-rate "$SLM_QWEN_BENCHMARK_ISOLATION_SAMPLE_RATE" \
                 --baseline-max-parallelism "$SLM_QWEN_BASELINE_MAX_PARALLELISM" \
                 --benchmark-max-parallelism "$SLM_QWEN_BENCHMARK_MAX_PARALLELISM" \
                 --materialization-policy "$SLM_QWEN_MATERIALIZATION_POLICY" \
@@ -525,6 +528,12 @@ spec:
               value: "__BENCHMARK_MAX_NEW_TOKENS__"
             - name: SLM_QWEN_BENCHMARK_TORCH_DTYPE
               value: "__BENCHMARK_TORCH_DTYPE__"
+            - name: SLM_QWEN_BENCHMARK_ISOLATION_MODE
+              value: "__BENCHMARK_ISOLATION_MODE__"
+            - name: SLM_QWEN_BENCHMARK_ISOLATION_INTERVAL_TRIALS
+              value: "__BENCHMARK_ISOLATION_INTERVAL_TRIALS__"
+            - name: SLM_QWEN_BENCHMARK_ISOLATION_SAMPLE_RATE
+              value: "__BENCHMARK_ISOLATION_SAMPLE_RATE__"
             - name: SLM_QWEN_SAVE_BASELINE_ARTIFACT
               value: "__SAVE_BASELINE_ARTIFACT__"
             - name: SLM_QWEN_SKIP_BASELINE_BENCHMARK

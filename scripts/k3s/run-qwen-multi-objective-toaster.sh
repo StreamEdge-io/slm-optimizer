@@ -18,6 +18,9 @@ tasks="${SLM_QWEN_TINYBENCH_TASKS:-tinyBenchmarks}"
 device="${SLM_QWEN_MULTI_DEVICE:-cuda}"
 benchmark_iterations="${SLM_QWEN_BENCHMARK_ITERATIONS:-3}"
 benchmark_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
+benchmark_isolation_mode="${SLM_QWEN_BENCHMARK_ISOLATION_MODE:-none}"
+benchmark_isolation_interval_trials="${SLM_QWEN_BENCHMARK_ISOLATION_INTERVAL_TRIALS:-1}"
+benchmark_isolation_sample_rate="${SLM_QWEN_BENCHMARK_ISOLATION_SAMPLE_RATE:-1.0}"
 skip_baseline_benchmark="${SLM_QWEN_SKIP_BASELINE_BENCHMARK:-0}"
 baseline_reuse_source_job="${SLM_QWEN_BASELINE_REUSE_SOURCE_JOB:-}"
 baseline_reuse_source_dir="${SLM_QWEN_BASELINE_REUSE_SOURCE_DIR:-}"
@@ -159,6 +162,9 @@ Environment:
   SLM_QWEN_OBJECTIVE_LATENCY_WEIGHT  Positive latency objective multiplier. Default: 1.0
   SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK Set to 1 for smoke-only dense width artifact materialization.
   SLM_QWEN_BENCHMARK_ITERATIONS      Latency benchmark iterations. Default: 3
+  SLM_QWEN_BENCHMARK_ISOLATION_MODE  Per-trial deployment isolation: none, cache_clear, or full_unload. Default: none
+  SLM_QWEN_BENCHMARK_ISOLATION_INTERVAL_TRIALS Apply isolation every N per-trial deployment benchmarks. Default: 1
+  SLM_QWEN_BENCHMARK_ISOLATION_SAMPLE_RATE Deterministic isolation sample rate from 0.0 to 1.0. Default: 1.0
   SLM_QWEN_SKIP_BASELINE_BENCHMARK   Set to 1 to reuse a verified previous baseline instead of measuring a new baseline. Default: 0
   SLM_QWEN_BASELINE_REUSE_SOURCE_JOB Optional source job name recorded as baseline reuse provenance.
   SLM_QWEN_BASELINE_REUSE_SOURCE_DIR Previous job result directory containing baseline/qwen-baseline-report.json.
@@ -362,6 +368,9 @@ args=(
   --width-group-discovery-order "$width_group_discovery_order"
   --benchmark-iterations "$benchmark_iterations"
   --benchmark-max-new-tokens "$benchmark_tokens"
+  --benchmark-isolation-mode "$benchmark_isolation_mode"
+  --benchmark-isolation-interval-trials "$benchmark_isolation_interval_trials"
+  --benchmark-isolation-sample-rate "$benchmark_isolation_sample_rate"
   --baseline-reuse-mismatch-policy "$baseline_reuse_mismatch_policy"
   --search-benchmark-iterations "$search_benchmark_iterations"
   --search-benchmark-warmup-iterations "$search_benchmark_warmup_iterations"

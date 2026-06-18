@@ -105,6 +105,9 @@ disable_latency_calibration="${SLM_QWEN_DISABLE_LATENCY_CALIBRATION:-0}"
 benchmark_iterations="${SLM_QWEN_BENCHMARK_ITERATIONS:-2}"
 benchmark_max_new_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
 benchmark_torch_dtype="${SLM_QWEN_BENCHMARK_TORCH_DTYPE:-auto}"
+benchmark_isolation_mode="${SLM_QWEN_BENCHMARK_ISOLATION_MODE:-none}"
+benchmark_isolation_interval_trials="${SLM_QWEN_BENCHMARK_ISOLATION_INTERVAL_TRIALS:-1}"
+benchmark_isolation_sample_rate="${SLM_QWEN_BENCHMARK_ISOLATION_SAMPLE_RATE:-1.0}"
 save_baseline_artifact="${SLM_QWEN_SAVE_BASELINE_ARTIFACT:-0}"
 skip_baseline_benchmark="${SLM_QWEN_SKIP_BASELINE_BENCHMARK:-0}"
 baseline_reuse_source_job="${SLM_QWEN_BASELINE_REUSE_SOURCE_JOB:-}"
@@ -265,6 +268,9 @@ Environment:
   SLM_QWEN_BASELINE_MAX_PARALLELISM    Max concurrent baseline workers. Default: requested GPU count
   SLM_QWEN_BENCHMARK_GPU_DEVICES       Optional comma-separated in-pod CUDA ordinals for parallel finalist benchmarking.
   SLM_QWEN_BENCHMARK_TORCH_DTYPE       Baseline/deployment benchmark model dtype: auto, default, float16, bfloat16, or float32. Default: auto
+  SLM_QWEN_BENCHMARK_ISOLATION_MODE    Per-trial deployment isolation: none, cache_clear, or full_unload. Default: none
+  SLM_QWEN_BENCHMARK_ISOLATION_INTERVAL_TRIALS Apply isolation every N per-trial deployment benchmarks. Default: 1
+  SLM_QWEN_BENCHMARK_ISOLATION_SAMPLE_RATE Deterministic isolation sample rate from 0.0 to 1.0. Default: 1.0
   SLM_QWEN_SAVE_BASELINE_ARTIFACT      Set to 1 to persist a local copy of the baseline model artifact before benchmarking. Default: 0
   SLM_QWEN_SKIP_BASELINE_BENCHMARK     Set to 1 to reuse a verified previous baseline instead of measuring a new baseline. Default: 0
   SLM_QWEN_BASELINE_REUSE_SOURCE_JOB   Optional source job name recorded as baseline reuse provenance.
@@ -529,6 +535,9 @@ sed \
   -e "s|__BENCHMARK_ITERATIONS__|$benchmark_iterations|g" \
   -e "s|__BENCHMARK_MAX_NEW_TOKENS__|$benchmark_max_new_tokens|g" \
   -e "s|__BENCHMARK_TORCH_DTYPE__|$benchmark_torch_dtype|g" \
+  -e "s|__BENCHMARK_ISOLATION_MODE__|$benchmark_isolation_mode|g" \
+  -e "s|__BENCHMARK_ISOLATION_INTERVAL_TRIALS__|$benchmark_isolation_interval_trials|g" \
+  -e "s|__BENCHMARK_ISOLATION_SAMPLE_RATE__|$benchmark_isolation_sample_rate|g" \
   -e "s|__SAVE_BASELINE_ARTIFACT__|$save_baseline_artifact|g" \
   -e "s|__SKIP_BASELINE_BENCHMARK__|$skip_baseline_benchmark|g" \
   -e "s|__BASELINE_REUSE_SOURCE_JOB__|$baseline_reuse_source_job|g" \
