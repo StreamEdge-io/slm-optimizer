@@ -9,12 +9,13 @@ image_repository="${SLM_QWEN_RUNTIME_IMAGE_REPOSITORY:-slm-optimizer}"
 verify_image="${SLM_QWEN_RUNTIME_VERIFY:-1}"
 dry_run=0
 print_image=0
+allow_deprecated="${SLM_QWEN_ALLOW_DEPRECATED_DOCKER_IMAGE_BUILD:-0}"
 
 usage() {
   cat <<USAGE
-Usage: scripts/k3s/build-qwen-runtime-image-toaster.sh [--dry-run] [--print-image]
+Usage: scripts/k3s/build-qwen-runtime-image-toaster.sh [--dry-run] [--print-image] [--allow-deprecated-docker-build]
 
-Build the tracked Qwen optimizer runtime image for toaster validation.
+Build the tracked Qwen optimizer runtime image with Docker.
 
 Environment:
   SLM_QWEN_RUNTIME_IMAGE              Full image reference. Overrides repository/tag defaults.
@@ -24,9 +25,12 @@ Environment:
   SLM_QWEN_RUNTIME_INSTALL_EXTRAS     Editable install extras. Default: nas,tracking,benchmarks
   SLM_QWEN_RUNTIME_CONTAINERFILE      Containerfile path. Default: infra/images/slm-optimizer-qwen-runtime.Containerfile
   SLM_QWEN_RUNTIME_VERIFY             Run import verification in the built image. Default: 1
+  SLM_QWEN_ALLOW_DEPRECATED_DOCKER_IMAGE_BUILD
+                                         Set to 1 to allow this fallback path.
 
-This script intentionally only builds and verifies the Docker image. The follow-on
-containerd-native build path is tracked in issue #426.
+This Docker helper is deprecated for toaster Qwen runtime validation. Prefer
+scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh so large CUDA/vLLM
+images are built directly into k3s containerd without Docker tar export.
 USAGE
 }
 
@@ -37,6 +41,9 @@ while (($#)); do
       ;;
     --print-image)
       print_image=1
+      ;;
+    --allow-deprecated-docker-build)
+      allow_deprecated=1
       ;;
     -h | --help)
       usage
@@ -60,6 +67,29 @@ if ((print_image)); then
   printf '%s\n' "$image"
   exit 0
 fi
+
+if [[ "$allow_deprecated" != "1" ]]; then
+  cat >&2 <<'ERROR'
+Deprecated Docker runtime image build path blocked.
+
+Use scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh for toaster k3s
+validation. The Docker image-store path is retained only as an explicit fallback
+because Docker tar transfer with `docker save | k3s ctr images import -` can hang
+for large CUDA/vLLM-based slm-optimizer images and can duplicate local storage.
+
+To intentionally use this fallback, set:
+  SLM_QWEN_ALLOW_DEPRECATED_DOCKER_IMAGE_BUILD=1
+or pass:
+  --allow-deprecated-docker-build
+ERROR
+  exit 2
+fi
+
+cat >&2 <<'WARNING'
+WARNING: using deprecated Docker Qwen runtime image build fallback.
+Prefer scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh for toaster
+k3s validation and record why Docker fallback was required.
+WARNING
 
 created="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 build_cmd=(
