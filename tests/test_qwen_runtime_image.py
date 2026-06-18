@@ -5,6 +5,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONTAINERFILE = REPO_ROOT / "infra/images/slm-optimizer-qwen-runtime.Containerfile"
+DOCKERIGNORE = REPO_ROOT / ".dockerignore"
 BUILD_SCRIPT = REPO_ROOT / "scripts/k3s/build-qwen-runtime-image-toaster.sh"
 CONTAINERD_BUILD_SCRIPT = REPO_ROOT / "scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh"
 RUNBOOK = REPO_ROOT / "docs/runbooks/qwen-multi-objective-tinybenchmarks.md"
@@ -24,6 +25,23 @@ class QwenRuntimeImageTests(unittest.TestCase):
         self.assertIn("ENV PYTHONPATH=/workspace/slm-optimizer/src", containerfile)
         self.assertIn('ENTRYPOINT ["sleep"]', containerfile)
         self.assertIn('CMD ["infinity"]', containerfile)
+
+    def test_dockerignore_excludes_common_local_secret_patterns(self):
+        dockerignore = DOCKERIGNORE.read_text(encoding="utf-8")
+
+        for pattern in [
+            ".env",
+            "*.pem",
+            "*.key",
+            "*.kubeconfig",
+            ".kube",
+            ".aws",
+            ".config/gcloud",
+            "*credentials*",
+            "*secret*",
+            "*token*",
+        ]:
+            self.assertIn(pattern, dockerignore)
 
     def test_build_script_uses_tracked_containerfile_and_immutable_default_tag(self):
         script = BUILD_SCRIPT.read_text(encoding="utf-8")
