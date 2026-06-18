@@ -215,6 +215,7 @@ build_cmd=(
 
 image_list_cmd=("${ctr_cmd[@]}" images ls)
 buildkit_workers_cmd=("${buildctl_cmd[@]}" debug workers)
+nerdctl_probe_cmd=("${nerdctl_cmd[@]}" --help)
 verify_import_cmd=(
   "${nerdctl_cmd[@]}"
   --address "$containerd_address"
@@ -242,14 +243,16 @@ require_command() {
   fi
 }
 
-require_sudo_passwordless() {
+require_sudo_command_allowed() {
   local command_label="$1"
   local hint="$2"
+  shift 2
 
   require_command "$sudo_bin" \
     "Install sudo or set the relevant --no-sudo-* flag when direct access is permitted."
-  if ! "$sudo_bin" -n true >/dev/null 2>&1; then
-    printf 'passwordless sudo check failed for %s using sudo binary: %s\n' "$command_label" "$sudo_bin" >&2
+  if ! "$@" >/dev/null 2>&1; then
+    printf 'sudo command preflight failed for %s with:' "$command_label" >&2
+    print_command "$@" >&2
     printf '%s\n' "$hint" >&2
     exit 1
   fi
@@ -261,14 +264,10 @@ verify_ctr_prereqs() {
     printf 'Set SLM_QWEN_CONTAINERD_ADDRESS or pass --containerd-address to the k3s containerd socket path.\n' >&2
     exit 1
   fi
-  if ((ctr_uses_sudo)); then
-    require_sudo_passwordless "k3s ctr image listing" \
-      "Grant passwordless sudo for k3s ctr image listing, or pass --no-sudo-k3s-ctr / set SLM_QWEN_K3S_CTR_NO_SUDO=1 when direct socket access is permitted."
-  fi
   if ! "${image_list_cmd[@]}" >/dev/null 2>&1; then
     printf 'cannot list k3s containerd images with:' >&2
     print_command "${image_list_cmd[@]}" >&2
-    printf 'Check --containerd-address, --containerd-namespace, --k3s-bin, and the sudo policy.\n' >&2
+    printf 'Check --containerd-address, --containerd-namespace, --k3s-bin, and command-specific sudo policy for this exact image-list command.\n' >&2
     exit 1
   fi
 }
@@ -279,17 +278,14 @@ verify_build_prereqs() {
   require_command "$buildctl_bin" \
     "Install BuildKit client tooling on toaster or set SLM_QWEN_BUILDCTL_BIN / pass --buildctl-bin to its path."
   if [[ "$nerdctl_use_sudo" == "1" ]]; then
-    require_sudo_passwordless "nerdctl build/run" \
-      "Grant passwordless sudo for nerdctl, or pass --no-sudo-nerdctl / set SLM_QWEN_NERDCTL_USE_SUDO=0 when direct socket access is permitted."
-  fi
-  if [[ "$buildctl_use_sudo" == "1" ]]; then
-    require_sudo_passwordless "BuildKit worker discovery" \
-      "Grant passwordless sudo for buildctl, or pass --no-sudo-buildctl / set SLM_QWEN_BUILDCTL_USE_SUDO=0 when direct BuildKit access is permitted."
+    require_sudo_command_allowed "nerdctl build/run" \
+      "Grant passwordless sudo for nerdctl, or pass --no-sudo-nerdctl / set SLM_QWEN_NERDCTL_USE_SUDO=0 when direct socket access is permitted." \
+      "${nerdctl_probe_cmd[@]}"
   fi
   if ! "${buildkit_workers_cmd[@]}" >/dev/null 2>&1; then
     printf 'cannot reach BuildKit daemon with:' >&2
     print_command "${buildkit_workers_cmd[@]}" >&2
-    printf 'Start BuildKit or adjust --buildctl-bin/--sudo-buildctl/--no-sudo-buildctl before starting the long image build.\n' >&2
+    printf 'Start BuildKit or adjust --buildctl-bin/--sudo-buildctl/--no-sudo-buildctl before starting the long image build. If sudo is enabled, grant NOPASSWD for this exact BuildKit worker check.\n' >&2
     exit 1
   fi
 }
@@ -312,6 +308,12 @@ printf '  image list command:'
 print_command "${image_list_cmd[@]}"
 printf '  BuildKit check command:'
 print_command "${buildkit_workers_cmd[@]}"
+printf '  nerdctl sudo preflight command:'
+if [[ "$nerdctl_use_sudo" == "1" ]]; then
+  print_command "${nerdctl_probe_cmd[@]}"
+else
+  printf ' skipped\n'
+fi
 printf '  build command:'
 print_command "${build_cmd[@]}"
 if [[ "$verify_image" == "1" ]]; then
