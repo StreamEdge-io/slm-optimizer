@@ -61,20 +61,39 @@ class QwenRuntimeImageTests(unittest.TestCase):
         self.assertIn("SLM_OPTIMIZER_EXTRAS=$install_extras", script)
         self.assertIn("docker image inspect", script)
         self.assertIn("import slm_optimizer", script)
-        self.assertNotIn("docker save", script)
+        self.assertIn("SLM_QWEN_ALLOW_DEPRECATED_DOCKER_IMAGE_BUILD", script)
+        self.assertIn("--allow-deprecated-docker-build", script)
+        self.assertIn("Deprecated Docker runtime image build path blocked", script)
+        self.assertNotIn("docker save \"$IMAGE\"", script)
+        self.assertNotIn("docker save $IMAGE", script)
 
-    def test_build_script_shell_syntax_and_dry_run(self):
+    def test_docker_build_script_blocks_without_explicit_fallback_opt_in(self):
         subprocess.run(["bash", "-n", str(BUILD_SCRIPT)], check=True)
+        result = subprocess.run(
+            [str(BUILD_SCRIPT), "--dry-run"],
+            capture_output=True,
+            text=True,
+        )
+
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Deprecated Docker runtime image build path blocked", result.stderr)
+        self.assertIn("build-qwen-runtime-image-containerd-toaster.sh", result.stderr)
+
+    def test_docker_build_script_shell_syntax_and_opt_in_dry_run(self):
+        env = os.environ.copy()
+        env["SLM_QWEN_ALLOW_DEPRECATED_DOCKER_IMAGE_BUILD"] = "1"
         result = subprocess.run(
             [str(BUILD_SCRIPT), "--dry-run"],
             check=True,
             capture_output=True,
             text=True,
+            env=env,
         )
 
         self.assertIn("docker build", result.stdout)
         self.assertIn(str(CONTAINERFILE), result.stdout)
         self.assertIn("vllm/vllm-openai:v0.21.0", result.stdout)
+        self.assertIn("deprecated Docker Qwen runtime image build fallback", result.stderr)
 
     def test_runbook_points_to_tracked_build_script(self):
         runbook = RUNBOOK.read_text(encoding="utf-8")
