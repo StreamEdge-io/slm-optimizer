@@ -92,9 +92,9 @@ build_cmd=(
 )
 
 if [[ "${SLM_QWEN_K3S_CTR_NO_SUDO:-0}" == "1" ]]; then
-  ctr_cmd=("$k3s_bin" ctr)
+  ctr_cmd=("$k3s_bin" ctr --address "$containerd_address" --namespace "$containerd_namespace")
 else
-  ctr_cmd=("$sudo_bin" -n "$k3s_bin" ctr)
+  ctr_cmd=("$sudo_bin" -n "$k3s_bin" ctr --address "$containerd_address" --namespace "$containerd_namespace")
 fi
 
 image_list_cmd=("${ctr_cmd[@]}" images ls)
