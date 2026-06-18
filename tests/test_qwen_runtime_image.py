@@ -59,6 +59,8 @@ class QwenRuntimeImageTests(unittest.TestCase):
         runbook = QUALITY_SEARCH_RUNBOOK.read_text(encoding="utf-8")
 
         self.assertIn("SLM_QWEN_RUNTIME_IMAGE=slm-optimizer:local", runbook)
+        self.assertIn("docker save slm-optimizer:local | sudo k3s ctr images import -", runbook)
+        self.assertIn("sudo k3s ctr images ls | rg 'slm-optimizer:local'", runbook)
         self.assertIn("static quality-search manifest", runbook)
 
 
