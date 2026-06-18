@@ -73,7 +73,7 @@ SLM_QWEN_RUNTIME_IMAGE="$IMAGE" scripts/k3s/build-qwen-runtime-image-containerd-
 sudo -n /usr/local/bin/k3s ctr --address /run/k3s/containerd/containerd.sock --namespace k8s.io images ls | rg "$IMAGE"
 ```
 
-The containerd-native helper defaults to the `vllm/vllm-openai:v0.21.0` base image, installs `.[nas,tracking,benchmarks]`, sets `PYTHONPATH=/workspace/slm-optimizer/src`, targets `/run/k3s/containerd/containerd.sock` in namespace `k8s.io`, and verifies `import slm_optimizer` inside the built image. Override `SLM_QWEN_RUNTIME_IMAGE`, `SLM_QWEN_RUNTIME_BASE_IMAGE`, `SLM_QWEN_RUNTIME_INSTALL_EXTRAS`, `SLM_QWEN_CONTAINERD_ADDRESS`, or `SLM_QWEN_CONTAINERD_NAMESPACE` only when intentionally validating a different runtime contract.
+The containerd-native helper defaults to the `vllm/vllm-openai:v0.21.0` base image, installs `.[nas,tracking,benchmarks]`, sets `PYTHONPATH=/workspace/slm-optimizer/src`, targets `/run/k3s/containerd/containerd.sock` in namespace `k8s.io`, and verifies `import slm_optimizer` inside the built image. Override `SLM_QWEN_RUNTIME_IMAGE`, `SLM_QWEN_RUNTIME_BASE_IMAGE`, `SLM_QWEN_RUNTIME_INSTALL_EXTRAS`, `SLM_QWEN_CONTAINERD_ADDRESS`, or `SLM_QWEN_CONTAINERD_NAMESPACE` only when intentionally validating a different runtime contract. The equivalent flags are `--image`, `--base-image`, `--install-extras`, `--containerd-address`, and `--containerd-namespace`.
 
 The older `scripts/k3s/build-qwen-runtime-image-toaster.sh` Docker build helper remains available only as an explicit fallback when containerd-native tooling is unavailable. The Docker transfer path that uses `docker save ... | k3s ctr images import -` is deprecated for the large toaster Qwen runtime image because it has hung on the vLLM/optimizer image layer chain. To intentionally use the fallback, set `SLM_QWEN_ALLOW_DEPRECATED_DOCKER_IMAGE_BUILD=1` or pass `--allow-deprecated-docker-build`, and record why the containerd-native path could not be used.
 
@@ -81,7 +81,35 @@ The older `scripts/k3s/build-qwen-runtime-image-toaster.sh` Docker build helper 
 
 Use this checklist when a toaster job needs a fresh Qwen runtime image.
 
-1. Confirm prerequisites on toaster:
+1. Dry-run the tracked build command:
+
+```bash
+IMAGE="slm-optimizer:qwen-runtime-$(git rev-parse --short=12 HEAD)-$(date -u +%Y%m%dT%H%M%SZ)"
+scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh --image "$IMAGE" --dry-run
+```
+
+The dry-run prints the image-list, BuildKit worker check, build, and runtime verification commands along with whether each command uses `sudo -n`. It does not require `nerdctl`, `buildctl`, BuildKit, or the k3s containerd socket to exist.
+
+2. Build directly into k3s containerd:
+
+```bash
+scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh --image "$IMAGE"
+```
+
+The build script is the primary preflight. Before the long image build starts, it verifies that the k3s containerd socket exists, `k3s ctr images ls` can query the configured address/namespace, `nerdctl` and `buildctl` exist, `buildctl debug workers` reaches the BuildKit daemon, and every configured `sudo -n` path is passwordless. If any check fails, fix the host tooling, BuildKit service, sudoers entry, or pass the corresponding override flag shown in the error.
+
+Record the exact image reference and image ID or digest printed by the containerd image listing. The build helper verifies `import slm_optimizer` by running the image through `nerdctl` unless `--skip-runtime-verify` or `SLM_QWEN_RUNTIME_VERIFY=0` is set for a deliberate diagnostic run.
+
+3. Verify k3s can see the image:
+
+```bash
+sudo -n /usr/local/bin/k3s ctr --address /run/k3s/containerd/containerd.sock --namespace k8s.io images ls | rg "$IMAGE"
+scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh --image "$IMAGE" --verify-only
+```
+
+`--verify-only` only needs the configured k3s/containerd image-listing path. It intentionally does not require `nerdctl`, `buildctl`, or BuildKit because it is used after a build to prove that k3s can see an exact image reference.
+
+4. Optional diagnostics for toaster prerequisites:
 
 ```bash
 ssh streamedge@toaster 'command -v nerdctl && command -v buildctl'
@@ -90,31 +118,42 @@ ssh streamedge@toaster 'test -S /run/k3s/containerd/containerd.sock'
 ssh streamedge@toaster 'sudo -n /usr/local/bin/k3s ctr --address /run/k3s/containerd/containerd.sock --namespace k8s.io images ls | head -3'
 ```
 
-`nerdctl` with BuildKit support must be installed and able to target `/run/k3s/containerd/containerd.sock` in namespace `k8s.io`. `buildctl debug workers` must reach a running BuildKit daemon; checking only that `buildctl` or `buildkitd` exists is not enough. The k3s image-listing command must work without an interactive password and with the same containerd address/namespace so automation can verify the image after build. If these checks fail, fix the host tooling, BuildKit service, or sudoers entry before starting a long job.
+These commands are for diagnostics when the script reports a failed preflight. `nerdctl` with BuildKit support must be installed and able to target `/run/k3s/containerd/containerd.sock` in namespace `k8s.io`. `buildctl debug workers` must reach a running BuildKit daemon; checking only that `buildctl` or `buildkitd` exists is not enough. The k3s image-listing command must work without an interactive password and with the same containerd address/namespace so automation can verify the image after build.
 
-2. Dry-run the tracked build command:
-
-```bash
-IMAGE="slm-optimizer:qwen-runtime-$(git rev-parse --short=12 HEAD)-$(date -u +%Y%m%dT%H%M%SZ)"
-SLM_QWEN_RUNTIME_IMAGE="$IMAGE" scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh --dry-run
-```
-
-3. Build directly into k3s containerd:
+5. Customize the build when validating a different runtime contract:
 
 ```bash
-SLM_QWEN_RUNTIME_IMAGE="$IMAGE" scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh
+scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh \
+  --image "slm-optimizer:qwen-runtime-custom-$(date -u +%Y%m%dT%H%M%SZ)" \
+  --base-image "vllm/vllm-openai:v0.21.0" \
+  --install-extras "nas,tracking,benchmarks"
 ```
 
-Record the exact image reference and image ID or digest printed by the containerd image listing. The build helper verifies `import slm_optimizer` by running the image through `nerdctl` unless `SLM_QWEN_RUNTIME_VERIFY=0` is set for a deliberate diagnostic run.
+Use flags for one-off invocations. Use the `SLM_QWEN_RUNTIME_IMAGE`, `SLM_QWEN_RUNTIME_BASE_IMAGE`, and `SLM_QWEN_RUNTIME_INSTALL_EXTRAS` environment variables only when a wrapper script needs persistent defaults.
 
-4. Verify k3s can see the image:
+6. Override non-toaster k3s/containerd paths:
 
 ```bash
-sudo -n /usr/local/bin/k3s ctr --address /run/k3s/containerd/containerd.sock --namespace k8s.io images ls | rg "$IMAGE"
-SLM_QWEN_RUNTIME_IMAGE="$IMAGE" scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh --verify-only
+scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh \
+  --image "$IMAGE" \
+  --containerd-address "/run/k3s/containerd/containerd.sock" \
+  --containerd-namespace "k8s.io" \
+  --k3s-bin "/usr/local/bin/k3s" \
+  --nerdctl-bin "nerdctl" \
+  --buildctl-bin "buildctl"
 ```
 
-5. Launch a short smoke job with the verified image:
+Add `--no-sudo-k3s-ctr`, `--no-sudo-nerdctl`, or `--no-sudo-buildctl` only when the host grants direct containerd/BuildKit access. Use `--sudo-k3s-ctr`, `--sudo-nerdctl`, or `--sudo-buildctl` to make sudo usage explicit.
+
+7. Disable runtime import verification only for a deliberate diagnostic:
+
+```bash
+scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh --image "$IMAGE" --skip-runtime-verify
+```
+
+The image will still be built and listed in k3s containerd, but the helper will not run `python3 -c 'import slm_optimizer'` inside the image.
+
+8. Launch a short smoke job with the verified image:
 
 ```bash
 RUN_ID="qwen-containerd-image-smoke-$(date -u +%Y%m%dT%H%M%SZ)"

@@ -105,7 +105,14 @@ class QwenRuntimeImageTests(unittest.TestCase):
         self.assertIn("--address /run/k3s/containerd/containerd.sock --namespace k8s.io images rm", runbook)
         self.assertNotIn("k3s ctr images ls | rg \"$IMAGE\"", runbook)
         self.assertIn("### Containerd-native image lifecycle", runbook)
-        self.assertIn("Confirm prerequisites on toaster", runbook)
+        self.assertIn("Optional diagnostics for toaster prerequisites", runbook)
+        self.assertIn("The build script is the primary preflight", runbook)
+        self.assertIn("--image \"$IMAGE\" --dry-run", runbook)
+        self.assertIn("--skip-runtime-verify", runbook)
+        self.assertIn("--base-image", runbook)
+        self.assertIn("--install-extras", runbook)
+        self.assertIn("--containerd-address", runbook)
+        self.assertIn("--buildctl-bin", runbook)
         self.assertIn("sudo -n buildctl debug workers", runbook)
         self.assertIn("BuildKit daemon", runbook)
         self.assertIn("--verify-only", runbook)
@@ -118,10 +125,11 @@ class QwenRuntimeImageTests(unittest.TestCase):
     def test_quality_search_runbook_builds_static_manifest_image_tag(self):
         runbook = QUALITY_SEARCH_RUNBOOK.read_text(encoding="utf-8")
 
-        self.assertIn("SLM_QWEN_RUNTIME_IMAGE=slm-optimizer:local", runbook)
+        self.assertIn("--image slm-optimizer:local", runbook)
         self.assertIn("scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh", runbook)
         self.assertNotIn("docker save slm-optimizer:local", runbook)
         self.assertIn("static quality-search manifest", runbook)
+        self.assertIn("--base-image", runbook)
 
     def test_containerd_build_script_uses_nerdctl_and_avoids_docker_transfer(self):
         script = CONTAINERD_BUILD_SCRIPT.read_text(encoding="utf-8")
@@ -131,10 +139,23 @@ class QwenRuntimeImageTests(unittest.TestCase):
         self.assertIn("SLM_QWEN_CONTAINERD_NAMESPACE", script)
         self.assertIn("k8s.io", script)
         self.assertIn("SLM_QWEN_NERDCTL_BIN", script)
+        self.assertIn("SLM_QWEN_BUILDCTL_BIN", script)
         self.assertIn("SLM_QWEN_NERDCTL_USE_SUDO", script)
         self.assertIn("nerdctl", script)
+        self.assertIn("buildctl", script)
+        self.assertIn("debug workers", script)
         self.assertIn("SLM_QWEN_K3S_CTR_NO_SUDO", script)
+        self.assertIn("--image", script)
+        self.assertIn("--base-image", script)
+        self.assertIn("--install-extras", script)
+        self.assertIn("--containerd-address", script)
+        self.assertIn("--containerd-namespace", script)
+        self.assertIn("--buildctl-bin", script)
+        self.assertIn("--no-sudo-nerdctl", script)
+        self.assertIn("--no-sudo-k3s-ctr", script)
+        self.assertIn("--skip-runtime-verify", script)
         self.assertIn("missing required command", script)
+        self.assertIn("passwordless sudo check failed", script)
         self.assertIn('ctr --address "$containerd_address" --namespace "$containerd_namespace"', script)
         self.assertIn("--net none", script)
         self.assertNotIn("docker save", script)
@@ -156,6 +177,52 @@ class QwenRuntimeImageTests(unittest.TestCase):
         self.assertIn("--namespace k8s.io", result.stdout)
         self.assertIn(str(CONTAINERFILE), result.stdout)
         self.assertIn("vllm/vllm-openai:v0.21.0", result.stdout)
+        self.assertIn("BuildKit check command:", result.stdout)
+        self.assertIn("buildctl debug workers", result.stdout)
+        self.assertIn("image list command:", result.stdout)
+
+    def test_containerd_build_script_accepts_cli_overrides_in_dry_run(self):
+        result = subprocess.run(
+            [
+                str(CONTAINERD_BUILD_SCRIPT),
+                "--dry-run",
+                "--image",
+                "example/runtime:test",
+                "--base-image",
+                "example/base:1",
+                "--install-extras",
+                "nas",
+                "--containerd-address",
+                "/tmp/example-containerd.sock",
+                "--containerd-namespace",
+                "example-ns",
+                "--nerdctl-bin",
+                "/opt/bin/nerdctl",
+                "--buildctl-bin",
+                "/opt/bin/buildctl",
+                "--k3s-bin",
+                "/opt/bin/k3s",
+                "--no-sudo-nerdctl",
+                "--no-sudo-buildctl",
+                "--no-sudo-k3s-ctr",
+                "--skip-runtime-verify",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+        self.assertIn("image: example/runtime:test", result.stdout)
+        self.assertIn("base image: example/base:1", result.stdout)
+        self.assertIn("install extras: nas", result.stdout)
+        self.assertIn("containerd address: /tmp/example-containerd.sock", result.stdout)
+        self.assertIn("containerd namespace: example-ns", result.stdout)
+        self.assertIn("k3s ctr uses sudo: 0", result.stdout)
+        self.assertIn("nerdctl uses sudo: 0", result.stdout)
+        self.assertIn("buildctl uses sudo: 0", result.stdout)
+        self.assertIn("/opt/bin/nerdctl --address /tmp/example-containerd.sock --namespace example-ns build", result.stdout)
+        self.assertIn("/opt/bin/buildctl debug workers", result.stdout)
+        self.assertIn("runtime verification command: skipped", result.stdout)
 
     def test_containerd_verify_only_does_not_require_nerdctl(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -194,6 +261,71 @@ class QwenRuntimeImageTests(unittest.TestCase):
 
         self.assertIn("slm-optimizer:test", result.stdout)
         self.assertNotIn("slm-optimizer:test-old", result.stdout)
+
+    def test_containerd_build_script_runs_buildkit_preflight_before_build(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_k3s = Path(tmpdir) / "k3s"
+            fake_nerdctl = Path(tmpdir) / "nerdctl"
+            fake_buildctl = Path(tmpdir) / "buildctl"
+            trace = Path(tmpdir) / "trace.log"
+            fake_socket = Path(tmpdir) / "containerd.sock"
+            containerd_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            containerd_socket.bind(str(fake_socket))
+            fake_k3s.write_text(
+                "#!/usr/bin/env bash\n"
+                f"printf 'k3s %s\\n' \"$*\" >> {trace}\n"
+                "printf 'slm-optimizer:test application/vnd.oci.image.manifest.v1+json sha256:test 1 MiB linux/amd64 -\\n'\n",
+                encoding="utf-8",
+            )
+            fake_nerdctl.write_text(
+                "#!/usr/bin/env bash\n"
+                f"printf 'nerdctl %s\\n' \"$*\" >> {trace}\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            fake_buildctl.write_text(
+                "#!/usr/bin/env bash\n"
+                f"printf 'buildctl %s\\n' \"$*\" >> {trace}\n"
+                "[ \"$1\" = debug ] && [ \"$2\" = workers ]\n",
+                encoding="utf-8",
+            )
+            for fake_bin in [fake_k3s, fake_nerdctl, fake_buildctl]:
+                fake_bin.chmod(0o755)
+
+            try:
+                result = subprocess.run(
+                    [
+                        str(CONTAINERD_BUILD_SCRIPT),
+                        "--image",
+                        "slm-optimizer:test",
+                        "--containerd-address",
+                        str(fake_socket),
+                        "--k3s-bin",
+                        str(fake_k3s),
+                        "--nerdctl-bin",
+                        str(fake_nerdctl),
+                        "--buildctl-bin",
+                        str(fake_buildctl),
+                        "--no-sudo-k3s-ctr",
+                        "--no-sudo-nerdctl",
+                        "--no-sudo-buildctl",
+                        "--skip-runtime-verify",
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                trace_lines = trace.read_text(encoding="utf-8").splitlines()
+            finally:
+                containerd_socket.close()
+
+        self.assertIn("Built Qwen runtime image in k3s containerd: slm-optimizer:test", result.stdout)
+        self.assertIn("buildctl debug workers", trace_lines)
+        self.assertTrue(any(line.startswith("nerdctl --address") and " build " in line for line in trace_lines))
+        self.assertLess(
+            trace_lines.index("buildctl debug workers"),
+            next(index for index, line in enumerate(trace_lines) if line.startswith("nerdctl --address")),
+        )
 
 
 if __name__ == "__main__":
