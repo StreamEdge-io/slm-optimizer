@@ -74,6 +74,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _latency_calibration_analysis,
     _latency_calibration_pair_rows,
     _baseline_worker_task_batches,
+    _benchmark_isolation_metrics,
     _CheckpointTrigger,
     _align_qwen_kd_logits_and_mask,
     _checkpoint_selection_for_trigger,
@@ -10850,7 +10851,7 @@ class QwenBenchmarkIsolationTests(unittest.TestCase):
         ), mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective._clear_cuda_cache_for_benchmark",
             return_value=(False, False),
-        ):
+        ) as clear_cuda_cache:
             result = run_qwen_multi_objective_trial(
                 0,
                 {
@@ -10862,7 +10863,7 @@ class QwenBenchmarkIsolationTests(unittest.TestCase):
                 QwenMultiObjectiveConfig(
                     run_id="isolation-trial",
                     output_dir=Path(directory),
-                    device="cpu",
+                    device="cuda",
                     materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
                     benchmark_isolation_mode=BENCHMARK_ISOLATION_CACHE_CLEAR,
                     benchmark_isolation_interval_trials=1,
@@ -10872,11 +10873,33 @@ class QwenBenchmarkIsolationTests(unittest.TestCase):
                 ),
             )
 
+        clear_cuda_cache.assert_called_once()
         self.assertEqual(result.benchmark_isolation_mode, BENCHMARK_ISOLATION_CACHE_CLEAR)
         self.assertTrue(result.benchmark_isolation_applied)
         self.assertEqual(result.metrics["benchmark.isolation.applied"], 1.0)
         self.assertEqual(result.metrics["benchmark.isolation.cache_clear"], 1.0)
         self.assertEqual(result.metrics["benchmark.isolation.full_unload"], 0.0)
+
+    def test_cpu_benchmark_isolation_skips_cuda_cleanup_and_warmup(self):
+        config = QwenMultiObjectiveConfig(
+            run_id="isolation-cpu",
+            device="cpu",
+            benchmark_isolation_mode=BENCHMARK_ISOLATION_FULL_UNLOAD,
+            benchmark_isolation_interval_trials=1,
+            benchmark_isolation_sample_rate=1.0,
+        )
+
+        with mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._clear_cuda_cache_for_benchmark"
+        ) as clear_cuda_cache:
+            metrics = _benchmark_isolation_metrics(config, trial_number=0)
+
+        clear_cuda_cache.assert_not_called()
+        self.assertEqual(metrics["benchmark.isolation.applied"], 0.0)
+        self.assertEqual(metrics["benchmark.isolation.cache_clear"], 0.0)
+        self.assertEqual(metrics["benchmark.isolation.full_unload"], 0.0)
+        self.assertEqual(metrics["benchmark.isolation.warmup_ran"], 0.0)
+        self.assertEqual(metrics["benchmark.isolation.skipped_cpu_device"], 1.0)
 
     def test_benchmark_isolation_report_and_mlflow_output(self):
         trial = QwenMultiObjectiveTrialResult(
@@ -10888,7 +10911,7 @@ class QwenBenchmarkIsolationTests(unittest.TestCase):
             state="COMPLETE",
             pareto_candidate=True,
             materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
-            benchmark_isolation_mode=BENCHMARK_ISOLATION_FULL_UNLOAD,
+            benchmark_isolation_mode="FULL_UNLOAD",
             benchmark_isolation_applied=True,
             materialized=True,
             artifact_uri="s3://candidate",
@@ -10935,13 +10958,13 @@ class QwenBenchmarkIsolationTests(unittest.TestCase):
             extra_quality_finalist_count=0,
             latency_calibration_enabled=False,
             latency_calibration_count=0,
-            benchmark_isolation_mode=BENCHMARK_ISOLATION_FULL_UNLOAD,
+            benchmark_isolation_mode="FULL_UNLOAD",
             benchmark_isolation_interval_trials=3,
             benchmark_isolation_sample_rate=0.5,
             run_parameters={
                 "benchmark_iterations": 3,
                 "benchmark_max_new_tokens": 16,
-                "benchmark_isolation_mode": BENCHMARK_ISOLATION_FULL_UNLOAD,
+                "benchmark_isolation_mode": "FULL_UNLOAD",
                 "benchmark_isolation_interval_trials": 3,
                 "benchmark_isolation_sample_rate": 0.5,
             },
@@ -10960,11 +10983,14 @@ class QwenBenchmarkIsolationTests(unittest.TestCase):
 
         params = _mlflow_summary_params(report)
         self.assertEqual(payload["benchmark_isolation_mode"], BENCHMARK_ISOLATION_FULL_UNLOAD)
+        self.assertEqual(payload["run_parameters"]["benchmark_isolation_mode"], BENCHMARK_ISOLATION_FULL_UNLOAD)
         self.assertTrue(payload["trials"][0]["benchmark_isolation_applied"])
         self.assertEqual(csv_row["benchmark_isolation_mode"], BENCHMARK_ISOLATION_FULL_UNLOAD)
         self.assertEqual(csv_row["benchmark_isolation_applied"], "True")
+        self.assertEqual(tradeoff[0]["benchmark_isolation_mode"], BENCHMARK_ISOLATION_FULL_UNLOAD)
         self.assertEqual(tradeoff[0]["benchmark_isolation_interval_trials"], 3.0)
         self.assertEqual(params["benchmark_isolation_mode"], BENCHMARK_ISOLATION_FULL_UNLOAD)
+        self.assertEqual(params["trial.0.benchmark_isolation_mode"], BENCHMARK_ISOLATION_FULL_UNLOAD)
         self.assertEqual(params["trial.0.benchmark_isolation_applied"], "true")
         self.assertEqual(summary_metrics["summary.benchmark_isolation_applied_count"], 1.0)
         self.assertEqual(summary_metrics["summary.benchmark_isolation_full_unload_count"], 1.0)
@@ -10988,7 +11014,7 @@ class QwenBenchmarkIsolationTests(unittest.TestCase):
             run_id = _log_trial_to_mlflow(
                 QwenMultiObjectiveConfig(
                     run_id="isolation-mlflow",
-                    benchmark_isolation_mode=BENCHMARK_ISOLATION_CACHE_CLEAR,
+                    benchmark_isolation_mode="cache-clear",
                     benchmark_isolation_interval_trials=2,
                     benchmark_isolation_sample_rate=0.5,
                     mlflow_tracking_uri="http://mlflow",
