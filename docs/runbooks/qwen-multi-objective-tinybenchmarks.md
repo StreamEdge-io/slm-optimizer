@@ -70,7 +70,7 @@ STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 IMAGE="slm-optimizer:qwen-runtime-${SHORT_SHA}-${STAMP}"
 
 SLM_QWEN_RUNTIME_IMAGE="$IMAGE" scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh
-sudo k3s ctr images ls | rg "$IMAGE"
+sudo -n /usr/local/bin/k3s ctr --address /run/k3s/containerd/containerd.sock --namespace k8s.io images ls | rg "$IMAGE"
 ```
 
 The containerd-native helper defaults to the `vllm/vllm-openai:v0.21.0` base image, installs `.[nas,tracking,benchmarks]`, sets `PYTHONPATH=/workspace/slm-optimizer/src`, targets `/run/k3s/containerd/containerd.sock` in namespace `k8s.io`, and verifies `import slm_optimizer` inside the built image. Override `SLM_QWEN_RUNTIME_IMAGE`, `SLM_QWEN_RUNTIME_BASE_IMAGE`, `SLM_QWEN_RUNTIME_INSTALL_EXTRAS`, `SLM_QWEN_CONTAINERD_ADDRESS`, or `SLM_QWEN_CONTAINERD_NAMESPACE` only when intentionally validating a different runtime contract.
@@ -84,12 +84,13 @@ Use this checklist when a toaster job needs a fresh Qwen runtime image.
 1. Confirm prerequisites on toaster:
 
 ```bash
-ssh streamedge@toaster 'command -v nerdctl && (command -v buildctl || command -v buildkitd)'
+ssh streamedge@toaster 'command -v nerdctl && command -v buildctl'
+ssh streamedge@toaster 'sudo -n buildctl debug workers >/dev/null'
 ssh streamedge@toaster 'test -S /run/k3s/containerd/containerd.sock'
-ssh streamedge@toaster 'sudo -n /usr/local/bin/k3s ctr images ls | head -3'
+ssh streamedge@toaster 'sudo -n /usr/local/bin/k3s ctr --address /run/k3s/containerd/containerd.sock --namespace k8s.io images ls | head -3'
 ```
 
-`nerdctl` with BuildKit support must be installed and able to target `/run/k3s/containerd/containerd.sock` in namespace `k8s.io`. The k3s image-listing command must work without an interactive password so automation can verify the image after build. If these checks fail, fix the host tooling or sudoers entry before starting a long job.
+`nerdctl` with BuildKit support must be installed and able to target `/run/k3s/containerd/containerd.sock` in namespace `k8s.io`. `buildctl debug workers` must reach a running BuildKit daemon; checking only that `buildctl` or `buildkitd` exists is not enough. The k3s image-listing command must work without an interactive password and with the same containerd address/namespace so automation can verify the image after build. If these checks fail, fix the host tooling, BuildKit service, or sudoers entry before starting a long job.
 
 2. Dry-run the tracked build command:
 
