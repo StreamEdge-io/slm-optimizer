@@ -10848,9 +10848,13 @@ class QwenBenchmarkIsolationTests(unittest.TestCase):
         ), mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
             return_value=benchmark_result,
+        ), mock.patch.object(
+            torch.cuda,
+            "is_available",
+            return_value=True,
         ), mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective._clear_cuda_cache_for_benchmark",
-            return_value=(False, False),
+            return_value=(True, False),
         ) as clear_cuda_cache:
             result = run_qwen_multi_objective_trial(
                 0,
@@ -10900,6 +10904,91 @@ class QwenBenchmarkIsolationTests(unittest.TestCase):
         self.assertEqual(metrics["benchmark.isolation.full_unload"], 0.0)
         self.assertEqual(metrics["benchmark.isolation.warmup_ran"], 0.0)
         self.assertEqual(metrics["benchmark.isolation.skipped_cpu_device"], 1.0)
+        self.assertEqual(metrics["benchmark.isolation.skipped_cuda_unavailable"], 0.0)
+
+    def test_auto_device_cpu_only_isolation_does_not_report_applied_metrics(self):
+        config = QwenMultiObjectiveConfig(
+            run_id="isolation-auto-cpu-only",
+            device="auto",
+            benchmark_isolation_mode=BENCHMARK_ISOLATION_CACHE_CLEAR,
+            benchmark_isolation_interval_trials=1,
+            benchmark_isolation_sample_rate=1.0,
+        )
+
+        with mock.patch.object(torch.cuda, "is_available", return_value=False), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._clear_cuda_cache_for_benchmark"
+        ) as clear_cuda_cache:
+            metrics = _benchmark_isolation_metrics(config, trial_number=0)
+
+        clear_cuda_cache.assert_not_called()
+        self.assertEqual(metrics["benchmark.isolation.applied"], 0.0)
+        self.assertEqual(metrics["benchmark.isolation.cache_clear"], 0.0)
+        self.assertEqual(metrics["benchmark.isolation.full_unload"], 0.0)
+        self.assertEqual(metrics["benchmark.isolation.cuda_available"], 0.0)
+        self.assertEqual(metrics["benchmark.isolation.warmup_ran"], 0.0)
+        self.assertEqual(metrics["benchmark.isolation.skipped_cpu_device"], 0.0)
+        self.assertEqual(metrics["benchmark.isolation.skipped_cuda_unavailable"], 1.0)
+
+        trial = QwenMultiObjectiveTrialResult(
+            trial_number=0,
+            candidate_id="trial-auto-cpu",
+            params={"depth_layer": 20},
+            benchmark_score=0.8,
+            latency_p95_seconds=0.25,
+            state="COMPLETE",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+            benchmark_isolation_mode=BENCHMARK_ISOLATION_CACHE_CLEAR,
+            benchmark_isolation_applied=False,
+            materialized=True,
+            metrics=metrics,
+        )
+        report = QwenMultiObjectiveReport(
+            run_id="isolation-auto-cpu-report",
+            study_name="isolation-auto-cpu-report",
+            directions=("maximize", "minimize"),
+            trial_count=1,
+            completed_count=1,
+            failed_count=0,
+            pareto_count=1,
+            unique_candidate_count=1,
+            duplicate_candidate_count=0,
+            duplicate_pruned_count=0,
+            pruned_count=0,
+            exhausted_search_space=False,
+            requested_duration_seconds=None,
+            effective_duration_gate=None,
+            stop_reason="trial_count_reached",
+            wall_clock_seconds=1.0,
+            materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+            finalist_top_k=1,
+            search_gpu_devices=(),
+            search_parallelism=1,
+            baseline_gpu_devices=(),
+            baseline_max_parallelism=1,
+            benchmark_gpu_devices=(),
+            benchmark_max_parallelism=1,
+            pareto_finalist_top_k=None,
+            kd_mode=KD_MODE_DISABLED,
+            kd_epochs=0,
+            pareto_retained_count=1,
+            pareto_skipped_count=0,
+            extra_quality_finalist_count=0,
+            latency_calibration_enabled=False,
+            latency_calibration_count=0,
+            benchmark_isolation_mode=BENCHMARK_ISOLATION_CACHE_CLEAR,
+            trials=(trial,),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            summary_metrics = _mlflow_summary_metrics(output_dir, report)
+            prometheus = _prometheus_metrics(output_dir, report)
+        params = _mlflow_summary_params(report)
+        self.assertEqual(summary_metrics["summary.benchmark_isolation_applied_count"], 0.0)
+        self.assertEqual(summary_metrics["summary.benchmark_isolation_cache_clear_count"], 0.0)
+        self.assertEqual(params["trial.0.benchmark_isolation_applied"], "false")
+        self.assertIn("slm_qwen_optimizer_benchmark_isolation_applied 0.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_benchmark_isolation_cache_clear 0.0", prometheus)
 
     def test_benchmark_isolation_report_and_mlflow_output(self):
         trial = QwenMultiObjectiveTrialResult(
@@ -11035,6 +11124,21 @@ class QwenBenchmarkIsolationTests(unittest.TestCase):
         self.assertEqual(params["benchmark.isolation_sample_rate"], "0.5")
         self.assertEqual(tags["slm.benchmark.isolation_mode"], BENCHMARK_ISOLATION_CACHE_CLEAR)
         self.assertEqual(tags["slm.benchmark.isolation_applied"], "true")
+
+    def test_architecture_doc_records_benchmark_isolation_controls(self):
+        doc_path = (
+            Path(__file__).resolve().parents[1]
+            / "docs"
+            / "architecture"
+            / "qwen-optimization-search-architecture.md"
+        )
+        doc = doc_path.read_text(encoding="utf-8")
+
+        self.assertIn("| 0.6 | 2026-06-18 | Issue #417 / PR #425 |", doc)
+        self.assertIn("Benchmark isolation controls", doc)
+        self.assertIn("SLM_QWEN_BENCHMARK_ISOLATION_MODE", doc)
+        self.assertIn("CPU-only", doc)
+        self.assertIn("benchmark.isolation.applied", doc)
 
 
 class QwenBaselineMetricsTests(unittest.TestCase):

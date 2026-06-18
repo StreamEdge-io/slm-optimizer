@@ -5460,13 +5460,18 @@ def _benchmark_isolation_metrics(
         "benchmark.isolation.cuda_available": 0.0,
         "benchmark.isolation.warmup_ran": 0.0,
         "benchmark.isolation.skipped_cpu_device": 0.0,
+        "benchmark.isolation.skipped_cuda_unavailable": 0.0,
         "benchmark.isolation.wall_clock_seconds": 0.0,
     }
     if not applied:
         return metrics
     if _benchmark_isolation_cuda_device(config) is None:
+        requested_device = str(config.device or "").strip().lower()
         metrics["benchmark.isolation.applied"] = 0.0
-        metrics["benchmark.isolation.skipped_cpu_device"] = 1.0
+        if requested_device == "cpu":
+            metrics["benchmark.isolation.skipped_cpu_device"] = 1.0
+        else:
+            metrics["benchmark.isolation.skipped_cuda_unavailable"] = 1.0
         return metrics
 
     started = time.monotonic()
@@ -5474,8 +5479,14 @@ def _benchmark_isolation_metrics(
         gc.collect()
         metrics["benchmark.isolation.full_unload"] = 1.0
     cuda_available, warmup_ran = _clear_cuda_cache_for_benchmark(config, warm_context=True)
-    metrics["benchmark.isolation.cache_clear"] = 1.0
     metrics["benchmark.isolation.cuda_available"] = 1.0 if cuda_available else 0.0
+    if not cuda_available:
+        metrics["benchmark.isolation.applied"] = 0.0
+        metrics["benchmark.isolation.full_unload"] = 0.0
+        metrics["benchmark.isolation.skipped_cuda_unavailable"] = 1.0
+        metrics["benchmark.isolation.wall_clock_seconds"] = round(time.monotonic() - started, 6)
+        return metrics
+    metrics["benchmark.isolation.cache_clear"] = 1.0
     metrics["benchmark.isolation.warmup_ran"] = 1.0 if warmup_ran else 0.0
     metrics["benchmark.isolation.wall_clock_seconds"] = round(time.monotonic() - started, 6)
     return metrics
@@ -5513,10 +5524,24 @@ def _benchmark_isolation_cuda_device(config: QwenMultiObjectiveConfig) -> str | 
     if device == "cpu":
         return None
     if device == "auto":
-        return "cuda"
+        return "cuda" if _benchmark_isolation_cuda_available() else None
     if device == "cuda" or device.startswith("cuda:"):
-        return device
+        return device if _benchmark_isolation_cuda_available() else None
     return None
+
+
+def _benchmark_isolation_cuda_available() -> bool:
+    try:
+        import torch
+    except ImportError:
+        return False
+    cuda = getattr(torch, "cuda", None)
+    if cuda is None:
+        return False
+    try:
+        return bool(cuda.is_available())
+    except Exception:
+        return False
 
 
 def _clear_cuda_cache_for_benchmark(
