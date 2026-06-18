@@ -80,6 +80,8 @@ class QwenRuntimeImageTests(unittest.TestCase):
         self.assertIn("Confirm prerequisites on toaster", runbook)
         self.assertIn("--verify-only", runbook)
         self.assertIn("K3S_QWEN_MULTI_OBJECTIVE_IMAGE_PULL_POLICY=IfNotPresent", runbook)
+        self.assertIn("SLM_QWEN_PARETO_FINALIST_TOP_K=1", runbook)
+        self.assertNotIn("SLM_QWEN_PARETO_FINALISTS=1", runbook)
         self.assertIn("Clean up duplicate or obsolete local image copies", runbook)
         self.assertIn("Current toaster validation on June 18, 2026", runbook)
 
