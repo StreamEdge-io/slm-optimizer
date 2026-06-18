@@ -120,6 +120,7 @@ verify_import_cmd=(
   --namespace "$containerd_namespace"
   run
   --rm
+  --net none
   --entrypoint python3
   "$image"
   -c 'import slm_optimizer; print("slm_optimizer import ok")'

@@ -97,6 +97,7 @@ class QwenRuntimeImageTests(unittest.TestCase):
         self.assertIn("SLM_QWEN_K3S_CTR_NO_SUDO", script)
         self.assertIn("missing required command", script)
         self.assertIn('ctr --address "$containerd_address" --namespace "$containerd_namespace"', script)
+        self.assertIn("--net none", script)
         self.assertNotIn("docker save", script)
         self.assertNotIn("docker build", script)
         self.assertNotIn("docker push", script)
