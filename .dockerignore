@@ -19,6 +19,8 @@ tinyBenchmarks.pkl
 # Local secrets and credentials must never be copied into validation images.
 .env
 .env.*
+.env*
+.envrc
 *.env
 *.pem
 *.key
