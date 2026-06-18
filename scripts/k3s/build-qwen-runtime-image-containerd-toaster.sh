@@ -141,13 +141,7 @@ require_command() {
   fi
 }
 
-verify_prereqs() {
-  require_command "$nerdctl_bin" \
-    "Install pinned nerdctl/BuildKit tooling on toaster or set SLM_QWEN_NERDCTL_BIN to its path."
-  if [[ "$nerdctl_use_sudo" == "1" ]]; then
-    require_command "$sudo_bin" \
-      "Install sudo or set SLM_QWEN_NERDCTL_USE_SUDO=0 and SLM_QWEN_K3S_CTR_NO_SUDO=1 when direct socket access is permitted."
-  fi
+verify_ctr_prereqs() {
   if [[ ! -S "$containerd_address" ]]; then
     printf 'containerd socket does not exist: %s\n' "$containerd_address" >&2
     printf 'Set SLM_QWEN_CONTAINERD_ADDRESS to the k3s containerd socket path.\n' >&2
@@ -158,6 +152,15 @@ verify_prereqs() {
     print_command "${image_list_cmd[@]}" >&2
     printf 'Grant passwordless access for k3s ctr image listing or set SLM_QWEN_K3S_CTR_NO_SUDO=1 if permitted.\n' >&2
     exit 1
+  fi
+}
+
+verify_build_prereqs() {
+  require_command "$nerdctl_bin" \
+    "Install pinned nerdctl/BuildKit tooling on toaster or set SLM_QWEN_NERDCTL_BIN to its path."
+  if [[ "$nerdctl_use_sudo" == "1" ]]; then
+    require_command "$sudo_bin" \
+      "Install sudo or set SLM_QWEN_NERDCTL_USE_SUDO=0 and SLM_QWEN_K3S_CTR_NO_SUDO=1 when direct socket access is permitted."
   fi
 }
 
@@ -175,12 +178,14 @@ if ((dry_run)); then
   exit 0
 fi
 
-verify_prereqs
+verify_ctr_prereqs
 
 if ((verify_only)); then
   "${image_list_cmd[@]}" | grep -F "$image"
   exit 0
 fi
+
+verify_build_prereqs
 
 "${build_cmd[@]}"
 

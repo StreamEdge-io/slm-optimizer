@@ -1,4 +1,7 @@
+import os
+import socket
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -121,6 +124,42 @@ class QwenRuntimeImageTests(unittest.TestCase):
         self.assertIn("--namespace k8s.io", result.stdout)
         self.assertIn(str(CONTAINERFILE), result.stdout)
         self.assertIn("vllm/vllm-openai:v0.21.0", result.stdout)
+
+    def test_containerd_verify_only_does_not_require_nerdctl(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_k3s = Path(tmpdir) / "k3s"
+            fake_socket = Path(tmpdir) / "containerd.sock"
+            containerd_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            containerd_socket.bind(str(fake_socket))
+            fake_k3s.write_text(
+                "#!/usr/bin/env bash\n"
+                "printf 'slm-optimizer:test application/vnd.oci.image.manifest.v1+json sha256:test 1 MiB linux/amd64 -\\n'\n",
+                encoding="utf-8",
+            )
+            fake_k3s.chmod(0o755)
+
+            env = os.environ.copy()
+            env.update(
+                {
+                    "SLM_QWEN_RUNTIME_IMAGE": "slm-optimizer:test",
+                    "SLM_QWEN_CONTAINERD_ADDRESS": str(fake_socket),
+                    "SLM_QWEN_K3S_BIN": str(fake_k3s),
+                    "SLM_QWEN_K3S_CTR_NO_SUDO": "1",
+                    "SLM_QWEN_NERDCTL_BIN": str(Path(tmpdir) / "missing-nerdctl"),
+                }
+            )
+            try:
+                result = subprocess.run(
+                    [str(CONTAINERD_BUILD_SCRIPT), "--verify-only"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+            finally:
+                containerd_socket.close()
+
+        self.assertIn("slm-optimizer:test", result.stdout)
 
 
 if __name__ == "__main__":
