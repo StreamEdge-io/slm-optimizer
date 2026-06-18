@@ -9926,6 +9926,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--benchmark-isolation-mode",
+        type=_parse_benchmark_isolation_mode,
         choices=BENCHMARK_ISOLATION_MODES,
         default=_parse_benchmark_isolation_mode(
             os.environ.get("SLM_QWEN_BENCHMARK_ISOLATION_MODE", BENCHMARK_ISOLATION_NONE)

@@ -6225,6 +6225,36 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         config = run_mock.call_args.args[0]
         self.assertEqual(config.materialization_policy, MATERIALIZATION_POLICY_PER_TRIAL)
 
+    def test_cli_benchmark_isolation_mode_alias_is_normalized(self):
+        with mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(
+                [
+                    "--run-id",
+                    "isolation-cli-alias",
+                    "--deterministic-smoke",
+                    "--benchmark-isolation-mode",
+                    "cache-clear",
+                ]
+            )
+
+        self.assertEqual(exit_code, 0)
+        config = run_mock.call_args.args[0]
+        self.assertEqual(config.benchmark_isolation_mode, BENCHMARK_ISOLATION_CACHE_CLEAR)
+        self.assertEqual(_run_parameters(config)["benchmark_isolation_mode"], BENCHMARK_ISOLATION_CACHE_CLEAR)
+
+    def test_cli_benchmark_isolation_mode_env_alias_is_normalized(self):
+        with mock.patch.dict("os.environ", {"SLM_QWEN_BENCHMARK_ISOLATION_MODE": "FULL_UNLOAD"}), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization"
+        ) as run_mock:
+            run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
+            exit_code = main(["--run-id", "isolation-env-alias", "--deterministic-smoke"])
+
+        self.assertEqual(exit_code, 0)
+        config = run_mock.call_args.args[0]
+        self.assertEqual(config.benchmark_isolation_mode, BENCHMARK_ISOLATION_FULL_UNLOAD)
+        self.assertEqual(_run_parameters(config)["benchmark_isolation_mode"], BENCHMARK_ISOLATION_FULL_UNLOAD)
+
     def test_cli_fail_hard_on_candidate_failures_defaults_from_environment(self):
         with mock.patch.dict("os.environ", {"SLM_QWEN_FAIL_HARD_ON_CANDIDATE_FAILURES": "1"}), mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization"
