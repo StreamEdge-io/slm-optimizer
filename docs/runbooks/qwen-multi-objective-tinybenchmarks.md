@@ -77,6 +77,80 @@ The containerd-native helper defaults to the `vllm/vllm-openai:v0.21.0` base ima
 
 The older `scripts/k3s/build-qwen-runtime-image-toaster.sh` Docker build helper remains available only as an explicit fallback when containerd-native tooling is unavailable. The Docker transfer path that uses `docker save ... | k3s ctr images import -` is deprecated for the large toaster Qwen runtime image because it has hung on the vLLM/optimizer image layer chain. To intentionally use the fallback, set `SLM_QWEN_ALLOW_DEPRECATED_DOCKER_IMAGE_BUILD=1` or pass `--allow-deprecated-docker-build`, and record why the containerd-native path could not be used.
 
+### Containerd-native image lifecycle
+
+Use this checklist when a toaster job needs a fresh Qwen runtime image.
+
+1. Confirm prerequisites on toaster:
+
+```bash
+ssh streamedge@toaster 'command -v nerdctl && command -v buildctl'
+ssh streamedge@toaster 'sudo -n buildctl debug workers >/dev/null'
+ssh streamedge@toaster 'test -S /run/k3s/containerd/containerd.sock'
+ssh streamedge@toaster 'sudo -n /usr/local/bin/k3s ctr --address /run/k3s/containerd/containerd.sock --namespace k8s.io images ls | head -3'
+```
+
+`nerdctl` with BuildKit support must be installed and able to target `/run/k3s/containerd/containerd.sock` in namespace `k8s.io`. `buildctl debug workers` must reach a running BuildKit daemon; checking only that `buildctl` or `buildkitd` exists is not enough. The k3s image-listing command must work without an interactive password and with the same containerd address/namespace so automation can verify the image after build. If these checks fail, fix the host tooling, BuildKit service, or sudoers entry before starting a long job.
+
+2. Dry-run the tracked build command:
+
+```bash
+IMAGE="slm-optimizer:qwen-runtime-$(git rev-parse --short=12 HEAD)-$(date -u +%Y%m%dT%H%M%SZ)"
+SLM_QWEN_RUNTIME_IMAGE="$IMAGE" scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh --dry-run
+```
+
+3. Build directly into k3s containerd:
+
+```bash
+SLM_QWEN_RUNTIME_IMAGE="$IMAGE" scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh
+```
+
+Record the exact image reference and image ID or digest printed by the containerd image listing. The build helper verifies `import slm_optimizer` by running the image through `nerdctl` unless `SLM_QWEN_RUNTIME_VERIFY=0` is set for a deliberate diagnostic run.
+
+4. Verify k3s can see the image:
+
+```bash
+sudo -n /usr/local/bin/k3s ctr --address /run/k3s/containerd/containerd.sock --namespace k8s.io images ls | rg "$IMAGE"
+SLM_QWEN_RUNTIME_IMAGE="$IMAGE" scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh --verify-only
+```
+
+5. Launch a short smoke job with the verified image:
+
+```bash
+RUN_ID="qwen-containerd-image-smoke-$(date -u +%Y%m%dT%H%M%SZ)"
+
+K3S_QWEN_MULTI_OBJECTIVE_IMAGE="$IMAGE" \
+K3S_QWEN_MULTI_OBJECTIVE_IMAGE_PULL_POLICY=IfNotPresent \
+SLM_QWEN_MULTI_RUN_ID="$RUN_ID" \
+SLM_QWEN_MULTI_TRIALS=1 \
+SLM_QWEN_FINALIST_TOP_K=1 \
+SLM_QWEN_PARETO_FINALIST_TOP_K=1 \
+SLM_QWEN_LATENCY_CALIBRATION_COUNT=1 \
+scripts/k3s/run-qwen-multi-objective-job-toaster.sh
+```
+
+For validation notes, record the image reference, image ID or digest, build command, rendered Job name, pod name, pod completion status, and the output report path.
+
+6. Clean up duplicate or obsolete local image copies after validation:
+
+```bash
+docker image ls 'slm-optimizer*'
+sudo -n /usr/local/bin/k3s ctr --address /run/k3s/containerd/containerd.sock --namespace k8s.io images ls | rg 'slm-optimizer'
+# Remove only obsolete images after confirming no active Job references them.
+sudo -n /usr/local/bin/k3s ctr --address /run/k3s/containerd/containerd.sock --namespace k8s.io images rm "$IMAGE"
+```
+
+Do not remove the image for an active or restartable Job. Keep the exact image tag in the run report so cleanup decisions are traceable.
+
+7. Fallback policy:
+
+- Prefer fixing containerd-native prerequisites over using Docker fallback.
+- Use `scripts/k3s/build-qwen-runtime-image-toaster.sh` only when containerd-native tooling is unavailable and the user explicitly accepts the fallback.
+- Set `SLM_QWEN_ALLOW_DEPRECATED_DOCKER_IMAGE_BUILD=1` or pass `--allow-deprecated-docker-build` for the fallback helper.
+- Do not start or push a local registry for large GPU images without explicit user approval because it creates another copy of CUDA/vLLM layers.
+
+Current toaster validation on June 18, 2026: `sudo -n /usr/local/bin/k3s ctr --address /run/k3s/containerd/containerd.sock --namespace k8s.io images ls` works, but `nerdctl`, `buildctl`, and `buildkitd` are not installed on toaster. The documented build and smoke job steps cannot complete until that builder prerequisite is installed.
+
 Before launching the Job, run the MLflow stack deploy path from 12.11 so the MinIO-only client Secret is synced into the training namespace:
 
 ```bash

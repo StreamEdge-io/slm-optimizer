@@ -102,6 +102,18 @@ class QwenRuntimeImageTests(unittest.TestCase):
         self.assertIn("scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh", runbook)
         self.assertIn("infra/images/slm-optimizer-qwen-runtime.Containerfile", runbook)
         self.assertIn("--address /run/k3s/containerd/containerd.sock --namespace k8s.io images ls", runbook)
+        self.assertIn("--address /run/k3s/containerd/containerd.sock --namespace k8s.io images rm", runbook)
+        self.assertNotIn("k3s ctr images ls | rg \"$IMAGE\"", runbook)
+        self.assertIn("### Containerd-native image lifecycle", runbook)
+        self.assertIn("Confirm prerequisites on toaster", runbook)
+        self.assertIn("sudo -n buildctl debug workers", runbook)
+        self.assertIn("BuildKit daemon", runbook)
+        self.assertIn("--verify-only", runbook)
+        self.assertIn("K3S_QWEN_MULTI_OBJECTIVE_IMAGE_PULL_POLICY=IfNotPresent", runbook)
+        self.assertIn("SLM_QWEN_PARETO_FINALIST_TOP_K=1", runbook)
+        self.assertNotIn("SLM_QWEN_PARETO_FINALISTS=1", runbook)
+        self.assertIn("Clean up duplicate or obsolete local image copies", runbook)
+        self.assertIn("Current toaster validation on June 18, 2026", runbook)
 
     def test_quality_search_runbook_builds_static_manifest_image_tag(self):
         runbook = QUALITY_SEARCH_RUNBOOK.read_text(encoding="utf-8")
