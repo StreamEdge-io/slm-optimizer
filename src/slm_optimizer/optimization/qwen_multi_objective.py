@@ -5461,6 +5461,7 @@ def _benchmark_isolation_metrics(
         "benchmark.isolation.warmup_ran": 0.0,
         "benchmark.isolation.skipped_cpu_device": 0.0,
         "benchmark.isolation.skipped_cuda_unavailable": 0.0,
+        "benchmark.isolation.cleanup_failed": 0.0,
         "benchmark.isolation.wall_clock_seconds": 0.0,
     }
     if not applied:
@@ -5483,6 +5484,7 @@ def _benchmark_isolation_metrics(
     if not cuda_available:
         metrics["benchmark.isolation.applied"] = 0.0
         metrics["benchmark.isolation.full_unload"] = 0.0
+        metrics["benchmark.isolation.cleanup_failed"] = 1.0
         metrics["benchmark.isolation.skipped_cuda_unavailable"] = 1.0
         metrics["benchmark.isolation.wall_clock_seconds"] = round(time.monotonic() - started, 6)
         return metrics
@@ -5581,7 +5583,7 @@ def _clear_cuda_cache_for_benchmark(
                     warmup_ran = False
             cuda.empty_cache()
     except Exception:
-        return True, warmup_ran
+        return False, warmup_ran
     return True, warmup_ran
 
 

@@ -10958,6 +10958,7 @@ class QwenBenchmarkIsolationTests(unittest.TestCase):
         self.assertEqual(metrics["benchmark.isolation.warmup_ran"], 0.0)
         self.assertEqual(metrics["benchmark.isolation.skipped_cpu_device"], 0.0)
         self.assertEqual(metrics["benchmark.isolation.skipped_cuda_unavailable"], 1.0)
+        self.assertEqual(metrics["benchmark.isolation.cleanup_failed"], 0.0)
 
         trial = QwenMultiObjectiveTrialResult(
             trial_number=0,
@@ -11019,6 +11020,31 @@ class QwenBenchmarkIsolationTests(unittest.TestCase):
         self.assertEqual(params["trial.0.benchmark_isolation_applied"], "false")
         self.assertIn("slm_qwen_optimizer_benchmark_isolation_applied 0.0", prometheus)
         self.assertIn("slm_qwen_optimizer_benchmark_isolation_cache_clear 0.0", prometheus)
+
+    def test_cuda_cleanup_exception_clears_applied_isolation_metrics(self):
+        config = QwenMultiObjectiveConfig(
+            run_id="isolation-cuda-cleanup-failure",
+            device="cuda",
+            benchmark_isolation_mode=BENCHMARK_ISOLATION_FULL_UNLOAD,
+            benchmark_isolation_interval_trials=1,
+            benchmark_isolation_sample_rate=1.0,
+        )
+
+        with mock.patch.object(torch.cuda, "is_available", return_value=True), mock.patch.object(
+            torch.cuda,
+            "device",
+            side_effect=RuntimeError("cuda context failed"),
+        ):
+            metrics = _benchmark_isolation_metrics(config, trial_number=0)
+
+        self.assertEqual(metrics["benchmark.isolation.applied"], 0.0)
+        self.assertEqual(metrics["benchmark.isolation.cache_clear"], 0.0)
+        self.assertEqual(metrics["benchmark.isolation.full_unload"], 0.0)
+        self.assertEqual(metrics["benchmark.isolation.cuda_available"], 0.0)
+        self.assertEqual(metrics["benchmark.isolation.warmup_ran"], 0.0)
+        self.assertEqual(metrics["benchmark.isolation.skipped_cpu_device"], 0.0)
+        self.assertEqual(metrics["benchmark.isolation.skipped_cuda_unavailable"], 1.0)
+        self.assertEqual(metrics["benchmark.isolation.cleanup_failed"], 1.0)
 
     def test_benchmark_isolation_report_and_mlflow_output(self):
         trial = QwenMultiObjectiveTrialResult(
