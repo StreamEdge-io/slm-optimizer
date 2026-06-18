@@ -64,4 +64,10 @@ The manifest uses:
 - resource limit `nvidia.com/gpu: 1`
 - in-cluster MLflow service URL `http://mlflow.mlflow.svc.cluster.local:5000`
 
-The manifest expects an image named `slm-optimizer:local` that contains this repository plus the needed optional dependencies. Build the tracked Qwen runtime image directly into k3s containerd with `scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh`; the image recipe lives at `infra/images/slm-optimizer-qwen-runtime.Containerfile` and defaults to the vLLM runtime base plus `.[nas,tracking,benchmarks]`. Use the older Docker build helper only as an explicit fallback when containerd-native tooling is unavailable, and opt in with `SLM_QWEN_ALLOW_DEPRECATED_DOCKER_IMAGE_BUILD=1` or `--allow-deprecated-docker-build`.
+The static manifest expects an image named `slm-optimizer:local` that contains this repository plus the needed optional dependencies. Build that exact tag for this manifest, or update the manifest before applying it:
+
+```bash
+SLM_QWEN_RUNTIME_IMAGE=slm-optimizer:local scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh
+```
+
+The image recipe lives at `infra/images/slm-optimizer-qwen-runtime.Containerfile` and defaults to the vLLM runtime base plus `.[nas,tracking,benchmarks]`. The multi-objective launcher supports immutable image tags through `K3S_QWEN_MULTI_OBJECTIVE_IMAGE`, but this static quality-search manifest does not consume the runtime helper's default immutable tag automatically. Use the older Docker build helper only as an explicit fallback when containerd-native tooling is unavailable, and opt in with `SLM_QWEN_ALLOW_DEPRECATED_DOCKER_IMAGE_BUILD=1` or `--allow-deprecated-docker-build`.

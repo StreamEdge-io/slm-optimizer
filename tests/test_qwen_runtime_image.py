@@ -9,6 +9,7 @@ CONTAINERFILE = REPO_ROOT / "infra/images/slm-optimizer-qwen-runtime.Containerfi
 BUILD_SCRIPT = REPO_ROOT / "scripts/k3s/build-qwen-runtime-image-toaster.sh"
 CONTAINERD_BUILD_SCRIPT = REPO_ROOT / "scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh"
 RUNBOOK = REPO_ROOT / "docs/runbooks/qwen-multi-objective-tinybenchmarks.md"
+QUALITY_SEARCH_RUNBOOK = REPO_ROOT / "docs/runbooks/qwen-quality-search.md"
 
 
 class QwenRuntimeImageTests(unittest.TestCase):
@@ -82,6 +83,12 @@ class QwenRuntimeImageTests(unittest.TestCase):
         self.assertIn("Clean up duplicate or obsolete local image copies", runbook)
         self.assertIn("Current toaster validation on June 18, 2026", runbook)
 
+    def test_quality_search_runbook_builds_static_manifest_image_tag(self):
+        runbook = QUALITY_SEARCH_RUNBOOK.read_text(encoding="utf-8")
+
+        self.assertIn("SLM_QWEN_RUNTIME_IMAGE=slm-optimizer:local", runbook)
+        self.assertIn("static quality-search manifest", runbook)
+
     def test_containerd_build_script_uses_nerdctl_and_avoids_docker_transfer(self):
         script = CONTAINERD_BUILD_SCRIPT.read_text(encoding="utf-8")
 
@@ -93,7 +100,7 @@ class QwenRuntimeImageTests(unittest.TestCase):
         self.assertIn("nerdctl", script)
         self.assertIn("SLM_QWEN_K3S_CTR_NO_SUDO", script)
         self.assertIn("missing required command", script)
-        self.assertIn("k3s ctr", script)
+        self.assertIn('ctr --address "$containerd_address" --namespace "$containerd_namespace"', script)
         self.assertNotIn("docker save", script)
         self.assertNotIn("docker build", script)
         self.assertNotIn("docker push", script)
