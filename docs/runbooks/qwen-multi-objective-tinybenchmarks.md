@@ -58,9 +58,9 @@ For compatibility testing of the original per-trial path, set:
 
 Use the k3s Job launcher for toaster soak validation. This path runs the optimizer inside a pod with `runtimeClassName: nvidia`, requests `nvidia.com/gpu`, uses in-cluster MLflow/MinIO services, and reads MinIO keys from the namespace-local `Secret/slm-training/mlflow-stack-secrets`.
 
-### Tracked runtime image build
+### Preferred containerd-native runtime image build
 
-The toaster validation image is built from the tracked runtime recipe in `infra/images/slm-optimizer-qwen-runtime.Containerfile`. Use `scripts/k3s/build-qwen-runtime-image-toaster.sh` so the tag, base image, install extras, and import smoke check are consistent across Qwen validation jobs.
+The toaster validation image is built from the tracked runtime recipe in `infra/images/slm-optimizer-qwen-runtime.Containerfile`. Prefer `scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh` so the image is built directly into the k3s containerd image store and the large CUDA/vLLM layers do not need Docker tar export or local registry duplication.
 
 Use an immutable tag. Do not use `latest`.
 
@@ -69,14 +69,13 @@ SHORT_SHA="$(git rev-parse --short=12 HEAD)"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 IMAGE="slm-optimizer:qwen-runtime-${SHORT_SHA}-${STAMP}"
 
-SLM_QWEN_RUNTIME_IMAGE="$IMAGE" scripts/k3s/build-qwen-runtime-image-toaster.sh
-docker save "$IMAGE" | sudo k3s ctr images import -
+SLM_QWEN_RUNTIME_IMAGE="$IMAGE" scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh
 sudo k3s ctr images ls | rg "$IMAGE"
 ```
 
-The build helper defaults to the `vllm/vllm-openai:v0.21.0` base image, installs `.[nas,tracking,benchmarks]`, sets `PYTHONPATH=/workspace/slm-optimizer/src`, and verifies `import slm_optimizer` inside the built image. Override `SLM_QWEN_RUNTIME_IMAGE`, `SLM_QWEN_RUNTIME_BASE_IMAGE`, or `SLM_QWEN_RUNTIME_INSTALL_EXTRAS` only when intentionally validating a different runtime contract.
+The containerd-native helper defaults to the `vllm/vllm-openai:v0.21.0` base image, installs `.[nas,tracking,benchmarks]`, sets `PYTHONPATH=/workspace/slm-optimizer/src`, targets `/run/k3s/containerd/containerd.sock` in namespace `k8s.io`, and verifies `import slm_optimizer` inside the built image. Override `SLM_QWEN_RUNTIME_IMAGE`, `SLM_QWEN_RUNTIME_BASE_IMAGE`, `SLM_QWEN_RUNTIME_INSTALL_EXTRAS`, `SLM_QWEN_CONTAINERD_ADDRESS`, or `SLM_QWEN_CONTAINERD_NAMESPACE` only when intentionally validating a different runtime contract.
 
-Issue #426 tracks the follow-on containerd-native build path that avoids Docker tar export entirely.
+The older `scripts/k3s/build-qwen-runtime-image-toaster.sh` Docker build helper remains available only as a fallback when containerd-native tooling is unavailable. The Docker transfer path that uses `docker save ... | k3s ctr images import -` is deprecated for the large toaster Qwen runtime image because it has hung on the vLLM/optimizer image layer chain.
 
 Before launching the Job, run the MLflow stack deploy path from 12.11 so the MinIO-only client Secret is synced into the training namespace:
 

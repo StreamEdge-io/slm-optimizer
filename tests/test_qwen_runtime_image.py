@@ -6,6 +6,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONTAINERFILE = REPO_ROOT / "infra/images/slm-optimizer-qwen-runtime.Containerfile"
 BUILD_SCRIPT = REPO_ROOT / "scripts/k3s/build-qwen-runtime-image-toaster.sh"
+CONTAINERD_BUILD_SCRIPT = REPO_ROOT / "scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh"
 RUNBOOK = REPO_ROOT / "docs/runbooks/qwen-multi-objective-tinybenchmarks.md"
 
 
@@ -52,7 +53,39 @@ class QwenRuntimeImageTests(unittest.TestCase):
         runbook = RUNBOOK.read_text(encoding="utf-8")
 
         self.assertIn("scripts/k3s/build-qwen-runtime-image-toaster.sh", runbook)
+        self.assertIn("scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh", runbook)
         self.assertIn("infra/images/slm-optimizer-qwen-runtime.Containerfile", runbook)
+
+    def test_containerd_build_script_uses_nerdctl_and_avoids_docker_transfer(self):
+        script = CONTAINERD_BUILD_SCRIPT.read_text(encoding="utf-8")
+
+        self.assertIn("SLM_QWEN_CONTAINERD_ADDRESS", script)
+        self.assertIn("/run/k3s/containerd/containerd.sock", script)
+        self.assertIn("SLM_QWEN_CONTAINERD_NAMESPACE", script)
+        self.assertIn("k8s.io", script)
+        self.assertIn("SLM_QWEN_NERDCTL_BIN", script)
+        self.assertIn("nerdctl", script)
+        self.assertIn("SLM_QWEN_K3S_CTR_NO_SUDO", script)
+        self.assertIn("missing required command", script)
+        self.assertIn("k3s ctr", script)
+        self.assertNotIn("docker save", script)
+        self.assertNotIn("docker build", script)
+        self.assertNotIn("docker push", script)
+
+    def test_containerd_build_script_shell_syntax_and_dry_run(self):
+        subprocess.run(["bash", "-n", str(CONTAINERD_BUILD_SCRIPT)], check=True)
+        result = subprocess.run(
+            [str(CONTAINERD_BUILD_SCRIPT), "--dry-run"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+        self.assertIn("nerdctl", result.stdout)
+        self.assertIn("--address /run/k3s/containerd/containerd.sock", result.stdout)
+        self.assertIn("--namespace k8s.io", result.stdout)
+        self.assertIn(str(CONTAINERFILE), result.stdout)
+        self.assertIn("vllm/vllm-openai:v0.21.0", result.stdout)
 
 
 if __name__ == "__main__":
