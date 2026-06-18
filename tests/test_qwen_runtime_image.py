@@ -97,6 +97,7 @@ class QwenRuntimeImageTests(unittest.TestCase):
         self.assertIn("scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh", runbook)
         self.assertIn("infra/images/slm-optimizer-qwen-runtime.Containerfile", runbook)
         self.assertIn("--address /run/k3s/containerd/containerd.sock --namespace k8s.io images ls", runbook)
+        self.assertIn("--address /run/k3s/containerd/containerd.sock --namespace k8s.io images rm", runbook)
         self.assertNotIn("k3s ctr images ls | rg \"$IMAGE\"", runbook)
         self.assertIn("### Containerd-native image lifecycle", runbook)
         self.assertIn("Confirm prerequisites on toaster", runbook)

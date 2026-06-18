@@ -137,7 +137,7 @@ For validation notes, record the image reference, image ID or digest, build comm
 docker image ls 'slm-optimizer*'
 sudo -n /usr/local/bin/k3s ctr --address /run/k3s/containerd/containerd.sock --namespace k8s.io images ls | rg 'slm-optimizer'
 # Remove only obsolete images after confirming no active Job references them.
-sudo -n /usr/local/bin/k3s ctr images rm "$IMAGE"
+sudo -n /usr/local/bin/k3s ctr --address /run/k3s/containerd/containerd.sock --namespace k8s.io images rm "$IMAGE"
 ```
 
 Do not remove the image for an active or restartable Job. Keep the exact image tag in the run report so cleanup decisions are traceable.
