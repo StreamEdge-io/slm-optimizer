@@ -110,7 +110,7 @@ Record the exact image reference and image ID or digest printed by the container
 4. Verify k3s can see the image:
 
 ```bash
-sudo -n /usr/local/bin/k3s ctr images ls | rg "$IMAGE"
+sudo -n /usr/local/bin/k3s ctr --address /run/k3s/containerd/containerd.sock --namespace k8s.io images ls | rg "$IMAGE"
 SLM_QWEN_RUNTIME_IMAGE="$IMAGE" scripts/k3s/build-qwen-runtime-image-containerd-toaster.sh --verify-only
 ```
 
@@ -135,7 +135,7 @@ For validation notes, record the image reference, image ID or digest, build comm
 
 ```bash
 docker image ls 'slm-optimizer*'
-sudo -n /usr/local/bin/k3s ctr images ls | rg 'slm-optimizer'
+sudo -n /usr/local/bin/k3s ctr --address /run/k3s/containerd/containerd.sock --namespace k8s.io images ls | rg 'slm-optimizer'
 # Remove only obsolete images after confirming no active Job references them.
 sudo -n /usr/local/bin/k3s ctr images rm "$IMAGE"
 ```
@@ -149,7 +149,7 @@ Do not remove the image for an active or restartable Job. Keep the exact image t
 - Set `SLM_QWEN_ALLOW_DEPRECATED_DOCKER_IMAGE_BUILD=1` or pass `--allow-deprecated-docker-build` for the fallback helper.
 - Do not start or push a local registry for large GPU images without explicit user approval because it creates another copy of CUDA/vLLM layers.
 
-Current toaster validation on June 18, 2026: `sudo -n /usr/local/bin/k3s ctr images ls` works, but `nerdctl`, `buildctl`, and `buildkitd` are not installed on toaster. The documented build and smoke job steps cannot complete until that builder prerequisite is installed.
+Current toaster validation on June 18, 2026: `sudo -n /usr/local/bin/k3s ctr --address /run/k3s/containerd/containerd.sock --namespace k8s.io images ls` works, but `nerdctl`, `buildctl`, and `buildkitd` are not installed on toaster. The documented build and smoke job steps cannot complete until that builder prerequisite is installed.
 
 Before launching the Job, run the MLflow stack deploy path from 12.11 so the MinIO-only client Secret is synced into the training namespace:
 
