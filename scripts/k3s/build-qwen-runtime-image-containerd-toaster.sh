@@ -164,6 +164,10 @@ verify_build_prereqs() {
   fi
 }
 
+list_exact_image_ref() {
+  "${image_list_cmd[@]}" | awk -v image="$image" '$1 == image { print; found = 1 } END { exit(found ? 0 : 1) }'
+}
+
 printf 'Building Qwen runtime image directly into k3s containerd:\n'
 printf '  image: %s\n' "$image"
 printf '  containerfile: %s\n' "$containerfile"
@@ -181,7 +185,7 @@ fi
 verify_ctr_prereqs
 
 if ((verify_only)); then
-  "${image_list_cmd[@]}" | grep -F "$image"
+  list_exact_image_ref
   exit 0
 fi
 
@@ -190,7 +194,7 @@ verify_build_prereqs
 "${build_cmd[@]}"
 
 printf 'containerd image listing:\n'
-"${image_list_cmd[@]}" | grep -F "$image"
+list_exact_image_ref
 
 if [[ "$verify_image" == "1" ]]; then
   printf 'containerd image import verification command:'
