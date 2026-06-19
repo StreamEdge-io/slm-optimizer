@@ -3353,6 +3353,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                         replace(
                             result,
                             latency_p95_seconds=0.2,
+                            benchmark_contract={"prompt_hash": "deferred-prompt-hash"},
                             metrics={
                                 **result.metrics,
                                 "per_trial.deployment_benchmark.completed": 1.0,
@@ -3403,6 +3404,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertFalse(failed.finalist_candidate)
         self.assertTrue(retained.pareto_candidate)
         self.assertTrue(retained.finalist_candidate)
+        self.assertEqual(retained.benchmark_contract["prompt_hash"], "deferred-prompt-hash")
 
     def test_per_trial_uses_reserved_benchmark_prompts_for_search_and_deployment_benchmarks(self):
         params = {
@@ -4757,6 +4759,16 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertNotEqual(
             _objective_config_hash(base),
             _objective_config_hash(replace(base, per_trial_tinybenchmarks_enabled=True)),
+        )
+        self.assertNotEqual(
+            _objective_config_hash(base),
+            _objective_config_hash(
+                replace(base, per_trial_deployment_benchmark_mode=PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_INLINE)
+            ),
+        )
+        self.assertNotEqual(
+            _objective_config_hash(base),
+            _objective_config_hash(replace(base, deferred_benchmark_objective_latency_source="placeholder")),
         )
 
     def test_optuna_quality_saturated_signature_includes_baseline_quality_scale(self):

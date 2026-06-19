@@ -1731,6 +1731,10 @@ def _objective_config_payload(
             {
                 "per_trial_kd_enabled": bool(config.per_trial_kd_enabled),
                 "per_trial_tinybenchmarks_enabled": bool(config.per_trial_tinybenchmarks_enabled),
+                "per_trial_deployment_benchmark_mode": config.per_trial_deployment_benchmark_mode,
+                "deferred_benchmark_objective_latency_source": (
+                    config.deferred_benchmark_objective_latency_source
+                ),
             }
         )
     if config.objective_priority_mode == OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY:
@@ -2821,6 +2825,7 @@ def _rank_trials(
             mlflow_run_id=getattr(result, "mlflow_run_id", None),
             recipe=result.recipe,
             metrics=result.metrics,
+            benchmark_contract=result.benchmark_contract,
             failure_modes=result.failure_modes,
             failure_details=result.failure_details,
             architecture_hash=result.architecture_hash,
