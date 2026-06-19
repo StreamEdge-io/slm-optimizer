@@ -129,6 +129,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _rank_trials,
     _record_qwen_recipe,
     _with_objective_scores,
+    _with_multi_objective_heldout_prompts,
     _resolve_replay_source_report,
     _ReplaySourceReport,
     _replay_source_output_dir,
@@ -4776,9 +4777,11 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         materialization_source_output_dirs = []
         materialization_objective_configs = []
+        materialization_benchmark_prompts = []
 
         def fake_materialize(config, ranked, tinybenchmarks_runner, baseline_metrics, source_output_dir=None):
             materialization_source_output_dirs.append(source_output_dir)
+            materialization_benchmark_prompts.append(config.benchmark_prompts)
             materialization_objective_configs.append(
                 (
                     config.objective_priority_mode,
@@ -4838,6 +4841,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(params["objective_quality_weight"], "1.25")
         self.assertEqual(params["objective_latency_weight"], "2.0")
         self.assertEqual(materialization_source_output_dirs, [source_dir])
+        self.assertEqual(materialization_benchmark_prompts, [("multi objective heldout prompt",)])
         self.assertEqual(
             materialization_objective_configs,
             [(OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY, 0.85, 1.25, 2.0)],
@@ -10211,6 +10215,36 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     ),
                     tinybenchmarks_runner=mock.MagicMock(),
                 )
+
+    def test_tinybenchmarks_prompt_source_clears_stale_heldout_prompt_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stale_prompt_file = root / "stale-heldout.txt"
+            stale_prompt_file.write_text("stale file prompt\n", encoding="utf-8")
+            split_source = root / "tinybench-prompts.json"
+            split_source.write_text(
+                json.dumps(
+                    [
+                        {"dataset": "mmlu", "prompt": f"mmlu split prompt {index}"}
+                        for index in range(6)
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            resolved = _with_multi_objective_heldout_prompts(
+                QwenMultiObjectiveConfig(
+                    output_dir=root / "output",
+                    prompt_source="tinybenchmarks",
+                    heldout_prompt_file=stale_prompt_file,
+                    tinybenchmarks_split_datasets=("mmlu",),
+                    tinybenchmarks_split_source_file=split_source,
+                    tinybenchmarks_split_ratios={"quality_proxy": 0.34, "kd": 0.33, "benchmark": 0.33},
+                )
+            )
+
+        self.assertIsNone(resolved.heldout_prompt_file)
+        self.assertNotIn("stale file prompt", resolved.heldout_prompts)
+        self.assertTrue(all(prompt.startswith("mmlu split prompt") for prompt in resolved.heldout_prompts))
 
     def test_summary_mlflow_and_prometheus_metrics_include_lean_state(self):
         benchmark_contract = {

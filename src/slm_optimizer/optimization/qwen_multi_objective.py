@@ -1128,7 +1128,7 @@ def run_qwen_multi_objective_replay(
     *,
     tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport] = run_tinybenchmarks,
 ) -> QwenMultiObjectiveReport:
-    config = _config_with_normalized_benchmark_isolation_mode(config)
+    config = _with_multi_objective_heldout_prompts(_config_with_normalized_benchmark_isolation_mode(config))
     _validate_config(config)
     _validate_replay_config(replay_config)
     start = time.monotonic()
@@ -2561,6 +2561,7 @@ def _with_multi_objective_heldout_prompts(config: QwenMultiObjectiveConfig) -> Q
     return replace(
         config,
         heldout_prompts=resolved.quality_proxy_prompts,
+        heldout_prompt_file=config.heldout_prompt_file if config.prompt_source == PROMPT_SOURCE_PROMPT_FILE else None,
         kd_prompts=resolved.kd_prompts,
         benchmark_prompts=resolved.benchmark_prompts,
         heldout_prompt_metadata=metadata,
