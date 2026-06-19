@@ -11481,6 +11481,34 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "heldout_prompt_count": str(report.run_parameters.get("heldout_prompt_count", "")),
         "heldout_prompt_hash": str(report.run_parameters.get("heldout_prompt_hash", "")),
         "heldout_prompt_file": str(report.run_parameters.get("heldout_prompt_file", "")),
+        "prompt_source": str(report.run_parameters.get("prompt_source", "")),
+        "kd_prompt_file": str(report.run_parameters.get("kd_prompt_file", "")),
+        "kd_prompt_count": str(report.run_parameters.get("kd_prompt_count", "")),
+        "kd_prompt_hash": str(report.run_parameters.get("kd_prompt_hash", "")),
+        "benchmark_prompt_file": str(report.run_parameters.get("benchmark_prompt_file", "")),
+        "benchmark_prompt_count": str(report.run_parameters.get("benchmark_prompt_count", "")),
+        "benchmark_prompt_hash": str(report.run_parameters.get("benchmark_prompt_hash", "")),
+        "tinybenchmarks_split_datasets": _mlflow_param_value(
+            report.run_parameters.get("tinybenchmarks_split_datasets", ())
+        ),
+        "tinybenchmarks_split_dataset_weights": _mlflow_param_value(
+            report.run_parameters.get("tinybenchmarks_split_dataset_weights", {})
+        ),
+        "tinybenchmarks_split_ratios": _mlflow_param_value(
+            report.run_parameters.get("tinybenchmarks_split_ratios", {})
+        ),
+        "tinybenchmarks_split_seed": str(report.run_parameters.get("tinybenchmarks_split_seed", "")),
+        "tinybenchmarks_split_version": str(report.run_parameters.get("tinybenchmarks_split_version", "")),
+        "tinybenchmarks_split_source_file": str(report.run_parameters.get("tinybenchmarks_split_source_file", "")),
+        "tinybenchmarks_split_counts": _mlflow_param_value(
+            report.run_parameters.get("tinybenchmarks_split_counts", {})
+        ),
+        "tinybenchmarks_split_counts_by_dataset": _mlflow_param_value(
+            report.run_parameters.get("tinybenchmarks_split_counts_by_dataset", {})
+        ),
+        "tinybenchmarks_eligible_counts_by_dataset": _mlflow_param_value(
+            report.run_parameters.get("tinybenchmarks_eligible_counts_by_dataset", {})
+        ),
         "finalist_top_k": str(report.finalist_top_k),
         "finalist_selection_mode": report.finalist_selection_mode,
         "search_gpu_devices": ",".join(report.search_gpu_devices),

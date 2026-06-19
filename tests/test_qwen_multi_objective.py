@@ -10362,6 +10362,25 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "heldout_prompt_count": 2,
                 "heldout_prompt_hash": "heldout-hash",
                 "heldout_prompt_file": "/tmp/heldout.txt",
+                "prompt_source": "tinybenchmarks",
+                "kd_prompt_file": "",
+                "kd_prompt_count": 3,
+                "kd_prompt_hash": "kd-hash",
+                "benchmark_prompt_file": "",
+                "benchmark_prompt_count": 5,
+                "benchmark_prompt_hash": "benchmark-hash",
+                "tinybenchmarks_split_datasets": ["mmlu", "gsm8k"],
+                "tinybenchmarks_split_dataset_weights": {"mmlu": 0.7, "gsm8k": 0.3},
+                "tinybenchmarks_split_ratios": {"quality_proxy": 0.2, "kd": 0.3, "benchmark": 0.5},
+                "tinybenchmarks_split_seed": 1729,
+                "tinybenchmarks_split_version": "v1",
+                "tinybenchmarks_split_source_file": "/tmp/tinybench-prompts.json",
+                "tinybenchmarks_split_counts": {"quality_proxy": 2, "kd": 3, "benchmark": 5},
+                "tinybenchmarks_split_counts_by_dataset": {
+                    "mmlu": {"quality_proxy": 1, "kd": 2, "benchmark": 4},
+                    "gsm8k": {"quality_proxy": 1, "kd": 1, "benchmark": 1},
+                },
+                "tinybenchmarks_eligible_counts_by_dataset": {"mmlu": 10, "gsm8k": 4},
             },
             trials=(trial,),
         )
@@ -10422,6 +10441,26 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(params["heldout_prompt_count"], "2")
         self.assertEqual(params["heldout_prompt_hash"], "heldout-hash")
         self.assertEqual(params["heldout_prompt_file"], "/tmp/heldout.txt")
+        self.assertEqual(params["prompt_source"], "tinybenchmarks")
+        self.assertEqual(params["kd_prompt_count"], "3")
+        self.assertEqual(params["kd_prompt_hash"], "kd-hash")
+        self.assertEqual(params["benchmark_prompt_count"], "5")
+        self.assertEqual(params["benchmark_prompt_hash"], "benchmark-hash")
+        self.assertEqual(params["tinybenchmarks_split_datasets"], '["mmlu","gsm8k"]')
+        self.assertEqual(params["tinybenchmarks_split_dataset_weights"], '{"gsm8k":0.3,"mmlu":0.7}')
+        self.assertEqual(
+            params["tinybenchmarks_split_ratios"],
+            '{"benchmark":0.5,"kd":0.3,"quality_proxy":0.2}',
+        )
+        self.assertEqual(params["tinybenchmarks_split_seed"], "1729")
+        self.assertEqual(params["tinybenchmarks_split_version"], "v1")
+        self.assertEqual(params["tinybenchmarks_split_source_file"], "/tmp/tinybench-prompts.json")
+        self.assertEqual(params["tinybenchmarks_split_counts"], '{"benchmark":5,"kd":3,"quality_proxy":2}')
+        self.assertEqual(
+            params["tinybenchmarks_split_counts_by_dataset"],
+            '{"gsm8k":{"benchmark":1,"kd":1,"quality_proxy":1},"mmlu":{"benchmark":4,"kd":2,"quality_proxy":1}}',
+        )
+        self.assertEqual(params["tinybenchmarks_eligible_counts_by_dataset"], '{"gsm8k":4,"mmlu":10}')
         self.assertEqual(params["trial.0.benchmark_contract_prompt_hash"], "abc123")
         self.assertEqual(params["benchmark_equivalence.equivalent"], "true")
         self.assertEqual(params["pareto_finalist_top_k"], "1")
