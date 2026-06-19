@@ -90,6 +90,20 @@ BENCHMARK_ISOLATION_MODES = (
     BENCHMARK_ISOLATION_CACHE_CLEAR,
     BENCHMARK_ISOLATION_FULL_UNLOAD,
 )
+PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DEFERRED = "deferred"
+PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_INLINE = "inline"
+PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DISABLED = "disabled"
+PER_TRIAL_DEPLOYMENT_BENCHMARK_MODES = (
+    PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DEFERRED,
+    PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_INLINE,
+    PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DISABLED,
+)
+DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE_SEARCH_PROXY = "search_proxy"
+DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE_PLACEHOLDER = "placeholder"
+DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCES = (
+    DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE_SEARCH_PROXY,
+    DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE_PLACEHOLDER,
+)
 FINALIST_SELECTION_QUALITY_FIRST = "quality_first"
 FINALIST_SELECTION_LATENCY_FIRST = "latency_first"
 FINALIST_SELECTION_THROUGHPUT_FIRST = "throughput_first"
@@ -135,6 +149,8 @@ ARCHITECTURE_DESCRIPTOR_VERSION = "qwen-architecture-changes-v1"
 WIDTH_MASK_SEED_DESCRIPTOR_VERSION = "qwen-width-mask-seed-v1"
 BENCHMARK_WORKER_REQUEST_SCHEMA_VERSION = "qwen-benchmark-worker-request-v1"
 BENCHMARK_WORKER_RESULT_SCHEMA_VERSION = "qwen-benchmark-worker-result-v1"
+PER_TRIAL_BENCHMARK_WORKER_REQUEST_SCHEMA_VERSION = "qwen-per-trial-benchmark-worker-request-v1"
+PER_TRIAL_BENCHMARK_WORKER_RESULT_SCHEMA_VERSION = "qwen-per-trial-benchmark-worker-result-v1"
 MATERIALIZATION_WORKER_REQUEST_SCHEMA_VERSION = "qwen-materialization-worker-request-v1"
 MATERIALIZATION_WORKER_RESULT_SCHEMA_VERSION = "qwen-materialization-worker-result-v1"
 BASELINE_WORKER_REQUEST_SCHEMA_VERSION = "qwen-baseline-worker-request-v1"
@@ -351,6 +367,8 @@ class QwenMultiObjectiveConfig:
     materialization_policy: str = MATERIALIZATION_POLICY_LEAN
     per_trial_kd_enabled: bool = False
     per_trial_tinybenchmarks_enabled: bool = False
+    per_trial_deployment_benchmark_mode: str = PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DEFERRED
+    deferred_benchmark_objective_latency_source: str = DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE_SEARCH_PROXY
     kd_mode: str = KD_MODE_QWEN_TEACHER_STUDENT
     kd_epochs: int = 100
     kd_device_strategy: str = KD_DEVICE_STRATEGY_AUTO
@@ -629,6 +647,8 @@ class QwenMultiObjectiveReport:
     benchmark_isolation_sample_rate: float = 1.0
     per_trial_kd_enabled: bool = False
     per_trial_tinybenchmarks_enabled: bool = False
+    per_trial_deployment_benchmark_mode: str = PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DEFERRED
+    deferred_benchmark_objective_latency_source: str = DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE_SEARCH_PROXY
     objective_priority_mode: str = OBJECTIVE_PRIORITY_MODE_PARETO
     objective_quality_target_retention: float | None = None
     objective_quality_weight: float = 1.0
@@ -713,6 +733,8 @@ class QwenMultiObjectiveReport:
             "materialization_policy": self.materialization_policy,
             "per_trial_kd_enabled": self.per_trial_kd_enabled,
             "per_trial_tinybenchmarks_enabled": self.per_trial_tinybenchmarks_enabled,
+            "per_trial_deployment_benchmark_mode": self.per_trial_deployment_benchmark_mode,
+            "deferred_benchmark_objective_latency_source": self.deferred_benchmark_objective_latency_source,
             "finalist_top_k": self.finalist_top_k,
             "objective_priority_mode": self.objective_priority_mode,
             "objective_quality_target_retention": self.objective_quality_target_retention,
@@ -969,6 +991,14 @@ def run_qwen_multi_objective_optimization(
         retained_pareto_numbers,
         finalist_selection_mode=run_config.finalist_selection_mode,
     )
+    if (
+        run_config.materialization_policy == MATERIALIZATION_POLICY_PER_TRIAL
+        and run_config.per_trial_deployment_benchmark_mode == PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DEFERRED
+    ):
+        deferred_count = sum(1 for result in ranked if _per_trial_deployment_benchmark_deferred(result))
+        _emit_optimizer_stage("deferred_deployment_benchmark", "start", run_config, deferred_count=deferred_count)
+        ranked = _benchmark_deferred_per_trial_candidates(run_config, ranked, baseline_metrics)
+        _emit_optimizer_stage("deferred_deployment_benchmark", "complete", run_config, deferred_count=deferred_count)
     if run_config.materialization_policy == MATERIALIZATION_POLICY_LEAN:
         _emit_optimizer_stage("finalist_materialization", "start", run_config, finalist_count=len(finalist_numbers))
         ranked = _materialize_lean_finalists(run_config, ranked, tinybenchmarks_runner, baseline_metrics)
@@ -997,6 +1027,8 @@ def run_qwen_multi_objective_optimization(
         materialization_policy=run_config.materialization_policy,
         per_trial_kd_enabled=run_config.per_trial_kd_enabled,
         per_trial_tinybenchmarks_enabled=run_config.per_trial_tinybenchmarks_enabled,
+        per_trial_deployment_benchmark_mode=run_config.per_trial_deployment_benchmark_mode,
+        deferred_benchmark_objective_latency_source=run_config.deferred_benchmark_objective_latency_source,
         finalist_top_k=run_config.finalist_top_k,
         objective_priority_mode=run_config.objective_priority_mode,
         objective_quality_target_retention=run_config.objective_quality_target_retention,
@@ -2939,6 +2971,20 @@ def run_qwen_multi_objective_trial(
                 "per_trial.tinybenchmarks.ran": 0.0,
                 "per_trial.tinybenchmarks.failed": 0.0,
                 "per_trial.tinybenchmarks.skipped": 1.0,
+                "per_trial.deployment_benchmark.deferred": 0.0,
+                "per_trial.deployment_benchmark.ran": 0.0,
+                "per_trial.deployment_benchmark.completed": 0.0,
+                "per_trial.deployment_benchmark.failed": 0.0,
+                "per_trial.deployment_benchmark.skipped": 0.0,
+                "per_trial.deployment_benchmark.mode.deferred": 1.0
+                if config.per_trial_deployment_benchmark_mode == PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DEFERRED
+                else 0.0,
+                "per_trial.deployment_benchmark.mode.inline": 1.0
+                if config.per_trial_deployment_benchmark_mode == PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_INLINE
+                else 0.0,
+                "per_trial.deployment_benchmark.mode.disabled": 1.0
+                if config.per_trial_deployment_benchmark_mode == PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DISABLED
+                else 0.0,
             }
         )
         pre_benchmark_result = QwenMultiObjectiveTrialResult(
@@ -3018,7 +3064,89 @@ def run_qwen_multi_objective_trial(
                 }
             )
 
+        if config.per_trial_deployment_benchmark_mode != PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_INLINE:
+            metrics.update(_candidate_materialization_metrics(candidate_manifest))
+            metrics.update(
+                {
+                    "objective.benchmark_score": benchmark_score,
+                    "quality.loss_regression": float(metrics.get("quality.loss_regression", 0.0)),
+                    "materialization.skipped_per_trial": 0.0,
+                    "materialization.retained_artifact": 1.0,
+                }
+            )
+            if config.per_trial_deployment_benchmark_mode == PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DEFERRED:
+                deferred_latency = _deferred_per_trial_objective_latency(config, search_latency)
+                metrics.update(
+                    {
+                        "per_trial.deployment_benchmark.deferred": 1.0,
+                        "per_trial.deployment_benchmark.skipped": 1.0,
+                        "objective.latency_p95_seconds": deferred_latency,
+                        "objective.latency_source.search_masked": 1.0
+                        if config.deferred_benchmark_objective_latency_source
+                        == DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE_SEARCH_PROXY
+                        else 0.0,
+                        "objective.latency_source.placeholder": 1.0
+                        if config.deferred_benchmark_objective_latency_source
+                        == DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE_PLACEHOLDER
+                        else 0.0,
+                        "objective.latency_source.deployment": 0.0,
+                    }
+                )
+            else:
+                metrics.update(
+                    {
+                        "per_trial.deployment_benchmark.skipped": 1.0,
+                        "per_trial.deployment_benchmark.skipped_disabled": 1.0,
+                        "objective.latency_p95_seconds": search_latency,
+                        "objective.latency_source.search_masked": 1.0,
+                        "objective.latency_source.deployment": 0.0,
+                    }
+                )
+            benchmark_score, metrics = _metrics_with_adaptive_reject_decision(
+                metrics,
+                benchmark_score,
+                "COMPLETE",
+                adaptive_reject_decision,
+            )
+            mlflow_run_id = _log_trial_to_mlflow(
+                config,
+                candidate_id,
+                params,
+                metrics,
+                artifact_uri,
+                (),
+                artifact_paths=(Path(candidate_manifest.candidate_dir),),
+                architecture=architecture,
+                trial_number=trial_number,
+                kd_loss_curve=kd_loss_curve,
+            )
+            return _with_objective_scores(
+                config,
+                QwenMultiObjectiveTrialResult(
+                    trial_number=trial_number,
+                    candidate_id=candidate_id,
+                    params=dict(params),
+                    benchmark_score=benchmark_score,
+                    latency_p95_seconds=float(metrics["objective.latency_p95_seconds"]),
+                    state="COMPLETE",
+                    pareto_candidate=False,
+                    materialization_policy=config.materialization_policy,
+                    finalist_candidate=False,
+                    materialized=True,
+                    artifact_uri=artifact_uri,
+                    mlflow_run_id=mlflow_run_id,
+                    recipe=recipe,
+                    metrics=metrics,
+                    architecture_hash=str(architecture["hash"]),
+                    architecture_hash_suffix=str(architecture["hash_suffix"]),
+                    architecture_descriptor=dict(architecture["descriptor"]),
+                ),
+                baseline_metrics or {},
+            )
+
         failure_stage = "benchmark"
+        metrics["per_trial.deployment_benchmark.ran"] = 1.0
+        metrics["per_trial.deployment_benchmark.failed"] = 1.0
         metrics.update(_benchmark_isolation_metrics(config, trial_number=trial_number))
         benchmark_report = benchmark_qwen_candidates(
             QwenCandidateBenchmarkConfig(
@@ -3042,6 +3170,8 @@ def run_qwen_multi_objective_trial(
         metrics.update(_candidate_materialization_metrics(candidate_manifest))
         metrics.update(
             {
+                "per_trial.deployment_benchmark.completed": 1.0,
+                "per_trial.deployment_benchmark.failed": 0.0,
                 "objective.benchmark_score": benchmark_score,
                 "objective.latency_p95_seconds": benchmark.latency_p95_seconds,
                 "objective.latency_source.search_masked": 0.0,
@@ -3269,6 +3399,100 @@ def _use_parallel_benchmarking(
         and _effective_benchmark_parallelism(config, candidate_count) > 1
         and tinybenchmarks_runner is run_tinybenchmarks
     )
+
+
+def _deferred_per_trial_objective_latency(config: QwenMultiObjectiveConfig, search_latency: float) -> float:
+    if config.deferred_benchmark_objective_latency_source == DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE_PLACEHOLDER:
+        return FAILED_TRIAL_LATENCY_P95_SECONDS
+    return search_latency
+
+
+def _per_trial_deployment_benchmark_deferred(result: QwenMultiObjectiveTrialResult) -> bool:
+    return bool(
+        result.state == "COMPLETE"
+        and result.materialization_policy == MATERIALIZATION_POLICY_PER_TRIAL
+        and result.materialized
+        and result.metrics.get("per_trial.deployment_benchmark.deferred") == 1.0
+    )
+
+
+def _benchmark_deferred_per_trial_candidates(
+    config: QwenMultiObjectiveConfig,
+    ranked: Sequence[QwenMultiObjectiveTrialResult],
+    baseline_metrics: Mapping[str, float],
+) -> tuple[QwenMultiObjectiveTrialResult, ...]:
+    work: list[tuple[int, QwenMultiObjectiveTrialResult]] = [
+        (index, result) for index, result in enumerate(ranked) if _per_trial_deployment_benchmark_deferred(result)
+    ]
+    if not work:
+        return tuple(ranked)
+    if (
+        len(work) > 1
+        and config.benchmark_gpu_devices
+        and _effective_benchmark_parallelism(config, len(work)) > 1
+    ):
+        benchmarked = _benchmark_deferred_per_trial_candidates_parallel(config, work, baseline_metrics)
+    else:
+        benchmarked = {
+            index: _benchmark_deferred_per_trial_candidate(config, result, baseline_metrics=baseline_metrics)
+            for index, result in work
+        }
+    updated = list(ranked)
+    for index, result in benchmarked.items():
+        updated[index] = result
+    return tuple(updated)
+
+
+def _benchmark_deferred_per_trial_candidates_parallel(
+    config: QwenMultiObjectiveConfig,
+    work: Sequence[tuple[int, QwenMultiObjectiveTrialResult]],
+    baseline_metrics: Mapping[str, float],
+) -> dict[int, QwenMultiObjectiveTrialResult]:
+    results: dict[int, QwenMultiObjectiveTrialResult] = {}
+    worker_count = _effective_benchmark_parallelism(config, len(work))
+    devices = config.benchmark_gpu_devices[:worker_count]
+    batches: list[list[tuple[int, QwenMultiObjectiveTrialResult]]] = [[] for _ in devices]
+    for offset, item in enumerate(work):
+        batches[offset % len(devices)].append(item)
+    workers = [
+        _launch_per_trial_benchmark_worker_subprocess(config, batch, dict(baseline_metrics), device)
+        for batch, device in zip(batches, devices)
+        if batch
+    ]
+    for worker in workers:
+        return_code = worker["process"].wait()
+        batch = worker["batch"]
+        device = str(worker["device"])
+        worker_log_path = Path(worker["worker_log_path"])
+        result_path = Path(worker["result_path"])
+        if return_code == 0 and result_path.exists():
+            try:
+                payload = json.loads(result_path.read_text(encoding="utf-8"))
+                worker_results = _per_trial_benchmark_worker_results_from_payload(payload)
+                missing_indexes = [index for index, _ in batch if index not in worker_results]
+                if not missing_indexes:
+                    results.update(worker_results)
+                    continue
+                failure_exc = RuntimeError(f"per_trial_benchmark_worker_result_missing_indexes:{missing_indexes}")
+            except Exception as exc:
+                failure_exc = RuntimeError(f"per_trial_benchmark_worker_result_read_failed: {exc}")
+        else:
+            if return_code == 0:
+                failure_exc = RuntimeError("per_trial_benchmark_worker_result_missing")
+            elif return_code < 0:
+                failure_exc = RuntimeError(f"per_trial_benchmark_worker_signal:{-return_code}")
+            else:
+                failure_exc = RuntimeError(f"per_trial_benchmark_worker_exit_code:{return_code}")
+        for index, result in batch:
+            results[index] = _per_trial_benchmark_worker_failure_result(
+                config,
+                result,
+                device,
+                failure_exc,
+                worker_log_path,
+                failure_metadata=_benchmark_worker_failure_metadata(worker, return_code),
+            )
+    return results
 
 
 def _use_parallel_search(
@@ -3881,6 +4105,81 @@ def _materialization_worker_request_payload(
     }
 
 
+def _launch_per_trial_benchmark_worker_subprocess(
+    config: QwenMultiObjectiveConfig,
+    batch: Sequence[tuple[int, QwenMultiObjectiveTrialResult]],
+    baseline_metrics: Mapping[str, float],
+    gpu_device: str,
+) -> dict[str, object]:
+    worker_dir = config.output_dir / "per-trial-benchmark-worker-subprocesses"
+    request_dir = worker_dir / "requests"
+    result_dir = worker_dir / "results"
+    stdout_dir = worker_dir / "stdout"
+    stderr_dir = worker_dir / "stderr"
+    for directory in (request_dir, result_dir, stdout_dir, stderr_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+    token = _safe_evidence_token(gpu_device)
+    request_path = request_dir / f"worker-gpu-{token}.json"
+    result_path = result_dir / f"worker-gpu-{token}.json"
+    stdout_path = stdout_dir / f"worker-gpu-{token}.log"
+    stderr_path = stderr_dir / f"worker-gpu-{token}.log"
+    worker_log_path = _benchmark_worker_log_path(config, gpu_device)
+    request_payload = _per_trial_benchmark_worker_request_payload(config, batch, baseline_metrics, gpu_device)
+    request_path.write_text(json.dumps(request_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    env = os.environ.copy()
+    env.update(BENCHMARK_WORKER_THREAD_ENV)
+    env["CUDA_VISIBLE_DEVICES"] = gpu_device
+    command = [
+        sys.executable,
+        "-m",
+        "slm_optimizer.optimization.qwen_multi_objective_benchmark_worker",
+        "--per-trial-benchmark-request-path",
+        str(request_path),
+        "--result-path",
+        str(result_path),
+    ]
+    stdout_handle = stdout_path.open("wb")
+    stderr_handle = stderr_path.open("wb")
+    try:
+        process = subprocess.Popen(command, env=env, stdout=stdout_handle, stderr=stderr_handle)
+    finally:
+        stdout_handle.close()
+        stderr_handle.close()
+    return {
+        "process": process,
+        "command": command,
+        "device": gpu_device,
+        "batch": tuple(batch),
+        "worker_log_path": worker_log_path,
+        "request_path": request_path,
+        "result_path": result_path,
+        "stdout_path": stdout_path,
+        "stderr_path": stderr_path,
+        "thread_env": dict(BENCHMARK_WORKER_THREAD_ENV),
+    }
+
+
+def _per_trial_benchmark_worker_request_payload(
+    config: QwenMultiObjectiveConfig,
+    batch: Sequence[tuple[int, QwenMultiObjectiveTrialResult]],
+    baseline_metrics: Mapping[str, float],
+    gpu_device: str,
+) -> dict[str, object]:
+    return {
+        "schema_version": PER_TRIAL_BENCHMARK_WORKER_REQUEST_SCHEMA_VERSION,
+        "config": _config_to_worker_payload(config),
+        "baseline_metrics": dict(baseline_metrics),
+        "gpu_device": gpu_device,
+        "batch": [
+            {
+                "index": index,
+                "result": result.to_dict(),
+            }
+            for index, result in batch
+        ],
+    }
+
+
 def _run_benchmark_worker_request(request_path: Path, result_path: Path) -> None:
     payload = json.loads(request_path.read_text(encoding="utf-8"))
     if payload.get("schema_version") != BENCHMARK_WORKER_REQUEST_SCHEMA_VERSION:
@@ -3902,6 +4201,44 @@ def _run_benchmark_worker_request(request_path: Path, result_path: Path) -> None
     )
     result_payload = {
         "schema_version": BENCHMARK_WORKER_RESULT_SCHEMA_VERSION,
+        "results": {str(index): result.to_dict() for index, result in results.items()},
+    }
+    result_path.parent.mkdir(parents=True, exist_ok=True)
+    result_path.write_text(json.dumps(result_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _run_per_trial_benchmark_worker_request(request_path: Path, result_path: Path) -> None:
+    payload = json.loads(request_path.read_text(encoding="utf-8"))
+    if payload.get("schema_version") != PER_TRIAL_BENCHMARK_WORKER_REQUEST_SCHEMA_VERSION:
+        raise ValueError(f"unsupported per-trial benchmark worker request schema: {payload.get('schema_version')}")
+    config = _config_from_worker_payload(payload["config"])
+    gpu_device = str(payload["gpu_device"])
+    batch = tuple(
+        (
+            int(item["index"]),
+            _trial_result_from_worker_payload(item["result"]),
+        )
+        for item in payload["batch"]
+    )
+    previous = os.environ.get("CUDA_VISIBLE_DEVICES")
+    os.environ["CUDA_VISIBLE_DEVICES"] = gpu_device
+    try:
+        results = {
+            index: _benchmark_deferred_per_trial_candidate(
+                config,
+                result,
+                baseline_metrics=dict(payload["baseline_metrics"]),
+                benchmark_gpu_device=gpu_device,
+            )
+            for index, result in batch
+        }
+    finally:
+        if previous is None:
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        else:
+            os.environ["CUDA_VISIBLE_DEVICES"] = previous
+    result_payload = {
+        "schema_version": PER_TRIAL_BENCHMARK_WORKER_RESULT_SCHEMA_VERSION,
         "results": {str(index): result.to_dict() for index, result in results.items()},
     }
     result_path.parent.mkdir(parents=True, exist_ok=True)
@@ -4098,6 +4435,17 @@ def _benchmark_worker_results_from_payload(payload: Mapping[str, object]) -> dic
     results = payload.get("results")
     if not isinstance(results, Mapping):
         raise ValueError("benchmark worker result payload missing results")
+    return {int(index): _trial_result_from_worker_payload(result) for index, result in results.items()}
+
+
+def _per_trial_benchmark_worker_results_from_payload(
+    payload: Mapping[str, object],
+) -> dict[int, QwenMultiObjectiveTrialResult]:
+    if payload.get("schema_version") != PER_TRIAL_BENCHMARK_WORKER_RESULT_SCHEMA_VERSION:
+        raise ValueError(f"unsupported per-trial benchmark worker result schema: {payload.get('schema_version')}")
+    results = payload.get("results")
+    if not isinstance(results, Mapping):
+        raise ValueError("per-trial benchmark worker result payload missing results")
     return {int(index): _trial_result_from_worker_payload(result) for index, result in results.items()}
 
 
@@ -4318,6 +4666,94 @@ def _benchmark_worker_failure_result(
         benchmark_finished_at=metrics["benchmark.finished_at"],
         materialized=False,
         artifact_uri=None,
+        mlflow_run_id=mlflow_run_id or result.mlflow_run_id,
+        metrics=metrics,
+        failure_modes=failure_modes,
+        failure_details=details,
+    )
+
+
+def _per_trial_benchmark_worker_failure_result(
+    config: QwenMultiObjectiveConfig,
+    result: QwenMultiObjectiveTrialResult,
+    gpu_device: str,
+    exc: Exception,
+    worker_log_path: Path,
+    failure_metadata: Mapping[str, object] | None = None,
+) -> QwenMultiObjectiveTrialResult:
+    now = time.time()
+    classification = _classify_benchmark_worker_failure(exc)
+    failure_metadata = dict(failure_metadata or {})
+    created_at = datetime.fromtimestamp(now, tz=timezone.utc).isoformat()
+    details: dict[str, object] = {
+        "schema_version": "qwen-per-trial-benchmark-worker-failure-v1",
+        "run_id": config.run_id,
+        "classification": classification,
+        "category": "benchmark_worker",
+        "stage": "deferred_per_trial_benchmark",
+        "candidate_id": result.candidate_id,
+        "trial_number": result.trial_number,
+        "gpu_device": gpu_device,
+        "worker_log_path": str(worker_log_path),
+        "exception_type": type(exc).__name__,
+        "message": str(exc),
+        "exit_code": failure_metadata.get("exit_code"),
+        "signal": failure_metadata.get("signal"),
+        "created_at": created_at,
+        "loki_hint": _benchmark_worker_failure_loki_hint(config, result, created_at),
+    }
+    print(
+        json.dumps(
+            {
+                "event": "qwen_per_trial_benchmark_worker_failed",
+                "run_id": config.run_id,
+                "candidate_id": result.candidate_id,
+                "trial_number": result.trial_number,
+                "gpu_device": gpu_device,
+                "classification": classification,
+                "message": str(exc),
+                "created_at": created_at,
+            },
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+    metrics = dict(result.metrics)
+    metrics.update(
+        {
+            "per_trial.deployment_benchmark.ran": 1.0,
+            "per_trial.deployment_benchmark.completed": 0.0,
+            "per_trial.deployment_benchmark.failed": 1.0,
+            "per_trial.deployment_benchmark.skipped": 0.0,
+            "benchmark.started_at": now,
+            "benchmark.finished_at": now,
+            "benchmark.worker_failed": 1.0,
+            "benchmark.worker_failure_abrupt_exit": 1.0 if classification == "worker_process_abrupt_exit" else 0.0,
+        }
+    )
+    failure_modes = tuple([*result.failure_modes, f"per_trial_benchmark_worker_failed: {exc}"])
+    mlflow_run_id = _log_trial_to_mlflow(
+        config,
+        result.candidate_id,
+        result.params,
+        metrics,
+        result.artifact_uri,
+        failure_modes,
+        mlflow_run_id=result.mlflow_run_id,
+        architecture=_architecture_from_result(result),
+        trial_number=result.trial_number,
+        benchmark_gpu_device=gpu_device,
+        failure_details=details,
+    )
+    return replace(
+        result,
+        state="FAIL",
+        benchmark_score=0.0,
+        latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+        benchmark_gpu_device=gpu_device,
+        benchmark_started_at=metrics["benchmark.started_at"],
+        benchmark_finished_at=metrics["benchmark.finished_at"],
+        materialized=True,
         mlflow_run_id=mlflow_run_id or result.mlflow_run_id,
         metrics=metrics,
         failure_modes=failure_modes,
@@ -5165,6 +5601,157 @@ def _benchmark_materialized_lean_calibration_candidate(
             benchmark_finished_at=metrics["benchmark.finished_at"],
             materialized=retain_artifact and artifact_uri is not None,
             artifact_uri=artifact_uri if retain_artifact else None,
+            mlflow_run_id=mlflow_run_id or result.mlflow_run_id,
+            metrics=metrics,
+            failure_modes=tuple(failure_modes),
+            failure_details=failure_details,
+        )
+
+
+def _benchmark_deferred_per_trial_candidate(
+    config: QwenMultiObjectiveConfig,
+    result: QwenMultiObjectiveTrialResult,
+    *,
+    baseline_metrics: Mapping[str, float],
+    benchmark_gpu_device: str | None = None,
+) -> QwenMultiObjectiveTrialResult:
+    trial_root = config.output_dir / f"trial-{result.trial_number:04d}"
+    materialization_dir = trial_root / "materialization"
+    materialization_report_path = materialization_dir / "qwen-candidate-materialization-report.json"
+    benchmark_dir = trial_root / "deferred-benchmark"
+    metrics = dict(result.metrics)
+    failure_modes = list(result.failure_modes)
+    benchmark_started_at = time.time()
+    artifact_uri = result.artifact_uri
+    try:
+        candidate_manifest = _candidate_manifest_from_materialization_report(materialization_report_path)
+        artifact_uri = artifact_uri or str(candidate_manifest.get("artifact_uri", ""))
+        candidate_dir = Path(str(candidate_manifest["candidate_dir"]))
+        kd_loss_curve = _read_candidate_kd_loss_curve(candidate_dir)
+
+        metrics["per_trial.deployment_benchmark.ran"] = 1.0
+        metrics["per_trial.deployment_benchmark.failed"] = 1.0
+        metrics["per_trial.deployment_benchmark.skipped"] = 0.0
+        metrics.update(_benchmark_isolation_metrics(config, trial_number=result.trial_number))
+        benchmark_report = benchmark_qwen_candidates(
+            QwenCandidateBenchmarkConfig(
+                run_id=f"{config.run_id}-{result.candidate_id}-deferred",
+                materialization_report_path=materialization_report_path,
+                output_dir=benchmark_dir,
+                device=config.device,
+                benchmark_iterations=config.benchmark_iterations,
+                max_new_tokens=config.benchmark_max_new_tokens,
+                torch_dtype=config.benchmark_torch_dtype,
+                local_files_only=config.local_files_only,
+                mlflow_tracking_uri=config.mlflow_tracking_uri,
+                mlflow_experiment_name=config.mlflow_experiment_name,
+                mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
+            )
+        )
+        if benchmark_report.failed_count:
+            raise RuntimeError(";".join(_benchmark_report_failure_modes(benchmark_report)))
+        benchmark = benchmark_report.candidates[0]
+        metrics.update(_deployment_benchmark_metrics(benchmark))
+        metrics.update(_candidate_materialization_metrics(candidate_manifest))
+        metrics.update(
+            {
+                "per_trial.deployment_benchmark.completed": 1.0,
+                "per_trial.deployment_benchmark.failed": 0.0,
+                "per_trial.deployment_benchmark.skipped": 0.0,
+                "objective.benchmark_score": result.benchmark_score,
+                "objective.latency_p95_seconds": benchmark.latency_p95_seconds,
+                "objective.latency_source.search_masked": 0.0,
+                "objective.latency_source.placeholder": 0.0,
+                "objective.latency_source.deployment": 1.0,
+                "materialization.skipped_per_trial": 0.0,
+                "materialization.retained_artifact": 1.0,
+                "benchmark.started_at": benchmark_started_at,
+                "benchmark.finished_at": time.time(),
+            }
+        )
+        metrics = _metrics_with_single_latency_calibration(metrics, benchmark.latency_p95_seconds)
+        metrics = _metrics_with_baseline_deltas(metrics, baseline_metrics)
+        benchmarked_result = _with_objective_scores(
+            config,
+            replace(
+                result,
+                latency_p95_seconds=benchmark.latency_p95_seconds,
+                benchmark_gpu_device=benchmark_gpu_device,
+                benchmark_started_at=metrics["benchmark.started_at"],
+                benchmark_finished_at=metrics["benchmark.finished_at"],
+                benchmark_isolation_mode=config.benchmark_isolation_mode,
+                benchmark_isolation_applied=metrics.get("benchmark.isolation.applied") == 1.0,
+                materialized=True,
+                artifact_uri=artifact_uri,
+                metrics=metrics,
+                benchmark_contract=dict(getattr(benchmark, "benchmark_contract", {}) or {}),
+            ),
+            baseline_metrics,
+        )
+        mlflow_run_id = _log_trial_to_mlflow(
+            config,
+            benchmarked_result.candidate_id,
+            benchmarked_result.params,
+            benchmarked_result.metrics,
+            artifact_uri,
+            tuple(failure_modes),
+            mlflow_run_id=result.mlflow_run_id,
+            artifact_paths=(candidate_dir,),
+            architecture=_architecture_from_result(benchmarked_result),
+            trial_number=benchmarked_result.trial_number,
+            benchmark_gpu_device=benchmark_gpu_device,
+            kd_loss_curve=kd_loss_curve,
+        )
+        benchmarked_result = replace(benchmarked_result, mlflow_run_id=mlflow_run_id or result.mlflow_run_id)
+        _log_objective_scores_to_mlflow(config, benchmarked_result)
+        return benchmarked_result
+    except Exception as exc:
+        failure_modes.append(str(exc))
+        metrics.update(
+            {
+                "per_trial.deployment_benchmark.ran": 1.0,
+                "per_trial.deployment_benchmark.completed": 0.0,
+                "per_trial.deployment_benchmark.failed": 1.0,
+                "per_trial.deployment_benchmark.skipped": 0.0,
+                "benchmark.started_at": benchmark_started_at,
+                "benchmark.finished_at": time.time(),
+            }
+        )
+        metrics = _metrics_with_baseline_deltas(metrics, baseline_metrics)
+        failure_details = _finalist_failure_details(
+            config,
+            result,
+            stage="deferred_per_trial_benchmark",
+            exc=exc,
+            artifact_uri=artifact_uri,
+            benchmark_gpu_device=benchmark_gpu_device,
+            materialization_dir=materialization_dir,
+        )
+        _emit_trial_failure_event(config, failure_details)
+        metrics.update(_trial_failure_metrics(failure_details))
+        mlflow_run_id = _log_trial_to_mlflow(
+            config,
+            result.candidate_id,
+            result.params,
+            metrics,
+            artifact_uri,
+            tuple(failure_modes),
+            mlflow_run_id=result.mlflow_run_id,
+            architecture=_architecture_from_result(result),
+            trial_number=result.trial_number,
+            benchmark_gpu_device=benchmark_gpu_device,
+            failure_details=failure_details,
+        )
+        return replace(
+            result,
+            state="FAIL",
+            benchmark_score=0.0,
+            latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+            benchmark_gpu_device=benchmark_gpu_device,
+            benchmark_started_at=metrics["benchmark.started_at"],
+            benchmark_finished_at=metrics["benchmark.finished_at"],
+            materialized=True,
+            artifact_uri=artifact_uri,
             mlflow_run_id=mlflow_run_id or result.mlflow_run_id,
             metrics=metrics,
             failure_modes=tuple(failure_modes),
@@ -10438,6 +11025,24 @@ def main(argv: list[str] | None = None) -> int:
         help="Run tinyBenchmarks for accepted per-trial materialized candidates. Default: disabled.",
     )
     parser.add_argument(
+        "--per-trial-deployment-benchmark-mode",
+        choices=PER_TRIAL_DEPLOYMENT_BENCHMARK_MODES,
+        default=os.environ.get(
+            "SLM_QWEN_PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE",
+            PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DEFERRED,
+        ),
+        help="Deployment benchmark mode for accepted per-trial materialized candidates. Default: deferred.",
+    )
+    parser.add_argument(
+        "--deferred-benchmark-objective-latency-source",
+        choices=DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCES,
+        default=os.environ.get(
+            "SLM_QWEN_DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE",
+            DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE_SEARCH_PROXY,
+        ),
+        help="Objective latency source while per-trial deployment benchmarks are deferred. Default: search_proxy.",
+    )
+    parser.add_argument(
         "--kd-mode",
         choices=KD_MODES,
         default=os.environ.get("SLM_QWEN_KD_MODE", KD_MODE_QWEN_TEACHER_STUDENT),
@@ -10578,6 +11183,8 @@ def main(argv: list[str] | None = None) -> int:
             materialization_policy=args.materialization_policy,
             per_trial_kd_enabled=args.per_trial_kd_enabled,
             per_trial_tinybenchmarks_enabled=args.per_trial_tinybenchmarks_enabled,
+            per_trial_deployment_benchmark_mode=args.per_trial_deployment_benchmark_mode,
+            deferred_benchmark_objective_latency_source=args.deferred_benchmark_objective_latency_source,
             kd_mode=args.kd_mode,
             kd_epochs=args.kd_epochs,
             kd_device_strategy=args.kd_device_strategy,
@@ -11310,6 +11917,8 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         ).lower(),
         "per_trial_kd_enabled": str(report.per_trial_kd_enabled).lower(),
         "per_trial_tinybenchmarks_enabled": str(report.per_trial_tinybenchmarks_enabled).lower(),
+        "per_trial_deployment_benchmark_mode": report.per_trial_deployment_benchmark_mode,
+        "deferred_benchmark_objective_latency_source": report.deferred_benchmark_objective_latency_source,
         "max_loss_regression": str(report.run_parameters.get("max_loss_regression", "")),
         "heldout_prompt_count": str(report.run_parameters.get("heldout_prompt_count", "")),
         "heldout_prompt_hash": str(report.run_parameters.get("heldout_prompt_hash", "")),
@@ -11542,6 +12151,30 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
         ),
         "summary.per_trial_tinybenchmarks_skipped_count": float(
             sum(1 for trial in report.trials if trial.metrics.get("per_trial.tinybenchmarks.skipped") == 1.0)
+        ),
+        "summary.per_trial_deployment_benchmark_mode_deferred": 1.0
+        if report.per_trial_deployment_benchmark_mode == PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DEFERRED
+        else 0.0,
+        "summary.per_trial_deployment_benchmark_mode_inline": 1.0
+        if report.per_trial_deployment_benchmark_mode == PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_INLINE
+        else 0.0,
+        "summary.per_trial_deployment_benchmark_mode_disabled": 1.0
+        if report.per_trial_deployment_benchmark_mode == PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DISABLED
+        else 0.0,
+        "summary.per_trial_deployment_benchmark_deferred_count": float(
+            sum(1 for trial in report.trials if trial.metrics.get("per_trial.deployment_benchmark.deferred") == 1.0)
+        ),
+        "summary.per_trial_deployment_benchmark_ran_count": float(
+            sum(1 for trial in report.trials if trial.metrics.get("per_trial.deployment_benchmark.ran") == 1.0)
+        ),
+        "summary.per_trial_deployment_benchmark_completed_count": float(
+            sum(1 for trial in report.trials if trial.metrics.get("per_trial.deployment_benchmark.completed") == 1.0)
+        ),
+        "summary.per_trial_deployment_benchmark_failed_count": float(
+            sum(1 for trial in report.trials if trial.metrics.get("per_trial.deployment_benchmark.failed") == 1.0)
+        ),
+        "summary.per_trial_deployment_benchmark_skipped_count": float(
+            sum(1 for trial in report.trials if trial.metrics.get("per_trial.deployment_benchmark.skipped") == 1.0)
         ),
         "summary.benchmark_isolation_applied_count": float(
             sum(1 for trial in report.trials if trial.metrics.get("benchmark.isolation.applied") == 1.0)
@@ -12773,6 +13406,8 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "deployment_confirmed_finalist_ranking_enabled": config.deployment_confirmed_finalist_ranking_enabled,
         "per_trial_kd_enabled": config.per_trial_kd_enabled,
         "per_trial_tinybenchmarks_enabled": config.per_trial_tinybenchmarks_enabled,
+        "per_trial_deployment_benchmark_mode": config.per_trial_deployment_benchmark_mode,
+        "deferred_benchmark_objective_latency_source": config.deferred_benchmark_objective_latency_source,
         "width_materialization_policy": config.width_materialization_policy,
         "width_group_search_mode": config.search_space.width_group_search_mode,
         "width_recipe_bundle_catalog_summary": _width_recipe_bundle_catalog_summary(config.search_space),
@@ -13193,6 +13828,11 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "state",
                 "pareto_candidate",
                 "materialization_policy",
+                "per_trial_deployment_benchmark_mode",
+                "per_trial_deployment_benchmark_deferred",
+                "per_trial_deployment_benchmark_completed",
+                "per_trial_deployment_benchmark_failed",
+                "per_trial_deployment_benchmark_skipped",
                 "finalist_candidate",
                 "benchmark_gpu_device",
                 "benchmark_started_at",
@@ -13293,6 +13933,19 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "state": trial.state,
                     "pareto_candidate": trial.pareto_candidate,
                     "materialization_policy": trial.materialization_policy,
+                    "per_trial_deployment_benchmark_mode": report.per_trial_deployment_benchmark_mode,
+                    "per_trial_deployment_benchmark_deferred": trial.metrics.get(
+                        "per_trial.deployment_benchmark.deferred", ""
+                    ),
+                    "per_trial_deployment_benchmark_completed": trial.metrics.get(
+                        "per_trial.deployment_benchmark.completed", ""
+                    ),
+                    "per_trial_deployment_benchmark_failed": trial.metrics.get(
+                        "per_trial.deployment_benchmark.failed", ""
+                    ),
+                    "per_trial_deployment_benchmark_skipped": trial.metrics.get(
+                        "per_trial.deployment_benchmark.skipped", ""
+                    ),
                     "finalist_candidate": trial.finalist_candidate,
                     "benchmark_gpu_device": trial.benchmark_gpu_device or "",
                     "benchmark_started_at": trial.benchmark_started_at or "",
@@ -15627,6 +16280,16 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         _validate_categorical_width_recipe_contexts(config.search_space)
     if config.materialization_policy not in MATERIALIZATION_POLICIES:
         raise ValueError(f"materialization_policy must be one of {', '.join(MATERIALIZATION_POLICIES)}")
+    if config.per_trial_deployment_benchmark_mode not in PER_TRIAL_DEPLOYMENT_BENCHMARK_MODES:
+        raise ValueError(
+            "per_trial_deployment_benchmark_mode must be one of "
+            f"{', '.join(PER_TRIAL_DEPLOYMENT_BENCHMARK_MODES)}"
+        )
+    if config.deferred_benchmark_objective_latency_source not in DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCES:
+        raise ValueError(
+            "deferred_benchmark_objective_latency_source must be one of "
+            f"{', '.join(DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCES)}"
+        )
     if config.kd_mode not in KD_MODES:
         raise ValueError(f"kd_mode must be one of {', '.join(KD_MODES)}")
     if config.kd_epochs <= 0:
@@ -16291,6 +16954,31 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
             )
             for mode in BENCHMARK_ISOLATION_MODES
         ],
+        "# HELP slm_qwen_optimizer_per_trial_deployment_benchmark_mode Configured per-trial deployment benchmark mode.",
+        "# TYPE slm_qwen_optimizer_per_trial_deployment_benchmark_mode gauge",
+        *[
+            (
+                f'slm_qwen_optimizer_per_trial_deployment_benchmark_mode{{mode="{_prometheus_label_value(mode)}"}} '
+                f"{1.0 if report.per_trial_deployment_benchmark_mode == mode else 0.0}"
+            )
+            for mode in PER_TRIAL_DEPLOYMENT_BENCHMARK_MODES
+        ],
+        "# HELP slm_qwen_optimizer_per_trial_deployment_benchmark_deferred Per-trial deployment benchmarks deferred to the batch phase.",
+        "# TYPE slm_qwen_optimizer_per_trial_deployment_benchmark_deferred gauge",
+        "slm_qwen_optimizer_per_trial_deployment_benchmark_deferred "
+        f"{summary_metrics['summary.per_trial_deployment_benchmark_deferred_count']}",
+        "# HELP slm_qwen_optimizer_per_trial_deployment_benchmark_completed Per-trial deployment benchmarks completed.",
+        "# TYPE slm_qwen_optimizer_per_trial_deployment_benchmark_completed gauge",
+        "slm_qwen_optimizer_per_trial_deployment_benchmark_completed "
+        f"{summary_metrics['summary.per_trial_deployment_benchmark_completed_count']}",
+        "# HELP slm_qwen_optimizer_per_trial_deployment_benchmark_failed Per-trial deployment benchmarks failed.",
+        "# TYPE slm_qwen_optimizer_per_trial_deployment_benchmark_failed gauge",
+        "slm_qwen_optimizer_per_trial_deployment_benchmark_failed "
+        f"{summary_metrics['summary.per_trial_deployment_benchmark_failed_count']}",
+        "# HELP slm_qwen_optimizer_per_trial_deployment_benchmark_skipped Per-trial deployment benchmarks skipped.",
+        "# TYPE slm_qwen_optimizer_per_trial_deployment_benchmark_skipped gauge",
+        "slm_qwen_optimizer_per_trial_deployment_benchmark_skipped "
+        f"{summary_metrics['summary.per_trial_deployment_benchmark_skipped_count']}",
         "# HELP slm_qwen_optimizer_benchmark_isolation_applied Per-trial deployment benchmark isolation applications.",
         "# TYPE slm_qwen_optimizer_benchmark_isolation_applied gauge",
         f"slm_qwen_optimizer_benchmark_isolation_applied {summary_metrics['summary.benchmark_isolation_applied_count']}",
