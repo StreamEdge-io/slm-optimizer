@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import tempfile
 import types
@@ -124,6 +125,27 @@ class TinyTokenizer:
 
 
 class QwenQualitySearchTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._heldout_prompt_tmp = tempfile.TemporaryDirectory()
+        cls.heldout_prompt_file = Path(cls._heldout_prompt_tmp.name) / "heldout.txt"
+        cls.heldout_prompt_file.write_text(
+            "quality search heldout prompt 1\nquality search heldout prompt 2\nquality search heldout prompt 3\n",
+            encoding="utf-8",
+        )
+        cls._previous_heldout_prompt_env = os.environ.get("SLM_QWEN_HELDOUT_PROMPT_FILE")
+        os.environ["SLM_QWEN_HELDOUT_PROMPT_FILE"] = str(cls.heldout_prompt_file)
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._previous_heldout_prompt_env is None:
+            os.environ.pop("SLM_QWEN_HELDOUT_PROMPT_FILE", None)
+        else:
+            os.environ["SLM_QWEN_HELDOUT_PROMPT_FILE"] = cls._previous_heldout_prompt_env
+        cls._heldout_prompt_tmp.cleanup()
+        super().tearDownClass()
+
     def test_text_heldout_prompt_file_is_deduped_counted_and_hashed(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch(
             "slm_optimizer.optimization.qwen_quality_search._require_hf_runtime",

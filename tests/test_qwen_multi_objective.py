@@ -66,6 +66,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _adaptive_search_weights_summary,
     _benchmark_worker_failure_result,
     _benchmark_deferred_per_trial_candidate,
+    _benchmark_deferred_per_trial_candidate_serial,
     _benchmark_equivalence_summary,
     _benchmark_report_failure_modes,
     _benchmark_worker_request_payload,
@@ -133,6 +134,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _rank_trials,
     _record_qwen_recipe,
     _with_objective_scores,
+    _with_multi_objective_heldout_prompts,
     _resolve_replay_source_report,
     _ReplaySourceReport,
     _replay_source_output_dir,
@@ -504,7 +506,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         cls.heldout_prompt_file = Path(cls._heldout_prompt_tmp.name) / "heldout.txt"
         cls.heldout_prompt_file.write_text("multi objective heldout prompt\n", encoding="utf-8")
         cls._previous_heldout_prompt_env = os.environ.get("SLM_QWEN_HELDOUT_PROMPT_FILE")
+        cls._previous_prompt_source_env = os.environ.get("SLM_QWEN_PROMPT_SOURCE")
         os.environ["SLM_QWEN_HELDOUT_PROMPT_FILE"] = str(cls.heldout_prompt_file)
+        os.environ["SLM_QWEN_PROMPT_SOURCE"] = "prompt_file"
 
     @classmethod
     def tearDownClass(cls):
@@ -512,6 +516,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             os.environ.pop("SLM_QWEN_HELDOUT_PROMPT_FILE", None)
         else:
             os.environ["SLM_QWEN_HELDOUT_PROMPT_FILE"] = cls._previous_heldout_prompt_env
+        if cls._previous_prompt_source_env is None:
+            os.environ.pop("SLM_QWEN_PROMPT_SOURCE", None)
+        else:
+            os.environ["SLM_QWEN_PROMPT_SOURCE"] = cls._previous_prompt_source_env
         cls._heldout_prompt_tmp.cleanup()
         super().tearDownClass()
 
@@ -3207,6 +3215,244 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(benchmarked.metrics["deployment.latency_p95_seconds"], 0.25)
         self.assertEqual(benchmarked.benchmark_contract["prompt_hash"], "abc123")
 
+    def test_deferred_per_trial_serial_benchmark_uses_configured_benchmark_gpu(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            candidate_dir = output_dir / "candidate"
+            candidate_dir.mkdir()
+            materialization_dir = output_dir / "trial-0000" / "materialization"
+            materialization_dir.mkdir(parents=True)
+            (materialization_dir / "qwen-candidate-materialization-report.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "qwen-candidate-materialization-report-v1",
+                        "materialized_count": 1,
+                        "candidates": [
+                            {
+                                "candidate_id": "trial-0000",
+                                "candidate_dir": str(candidate_dir),
+                                "artifact_uri": "s3://candidate",
+                                "pruning": {},
+                                "quality": {"loss_regression": 0.01},
+                                "validation": {"latency_claim_ready": True},
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            benchmark_result = types.SimpleNamespace(
+                failed_count=0,
+                candidates=(
+                    types.SimpleNamespace(
+                        latency_p50_seconds=0.2,
+                        latency_p95_seconds=0.25,
+                        tokens_per_second=80.0,
+                        quality={"loss_regression": 0.01},
+                    ),
+                ),
+            )
+            result = QwenMultiObjectiveTrialResult(
+                trial_number=0,
+                candidate_id="trial-0000",
+                params={"depth_layers": (), "width_keep_ratio": 1.0, "width_targets": ("self_attn",)},
+                benchmark_score=0.99,
+                latency_p95_seconds=0.11,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                materialized=True,
+                artifact_uri="s3://candidate",
+                metrics={
+                    "per_trial.deployment_benchmark.deferred": 1.0,
+                    "per_trial.deployment_benchmark.ran": 0.0,
+                    "per_trial.deployment_benchmark.completed": 0.0,
+                    "per_trial.deployment_benchmark.failed": 0.0,
+                    "per_trial.deployment_benchmark.skipped": 1.0,
+                    "search.latency_p95_seconds": 0.11,
+                    "objective.benchmark_score": 0.99,
+                    "objective.latency_p95_seconds": 0.11,
+                },
+            )
+
+            def fake_benchmark(_config):
+                self.assertEqual(os.environ.get("CUDA_VISIBLE_DEVICES"), "1")
+                return benchmark_result
+
+            with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "9"}), mock.patch(
+                "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+                side_effect=fake_benchmark,
+            ):
+                benchmarked = _benchmark_deferred_per_trial_candidate_serial(
+                    QwenMultiObjectiveConfig(
+                        run_id="deferred-serial",
+                        output_dir=output_dir,
+                        device="cpu",
+                        materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                        benchmark_gpu_devices=("1",),
+                        benchmark_max_parallelism=1,
+                    ),
+                    result,
+                    baseline_metrics={"baseline.latency_p95_seconds": 0.5},
+                )
+                self.assertEqual(os.environ.get("CUDA_VISIBLE_DEVICES"), "9")
+
+        self.assertEqual(benchmarked.state, "COMPLETE")
+        self.assertEqual(benchmarked.benchmark_gpu_device, "1")
+        self.assertEqual(benchmarked.metrics["per_trial.deployment_benchmark.completed"], 1.0)
+
+    def test_deferred_per_trial_report_recomputes_pareto_and_finalists_after_benchmarks(self):
+        def fake_trial(trial_number, params, config, **_kwargs):
+            return QwenMultiObjectiveTrialResult(
+                trial_number=trial_number,
+                candidate_id=f"trial-{trial_number:04d}",
+                params=dict(params),
+                benchmark_score=0.95 if trial_number == 0 else 0.9,
+                latency_p95_seconds=0.1 if trial_number == 0 else 0.2,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=config.materialization_policy,
+                materialized=True,
+                artifact_uri=f"s3://trial-{trial_number:04d}",
+                metrics={
+                    "per_trial.deployment_benchmark.deferred": 1.0,
+                    "per_trial.deployment_benchmark.ran": 0.0,
+                    "per_trial.deployment_benchmark.completed": 0.0,
+                    "per_trial.deployment_benchmark.failed": 0.0,
+                    "per_trial.deployment_benchmark.skipped": 1.0,
+                    "objective.benchmark_score": 0.95 if trial_number == 0 else 0.9,
+                    "objective.latency_p95_seconds": 0.1 if trial_number == 0 else 0.2,
+                },
+            )
+
+        def fake_deferred_benchmark(_config, ranked, _baseline_metrics):
+            updated = []
+            for result in ranked:
+                if result.trial_number == 0:
+                    updated.append(
+                        replace(
+                            result,
+                            state="FAIL",
+                            benchmark_score=0.0,
+                            latency_p95_seconds=FAILED_TRIAL_LATENCY_P95_SECONDS,
+                            metrics={
+                                **result.metrics,
+                                "per_trial.deployment_benchmark.completed": 0.0,
+                                "per_trial.deployment_benchmark.failed": 1.0,
+                                "objective.benchmark_score": 0.0,
+                                "objective.latency_p95_seconds": FAILED_TRIAL_LATENCY_P95_SECONDS,
+                            },
+                            failure_modes=("deferred benchmark failed",),
+                        )
+                    )
+                else:
+                    updated.append(
+                        replace(
+                            result,
+                            latency_p95_seconds=0.2,
+                            metrics={
+                                **result.metrics,
+                                "per_trial.deployment_benchmark.completed": 1.0,
+                                "per_trial.deployment_benchmark.failed": 0.0,
+                                "objective.latency_p95_seconds": 0.2,
+                            },
+                        )
+                    )
+            return tuple(updated)
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._run_baseline_evaluation",
+            return_value={"baseline.latency_p95_seconds": 1.0, "baseline.objective.benchmark_score": 1.0},
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._read_baseline_benchmark_contract",
+            return_value={},
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._with_width_pruning_group_preflight",
+            side_effect=lambda config: config,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._run_trial_with_resident_quality_evaluator",
+            side_effect=fake_trial,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._benchmark_deferred_per_trial_candidates",
+            side_effect=fake_deferred_benchmark,
+        ):
+            report = run_qwen_multi_objective_optimization(
+                QwenMultiObjectiveConfig(
+                    run_id="deferred-rerank",
+                    output_dir=Path(directory),
+                    device="cpu",
+                    trial_count=2,
+                    use_optuna=False,
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    finalist_top_k=1,
+                    pareto_finalist_top_k=1,
+                    min_free_disk_gb=0.0,
+                ),
+                tinybenchmarks_runner=mock.MagicMock(),
+            )
+
+        failed = next(trial for trial in report.trials if trial.trial_number == 0)
+        retained = next(trial for trial in report.trials if trial.trial_number == 1)
+        self.assertEqual(report.completed_count, 1)
+        self.assertEqual(report.failed_count, 1)
+        self.assertEqual(report.pareto_count, 1)
+        self.assertFalse(failed.pareto_candidate)
+        self.assertFalse(failed.finalist_candidate)
+        self.assertTrue(retained.pareto_candidate)
+        self.assertTrue(retained.finalist_candidate)
+
+    def test_per_trial_uses_reserved_benchmark_prompts_for_search_and_deployment_benchmarks(self):
+        params = {
+            "depth_layer": 20,
+            "depth_layers": (20,),
+            "depth_removed_layer_count": 1,
+            "width_keep_ratio": 0.95,
+            "width_targets": ("self_attn",),
+            "recipe_id": "benchmark-prompts",
+        }
+        benchmark_prompts = ("reserved benchmark prompt", "second reserved benchmark prompt")
+        materialization_result = types.SimpleNamespace(
+            materialized_count=1,
+            skipped_candidates=(),
+            candidates=(types.SimpleNamespace(candidate_dir=Path("/tmp/candidate"), artifact_uri="s3://candidate"),),
+        )
+        benchmark_result = types.SimpleNamespace(
+            failed_count=0,
+            candidates=(
+                types.SimpleNamespace(
+                    latency_p95_seconds=0.42,
+                    tokens_per_second=80.0,
+                    quality={"loss_regression": 0.01},
+                ),
+            ),
+        )
+
+        with mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+            return_value=fake_quality_report(0.01),
+        ) as quality_mock, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            return_value=materialization_result,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+            return_value=benchmark_result,
+        ) as benchmark_mock:
+            trial = run_qwen_multi_objective_trial(
+                0,
+                params,
+                QwenMultiObjectiveConfig(
+                    run_id="benchmark-prompts",
+                    device="cpu",
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    per_trial_deployment_benchmark_mode=PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_INLINE,
+                    benchmark_prompts=benchmark_prompts,
+                ),
+            )
+
+        self.assertEqual(trial.state, "COMPLETE")
+        self.assertEqual(quality_mock.call_args.args[0].benchmark_prompts, benchmark_prompts)
+        self.assertEqual(benchmark_mock.call_args.args[0].prompts, benchmark_prompts)
+
     def test_per_trial_stage_state_is_reported_to_summary_mlflow_metrics(self):
         trial = QwenMultiObjectiveTrialResult(
             trial_number=0,
@@ -4881,9 +5127,11 @@ class QwenMultiObjectiveTests(unittest.TestCase):
 
         materialization_source_output_dirs = []
         materialization_objective_configs = []
+        materialization_benchmark_prompts = []
 
         def fake_materialize(config, ranked, tinybenchmarks_runner, baseline_metrics, source_output_dir=None):
             materialization_source_output_dirs.append(source_output_dir)
+            materialization_benchmark_prompts.append(config.benchmark_prompts)
             materialization_objective_configs.append(
                 (
                     config.objective_priority_mode,
@@ -4943,6 +5191,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(params["objective_quality_weight"], "1.25")
         self.assertEqual(params["objective_latency_weight"], "2.0")
         self.assertEqual(materialization_source_output_dirs, [source_dir])
+        self.assertEqual(materialization_benchmark_prompts, [("multi objective heldout prompt",)])
         self.assertEqual(
             materialization_objective_configs,
             [(OBJECTIVE_PRIORITY_MODE_QUALITY_SATURATED_LATENCY, 0.85, 1.25, 2.0)],
@@ -6867,7 +7116,12 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             return_value=(torch, TinyKDTokenizer, TinyKDModel),
         ):
             metrics = _run_qwen_teacher_student_kd(
-                QwenMultiObjectiveConfig(kd_mode=KD_MODE_QWEN_TEACHER_STUDENT, kd_epochs=2, device="cpu"),
+                QwenMultiObjectiveConfig(
+                    kd_mode=KD_MODE_QWEN_TEACHER_STUDENT,
+                    kd_epochs=2,
+                    device="cpu",
+                    kd_prompts=("kd heldout prompt",),
+                ),
                 Path(directory),
                 result,
             )
@@ -6958,6 +7212,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         benchmark_device: str = "cpu",
         heldout_prompt_hash: str | None = None,
         heldout_prompt_count: int | None = None,
+        benchmark_prompt_hash: str | None = None,
+        benchmark_prompt_count: int | None = None,
     ) -> None:
         baseline_dir = source_dir / "baseline"
         baseline_dir.mkdir(parents=True, exist_ok=True)
@@ -6969,6 +7225,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             )
             heldout_prompt_hash = _heldout_prompt_hash(prompts)
             heldout_prompt_count = len(prompts)
+        if benchmark_prompt_hash is None:
+            benchmark_prompt_hash = heldout_prompt_hash
+        if benchmark_prompt_count is None:
+            benchmark_prompt_count = heldout_prompt_count
         metrics = {
             "baseline.tinybenchmarks.composite_score": 0.91,
             "baseline.objective.benchmark_score": 0.91,
@@ -6989,6 +7249,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             "model_config_hash": "",
             "heldout_prompt_hash": heldout_prompt_hash,
             "heldout_prompt_count": heldout_prompt_count,
+            "benchmark_prompt_hash": benchmark_prompt_hash,
+            "benchmark_prompt_count": benchmark_prompt_count,
             "tinybenchmarks_tasks": ["tinyBenchmarks"],
             "tinybenchmarks_limit": None,
             "tinybenchmarks_generation_max_tokens": None,
@@ -7071,6 +7333,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(result["reuse"]["verification_result"], "matched")
         self.assertIn("heldout_prompt_hash", result["reuse"]["matched_fields"])
         self.assertIn("heldout_prompt_count", result["reuse"]["matched_fields"])
+        self.assertIn("benchmark_prompt_hash", result["reuse"]["matched_fields"])
+        self.assertIn("benchmark_prompt_count", result["reuse"]["matched_fields"])
 
     def test_reuse_baseline_evaluation_rejects_mismatched_heldout_prompt_metadata(self):
         with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
@@ -7105,6 +7369,41 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         )
         self.assertTrue(
             any(field["field"] == "heldout_prompt_count" for field in validation["mismatched_fields"])
+        )
+
+    def test_reuse_baseline_evaluation_rejects_mismatched_benchmark_prompt_metadata(self):
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
+            source_dir = Path(source)
+            self._write_reusable_baseline_source(
+                source_dir,
+                benchmark_prompt_hash="different-benchmark-hash",
+                benchmark_prompt_count=99,
+            )
+            with self.assertRaisesRegex(RuntimeError, "benchmark_prompt_hash_mismatch"):
+                _reuse_baseline_evaluation(
+                    QwenMultiObjectiveConfig(
+                        output_dir=Path(output),
+                        device="cpu",
+                        skip_baseline_benchmark=True,
+                        baseline_reuse_source_dir=source_dir,
+                    )
+                )
+            validation = json.loads(
+                (Path(output) / "baseline" / "qwen-baseline-reuse-validation.json").read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(validation["verification_result"], "rejected")
+        self.assertTrue(
+            any(reason["code"] == "benchmark_prompt_hash_mismatch" for reason in validation["reasons"])
+        )
+        self.assertTrue(
+            any(reason["code"] == "benchmark_prompt_count_mismatch" for reason in validation["reasons"])
+        )
+        self.assertTrue(
+            any(field["field"] == "benchmark_prompt_hash" for field in validation["mismatched_fields"])
+        )
+        self.assertTrue(
+            any(field["field"] == "benchmark_prompt_count" for field in validation["mismatched_fields"])
         )
 
     def test_reuse_baseline_evaluation_fails_with_descriptive_reason_on_mismatch(self):
@@ -7441,6 +7740,27 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.latency_calibration_min_directional_agreement_rate, 0.65)
         self.assertEqual(config.latency_calibration_min_r_squared, 0.3)
         self.assertTrue(config.deployment_confirmed_finalist_ranking_enabled)
+
+    def test_config_defaults_populate_tinybenchmarks_prompt_split_env(self):
+        env = {
+            "SLM_QWEN_PROMPT_SOURCE": "tinybenchmarks",
+            "SLM_QWEN_TINYBENCHMARK_SPLIT_DATASETS": "mmlu,winogrande,gsm8k",
+            "SLM_QWEN_TINYBENCHMARK_SPLIT_DATASET_WEIGHTS": "mmlu=0.4,winogrande=0.3,gsm8k=0.3",
+            "SLM_QWEN_TINYBENCHMARK_SPLIT_RATIOS": "quality_proxy=0.2,kd=0.3,benchmark=0.5",
+        }
+        with mock.patch.dict("os.environ", env):
+            config = QwenMultiObjectiveConfig()
+
+        self.assertEqual(config.prompt_source, "tinybenchmarks")
+        self.assertEqual(config.tinybenchmarks_split_datasets, ("mmlu", "winogrande", "gsm8k"))
+        self.assertEqual(
+            config.tinybenchmarks_split_dataset_weights,
+            {"mmlu": 0.4, "winogrande": 0.3, "gsm8k": 0.3},
+        )
+        self.assertEqual(
+            config.tinybenchmarks_split_ratios,
+            {"quality_proxy": 0.2, "kd": 0.3, "benchmark": 0.5},
+        )
 
     def test_optimizer_exit_code_allows_expected_quality_gate_rejections(self):
         report = self._report_for_exit_code(
@@ -10302,6 +10622,36 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     tinybenchmarks_runner=mock.MagicMock(),
                 )
 
+    def test_tinybenchmarks_prompt_source_clears_stale_heldout_prompt_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stale_prompt_file = root / "stale-heldout.txt"
+            stale_prompt_file.write_text("stale file prompt\n", encoding="utf-8")
+            split_source = root / "tinybench-prompts.json"
+            split_source.write_text(
+                json.dumps(
+                    [
+                        {"dataset": "mmlu", "prompt": f"mmlu split prompt {index}"}
+                        for index in range(6)
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            resolved = _with_multi_objective_heldout_prompts(
+                QwenMultiObjectiveConfig(
+                    output_dir=root / "output",
+                    prompt_source="tinybenchmarks",
+                    heldout_prompt_file=stale_prompt_file,
+                    tinybenchmarks_split_datasets=("mmlu",),
+                    tinybenchmarks_split_source_file=split_source,
+                    tinybenchmarks_split_ratios={"quality_proxy": 0.34, "kd": 0.33, "benchmark": 0.33},
+                )
+            )
+
+        self.assertIsNone(resolved.heldout_prompt_file)
+        self.assertNotIn("stale file prompt", resolved.heldout_prompts)
+        self.assertTrue(all(prompt.startswith("mmlu split prompt") for prompt in resolved.heldout_prompts))
+
     def test_summary_mlflow_and_prometheus_metrics_include_lean_state(self):
         benchmark_contract = {
             "schema_version": "qwen-generation-benchmark-contract-v1",
@@ -10418,6 +10768,25 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "heldout_prompt_count": 2,
                 "heldout_prompt_hash": "heldout-hash",
                 "heldout_prompt_file": "/tmp/heldout.txt",
+                "prompt_source": "tinybenchmarks",
+                "kd_prompt_file": "",
+                "kd_prompt_count": 3,
+                "kd_prompt_hash": "kd-hash",
+                "benchmark_prompt_file": "",
+                "benchmark_prompt_count": 5,
+                "benchmark_prompt_hash": "benchmark-hash",
+                "tinybenchmarks_split_datasets": ["mmlu", "gsm8k"],
+                "tinybenchmarks_split_dataset_weights": {"mmlu": 0.7, "gsm8k": 0.3},
+                "tinybenchmarks_split_ratios": {"quality_proxy": 0.2, "kd": 0.3, "benchmark": 0.5},
+                "tinybenchmarks_split_seed": 1729,
+                "tinybenchmarks_split_version": "v1",
+                "tinybenchmarks_split_source_file": "/tmp/tinybench-prompts.json",
+                "tinybenchmarks_split_counts": {"quality_proxy": 2, "kd": 3, "benchmark": 5},
+                "tinybenchmarks_split_counts_by_dataset": {
+                    "mmlu": {"quality_proxy": 1, "kd": 2, "benchmark": 4},
+                    "gsm8k": {"quality_proxy": 1, "kd": 1, "benchmark": 1},
+                },
+                "tinybenchmarks_eligible_counts_by_dataset": {"mmlu": 10, "gsm8k": 4},
             },
             trials=(trial,),
         )
@@ -10478,6 +10847,26 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(params["heldout_prompt_count"], "2")
         self.assertEqual(params["heldout_prompt_hash"], "heldout-hash")
         self.assertEqual(params["heldout_prompt_file"], "/tmp/heldout.txt")
+        self.assertEqual(params["prompt_source"], "tinybenchmarks")
+        self.assertEqual(params["kd_prompt_count"], "3")
+        self.assertEqual(params["kd_prompt_hash"], "kd-hash")
+        self.assertEqual(params["benchmark_prompt_count"], "5")
+        self.assertEqual(params["benchmark_prompt_hash"], "benchmark-hash")
+        self.assertEqual(params["tinybenchmarks_split_datasets"], '["mmlu","gsm8k"]')
+        self.assertEqual(params["tinybenchmarks_split_dataset_weights"], '{"gsm8k":0.3,"mmlu":0.7}')
+        self.assertEqual(
+            params["tinybenchmarks_split_ratios"],
+            '{"benchmark":0.5,"kd":0.3,"quality_proxy":0.2}',
+        )
+        self.assertEqual(params["tinybenchmarks_split_seed"], "1729")
+        self.assertEqual(params["tinybenchmarks_split_version"], "v1")
+        self.assertEqual(params["tinybenchmarks_split_source_file"], "/tmp/tinybench-prompts.json")
+        self.assertEqual(params["tinybenchmarks_split_counts"], '{"benchmark":5,"kd":3,"quality_proxy":2}')
+        self.assertEqual(
+            params["tinybenchmarks_split_counts_by_dataset"],
+            '{"gsm8k":{"benchmark":1,"kd":1,"quality_proxy":1},"mmlu":{"benchmark":4,"kd":2,"quality_proxy":1}}',
+        )
+        self.assertEqual(params["tinybenchmarks_eligible_counts_by_dataset"], '{"gsm8k":4,"mmlu":10}')
         self.assertEqual(params["trial.0.benchmark_contract_prompt_hash"], "abc123")
         self.assertEqual(params["benchmark_equivalence.equivalent"], "true")
         self.assertEqual(params["pareto_finalist_top_k"], "1")
@@ -11583,6 +11972,30 @@ class QwenBenchmarkIsolationTests(unittest.TestCase):
 
 
 class QwenBaselineMetricsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._heldout_prompt_tmp = tempfile.TemporaryDirectory()
+        cls.heldout_prompt_file = Path(cls._heldout_prompt_tmp.name) / "heldout.txt"
+        cls.heldout_prompt_file.write_text("baseline metrics heldout prompt\n", encoding="utf-8")
+        cls._previous_heldout_prompt_env = os.environ.get("SLM_QWEN_HELDOUT_PROMPT_FILE")
+        cls._previous_prompt_source_env = os.environ.get("SLM_QWEN_PROMPT_SOURCE")
+        os.environ["SLM_QWEN_HELDOUT_PROMPT_FILE"] = str(cls.heldout_prompt_file)
+        os.environ["SLM_QWEN_PROMPT_SOURCE"] = "prompt_file"
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._previous_heldout_prompt_env is None:
+            os.environ.pop("SLM_QWEN_HELDOUT_PROMPT_FILE", None)
+        else:
+            os.environ["SLM_QWEN_HELDOUT_PROMPT_FILE"] = cls._previous_heldout_prompt_env
+        if cls._previous_prompt_source_env is None:
+            os.environ.pop("SLM_QWEN_PROMPT_SOURCE", None)
+        else:
+            os.environ["SLM_QWEN_PROMPT_SOURCE"] = cls._previous_prompt_source_env
+        cls._heldout_prompt_tmp.cleanup()
+        super().tearDownClass()
+
     def test_rejected_original_model_baseline_marks_quality_failed_without_search_metrics(self):
         quality_result = types.SimpleNamespace(
             failure_modes=(),
