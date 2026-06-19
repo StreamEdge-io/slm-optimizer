@@ -6475,6 +6475,10 @@ def _baseline_reuse_expected_fields(config: QwenMultiObjectiveConfig) -> dict[st
         "model_config_hash": _model_config_hash(config.model_id),
         "heldout_prompt_hash": str(prompt_metadata.get("heldout_prompt_hash", "")),
         "heldout_prompt_count": int(prompt_metadata.get("heldout_prompt_count", 0)),
+        "benchmark_prompt_hash": str(
+            prompt_metadata.get("benchmark_prompt_hash", _heldout_prompt_hash(config.benchmark_prompts))
+        ),
+        "benchmark_prompt_count": int(prompt_metadata.get("benchmark_prompt_count", len(config.benchmark_prompts))),
         "tinybenchmarks_tasks": list(config.tinybenchmarks_tasks),
         "tinybenchmarks_limit": config.tinybenchmarks_limit,
         "tinybenchmarks_generation_max_tokens": config.tinybenchmarks_generation_max_tokens,
@@ -6513,6 +6517,14 @@ def _baseline_reuse_source_fields(
         "heldout_prompt_count": run_parameters.get(
             "heldout_prompt_count",
             benchmark_settings.get("heldout_prompt_count"),
+        ),
+        "benchmark_prompt_hash": run_parameters.get(
+            "benchmark_prompt_hash",
+            benchmark_settings.get("benchmark_prompt_hash"),
+        ),
+        "benchmark_prompt_count": run_parameters.get(
+            "benchmark_prompt_count",
+            benchmark_settings.get("benchmark_prompt_count"),
         ),
         "tinybenchmarks_tasks": run_parameters.get("tinybenchmarks_tasks", benchmark_settings.get("tinybenchmarks_tasks")),
         "tinybenchmarks_limit": run_parameters.get("tinybenchmarks_limit", benchmark_settings.get("tinybenchmarks_limit")),
@@ -6554,6 +6566,12 @@ def _baseline_reuse_mismatch_reason(field_name: str, current_value: object, sour
     elif "heldout_prompt_count" in field_name:
         code = "heldout_prompt_count_mismatch"
         why = "Baseline heldout loss depends on the number of normalized heldout prompts."
+    elif "benchmark_prompt_hash" in field_name:
+        code = "benchmark_prompt_hash_mismatch"
+        why = "Baseline latency and throughput depend on the exact normalized benchmark prompt set."
+    elif "benchmark_prompt_count" in field_name:
+        code = "benchmark_prompt_count_mismatch"
+        why = "Baseline latency and throughput depend on the number of normalized benchmark prompts."
     elif "tinybenchmarks_limit" in field_name:
         code = "tinybenchmarks_limit_mismatch"
         why = "Baseline quality can change when the tinyBenchmarks sample limit changes."

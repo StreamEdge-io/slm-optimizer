@@ -6851,6 +6851,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         benchmark_device: str = "cpu",
         heldout_prompt_hash: str | None = None,
         heldout_prompt_count: int | None = None,
+        benchmark_prompt_hash: str | None = None,
+        benchmark_prompt_count: int | None = None,
     ) -> None:
         baseline_dir = source_dir / "baseline"
         baseline_dir.mkdir(parents=True, exist_ok=True)
@@ -6862,6 +6864,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             )
             heldout_prompt_hash = _heldout_prompt_hash(prompts)
             heldout_prompt_count = len(prompts)
+        if benchmark_prompt_hash is None:
+            benchmark_prompt_hash = heldout_prompt_hash
+        if benchmark_prompt_count is None:
+            benchmark_prompt_count = heldout_prompt_count
         metrics = {
             "baseline.tinybenchmarks.composite_score": 0.91,
             "baseline.objective.benchmark_score": 0.91,
@@ -6882,6 +6888,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             "model_config_hash": "",
             "heldout_prompt_hash": heldout_prompt_hash,
             "heldout_prompt_count": heldout_prompt_count,
+            "benchmark_prompt_hash": benchmark_prompt_hash,
+            "benchmark_prompt_count": benchmark_prompt_count,
             "tinybenchmarks_tasks": ["tinyBenchmarks"],
             "tinybenchmarks_limit": None,
             "tinybenchmarks_generation_max_tokens": None,
@@ -6964,6 +6972,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(result["reuse"]["verification_result"], "matched")
         self.assertIn("heldout_prompt_hash", result["reuse"]["matched_fields"])
         self.assertIn("heldout_prompt_count", result["reuse"]["matched_fields"])
+        self.assertIn("benchmark_prompt_hash", result["reuse"]["matched_fields"])
+        self.assertIn("benchmark_prompt_count", result["reuse"]["matched_fields"])
 
     def test_reuse_baseline_evaluation_rejects_mismatched_heldout_prompt_metadata(self):
         with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
@@ -6998,6 +7008,41 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         )
         self.assertTrue(
             any(field["field"] == "heldout_prompt_count" for field in validation["mismatched_fields"])
+        )
+
+    def test_reuse_baseline_evaluation_rejects_mismatched_benchmark_prompt_metadata(self):
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
+            source_dir = Path(source)
+            self._write_reusable_baseline_source(
+                source_dir,
+                benchmark_prompt_hash="different-benchmark-hash",
+                benchmark_prompt_count=99,
+            )
+            with self.assertRaisesRegex(RuntimeError, "benchmark_prompt_hash_mismatch"):
+                _reuse_baseline_evaluation(
+                    QwenMultiObjectiveConfig(
+                        output_dir=Path(output),
+                        device="cpu",
+                        skip_baseline_benchmark=True,
+                        baseline_reuse_source_dir=source_dir,
+                    )
+                )
+            validation = json.loads(
+                (Path(output) / "baseline" / "qwen-baseline-reuse-validation.json").read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(validation["verification_result"], "rejected")
+        self.assertTrue(
+            any(reason["code"] == "benchmark_prompt_hash_mismatch" for reason in validation["reasons"])
+        )
+        self.assertTrue(
+            any(reason["code"] == "benchmark_prompt_count_mismatch" for reason in validation["reasons"])
+        )
+        self.assertTrue(
+            any(field["field"] == "benchmark_prompt_hash" for field in validation["mismatched_fields"])
+        )
+        self.assertTrue(
+            any(field["field"] == "benchmark_prompt_count" for field in validation["mismatched_fields"])
         )
 
     def test_reuse_baseline_evaluation_fails_with_descriptive_reason_on_mismatch(self):
