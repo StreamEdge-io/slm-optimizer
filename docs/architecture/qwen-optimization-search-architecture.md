@@ -13,6 +13,7 @@ This document explains the Qwen optimization search process from structural widt
 | 0.5 | 2026-06-17 | Issue #416 / PR #423 | Codex implementation from parallel per-trial materialization requirements | Documented that eligible Optuna search worker pools now support both `lean` and `per-trial` materialization while preserving lean resident evaluator reuse only inside lean workers. | 8 |
 | 0.6 | 2026-06-18 | Issue #417 / PR #425 | Codex implementation from benchmark isolation requirements | Documented per-trial deployment benchmark isolation mode, deterministic sampling controls, CUDA device resolution, and applied/not-applied reporting semantics. | 8 and reporting |
 | 0.7 | 2026-06-19 | Issue #436 / PR #440 | Codex implementation from split-aware tinyBenchmarks prompt requirements | Documented split-aware prompt resolution for quality proxy, KD, and benchmark inputs, including split lineage in reports and baseline reuse validation. | 8 and reporting |
+| 0.8 | 2026-06-19 | Issue #437 / PR #439 | Codex implementation from deferred per-trial deployment benchmark requirements | Documented deferred per-trial deployment benchmark execution, temporary proxy objective latency, benchmark GPU assignment, and post-benchmark finalist/Pareto recomputation. | 8 and reporting |
 
 ## Scope
 
@@ -367,6 +368,16 @@ Prompt split resolution:
 - Baseline reuse treats benchmark prompt count and hash as part of the reusable baseline contract. A skipped baseline may only be reused without warning or failure when the current job and source baseline use the same normalized benchmark prompt set.
 - When `prompt_source` is not `prompt_file`, stale `SLM_QWEN_HELDOUT_PROMPT_FILE` values are cleared from downstream quality-search configs after split resolution so the resolved split, not an unrelated file, controls search quality prompts.
 - Replay resolves prompt splits before materialization so replay benchmarks do not inherit an empty dataclass default prompt tuple.
+
+Deferred per-trial deployment benchmarking:
+
+- `SLM_QWEN_PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE` controls when deployment latency is measured for `materialization_policy=per-trial`. The supported modes are `deferred`, `inline`, and `disabled`; the default is `deferred`.
+- In deferred mode, the search trial still materializes and quality-scores an accepted candidate, but it does not immediately run the deployment benchmark in the search worker loop. This keeps the expensive deployment latency phase batchable after search.
+- While deployment benchmarks are deferred, `SLM_QWEN_DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE` chooses the temporary latency objective used by Optuna. `search_proxy` uses the masked search latency and `placeholder` uses the failed-trial latency sentinel until the deferred benchmark phase replaces it.
+- After search ranking is initially computed, the deferred deployment benchmark phase benchmarks all completed deferred per-trial candidates, updates deployment latency/throughput metrics, records benchmark contracts, and then recomputes Pareto membership, retained Pareto finalists, extra finalists, and ranked report annotations from the post-benchmark results.
+- Deferred benchmark results can fail a candidate. Failed candidates must not remain marked as Pareto or finalists after the recomputation step.
+- `SLM_QWEN_BENCHMARK_GPU_DEVICES` and `SLM_QWEN_BENCHMARK_MAX_PARALLELISM` control the deferred benchmark worker pool. Parallel workers pin `CUDA_VISIBLE_DEVICES` to their assigned benchmark GPU; serial deferred runs use the first configured benchmark GPU when one is configured, so one-candidate runs preserve the same GPU assignment semantics.
+- Reports, MLflow, and CSV artifacts expose per-trial deferred benchmark state through `per_trial.deployment_benchmark.*` metrics and `benchmark_gpu_device` fields so operators can distinguish search-proxy latency from measured deployment latency.
 
 Benchmark isolation controls:
 
