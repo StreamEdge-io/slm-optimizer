@@ -3304,6 +3304,84 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(benchmarked.benchmark_gpu_device, "1")
         self.assertEqual(benchmarked.metrics["per_trial.deployment_benchmark.completed"], 1.0)
 
+    def test_deferred_per_trial_benchmark_failure_resets_proxy_objective_metrics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            candidate_dir = output_dir / "candidate"
+            candidate_dir.mkdir()
+            materialization_dir = output_dir / "trial-0000" / "materialization"
+            materialization_dir.mkdir(parents=True)
+            (materialization_dir / "qwen-candidate-materialization-report.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "qwen-candidate-materialization-report-v1",
+                        "materialized_count": 1,
+                        "candidates": [
+                            {
+                                "candidate_id": "trial-0000",
+                                "candidate_dir": str(candidate_dir),
+                                "artifact_uri": "s3://candidate",
+                                "pruning": {},
+                                "quality": {"loss_regression": 0.01},
+                                "validation": {"latency_claim_ready": True},
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            result = QwenMultiObjectiveTrialResult(
+                trial_number=0,
+                candidate_id="trial-0000",
+                params={"depth_layers": (), "width_keep_ratio": 1.0, "width_targets": ("self_attn",)},
+                benchmark_score=0.99,
+                latency_p95_seconds=0.11,
+                objective_quality_score=0.99,
+                objective_latency_score=0.11,
+                objective_quality_retention=0.99,
+                state="COMPLETE",
+                pareto_candidate=False,
+                materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                materialized=True,
+                artifact_uri="s3://candidate",
+                metrics={
+                    "per_trial.deployment_benchmark.deferred": 1.0,
+                    "per_trial.deployment_benchmark.ran": 0.0,
+                    "per_trial.deployment_benchmark.completed": 0.0,
+                    "per_trial.deployment_benchmark.failed": 0.0,
+                    "per_trial.deployment_benchmark.skipped": 1.0,
+                    "search.latency_p95_seconds": 0.11,
+                    "objective.benchmark_score": 0.99,
+                    "objective.latency_p95_seconds": 0.11,
+                },
+            )
+
+            with mock.patch(
+                "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+                side_effect=RuntimeError("deferred benchmark failed"),
+            ):
+                failed = _benchmark_deferred_per_trial_candidate(
+                    QwenMultiObjectiveConfig(
+                        run_id="deferred-failure",
+                        output_dir=output_dir,
+                        device="cpu",
+                        materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    ),
+                    result,
+                    baseline_metrics={"baseline.latency_p95_seconds": 0.5},
+                    benchmark_gpu_device="0",
+                )
+
+        self.assertEqual(failed.state, "FAIL")
+        self.assertEqual(failed.benchmark_score, 0.0)
+        self.assertEqual(failed.latency_p95_seconds, FAILED_TRIAL_LATENCY_P95_SECONDS)
+        self.assertEqual(failed.objective_quality_score, 0.0)
+        self.assertEqual(failed.objective_latency_score, FAILED_TRIAL_LATENCY_P95_SECONDS)
+        self.assertEqual(failed.objective_quality_retention, 0.0)
+        self.assertEqual(failed.metrics["objective.benchmark_score"], 0.0)
+        self.assertEqual(failed.metrics["objective.latency_p95_seconds"], FAILED_TRIAL_LATENCY_P95_SECONDS)
+        self.assertEqual(failed.metrics["per_trial.deployment_benchmark.failed"], 1.0)
+
     def test_deferred_per_trial_report_recomputes_pareto_and_finalists_after_benchmarks(self):
         def fake_trial(trial_number, params, config, **_kwargs):
             return QwenMultiObjectiveTrialResult(
