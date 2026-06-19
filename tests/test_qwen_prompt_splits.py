@@ -81,6 +81,32 @@ class QwenPromptSplitTests(unittest.TestCase):
             },
         )
 
+    def test_tinybenchmarks_source_honors_dataset_weights(self):
+        rows = []
+        for dataset in ("mmlu", "gsm8k"):
+            for index in range(10):
+                rows.append({"dataset": dataset, "prompt": f"{dataset} prompt {index}"})
+
+        resolved = resolve_qwen_prompt_splits(
+            QwenPromptSplitConfig(
+                prompt_source=PROMPT_SOURCE_TINYBENCHMARKS,
+                tinybenchmarks_split_datasets=("mmlu", "gsm8k"),
+                tinybenchmarks_split_dataset_weights={"mmlu": 0.8, "gsm8k": 0.2},
+                tinybenchmarks_split_ratios={"quality_proxy": 0.25, "kd": 0.25, "benchmark": 0.5},
+            ),
+            tinybenchmarks_loader=lambda datasets, source_file: rows,
+        )
+
+        self.assertEqual(resolved.metadata["eligible_counts_by_dataset"], {"mmlu": 10, "gsm8k": 10})
+        self.assertEqual(resolved.metadata["selected_counts_by_dataset"], {"mmlu": 10, "gsm8k": 2})
+        self.assertEqual(
+            resolved.metadata["split_counts_by_dataset"],
+            {
+                "mmlu": {"quality_proxy": 2, "kd": 2, "benchmark": 6},
+                "gsm8k": {"quality_proxy": 0, "kd": 0, "benchmark": 2},
+            },
+        )
+
     def test_tinybenchmarks_source_file_loads_prompt_instances(self):
         with tempfile.TemporaryDirectory() as directory:
             source_file = Path(directory) / "instances.json"

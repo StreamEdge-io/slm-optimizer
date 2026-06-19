@@ -317,9 +317,21 @@ class QwenMultiObjectiveConfig:
         else None
     )
     benchmark_prompts: tuple[str, ...] = ()
-    tinybenchmarks_split_datasets: tuple[str, ...] = ()
-    tinybenchmarks_split_dataset_weights: Mapping[str, float] = field(default_factory=dict)
-    tinybenchmarks_split_ratios: Mapping[str, float] = field(default_factory=dict)
+    tinybenchmarks_split_datasets: tuple[str, ...] = field(
+        default_factory=lambda: _parse_optional_csv_values(os.environ.get("SLM_QWEN_TINYBENCHMARK_SPLIT_DATASETS", ""))
+    )
+    tinybenchmarks_split_dataset_weights: Mapping[str, float] = field(
+        default_factory=lambda: _parse_key_float_map(
+            os.environ.get("SLM_QWEN_TINYBENCHMARK_SPLIT_DATASET_WEIGHTS", ""),
+            field_name="tinybenchmarks_split_dataset_weights",
+        )
+    )
+    tinybenchmarks_split_ratios: Mapping[str, float] = field(
+        default_factory=lambda: _parse_key_float_map(
+            os.environ.get("SLM_QWEN_TINYBENCHMARK_SPLIT_RATIOS", ""),
+            field_name="tinybenchmarks_split_ratios",
+        )
+    )
     tinybenchmarks_split_seed: int = field(
         default_factory=lambda: int(os.environ.get("SLM_QWEN_TINYBENCHMARK_SPLIT_SEED", str(DEFAULT_TINYBENCHMARK_SPLIT_SEED)))
     )

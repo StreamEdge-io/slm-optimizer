@@ -7280,6 +7280,27 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.latency_calibration_min_r_squared, 0.3)
         self.assertTrue(config.deployment_confirmed_finalist_ranking_enabled)
 
+    def test_config_defaults_populate_tinybenchmarks_prompt_split_env(self):
+        env = {
+            "SLM_QWEN_PROMPT_SOURCE": "tinybenchmarks",
+            "SLM_QWEN_TINYBENCHMARK_SPLIT_DATASETS": "mmlu,winogrande,gsm8k",
+            "SLM_QWEN_TINYBENCHMARK_SPLIT_DATASET_WEIGHTS": "mmlu=0.4,winogrande=0.3,gsm8k=0.3",
+            "SLM_QWEN_TINYBENCHMARK_SPLIT_RATIOS": "quality_proxy=0.2,kd=0.3,benchmark=0.5",
+        }
+        with mock.patch.dict("os.environ", env):
+            config = QwenMultiObjectiveConfig()
+
+        self.assertEqual(config.prompt_source, "tinybenchmarks")
+        self.assertEqual(config.tinybenchmarks_split_datasets, ("mmlu", "winogrande", "gsm8k"))
+        self.assertEqual(
+            config.tinybenchmarks_split_dataset_weights,
+            {"mmlu": 0.4, "winogrande": 0.3, "gsm8k": 0.3},
+        )
+        self.assertEqual(
+            config.tinybenchmarks_split_ratios,
+            {"quality_proxy": 0.2, "kd": 0.3, "benchmark": 0.5},
+        )
+
     def test_optimizer_exit_code_allows_expected_quality_gate_rejections(self):
         report = self._report_for_exit_code(
             completed_count=1,

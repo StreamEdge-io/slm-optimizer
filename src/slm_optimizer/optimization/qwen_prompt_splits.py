@@ -122,9 +122,13 @@ def _resolve_tinybenchmarks_splits(
     split_rows: dict[str, list[dict[str, object]]] = {split: [] for split in PROMPT_SPLITS}
     counts_by_dataset: dict[str, dict[str, int]] = {}
     for dataset in datasets:
-        dataset_rows = sorted(
-            by_dataset.get(dataset, ()),
-            key=lambda row: _stable_prompt_sort_key(row, config.tinybenchmarks_split_seed, config.tinybenchmarks_split_version),
+        dataset_rows = _weighted_dataset_rows(
+            dataset,
+            by_dataset=by_dataset,
+            datasets=datasets,
+            weights=weights,
+            seed=config.tinybenchmarks_split_seed,
+            version=config.tinybenchmarks_split_version,
         )
         if not dataset_rows:
             raise ValueError(f"tinyBenchmarks prompt source has no eligible rows for dataset: {dataset}")
@@ -173,6 +177,7 @@ def _resolve_tinybenchmarks_splits(
         if config.tinybenchmarks_split_source_file is None
         else str(config.tinybenchmarks_split_source_file),
         "eligible_counts_by_dataset": {dataset: len(by_dataset.get(dataset, ())) for dataset in datasets},
+        "selected_counts_by_dataset": {dataset: sum(counts.values()) for dataset, counts in counts_by_dataset.items()},
         "split_counts_by_dataset": counts_by_dataset,
         "split_counts": {split: len(rows) for split, rows in split_rows.items()},
         "heldout_prompt_count": len(quality_prompts),
@@ -186,6 +191,44 @@ def _resolve_tinybenchmarks_splits(
         "benchmark": dict(benchmark_metadata),
     }
     return QwenPromptSplitResolution(quality_prompts, kd_prompts, benchmark_prompts, metadata)
+
+
+def _weighted_dataset_rows(
+    dataset: str,
+    *,
+    by_dataset: Mapping[str, Sequence[dict[str, object]]],
+    datasets: Sequence[str],
+    weights: Mapping[str, float],
+    seed: int,
+    version: str,
+) -> tuple[dict[str, object], ...]:
+    ordered = tuple(
+        sorted(
+            by_dataset.get(dataset, ()),
+            key=lambda row: _stable_prompt_sort_key(row, seed, version),
+        )
+    )
+    if not ordered:
+        return ()
+    total = _weighted_selection_total(by_dataset, datasets, weights)
+    target = min(len(ordered), max(1, int(round(total * float(weights[dataset])))))
+    return ordered[:target]
+
+
+def _weighted_selection_total(
+    by_dataset: Mapping[str, Sequence[dict[str, object]]],
+    datasets: Sequence[str],
+    weights: Mapping[str, float],
+) -> int:
+    capacities = []
+    for dataset in datasets:
+        weight = float(weights[dataset])
+        if weight <= 0.0:
+            continue
+        capacities.append(int(len(by_dataset.get(dataset, ())) / weight))
+    if not capacities:
+        return 0
+    return max(1, min(capacities))
 
 
 def normalize_tinybenchmark_dataset_weights(
