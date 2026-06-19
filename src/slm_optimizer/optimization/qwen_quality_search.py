@@ -32,11 +32,6 @@ MLFLOW_LOGGING_CALLER_OWNED = "caller-owned"
 MLFLOW_LOGGING_MODES = (MLFLOW_LOGGING_STANDALONE, MLFLOW_LOGGING_CALLER_OWNED)
 WIDTH_MASK_METADATA_ARTIFACT = "width-mask-metadata.json"
 HELDOUT_PROMPT_HASH_ALGORITHM = "sha256"
-DEFAULT_HELDOUT_PROMPTS = (
-    "Structured pruning removes redundant transformer capacity while preserving task quality.",
-    "Knowledge distillation transfers behavior from a larger teacher into a smaller student model.",
-    "A deployment candidate must balance next-token loss, latency, throughput, and GPU memory.",
-)
 
 
 @dataclass(frozen=True)
@@ -77,7 +72,7 @@ class QwenQualitySearchConfig:
     local_files_only: bool = True
     device: str = "cuda"
     max_loss_regression: float = 0.05
-    heldout_prompts: tuple[str, ...] = DEFAULT_HELDOUT_PROMPTS
+    heldout_prompts: tuple[str, ...] = ()
     heldout_prompt_file: Path | None = field(
         default_factory=lambda: Path(os.environ["SLM_QWEN_HELDOUT_PROMPT_FILE"])
         if os.environ.get("SLM_QWEN_HELDOUT_PROMPT_FILE")
@@ -794,6 +789,8 @@ def _resolve_quality_prompt_config(
         prompts, metadata = load_qwen_heldout_prompts(config.heldout_prompt_file)
     elif require_heldout_prompt_file:
         raise ValueError("heldout_prompt_file is required when lean quality search is enabled")
+    elif not config.heldout_prompts:
+        raise ValueError("heldout prompts cannot be empty; configure heldout_prompt_file or prompt splits")
     else:
         prompts, metadata = _normalize_heldout_prompts(
             tuple(config.heldout_prompts),

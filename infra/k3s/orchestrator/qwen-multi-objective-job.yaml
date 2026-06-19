@@ -195,6 +195,29 @@ spec:
               if [[ -n "${SLM_QWEN_HELDOUT_PROMPT_FILE:-}" ]]; then
                 heldout_prompt_args+=(--heldout-prompt-file "$SLM_QWEN_HELDOUT_PROMPT_FILE")
               fi
+              if [[ -n "${SLM_QWEN_PROMPT_SOURCE:-}" ]]; then
+                heldout_prompt_args+=(--prompt-source "$SLM_QWEN_PROMPT_SOURCE")
+              fi
+              if [[ -n "${SLM_QWEN_KD_PROMPT_FILE:-}" ]]; then
+                heldout_prompt_args+=(--kd-prompt-file "$SLM_QWEN_KD_PROMPT_FILE")
+              fi
+              if [[ -n "${SLM_QWEN_BENCHMARK_PROMPT_FILE:-}" ]]; then
+                heldout_prompt_args+=(--benchmark-prompt-file "$SLM_QWEN_BENCHMARK_PROMPT_FILE")
+              fi
+              if [[ -n "${SLM_QWEN_TINYBENCHMARK_SPLIT_DATASETS:-}" ]]; then
+                heldout_prompt_args+=(--tinybenchmarks-split-datasets "$SLM_QWEN_TINYBENCHMARK_SPLIT_DATASETS")
+              fi
+              if [[ -n "${SLM_QWEN_TINYBENCHMARK_SPLIT_DATASET_WEIGHTS:-}" ]]; then
+                heldout_prompt_args+=(--tinybenchmarks-split-dataset-weights "$SLM_QWEN_TINYBENCHMARK_SPLIT_DATASET_WEIGHTS")
+              fi
+              if [[ -n "${SLM_QWEN_TINYBENCHMARK_SPLIT_RATIOS:-}" ]]; then
+                heldout_prompt_args+=(--tinybenchmarks-split-ratios "$SLM_QWEN_TINYBENCHMARK_SPLIT_RATIOS")
+              fi
+              heldout_prompt_args+=(--tinybenchmarks-split-seed "$SLM_QWEN_TINYBENCHMARK_SPLIT_SEED")
+              heldout_prompt_args+=(--tinybenchmarks-split-version "$SLM_QWEN_TINYBENCHMARK_SPLIT_VERSION")
+              if [[ -n "${SLM_QWEN_TINYBENCHMARK_SPLIT_SOURCE_FILE:-}" ]]; then
+                heldout_prompt_args+=(--tinybenchmarks-split-source-file "$SLM_QWEN_TINYBENCHMARK_SPLIT_SOURCE_FILE")
+              fi
               replay_args=()
               if [[ "${SLM_QWEN_REPLAY_ENABLED:-0}" == "1" || -n "${SLM_QWEN_REPLAY_SOURCE_JOB_DIR:-}" || -n "${SLM_QWEN_REPLAY_SOURCE_MLFLOW_RUN_ID:-}" || -n "${SLM_QWEN_REPLAY_TRIAL_NUMBERS:-}" ]]; then
                 replay_args+=(--enable-replay-materialization)
@@ -464,6 +487,24 @@ spec:
               value: "__MAX_LOSS_REGRESSION__"
             - name: SLM_QWEN_HELDOUT_PROMPT_FILE
               value: "__HELDOUT_PROMPT_FILE__"
+            - name: SLM_QWEN_PROMPT_SOURCE
+              value: "__PROMPT_SOURCE__"
+            - name: SLM_QWEN_KD_PROMPT_FILE
+              value: "__KD_PROMPT_FILE__"
+            - name: SLM_QWEN_BENCHMARK_PROMPT_FILE
+              value: "__BENCHMARK_PROMPT_FILE__"
+            - name: SLM_QWEN_TINYBENCHMARK_SPLIT_DATASETS
+              value: "__TINYBENCHMARKS_SPLIT_DATASETS__"
+            - name: SLM_QWEN_TINYBENCHMARK_SPLIT_DATASET_WEIGHTS
+              value: "__TINYBENCHMARKS_SPLIT_DATASET_WEIGHTS__"
+            - name: SLM_QWEN_TINYBENCHMARK_SPLIT_RATIOS
+              value: "__TINYBENCHMARKS_SPLIT_RATIOS__"
+            - name: SLM_QWEN_TINYBENCHMARK_SPLIT_SEED
+              value: "__TINYBENCHMARKS_SPLIT_SEED__"
+            - name: SLM_QWEN_TINYBENCHMARK_SPLIT_VERSION
+              value: "__TINYBENCHMARKS_SPLIT_VERSION__"
+            - name: SLM_QWEN_TINYBENCHMARK_SPLIT_SOURCE_FILE
+              value: "__TINYBENCHMARKS_SPLIT_SOURCE_FILE__"
             - name: SLM_QWEN_KD_MODE
               value: "__KD_MODE__"
             - name: SLM_QWEN_KD_EPOCHS

@@ -12,6 +12,7 @@ This document explains the Qwen optimization search process from structural widt
 | 0.4 | 2026-06-15 | Issue #407 / PR #412 | Codex implementation from objective-priority controls | Documented objective priority modes, lean proxy quality scaling, and scoring of completed and pruned trials before Optuna/NSGA-II ranking and reporting. | 7-8 |
 | 0.5 | 2026-06-17 | Issue #416 / PR #423 | Codex implementation from parallel per-trial materialization requirements | Documented that eligible Optuna search worker pools now support both `lean` and `per-trial` materialization while preserving lean resident evaluator reuse only inside lean workers. | 8 |
 | 0.6 | 2026-06-18 | Issue #417 / PR #425 | Codex implementation from benchmark isolation requirements | Documented per-trial deployment benchmark isolation mode, deterministic sampling controls, CUDA device resolution, and applied/not-applied reporting semantics. | 8 and reporting |
+| 0.7 | 2026-06-19 | Issue #436 / PR #440 | Codex implementation from split-aware tinyBenchmarks prompt requirements | Documented split-aware prompt resolution for quality proxy, KD, and benchmark inputs, including split lineage in reports and baseline reuse validation. | 8 and reporting |
 
 ## Scope
 
@@ -355,6 +356,17 @@ Parallel search execution:
 - Lean workers initialize and reuse a resident quality evaluator inside each worker process so multiple trials on the same worker can share the loaded lean evaluator. The coordinator does not keep a resident lean evaluator for parallel lean search.
 - Per-trial workers do not instantiate the lean resident evaluator. They execute the normal per-trial lifecycle independently with `resident_quality_evaluator=None`, so per-trial materialization, benchmarking, KD, and tinyBenchmarks behavior remains owned by each trial run.
 - Deterministic non-Optuna search remains serial through the coordinator path. Parallel search dispatch is an Optuna execution behavior, not a separate runtime flag.
+
+Prompt split resolution:
+
+- Before baseline reuse, search execution, replay materialization, or finalist benchmarking use prompt-dependent metrics, the optimizer resolves prompt inputs through `SLM_QWEN_PROMPT_SOURCE`.
+- `prompt_source=prompt_file` keeps the historical single prompt file behavior. The normalized prompt file supplies the quality proxy prompts and also provides KD and benchmark prompts unless those split-specific files are configured.
+- `prompt_source=tinybenchmarks` builds deterministic `quality_proxy`, `kd`, and `benchmark` prompt splits from the configured tinyBenchmarks datasets, dataset weights, split ratios, seed, version, and optional source file.
+- The quality proxy split feeds search quality scoring through `heldout_prompts`. The KD split feeds finalist or per-trial KD recovery. The benchmark split feeds search/deployment latency benchmarking and baseline benchmark comparability checks.
+- Split metadata is written to `qwen-prompt-split-manifest.json`, run parameters, MLflow summary params, and final reports. The recorded lineage includes prompt source, split datasets, dataset weights, split ratios, split seed/version/source file, split counts, split counts by dataset, eligible counts by dataset, and KD/benchmark prompt count/hash values.
+- Baseline reuse treats benchmark prompt count and hash as part of the reusable baseline contract. A skipped baseline may only be reused without warning or failure when the current job and source baseline use the same normalized benchmark prompt set.
+- When `prompt_source` is not `prompt_file`, stale `SLM_QWEN_HELDOUT_PROMPT_FILE` values are cleared from downstream quality-search configs after split resolution so the resolved split, not an unrelated file, controls search quality prompts.
+- Replay resolves prompt splits before materialization so replay benchmarks do not inherit an empty dataclass default prompt tuple.
 
 Benchmark isolation controls:
 

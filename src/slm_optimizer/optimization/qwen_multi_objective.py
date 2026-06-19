@@ -48,16 +48,23 @@ from .qwen_candidate_materialization import (
     materialize_qwen_candidates,
 )
 from .qwen_quality_search import (
-    DEFAULT_HELDOUT_PROMPTS,
     DEFAULT_QWEN_MODEL_ID,
     MLFLOW_LOGGING_CALLER_OWNED,
     QwenPruningMaskSpec,
     QwenQualitySearchConfig,
     QwenResidentQualityEvaluator,
     _heldout_prompt_hash,
-    _resolve_quality_prompt_config,
     _require_hf_runtime,
     run_qwen_quality_search,
+)
+from .qwen_prompt_splits import (
+    DEFAULT_TINYBENCHMARK_SPLIT_SEED,
+    DEFAULT_TINYBENCHMARK_SPLIT_VERSION,
+    PROMPT_SOURCE_PROMPT_FILE,
+    PROMPT_SOURCE_TINYBENCHMARKS,
+    PROMPT_SOURCES,
+    QwenPromptSplitConfig,
+    resolve_qwen_prompt_splits,
 )
 from .qwen_tinybenchmarks import (
     DEFAULT_TINYBENCHMARK_TASKS,
@@ -297,6 +304,45 @@ class QwenMultiObjectiveConfig:
     )
     heldout_prompts: tuple[str, ...] = ()
     heldout_prompt_metadata: Mapping[str, object] = field(default_factory=dict)
+    prompt_source: str = field(default_factory=lambda: os.environ.get("SLM_QWEN_PROMPT_SOURCE", ""))
+    kd_prompt_file: Path | None = field(
+        default_factory=lambda: Path(os.environ["SLM_QWEN_KD_PROMPT_FILE"])
+        if os.environ.get("SLM_QWEN_KD_PROMPT_FILE")
+        else None
+    )
+    kd_prompts: tuple[str, ...] = ()
+    benchmark_prompt_file: Path | None = field(
+        default_factory=lambda: Path(os.environ["SLM_QWEN_BENCHMARK_PROMPT_FILE"])
+        if os.environ.get("SLM_QWEN_BENCHMARK_PROMPT_FILE")
+        else None
+    )
+    benchmark_prompts: tuple[str, ...] = ()
+    tinybenchmarks_split_datasets: tuple[str, ...] = field(
+        default_factory=lambda: _parse_optional_csv_values(os.environ.get("SLM_QWEN_TINYBENCHMARK_SPLIT_DATASETS", ""))
+    )
+    tinybenchmarks_split_dataset_weights: Mapping[str, float] = field(
+        default_factory=lambda: _parse_key_float_map(
+            os.environ.get("SLM_QWEN_TINYBENCHMARK_SPLIT_DATASET_WEIGHTS", ""),
+            field_name="tinybenchmarks_split_dataset_weights",
+        )
+    )
+    tinybenchmarks_split_ratios: Mapping[str, float] = field(
+        default_factory=lambda: _parse_key_float_map(
+            os.environ.get("SLM_QWEN_TINYBENCHMARK_SPLIT_RATIOS", ""),
+            field_name="tinybenchmarks_split_ratios",
+        )
+    )
+    tinybenchmarks_split_seed: int = field(
+        default_factory=lambda: int(os.environ.get("SLM_QWEN_TINYBENCHMARK_SPLIT_SEED", str(DEFAULT_TINYBENCHMARK_SPLIT_SEED)))
+    )
+    tinybenchmarks_split_version: str = field(
+        default_factory=lambda: os.environ.get("SLM_QWEN_TINYBENCHMARK_SPLIT_VERSION", DEFAULT_TINYBENCHMARK_SPLIT_VERSION)
+    )
+    tinybenchmarks_split_source_file: Path | None = field(
+        default_factory=lambda: Path(os.environ["SLM_QWEN_TINYBENCHMARK_SPLIT_SOURCE_FILE"])
+        if os.environ.get("SLM_QWEN_TINYBENCHMARK_SPLIT_SOURCE_FILE")
+        else None
+    )
     tinybenchmarks_tasks: tuple[str, ...] = DEFAULT_TINYBENCHMARK_TASKS
     tinybenchmarks_limit: int | None = None
     tinybenchmarks_batch_size: str = "auto"
@@ -1082,7 +1128,7 @@ def run_qwen_multi_objective_replay(
     *,
     tinybenchmarks_runner: Callable[[TinyBenchmarksConfig], TinyBenchmarksReport] = run_tinybenchmarks,
 ) -> QwenMultiObjectiveReport:
-    config = _config_with_normalized_benchmark_isolation_mode(config)
+    config = _with_multi_objective_heldout_prompts(_config_with_normalized_benchmark_isolation_mode(config))
     _validate_config(config)
     _validate_replay_config(replay_config)
     start = time.monotonic()
@@ -2496,20 +2542,44 @@ def _width_group_score_sort_value(score: float | None) -> float:
 
 
 def _with_multi_objective_heldout_prompts(config: QwenMultiObjectiveConfig) -> QwenMultiObjectiveConfig:
-    prompt_config = QwenQualitySearchConfig(
-        heldout_prompts=config.heldout_prompts or DEFAULT_HELDOUT_PROMPTS,
-        heldout_prompt_file=config.heldout_prompt_file,
-        heldout_prompt_metadata=config.heldout_prompt_metadata,
+    resolved = resolve_qwen_prompt_splits(
+        QwenPromptSplitConfig(
+            prompt_source=config.prompt_source,
+            heldout_prompt_file=config.heldout_prompt_file,
+            kd_prompt_file=config.kd_prompt_file,
+            benchmark_prompt_file=config.benchmark_prompt_file,
+            tinybenchmarks_split_datasets=config.tinybenchmarks_split_datasets,
+            tinybenchmarks_split_dataset_weights=config.tinybenchmarks_split_dataset_weights,
+            tinybenchmarks_split_ratios=config.tinybenchmarks_split_ratios,
+            tinybenchmarks_split_seed=config.tinybenchmarks_split_seed,
+            tinybenchmarks_split_version=config.tinybenchmarks_split_version,
+            tinybenchmarks_split_source_file=config.tinybenchmarks_split_source_file,
+        )
     )
-    resolved = _resolve_quality_prompt_config(
-        prompt_config,
-        require_heldout_prompt_file=config.materialization_policy == MATERIALIZATION_POLICY_LEAN,
-    )
+    metadata = dict(resolved.metadata)
+    _write_prompt_split_manifest(config.output_dir, metadata)
     return replace(
         config,
-        heldout_prompts=resolved.heldout_prompts,
-        heldout_prompt_file=resolved.heldout_prompt_file,
-        heldout_prompt_metadata=resolved.heldout_prompt_metadata,
+        heldout_prompts=resolved.quality_proxy_prompts,
+        heldout_prompt_file=config.heldout_prompt_file if config.prompt_source == PROMPT_SOURCE_PROMPT_FILE else None,
+        kd_prompts=resolved.kd_prompts,
+        benchmark_prompts=resolved.benchmark_prompts,
+        heldout_prompt_metadata=metadata,
+    )
+
+
+def _write_prompt_split_manifest(output_dir: Path, metadata: Mapping[str, object]) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "qwen-prompt-split-manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "qwen-prompt-split-manifest-v1",
+                "metadata": dict(metadata),
+            },
+            indent=2,
+            sort_keys=True,
+        ),
+        encoding="utf-8",
     )
 
 
@@ -2541,6 +2611,7 @@ def _resident_quality_evaluator_for_lean(config: QwenMultiObjectiveConfig) -> Qw
         benchmark_iterations=_effective_search_benchmark_iterations(config),
         benchmark_warmup_iterations=_effective_search_benchmark_warmup_iterations(config),
         benchmark_max_new_tokens=_effective_search_benchmark_max_new_tokens(config),
+        benchmark_prompts=config.benchmark_prompts,
         candidates=(
             QwenPruningMaskSpec(
                 candidate_id="resident-width-discovery",
@@ -2778,6 +2849,7 @@ def run_qwen_multi_objective_trial(
             benchmark_iterations=_effective_search_benchmark_iterations(config),
             benchmark_warmup_iterations=_effective_search_benchmark_warmup_iterations(config),
             benchmark_max_new_tokens=_effective_search_benchmark_max_new_tokens(config),
+            benchmark_prompts=config.benchmark_prompts,
             candidates=(
                 QwenPruningMaskSpec(
                     candidate_id=candidate_id,
@@ -3028,6 +3100,7 @@ def run_qwen_multi_objective_trial(
                 device=config.device,
                 benchmark_iterations=config.benchmark_iterations,
                 max_new_tokens=config.benchmark_max_new_tokens,
+                prompts=config.benchmark_prompts,
                 torch_dtype=config.benchmark_torch_dtype,
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
@@ -4054,6 +4127,7 @@ def _run_baseline_worker(
             device=config.device,
             benchmark_iterations=config.benchmark_iterations,
             max_new_tokens=config.benchmark_max_new_tokens,
+            prompts=config.benchmark_prompts,
             torch_dtype=config.benchmark_torch_dtype,
             local_files_only=config.local_files_only,
             mlflow_tracking_uri=config.mlflow_tracking_uri,
@@ -5028,6 +5102,7 @@ def _benchmark_materialized_lean_calibration_candidate(
                 device=config.device,
                 benchmark_iterations=config.benchmark_iterations,
                 max_new_tokens=config.benchmark_max_new_tokens,
+                prompts=config.benchmark_prompts,
                 torch_dtype=config.benchmark_torch_dtype,
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
@@ -5214,7 +5289,9 @@ def _run_qwen_teacher_student_kd(
     student.train()
     for parameter in teacher.parameters():
         parameter.requires_grad_(False)
-    encoded = tokenizer(tuple(DEFAULT_HELDOUT_PROMPTS), return_tensors="pt", padding=True)
+    if not config.kd_prompts:
+        raise ValueError("kd prompts cannot be empty; configure prompt_source prompt splits before KD")
+    encoded = tokenizer(tuple(config.kd_prompts), return_tensors="pt", padding=True)
     teacher_encoded = _move_batch_to_device(encoded, teacher_device)
     student_encoded = _move_batch_to_device(encoded, student_device)
     parameters = [parameter for parameter in student.parameters() if parameter.requires_grad]
@@ -5837,6 +5914,7 @@ def _run_baseline_evaluation(
                 heldout_prompt_metadata=config.heldout_prompt_metadata,
                 benchmark_iterations=config.benchmark_iterations,
                 benchmark_max_new_tokens=config.benchmark_max_new_tokens,
+                benchmark_prompts=config.benchmark_prompts,
                 candidates=(QwenPruningMaskSpec(candidate_id="baseline-original", depth_layers=(), width_keep_ratio=1.0),),
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
                 mlflow_experiment_name=config.mlflow_experiment_name,
@@ -5942,6 +6020,7 @@ def _run_baseline_evaluation(
                 device=config.device,
                 benchmark_iterations=config.benchmark_iterations,
                 max_new_tokens=config.benchmark_max_new_tokens,
+                prompts=config.benchmark_prompts,
                 torch_dtype=config.benchmark_torch_dtype,
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
@@ -6396,6 +6475,10 @@ def _baseline_reuse_expected_fields(config: QwenMultiObjectiveConfig) -> dict[st
         "model_config_hash": _model_config_hash(config.model_id),
         "heldout_prompt_hash": str(prompt_metadata.get("heldout_prompt_hash", "")),
         "heldout_prompt_count": int(prompt_metadata.get("heldout_prompt_count", 0)),
+        "benchmark_prompt_hash": str(
+            prompt_metadata.get("benchmark_prompt_hash", _heldout_prompt_hash(config.benchmark_prompts))
+        ),
+        "benchmark_prompt_count": int(prompt_metadata.get("benchmark_prompt_count", len(config.benchmark_prompts))),
         "tinybenchmarks_tasks": list(config.tinybenchmarks_tasks),
         "tinybenchmarks_limit": config.tinybenchmarks_limit,
         "tinybenchmarks_generation_max_tokens": config.tinybenchmarks_generation_max_tokens,
@@ -6434,6 +6517,14 @@ def _baseline_reuse_source_fields(
         "heldout_prompt_count": run_parameters.get(
             "heldout_prompt_count",
             benchmark_settings.get("heldout_prompt_count"),
+        ),
+        "benchmark_prompt_hash": run_parameters.get(
+            "benchmark_prompt_hash",
+            benchmark_settings.get("benchmark_prompt_hash"),
+        ),
+        "benchmark_prompt_count": run_parameters.get(
+            "benchmark_prompt_count",
+            benchmark_settings.get("benchmark_prompt_count"),
         ),
         "tinybenchmarks_tasks": run_parameters.get("tinybenchmarks_tasks", benchmark_settings.get("tinybenchmarks_tasks")),
         "tinybenchmarks_limit": run_parameters.get("tinybenchmarks_limit", benchmark_settings.get("tinybenchmarks_limit")),
@@ -6475,6 +6566,12 @@ def _baseline_reuse_mismatch_reason(field_name: str, current_value: object, sour
     elif "heldout_prompt_count" in field_name:
         code = "heldout_prompt_count_mismatch"
         why = "Baseline heldout loss depends on the number of normalized heldout prompts."
+    elif "benchmark_prompt_hash" in field_name:
+        code = "benchmark_prompt_hash_mismatch"
+        why = "Baseline latency and throughput depend on the exact normalized benchmark prompt set."
+    elif "benchmark_prompt_count" in field_name:
+        code = "benchmark_prompt_count_mismatch"
+        why = "Baseline latency and throughput depend on the number of normalized benchmark prompts."
     elif "tinybenchmarks_limit" in field_name:
         code = "tinybenchmarks_limit_mismatch"
         why = "Baseline quality can change when the tinyBenchmarks sample limit changes."
@@ -9883,6 +9980,55 @@ def main(argv: list[str] | None = None) -> int:
         else None,
         help="Required .txt or .json held-out prompt file when lean materialization quality search is enabled.",
     )
+    parser.add_argument(
+        "--prompt-source",
+        choices=PROMPT_SOURCES,
+        default=os.environ.get("SLM_QWEN_PROMPT_SOURCE", ""),
+        help="Prompt source for quality proxy, KD, and benchmark split metadata: prompt_file or tinybenchmarks.",
+    )
+    parser.add_argument(
+        "--kd-prompt-file",
+        type=Path,
+        default=Path(os.environ["SLM_QWEN_KD_PROMPT_FILE"]) if os.environ.get("SLM_QWEN_KD_PROMPT_FILE") else None,
+    )
+    parser.add_argument(
+        "--benchmark-prompt-file",
+        type=Path,
+        default=Path(os.environ["SLM_QWEN_BENCHMARK_PROMPT_FILE"])
+        if os.environ.get("SLM_QWEN_BENCHMARK_PROMPT_FILE")
+        else None,
+    )
+    parser.add_argument(
+        "--tinybenchmarks-split-datasets",
+        default=os.environ.get("SLM_QWEN_TINYBENCHMARK_SPLIT_DATASETS", ""),
+        help="Comma-separated tinyBenchmarks source datasets used to construct quality_proxy, kd, and benchmark splits.",
+    )
+    parser.add_argument(
+        "--tinybenchmarks-split-dataset-weights",
+        default=os.environ.get("SLM_QWEN_TINYBENCHMARK_SPLIT_DATASET_WEIGHTS", ""),
+        help="Optional dataset weights, for example mmlu=0.4,winogrande=0.3,gsm8k=0.3.",
+    )
+    parser.add_argument(
+        "--tinybenchmarks-split-ratios",
+        default=os.environ.get("SLM_QWEN_TINYBENCHMARK_SPLIT_RATIOS", ""),
+        help="Split ratios, for example quality_proxy=0.2,kd=0.3,benchmark=0.5.",
+    )
+    parser.add_argument(
+        "--tinybenchmarks-split-seed",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_TINYBENCHMARK_SPLIT_SEED", str(DEFAULT_TINYBENCHMARK_SPLIT_SEED))),
+    )
+    parser.add_argument(
+        "--tinybenchmarks-split-version",
+        default=os.environ.get("SLM_QWEN_TINYBENCHMARK_SPLIT_VERSION", DEFAULT_TINYBENCHMARK_SPLIT_VERSION),
+    )
+    parser.add_argument(
+        "--tinybenchmarks-split-source-file",
+        type=Path,
+        default=Path(os.environ["SLM_QWEN_TINYBENCHMARK_SPLIT_SOURCE_FILE"])
+        if os.environ.get("SLM_QWEN_TINYBENCHMARK_SPLIT_SOURCE_FILE")
+        else None,
+    )
     parser.add_argument("--tinybenchmarks-tasks", default=",".join(DEFAULT_TINYBENCHMARK_TASKS))
     parser.add_argument("--tinybenchmarks-limit", type=int)
     parser.add_argument("--tinybenchmarks-generation-max-tokens", type=int)
@@ -10498,6 +10644,21 @@ def main(argv: list[str] | None = None) -> int:
             objective_latency_weight=args.objective_latency_weight,
             max_loss_regression=args.max_loss_regression,
             heldout_prompt_file=args.heldout_prompt_file,
+            prompt_source=args.prompt_source,
+            kd_prompt_file=args.kd_prompt_file,
+            benchmark_prompt_file=args.benchmark_prompt_file,
+            tinybenchmarks_split_datasets=_parse_optional_csv_values(args.tinybenchmarks_split_datasets),
+            tinybenchmarks_split_dataset_weights=_parse_key_float_map(
+                args.tinybenchmarks_split_dataset_weights,
+                field_name="tinybenchmarks_split_dataset_weights",
+            ),
+            tinybenchmarks_split_ratios=_parse_key_float_map(
+                args.tinybenchmarks_split_ratios,
+                field_name="tinybenchmarks_split_ratios",
+            ),
+            tinybenchmarks_split_seed=args.tinybenchmarks_split_seed,
+            tinybenchmarks_split_version=args.tinybenchmarks_split_version,
+            tinybenchmarks_split_source_file=args.tinybenchmarks_split_source_file,
             search_space_efficiency_strict=args.strict_search_space_efficiency,
             search_space_efficiency_duplicate_pruned_rate_warning=(
                 args.search_space_efficiency_duplicate_pruned_rate_warning
@@ -10872,6 +11033,30 @@ def _parse_width_group_caps_by_target(value: str) -> dict[str, int]:
         if count < 0:
             raise ValueError("width_group_max_groups_per_trial_by_target counts cannot be negative")
         parsed[target] = count
+    return parsed
+
+
+def _parse_key_float_map(value: str, *, field_name: str) -> dict[str, float]:
+    if not value.strip():
+        return {}
+    parsed: dict[str, float] = {}
+    for raw_entry in re.split(r"[;,]", value):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        if "=" in entry:
+            key, raw_value = entry.split("=", 1)
+        elif ":" in entry:
+            key, raw_value = entry.split(":", 1)
+        else:
+            raise ValueError(f"{field_name} entries must use key=value syntax")
+        key = key.strip()
+        if not key:
+            raise ValueError(f"{field_name} key cannot be empty")
+        try:
+            parsed[key] = float(raw_value.strip())
+        except ValueError as exc:
+            raise ValueError(f"{field_name} values must be numeric") from exc
     return parsed
 
 
@@ -11314,6 +11499,34 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "heldout_prompt_count": str(report.run_parameters.get("heldout_prompt_count", "")),
         "heldout_prompt_hash": str(report.run_parameters.get("heldout_prompt_hash", "")),
         "heldout_prompt_file": str(report.run_parameters.get("heldout_prompt_file", "")),
+        "prompt_source": str(report.run_parameters.get("prompt_source", "")),
+        "kd_prompt_file": str(report.run_parameters.get("kd_prompt_file", "")),
+        "kd_prompt_count": str(report.run_parameters.get("kd_prompt_count", "")),
+        "kd_prompt_hash": str(report.run_parameters.get("kd_prompt_hash", "")),
+        "benchmark_prompt_file": str(report.run_parameters.get("benchmark_prompt_file", "")),
+        "benchmark_prompt_count": str(report.run_parameters.get("benchmark_prompt_count", "")),
+        "benchmark_prompt_hash": str(report.run_parameters.get("benchmark_prompt_hash", "")),
+        "tinybenchmarks_split_datasets": _mlflow_param_value(
+            report.run_parameters.get("tinybenchmarks_split_datasets", ())
+        ),
+        "tinybenchmarks_split_dataset_weights": _mlflow_param_value(
+            report.run_parameters.get("tinybenchmarks_split_dataset_weights", {})
+        ),
+        "tinybenchmarks_split_ratios": _mlflow_param_value(
+            report.run_parameters.get("tinybenchmarks_split_ratios", {})
+        ),
+        "tinybenchmarks_split_seed": str(report.run_parameters.get("tinybenchmarks_split_seed", "")),
+        "tinybenchmarks_split_version": str(report.run_parameters.get("tinybenchmarks_split_version", "")),
+        "tinybenchmarks_split_source_file": str(report.run_parameters.get("tinybenchmarks_split_source_file", "")),
+        "tinybenchmarks_split_counts": _mlflow_param_value(
+            report.run_parameters.get("tinybenchmarks_split_counts", {})
+        ),
+        "tinybenchmarks_split_counts_by_dataset": _mlflow_param_value(
+            report.run_parameters.get("tinybenchmarks_split_counts_by_dataset", {})
+        ),
+        "tinybenchmarks_eligible_counts_by_dataset": _mlflow_param_value(
+            report.run_parameters.get("tinybenchmarks_eligible_counts_by_dataset", {})
+        ),
         "finalist_top_k": str(report.finalist_top_k),
         "finalist_selection_mode": report.finalist_selection_mode,
         "search_gpu_devices": ",".join(report.search_gpu_devices),
@@ -12757,6 +12970,35 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "heldout_prompt_count": int(prompt_metadata.get("heldout_prompt_count", 0)),
         "heldout_prompt_hash": str(prompt_metadata.get("heldout_prompt_hash", "")),
         "heldout_prompt_duplicate_count": int(prompt_metadata.get("heldout_prompt_duplicate_count", 0)),
+        "prompt_source": str(prompt_metadata.get("prompt_source", config.prompt_source)),
+        "kd_prompt_file": str(prompt_metadata.get("kd_prompt_file", "" if config.kd_prompt_file is None else config.kd_prompt_file)),
+        "kd_prompt_count": int(prompt_metadata.get("kd_prompt_count", len(config.kd_prompts))),
+        "kd_prompt_hash": str(prompt_metadata.get("kd_prompt_hash", _heldout_prompt_hash(config.kd_prompts))),
+        "benchmark_prompt_file": str(
+            prompt_metadata.get("benchmark_prompt_file", "" if config.benchmark_prompt_file is None else config.benchmark_prompt_file)
+        ),
+        "benchmark_prompt_count": int(prompt_metadata.get("benchmark_prompt_count", len(config.benchmark_prompts))),
+        "benchmark_prompt_hash": str(prompt_metadata.get("benchmark_prompt_hash", _heldout_prompt_hash(config.benchmark_prompts))),
+        "tinybenchmarks_split_datasets": list(prompt_metadata.get("tinybenchmarks_split_datasets", config.tinybenchmarks_split_datasets)),
+        "tinybenchmarks_split_dataset_weights": dict(
+            prompt_metadata.get("tinybenchmarks_split_dataset_weights", config.tinybenchmarks_split_dataset_weights)
+        ),
+        "tinybenchmarks_split_ratios": dict(
+            prompt_metadata.get("tinybenchmarks_split_ratios", config.tinybenchmarks_split_ratios)
+        ),
+        "tinybenchmarks_split_seed": int(prompt_metadata.get("tinybenchmarks_split_seed", config.tinybenchmarks_split_seed)),
+        "tinybenchmarks_split_version": str(
+            prompt_metadata.get("tinybenchmarks_split_version", config.tinybenchmarks_split_version)
+        ),
+        "tinybenchmarks_split_source_file": str(
+            prompt_metadata.get(
+                "tinybenchmarks_split_source_file",
+                "" if config.tinybenchmarks_split_source_file is None else config.tinybenchmarks_split_source_file,
+            )
+        ),
+        "tinybenchmarks_split_counts": dict(prompt_metadata.get("split_counts", {})),
+        "tinybenchmarks_split_counts_by_dataset": dict(prompt_metadata.get("split_counts_by_dataset", {})),
+        "tinybenchmarks_eligible_counts_by_dataset": dict(prompt_metadata.get("eligible_counts_by_dataset", {})),
         "finalist_top_k": config.finalist_top_k,
         "finalist_selection_mode": config.finalist_selection_mode,
         "pareto_finalist_top_k": config.pareto_finalist_top_k,
@@ -15456,6 +15698,12 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("benchmark_max_new_tokens must be positive")
     if config.max_loss_regression < 0.0:
         raise ValueError("max_loss_regression must be non-negative")
+    if config.prompt_source not in PROMPT_SOURCES:
+        raise ValueError("prompt_source must be one of prompt_file, tinybenchmarks")
+    if config.prompt_source == PROMPT_SOURCE_PROMPT_FILE and config.heldout_prompt_file is None:
+        raise ValueError("heldout_prompt_file is required when prompt_source=prompt_file")
+    if config.prompt_source == PROMPT_SOURCE_TINYBENCHMARKS and not config.tinybenchmarks_split_datasets:
+        raise ValueError("tinybenchmarks_split_datasets is required when prompt_source=tinybenchmarks")
     if config.search_benchmark_iterations is not None and config.search_benchmark_iterations <= 0:
         raise ValueError("search_benchmark_iterations must be positive")
     if config.search_benchmark_warmup_iterations is not None and config.search_benchmark_warmup_iterations < 0:
