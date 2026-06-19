@@ -500,7 +500,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         cls.heldout_prompt_file = Path(cls._heldout_prompt_tmp.name) / "heldout.txt"
         cls.heldout_prompt_file.write_text("multi objective heldout prompt\n", encoding="utf-8")
         cls._previous_heldout_prompt_env = os.environ.get("SLM_QWEN_HELDOUT_PROMPT_FILE")
+        cls._previous_prompt_source_env = os.environ.get("SLM_QWEN_PROMPT_SOURCE")
         os.environ["SLM_QWEN_HELDOUT_PROMPT_FILE"] = str(cls.heldout_prompt_file)
+        os.environ["SLM_QWEN_PROMPT_SOURCE"] = "prompt_file"
 
     @classmethod
     def tearDownClass(cls):
@@ -508,6 +510,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             os.environ.pop("SLM_QWEN_HELDOUT_PROMPT_FILE", None)
         else:
             os.environ["SLM_QWEN_HELDOUT_PROMPT_FILE"] = cls._previous_heldout_prompt_env
+        if cls._previous_prompt_source_env is None:
+            os.environ.pop("SLM_QWEN_PROMPT_SOURCE", None)
+        else:
+            os.environ["SLM_QWEN_PROMPT_SOURCE"] = cls._previous_prompt_source_env
         cls._heldout_prompt_tmp.cleanup()
         super().tearDownClass()
 
@@ -6694,7 +6700,12 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             return_value=(torch, TinyKDTokenizer, TinyKDModel),
         ):
             metrics = _run_qwen_teacher_student_kd(
-                QwenMultiObjectiveConfig(kd_mode=KD_MODE_QWEN_TEACHER_STUDENT, kd_epochs=2, device="cpu"),
+                QwenMultiObjectiveConfig(
+                    kd_mode=KD_MODE_QWEN_TEACHER_STUDENT,
+                    kd_epochs=2,
+                    device="cpu",
+                    kd_prompts=("kd heldout prompt",),
+                ),
                 Path(directory),
                 result,
             )
@@ -11409,6 +11420,30 @@ class QwenBenchmarkIsolationTests(unittest.TestCase):
 
 
 class QwenBaselineMetricsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._heldout_prompt_tmp = tempfile.TemporaryDirectory()
+        cls.heldout_prompt_file = Path(cls._heldout_prompt_tmp.name) / "heldout.txt"
+        cls.heldout_prompt_file.write_text("baseline metrics heldout prompt\n", encoding="utf-8")
+        cls._previous_heldout_prompt_env = os.environ.get("SLM_QWEN_HELDOUT_PROMPT_FILE")
+        cls._previous_prompt_source_env = os.environ.get("SLM_QWEN_PROMPT_SOURCE")
+        os.environ["SLM_QWEN_HELDOUT_PROMPT_FILE"] = str(cls.heldout_prompt_file)
+        os.environ["SLM_QWEN_PROMPT_SOURCE"] = "prompt_file"
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._previous_heldout_prompt_env is None:
+            os.environ.pop("SLM_QWEN_HELDOUT_PROMPT_FILE", None)
+        else:
+            os.environ["SLM_QWEN_HELDOUT_PROMPT_FILE"] = cls._previous_heldout_prompt_env
+        if cls._previous_prompt_source_env is None:
+            os.environ.pop("SLM_QWEN_PROMPT_SOURCE", None)
+        else:
+            os.environ["SLM_QWEN_PROMPT_SOURCE"] = cls._previous_prompt_source_env
+        cls._heldout_prompt_tmp.cleanup()
+        super().tearDownClass()
+
     def test_rejected_original_model_baseline_marks_quality_failed_without_search_metrics(self):
         quality_result = types.SimpleNamespace(
             failure_modes=(),
