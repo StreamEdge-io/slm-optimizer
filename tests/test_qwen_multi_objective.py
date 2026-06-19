@@ -3063,6 +3063,57 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(trial.metrics["per_trial.tinybenchmarks.skipped"], 1.0)
         self.assertEqual(trial.metrics["tinybenchmarks.skipped_per_trial_disabled"], 1.0)
 
+    def test_per_trial_uses_reserved_benchmark_prompts_for_search_and_deployment_benchmarks(self):
+        params = {
+            "depth_layer": 20,
+            "depth_layers": (20,),
+            "depth_removed_layer_count": 1,
+            "width_keep_ratio": 0.95,
+            "width_targets": ("self_attn",),
+            "recipe_id": "benchmark-prompts",
+        }
+        benchmark_prompts = ("reserved benchmark prompt", "second reserved benchmark prompt")
+        materialization_result = types.SimpleNamespace(
+            materialized_count=1,
+            skipped_candidates=(),
+            candidates=(types.SimpleNamespace(candidate_dir=Path("/tmp/candidate"), artifact_uri="s3://candidate"),),
+        )
+        benchmark_result = types.SimpleNamespace(
+            failed_count=0,
+            candidates=(
+                types.SimpleNamespace(
+                    latency_p95_seconds=0.42,
+                    tokens_per_second=80.0,
+                    quality={"loss_regression": 0.01},
+                ),
+            ),
+        )
+
+        with mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+            return_value=fake_quality_report(0.01),
+        ) as quality_mock, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            return_value=materialization_result,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+            return_value=benchmark_result,
+        ) as benchmark_mock:
+            trial = run_qwen_multi_objective_trial(
+                0,
+                params,
+                QwenMultiObjectiveConfig(
+                    run_id="benchmark-prompts",
+                    device="cpu",
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    benchmark_prompts=benchmark_prompts,
+                ),
+            )
+
+        self.assertEqual(trial.state, "COMPLETE")
+        self.assertEqual(quality_mock.call_args.args[0].benchmark_prompts, benchmark_prompts)
+        self.assertEqual(benchmark_mock.call_args.args[0].prompts, benchmark_prompts)
+
     def test_per_trial_stage_state_is_reported_to_summary_mlflow_metrics(self):
         trial = QwenMultiObjectiveTrialResult(
             trial_number=0,

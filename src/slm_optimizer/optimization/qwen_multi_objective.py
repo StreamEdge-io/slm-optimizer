@@ -2610,6 +2610,7 @@ def _resident_quality_evaluator_for_lean(config: QwenMultiObjectiveConfig) -> Qw
         benchmark_iterations=_effective_search_benchmark_iterations(config),
         benchmark_warmup_iterations=_effective_search_benchmark_warmup_iterations(config),
         benchmark_max_new_tokens=_effective_search_benchmark_max_new_tokens(config),
+        benchmark_prompts=config.benchmark_prompts,
         candidates=(
             QwenPruningMaskSpec(
                 candidate_id="resident-width-discovery",
@@ -2847,6 +2848,7 @@ def run_qwen_multi_objective_trial(
             benchmark_iterations=_effective_search_benchmark_iterations(config),
             benchmark_warmup_iterations=_effective_search_benchmark_warmup_iterations(config),
             benchmark_max_new_tokens=_effective_search_benchmark_max_new_tokens(config),
+            benchmark_prompts=config.benchmark_prompts,
             candidates=(
                 QwenPruningMaskSpec(
                     candidate_id=candidate_id,
@@ -3097,6 +3099,7 @@ def run_qwen_multi_objective_trial(
                 device=config.device,
                 benchmark_iterations=config.benchmark_iterations,
                 max_new_tokens=config.benchmark_max_new_tokens,
+                prompts=config.benchmark_prompts,
                 torch_dtype=config.benchmark_torch_dtype,
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
@@ -4123,6 +4126,7 @@ def _run_baseline_worker(
             device=config.device,
             benchmark_iterations=config.benchmark_iterations,
             max_new_tokens=config.benchmark_max_new_tokens,
+            prompts=config.benchmark_prompts,
             torch_dtype=config.benchmark_torch_dtype,
             local_files_only=config.local_files_only,
             mlflow_tracking_uri=config.mlflow_tracking_uri,
@@ -5097,6 +5101,7 @@ def _benchmark_materialized_lean_calibration_candidate(
                 device=config.device,
                 benchmark_iterations=config.benchmark_iterations,
                 max_new_tokens=config.benchmark_max_new_tokens,
+                prompts=config.benchmark_prompts,
                 torch_dtype=config.benchmark_torch_dtype,
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
@@ -5908,6 +5913,7 @@ def _run_baseline_evaluation(
                 heldout_prompt_metadata=config.heldout_prompt_metadata,
                 benchmark_iterations=config.benchmark_iterations,
                 benchmark_max_new_tokens=config.benchmark_max_new_tokens,
+                benchmark_prompts=config.benchmark_prompts,
                 candidates=(QwenPruningMaskSpec(candidate_id="baseline-original", depth_layers=(), width_keep_ratio=1.0),),
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
                 mlflow_experiment_name=config.mlflow_experiment_name,
@@ -6013,6 +6019,7 @@ def _run_baseline_evaluation(
                 device=config.device,
                 benchmark_iterations=config.benchmark_iterations,
                 max_new_tokens=config.benchmark_max_new_tokens,
+                prompts=config.benchmark_prompts,
                 torch_dtype=config.benchmark_torch_dtype,
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
