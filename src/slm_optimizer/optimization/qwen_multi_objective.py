@@ -5754,6 +5754,7 @@ def _benchmark_deferred_per_trial_candidate(
                 materialization_report_path=materialization_report_path,
                 output_dir=benchmark_dir,
                 device=config.device,
+                prompts=config.benchmark_prompts,
                 benchmark_iterations=config.benchmark_iterations,
                 max_new_tokens=config.benchmark_max_new_tokens,
                 torch_dtype=config.benchmark_torch_dtype,

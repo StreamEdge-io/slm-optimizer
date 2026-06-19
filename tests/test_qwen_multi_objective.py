@@ -3189,17 +3189,19 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     "objective.latency_p95_seconds": 0.11,
                 },
             )
+            benchmark_prompts = ("deferred benchmark prompt", "second deferred benchmark prompt")
 
             with mock.patch(
                 "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
                 return_value=benchmark_result,
-            ):
+            ) as benchmark_mock:
                 benchmarked = _benchmark_deferred_per_trial_candidate(
                     QwenMultiObjectiveConfig(
                         run_id="deferred-batch",
                         output_dir=output_dir,
                         device="cpu",
                         materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                        benchmark_prompts=benchmark_prompts,
                     ),
                     result,
                     baseline_metrics={"baseline.latency_p95_seconds": 0.5},
@@ -3214,6 +3216,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(benchmarked.metrics["objective.latency_source.deployment"], 1.0)
         self.assertEqual(benchmarked.metrics["deployment.latency_p95_seconds"], 0.25)
         self.assertEqual(benchmarked.benchmark_contract["prompt_hash"], "abc123")
+        self.assertEqual(benchmark_mock.call_args.args[0].prompts, benchmark_prompts)
 
     def test_deferred_per_trial_serial_benchmark_uses_configured_benchmark_gpu(self):
         with tempfile.TemporaryDirectory() as directory:
