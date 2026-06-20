@@ -365,6 +365,8 @@ class QwenMultiObjectiveConfig:
     tinybenchmarks_generation_max_tokens: int | None = None
     benchmark_iterations: int = 3
     benchmark_max_new_tokens: int = 16
+    benchmark_prompt_batch_size: int = 1
+    quality_proxy_batch_size: int = 8
     benchmark_torch_dtype: str = "auto"
     benchmark_isolation_mode: str = BENCHMARK_ISOLATION_NONE
     benchmark_isolation_interval_trials: int = 1
@@ -2663,6 +2665,8 @@ def _resident_quality_evaluator_for_lean(config: QwenMultiObjectiveConfig) -> Qw
         benchmark_warmup_iterations=_effective_search_benchmark_warmup_iterations(config),
         benchmark_max_new_tokens=_effective_search_benchmark_max_new_tokens(config),
         benchmark_prompts=config.benchmark_prompts,
+        benchmark_prompt_batch_size=config.benchmark_prompt_batch_size,
+        quality_proxy_batch_size=config.quality_proxy_batch_size,
         candidates=(
             QwenPruningMaskSpec(
                 candidate_id="resident-width-discovery",
@@ -2902,6 +2906,8 @@ def run_qwen_multi_objective_trial(
             benchmark_warmup_iterations=_effective_search_benchmark_warmup_iterations(config),
             benchmark_max_new_tokens=_effective_search_benchmark_max_new_tokens(config),
             benchmark_prompts=config.benchmark_prompts,
+            benchmark_prompt_batch_size=config.benchmark_prompt_batch_size,
+            quality_proxy_batch_size=config.quality_proxy_batch_size,
             candidates=(
                 QwenPruningMaskSpec(
                     candidate_id=candidate_id,
@@ -3249,6 +3255,7 @@ def run_qwen_multi_objective_trial(
                 prompts=config.benchmark_prompts,
                 benchmark_iterations=config.benchmark_iterations,
                 max_new_tokens=config.benchmark_max_new_tokens,
+                prompt_batch_size=config.benchmark_prompt_batch_size,
                 torch_dtype=config.benchmark_torch_dtype,
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
@@ -4510,6 +4517,7 @@ def _run_baseline_worker(
             benchmark_iterations=config.benchmark_iterations,
             max_new_tokens=config.benchmark_max_new_tokens,
             prompts=config.benchmark_prompts,
+            prompt_batch_size=config.benchmark_prompt_batch_size,
             torch_dtype=config.benchmark_torch_dtype,
             local_files_only=config.local_files_only,
             mlflow_tracking_uri=config.mlflow_tracking_uri,
@@ -4536,6 +4544,10 @@ def _run_baseline_worker(
             "benchmark_max_new_tokens": float(contract.get("max_new_tokens", 0.0) or 0.0),
             "benchmark_iterations": float(contract.get("benchmark_iterations", 0.0) or 0.0),
             "benchmark_warmup_iterations": float(contract.get("warmup_iterations", 0.0) or 0.0),
+            "benchmark_prompt_count": float(contract.get("prompt_count", 0.0) or 0.0),
+            "benchmark_prompt_batch_size": float(contract.get("prompt_batch_size", 0.0) or 0.0),
+            "benchmark_prompt_batch_count": float(contract.get("prompt_batch_count", 0.0) or 0.0),
+            "benchmark_max_prompt_tokens": float(contract.get("max_prompt_tokens", 0.0) or 0.0),
         }
     )
     metrics.update({key.removeprefix("baseline."): value for key, value in quality_metrics.items() if key.startswith("baseline.")})
@@ -5584,6 +5596,7 @@ def _benchmark_materialized_lean_calibration_candidate(
                 prompts=config.benchmark_prompts,
                 benchmark_iterations=config.benchmark_iterations,
                 max_new_tokens=config.benchmark_max_new_tokens,
+                prompt_batch_size=config.benchmark_prompt_batch_size,
                 torch_dtype=config.benchmark_torch_dtype,
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
@@ -5762,6 +5775,7 @@ def _benchmark_deferred_per_trial_candidate(
                 prompts=config.benchmark_prompts,
                 benchmark_iterations=config.benchmark_iterations,
                 max_new_tokens=config.benchmark_max_new_tokens,
+                prompt_batch_size=config.benchmark_prompt_batch_size,
                 torch_dtype=config.benchmark_torch_dtype,
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
@@ -6554,6 +6568,8 @@ def _run_baseline_evaluation(
                 benchmark_iterations=config.benchmark_iterations,
                 benchmark_max_new_tokens=config.benchmark_max_new_tokens,
                 benchmark_prompts=config.benchmark_prompts,
+                benchmark_prompt_batch_size=config.benchmark_prompt_batch_size,
+                quality_proxy_batch_size=config.quality_proxy_batch_size,
                 candidates=(QwenPruningMaskSpec(candidate_id="baseline-original", depth_layers=(), width_keep_ratio=1.0),),
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
                 mlflow_experiment_name=config.mlflow_experiment_name,
@@ -6579,8 +6595,13 @@ def _run_baseline_evaluation(
                 "baseline.search.tokens_per_second": float(getattr(accepted, "search_tokens_per_second", 0.0)),
             }
         )
-    except Exception:
+    except Exception as exc:
         metrics["baseline.quality.failed"] = 1.0
+        metrics["baseline.failure_stage"] = 1.0
+        metrics["baseline.failure_reason_hash"] = float(_stable_int_hash(str(exc), modulo=1000000))
+        _write_baseline_report(baseline_dir, metrics, config=config)
+        _log_baseline_to_mlflow(config, metrics)
+        raise RuntimeError(f"baseline_quality_failed: {exc}") from exc
 
     baseline_materialization_report = baseline_dir / "baseline-materialization-report.json"
     baseline_candidate_dir = config.model_id
@@ -6628,6 +6649,7 @@ def _run_baseline_evaluation(
         metrics.update(_run_parallel_baseline_workers(config, baseline_materialization_report, metrics))
         _write_baseline_report(baseline_dir, metrics, config=config)
         _log_baseline_to_mlflow(config, metrics)
+        _raise_for_failed_baseline_metrics(metrics)
         return metrics
 
     try:
@@ -6648,8 +6670,10 @@ def _run_baseline_evaluation(
         if tinybench_report.failure_modes:
             raise RuntimeError(";".join(tinybench_report.failure_modes))
         metrics.update(_prefix_metrics(tinybench_report.mlflow_metrics(), "baseline."))
-    except Exception:
+    except Exception as exc:
         metrics["baseline.tinybenchmarks.failed"] = 1.0
+        metrics["baseline.failure_stage"] = 2.0
+        metrics["baseline.failure_reason_hash"] = float(_stable_int_hash(str(exc), modulo=1000000))
     try:
         benchmark_report = benchmark_qwen_candidates(
             QwenCandidateBenchmarkConfig(
@@ -6660,6 +6684,7 @@ def _run_baseline_evaluation(
                 benchmark_iterations=config.benchmark_iterations,
                 max_new_tokens=config.benchmark_max_new_tokens,
                 prompts=config.benchmark_prompts,
+                prompt_batch_size=config.benchmark_prompt_batch_size,
                 torch_dtype=config.benchmark_torch_dtype,
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
@@ -6686,14 +6711,41 @@ def _run_baseline_evaluation(
                 "baseline.benchmark_max_new_tokens": float(contract.get("max_new_tokens", 0.0) or 0.0),
                 "baseline.benchmark_iterations": float(contract.get("benchmark_iterations", 0.0) or 0.0),
                 "baseline.benchmark_warmup_iterations": float(contract.get("warmup_iterations", 0.0) or 0.0),
+                "baseline.benchmark_prompt_count": float(contract.get("prompt_count", 0.0) or 0.0),
+                "baseline.benchmark_prompt_batch_size": float(contract.get("prompt_batch_size", 0.0) or 0.0),
+                "baseline.benchmark_prompt_batch_count": float(contract.get("prompt_batch_count", 0.0) or 0.0),
+                "baseline.benchmark_max_prompt_tokens": float(contract.get("max_prompt_tokens", 0.0) or 0.0),
             }
         )
-    except Exception:
+    except Exception as exc:
         metrics["baseline.benchmark.failed"] = 1.0
+        metrics["baseline.failure_stage"] = 3.0
+        metrics["baseline.failure_reason_hash"] = float(_stable_int_hash(str(exc), modulo=1000000))
 
     _write_baseline_report(baseline_dir, metrics, config=config)
     _log_baseline_to_mlflow(config, metrics)
+    _raise_for_failed_baseline_metrics(metrics)
     return metrics
+
+
+def _raise_for_failed_baseline_metrics(metrics: Mapping[str, float]) -> None:
+    failed = [
+        name
+        for name in (
+            "baseline.quality.failed",
+            "baseline.tinybenchmarks.failed",
+            "baseline.benchmark.failed",
+            "baseline.parallel_worker_failed_count",
+        )
+        if float(metrics.get(name, 0.0) or 0.0) > 0.0
+    ]
+    if failed:
+        raise RuntimeError(f"baseline_evaluation_failed: {','.join(failed)}")
+
+
+def _stable_int_hash(value: str, *, modulo: int) -> int:
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+    return int(digest[:12], 16) % modulo
 
 
 def _save_baseline_artifact(config: QwenMultiObjectiveConfig, artifact_dir: Path) -> Path:
@@ -7509,6 +7561,10 @@ def _deployment_benchmark_metrics(benchmark: object) -> dict[str, float]:
         "deployment.max_new_tokens": float(contract.get("max_new_tokens", 0.0) or 0.0),
         "deployment.benchmark_iterations": float(contract.get("benchmark_iterations", 0.0) or 0.0),
         "deployment.benchmark_warmup_iterations": float(contract.get("warmup_iterations", 0.0) or 0.0),
+        "deployment.prompt_count": float(contract.get("prompt_count", 0.0) or 0.0),
+        "deployment.prompt_batch_size": float(contract.get("prompt_batch_size", 0.0) or 0.0),
+        "deployment.prompt_batch_count": float(contract.get("prompt_batch_count", 0.0) or 0.0),
+        "deployment.max_prompt_tokens": float(contract.get("max_prompt_tokens", 0.0) or 0.0),
         "benchmark.latency_p50_seconds": float(getattr(benchmark, "latency_p50_seconds", 0.0)),
         "benchmark.latency_p95_seconds": float(getattr(benchmark, "latency_p95_seconds")),
         "benchmark.tokens_per_second": float(getattr(benchmark, "tokens_per_second", 0.0)),
@@ -7525,6 +7581,10 @@ def _deployment_benchmark_metrics(benchmark: object) -> dict[str, float]:
         "benchmark.max_new_tokens": float(contract.get("max_new_tokens", 0.0) or 0.0),
         "benchmark.iterations": float(contract.get("benchmark_iterations", 0.0) or 0.0),
         "benchmark.warmup_iterations": float(contract.get("warmup_iterations", 0.0) or 0.0),
+        "benchmark.prompt_count": float(contract.get("prompt_count", 0.0) or 0.0),
+        "benchmark.prompt_batch_size": float(contract.get("prompt_batch_size", 0.0) or 0.0),
+        "benchmark.prompt_batch_count": float(contract.get("prompt_batch_count", 0.0) or 0.0),
+        "benchmark.max_prompt_tokens": float(contract.get("max_prompt_tokens", 0.0) or 0.0),
     }
 
 
@@ -10690,8 +10750,20 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("SLM_QWEN_WIDTH_TARGETS", "self_attn,mlp"),
         help="Comma-separated width targets for the Qwen search space. Default: self_attn,mlp",
     )
-    parser.add_argument("--benchmark-iterations", type=int, default=3)
-    parser.add_argument("--benchmark-max-new-tokens", type=int, default=16)
+    parser.add_argument("--benchmark-iterations", type=int, default=int(os.environ.get("SLM_QWEN_BENCHMARK_ITERATIONS", "3")))
+    parser.add_argument("--benchmark-max-new-tokens", type=int, default=int(os.environ.get("SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS", "16")))
+    parser.add_argument(
+        "--benchmark-prompt-batch-size",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_BENCHMARK_PROMPT_BATCH_SIZE", "1")),
+        help="Prompt microbatch size for Qwen generation latency benchmarks. Default: 1.",
+    )
+    parser.add_argument(
+        "--quality-proxy-batch-size",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_QUALITY_PROXY_BATCH_SIZE", "8")),
+        help="Prompt microbatch size for quality-proxy heldout loss. Default: 8.",
+    )
     parser.add_argument(
         "--search-benchmark-iterations",
         type=int,
@@ -11348,6 +11420,8 @@ def main(argv: list[str] | None = None) -> int:
             tinybenchmarks_generation_max_tokens=args.tinybenchmarks_generation_max_tokens,
             benchmark_iterations=args.benchmark_iterations,
             benchmark_max_new_tokens=args.benchmark_max_new_tokens,
+            benchmark_prompt_batch_size=args.benchmark_prompt_batch_size,
+            quality_proxy_batch_size=args.quality_proxy_batch_size,
             benchmark_torch_dtype=args.benchmark_torch_dtype,
             benchmark_isolation_mode=args.benchmark_isolation_mode,
             benchmark_isolation_interval_trials=args.benchmark_isolation_interval_trials,
@@ -12167,6 +12241,8 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "benchmark_prompt_file": str(report.run_parameters.get("benchmark_prompt_file", "")),
         "benchmark_prompt_count": str(report.run_parameters.get("benchmark_prompt_count", "")),
         "benchmark_prompt_hash": str(report.run_parameters.get("benchmark_prompt_hash", "")),
+        "benchmark_prompt_batch_size": str(report.run_parameters.get("benchmark_prompt_batch_size", "")),
+        "quality_proxy_batch_size": str(report.run_parameters.get("quality_proxy_batch_size", "")),
         "tinybenchmarks_split_datasets": _mlflow_param_value(
             report.run_parameters.get("tinybenchmarks_split_datasets", ())
         ),
@@ -13664,6 +13740,8 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         ),
         "benchmark_prompt_count": int(prompt_metadata.get("benchmark_prompt_count", len(config.benchmark_prompts))),
         "benchmark_prompt_hash": str(prompt_metadata.get("benchmark_prompt_hash", _heldout_prompt_hash(config.benchmark_prompts))),
+        "benchmark_prompt_batch_size": config.benchmark_prompt_batch_size,
+        "quality_proxy_batch_size": config.quality_proxy_batch_size,
         "tinybenchmarks_split_datasets": list(prompt_metadata.get("tinybenchmarks_split_datasets", config.tinybenchmarks_split_datasets)),
         "tinybenchmarks_split_dataset_weights": dict(
             prompt_metadata.get("tinybenchmarks_split_dataset_weights", config.tinybenchmarks_split_dataset_weights)
@@ -15877,6 +15955,10 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
         f"| benchmark torch dtype policy | {_format_report_value(report.run_parameters.get('benchmark_torch_dtype'))} |",
         f"| benchmark resolved torch dtype | {_format_report_value(baseline_contract.get('resolved_torch_dtype'))} |",
         f"| benchmark prompt hash | {_format_report_value(baseline_contract.get('prompt_hash'))} |",
+        f"| benchmark prompt batch size | {_format_report_value(report.run_parameters.get('benchmark_prompt_batch_size'))} |",
+        f"| benchmark prompt batch count | {_format_report_value(baseline_contract.get('prompt_batch_count'))} |",
+        f"| benchmark max prompt tokens | {_format_report_value(baseline_contract.get('max_prompt_tokens'))} |",
+        f"| quality proxy batch size | {_format_report_value(report.run_parameters.get('quality_proxy_batch_size'))} |",
         f"| heldout prompt count | {_format_report_value(report.run_parameters.get('heldout_prompt_count'))} |",
         f"| heldout prompt hash | {_format_report_value(report.run_parameters.get('heldout_prompt_hash'))} |",
         f"| save baseline artifact | {_format_report_value(report.run_parameters.get('save_baseline_artifact'))} |",
@@ -16401,6 +16483,10 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("benchmark_iterations must be positive")
     if config.benchmark_max_new_tokens <= 0:
         raise ValueError("benchmark_max_new_tokens must be positive")
+    if config.benchmark_prompt_batch_size <= 0:
+        raise ValueError("benchmark_prompt_batch_size must be positive")
+    if config.quality_proxy_batch_size <= 0:
+        raise ValueError("quality_proxy_batch_size must be positive")
     if config.max_loss_regression < 0.0:
         raise ValueError("max_loss_regression must be non-negative")
     if config.prompt_source not in PROMPT_SOURCES:

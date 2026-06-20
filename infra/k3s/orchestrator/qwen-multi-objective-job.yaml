@@ -308,6 +308,8 @@ spec:
                 --search-workers-per-gpu "$SLM_QWEN_SEARCH_WORKERS_PER_GPU" \
                 --benchmark-iterations "$SLM_QWEN_BENCHMARK_ITERATIONS" \
                 --benchmark-max-new-tokens "$SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS" \
+                --benchmark-prompt-batch-size "$SLM_QWEN_BENCHMARK_PROMPT_BATCH_SIZE" \
+                --quality-proxy-batch-size "$SLM_QWEN_QUALITY_PROXY_BATCH_SIZE" \
                 --benchmark-torch-dtype "$SLM_QWEN_BENCHMARK_TORCH_DTYPE" \
                 --benchmark-isolation-mode "$SLM_QWEN_BENCHMARK_ISOLATION_MODE" \
                 --benchmark-isolation-interval-trials "$SLM_QWEN_BENCHMARK_ISOLATION_INTERVAL_TRIALS" \
@@ -575,6 +577,10 @@ spec:
               value: "__BENCHMARK_ITERATIONS__"
             - name: SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS
               value: "__BENCHMARK_MAX_NEW_TOKENS__"
+            - name: SLM_QWEN_BENCHMARK_PROMPT_BATCH_SIZE
+              value: "__BENCHMARK_PROMPT_BATCH_SIZE__"
+            - name: SLM_QWEN_QUALITY_PROXY_BATCH_SIZE
+              value: "__QUALITY_PROXY_BATCH_SIZE__"
             - name: SLM_QWEN_BENCHMARK_TORCH_DTYPE
               value: "__BENCHMARK_TORCH_DTYPE__"
             - name: SLM_QWEN_BENCHMARK_ISOLATION_MODE

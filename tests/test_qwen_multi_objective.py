@@ -8829,6 +8829,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "SLM_QWEN_BENCHMARK_GPU_DEVICES": "1,2",
                 "SLM_QWEN_BENCHMARK_MAX_PARALLELISM": "2",
                 "SLM_QWEN_BENCHMARK_TORCH_DTYPE": "bfloat16",
+                "SLM_QWEN_BENCHMARK_PROMPT_BATCH_SIZE": "2",
+                "SLM_QWEN_QUALITY_PROXY_BATCH_SIZE": "16",
                 "SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS": "2",
                 "SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS": "0",
                 "SLM_QWEN_SEARCH_BENCHMARK_MAX_NEW_TOKENS": "8",
@@ -8844,6 +8846,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.benchmark_gpu_devices, ("1", "2"))
         self.assertEqual(config.benchmark_max_parallelism, 2)
         self.assertEqual(config.benchmark_torch_dtype, "bfloat16")
+        self.assertEqual(config.benchmark_prompt_batch_size, 2)
+        self.assertEqual(config.quality_proxy_batch_size, 16)
         self.assertEqual(config.search_benchmark_iterations, 2)
         self.assertEqual(config.search_benchmark_warmup_iterations, 0)
         self.assertEqual(config.search_benchmark_max_new_tokens, 8)
@@ -12141,24 +12145,24 @@ class QwenBaselineMetricsTests(unittest.TestCase):
             "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
             return_value=benchmark_result,
         ):
-            report = run_qwen_multi_objective_optimization(
-                QwenMultiObjectiveConfig(
-                    run_id="baseline-rejected",
-                    output_dir=Path(directory),
-                    device="cpu",
-                    trial_count=1,
-                    use_optuna=False,
-                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
-                    min_free_disk_gb=0.0,
-                ),
-                tinybenchmarks_runner=fake_tinybenchmarks,
-            )
+            with self.assertRaisesRegex(RuntimeError, "baseline_quality_failed"):
+                run_qwen_multi_objective_optimization(
+                    QwenMultiObjectiveConfig(
+                        run_id="baseline-rejected",
+                        output_dir=Path(directory),
+                        device="cpu",
+                        trial_count=1,
+                        use_optuna=False,
+                        materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                        min_free_disk_gb=0.0,
+                    ),
+                    tinybenchmarks_runner=fake_tinybenchmarks,
+                )
             baseline_payload = json.loads(
                 (Path(directory) / "baseline" / "qwen-baseline-report.json").read_text(encoding="utf-8")
             )
 
-        self.assertEqual(report.baseline_metrics["baseline.quality.failed"], 1.0)
-        self.assertNotIn("baseline.search.latency_p95_seconds", report.baseline_metrics)
+        self.assertEqual(baseline_payload["metrics"]["baseline.quality.failed"], 1.0)
         self.assertNotIn("baseline.search.latency_p95_seconds", baseline_payload["metrics"])
 
     def test_original_model_baseline_metrics_and_candidate_deltas_are_reported(self):

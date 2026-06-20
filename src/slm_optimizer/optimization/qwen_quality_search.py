@@ -14,7 +14,13 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from .qwen_candidate_benchmark import DEFAULT_BENCHMARK_PROMPTS, _percentile, _run_generate_benchmark
+from .qwen_candidate_benchmark import (
+    DEFAULT_BENCHMARK_PROMPTS,
+    _chunk_prompts,
+    _input_token_length,
+    _percentile,
+    _run_generate_benchmark,
+)
 from .qwen_width_pruning import (
     DISCOVERY_CACHE_DEFAULT_ORDER,
     DISCOVERY_CACHE_MODES,
@@ -80,6 +86,12 @@ class QwenQualitySearchConfig:
     )
     heldout_prompt_metadata: Mapping[str, object] = field(default_factory=dict)
     benchmark_prompts: tuple[str, ...] = DEFAULT_BENCHMARK_PROMPTS
+    quality_proxy_batch_size: int = field(
+        default_factory=lambda: int(os.environ.get("SLM_QWEN_QUALITY_PROXY_BATCH_SIZE", "8"))
+    )
+    benchmark_prompt_batch_size: int = field(
+        default_factory=lambda: int(os.environ.get("SLM_QWEN_BENCHMARK_PROMPT_BATCH_SIZE", "1"))
+    )
     benchmark_warmup_iterations: int = 1
     benchmark_iterations: int = 3
     benchmark_max_new_tokens: int = 16
@@ -227,8 +239,14 @@ class AppliedQwenMasks:
 class _ResidentPromptBatch:
     prompts: tuple[str, ...]
     padding_side: str | None
-    batch: Mapping[str, Any]
-    labels: Any | None = None
+    batches: tuple[Mapping[str, Any], ...]
+    labels: tuple[Any, ...] = ()
+    prompt_batch_size: int = 1
+    max_prompt_tokens: int = 0
+
+    @property
+    def batch_count(self) -> int:
+        return len(self.batches)
 
 
 @dataclass
@@ -275,6 +293,7 @@ class QwenResidentQualityEvaluator:
             tokenizer,
             config.heldout_prompts,
             device,
+            batch_size=config.quality_proxy_batch_size,
             include_labels=True,
         )
         benchmark_batch = _prepare_prompt_batch(
@@ -282,6 +301,7 @@ class QwenResidentQualityEvaluator:
             tokenizer,
             config.benchmark_prompts,
             device,
+            batch_size=config.benchmark_prompt_batch_size,
             padding_side="left",
             include_labels=False,
         )
@@ -427,7 +447,13 @@ class QwenResidentQualityEvaluator:
                 "benchmark_prompts_reused": benchmark_batch is self.benchmark_batch,
                 "heldout_prompt_count": len(config.heldout_prompts),
                 "heldout_prompt_hash": _heldout_prompt_hash(config.heldout_prompts),
+                "heldout_prompt_batch_size": heldout_batch.prompt_batch_size,
+                "heldout_prompt_batch_count": heldout_batch.batch_count,
+                "heldout_max_prompt_tokens": heldout_batch.max_prompt_tokens,
                 "benchmark_prompt_count": len(config.benchmark_prompts),
+                "benchmark_prompt_batch_size": benchmark_batch.prompt_batch_size,
+                "benchmark_prompt_batch_count": benchmark_batch.batch_count,
+                "benchmark_max_prompt_tokens": benchmark_batch.max_prompt_tokens,
                 **_heldout_prompt_report_metadata(config),
             },
             **_heldout_prompt_report_fields(config),
@@ -436,24 +462,32 @@ class QwenResidentQualityEvaluator:
         return report
 
     def _heldout_batch_for(self, config: QwenQualitySearchConfig) -> _ResidentPromptBatch:
-        if tuple(config.heldout_prompts) == self.heldout_batch.prompts:
+        if (
+            tuple(config.heldout_prompts) == self.heldout_batch.prompts
+            and int(config.quality_proxy_batch_size) == self.heldout_batch.prompt_batch_size
+        ):
             return self.heldout_batch
         return _prepare_prompt_batch(
             self.torch,
             self.tokenizer,
             config.heldout_prompts,
             self.device,
+            batch_size=config.quality_proxy_batch_size,
             include_labels=True,
         )
 
     def _benchmark_batch_for(self, config: QwenQualitySearchConfig) -> _ResidentPromptBatch:
-        if tuple(config.benchmark_prompts) == self.benchmark_batch.prompts:
+        if (
+            tuple(config.benchmark_prompts) == self.benchmark_batch.prompts
+            and int(config.benchmark_prompt_batch_size) == self.benchmark_batch.prompt_batch_size
+        ):
             return self.benchmark_batch
         return _prepare_prompt_batch(
             self.torch,
             self.tokenizer,
             config.benchmark_prompts,
             self.device,
+            batch_size=config.benchmark_prompt_batch_size,
             padding_side="left",
             include_labels=False,
         )
@@ -556,6 +590,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--benchmark-iterations", type=int, default=3)
     parser.add_argument("--benchmark-max-new-tokens", type=int, default=16)
+    parser.add_argument(
+        "--quality-proxy-batch-size",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_QUALITY_PROXY_BATCH_SIZE", "8")),
+    )
+    parser.add_argument(
+        "--benchmark-prompt-batch-size",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_BENCHMARK_PROMPT_BATCH_SIZE", "1")),
+    )
     parser.add_argument("--reject-latency-sample-rate", type=float, default=0.0)
     parser.add_argument("--mlflow-tracking-uri")
     parser.add_argument("--mlflow-experiment-name", default="qwen-quality-search")
@@ -571,6 +615,8 @@ def main(argv: list[str] | None = None) -> int:
             heldout_prompt_file=args.heldout_prompt_file,
             benchmark_iterations=args.benchmark_iterations,
             benchmark_max_new_tokens=args.benchmark_max_new_tokens,
+            quality_proxy_batch_size=args.quality_proxy_batch_size,
+            benchmark_prompt_batch_size=args.benchmark_prompt_batch_size,
             reject_latency_sample_rate=args.reject_latency_sample_rate,
             mlflow_tracking_uri=args.mlflow_tracking_uri,
             mlflow_experiment_name=args.mlflow_experiment_name,
@@ -586,6 +632,7 @@ def _prepare_prompt_batch(
     prompts: Sequence[str],
     device: str,
     *,
+    batch_size: int = 1,
     padding_side: str | None = None,
     include_labels: bool = False,
 ) -> _ResidentPromptBatch:
@@ -593,23 +640,31 @@ def _prepare_prompt_batch(
     original_padding_side = getattr(tokenizer, "padding_side", None)
     if padding_side is not None and has_padding_side:
         tokenizer.padding_side = padding_side
+    batches: list[Mapping[str, Any]] = []
+    labels: list[Any] = []
+    max_prompt_tokens = 0
     try:
-        batch = tokenizer(tuple(prompts), return_tensors="pt", padding=True)
+        for chunk in _chunk_prompts(tuple(prompts), int(batch_size)):
+            batch = tokenizer(tuple(chunk), return_tensors="pt", padding=True)
+            batch = {key: value.to(device) for key, value in batch.items()}
+            max_prompt_tokens = max(max_prompt_tokens, _input_token_length(batch.get("input_ids")))
+            if include_labels:
+                batch_labels = batch["input_ids"].clone()
+                pad_token_id = getattr(tokenizer, "pad_token_id", None)
+                if pad_token_id is not None:
+                    batch_labels[batch_labels == pad_token_id] = -100
+                labels.append(batch_labels)
+            batches.append(batch)
     finally:
         if padding_side is not None and has_padding_side:
             tokenizer.padding_side = original_padding_side
-    batch = {key: value.to(device) for key, value in batch.items()}
-    labels = None
-    if include_labels:
-        labels = batch["input_ids"].clone()
-        pad_token_id = getattr(tokenizer, "pad_token_id", None)
-        if pad_token_id is not None:
-            labels[labels == pad_token_id] = -100
     return _ResidentPromptBatch(
         prompts=tuple(prompts),
         padding_side=padding_side,
-        batch=batch,
-        labels=labels,
+        batches=tuple(batches),
+        labels=tuple(labels),
+        prompt_batch_size=int(batch_size),
+        max_prompt_tokens=max_prompt_tokens,
     )
 
 
@@ -623,12 +678,38 @@ def _heldout_next_token_loss(
     prompt_batch: _ResidentPromptBatch | None = None,
 ) -> float:
     if prompt_batch is None:
-        prompt_batch = _prepare_prompt_batch(torch, tokenizer, prompts, device, include_labels=True)
-    batch = dict(prompt_batch.batch)
-    labels = prompt_batch.labels.clone() if prompt_batch.labels is not None else batch["input_ids"].clone()
-    with torch.no_grad():
-        outputs = model(**batch, labels=labels)
-    return float(outputs.loss.detach().cpu().item())
+        prompt_batch = _prepare_prompt_batch(
+            torch,
+            tokenizer,
+            prompts,
+            device,
+            batch_size=8,
+            include_labels=True,
+        )
+    total_nll = 0.0
+    total_valid_tokens = 0
+    for index, batch in enumerate(prompt_batch.batches):
+        labels = (
+            prompt_batch.labels[index].clone()
+            if index < len(prompt_batch.labels)
+            else batch["input_ids"].clone()
+        )
+        valid_tokens = _valid_label_token_count(labels)
+        with torch.no_grad():
+            outputs = model(**dict(batch), labels=labels)
+        batch_loss = float(outputs.loss.detach().cpu().item())
+        total_nll += batch_loss * valid_tokens
+        total_valid_tokens += valid_tokens
+    if total_valid_tokens <= 0:
+        raise RuntimeError("quality_proxy_batch_has_no_valid_label_tokens")
+    return total_nll / total_valid_tokens
+
+
+def _valid_label_token_count(labels: Any) -> int:
+    mask = labels != -100
+    count = mask.sum()
+    item = getattr(count, "item", None)
+    return int(item() if callable(item) else count)
 
 
 def _masked_generation_latency(
@@ -645,18 +726,19 @@ def _masked_generation_latency(
         max_new_tokens=config.benchmark_max_new_tokens,
         warmup_iterations=config.benchmark_warmup_iterations,
         benchmark_iterations=config.benchmark_iterations,
+        prompt_batch_size=config.benchmark_prompt_batch_size,
     )
     original_padding_side = getattr(tokenizer, "padding_side", None)
     if hasattr(tokenizer, "padding_side"):
         tokenizer.padding_side = "left"
     try:
-        latencies, generated_tokens, _generation_start_allocated = _run_generate_benchmark(
+        latencies, generated_tokens, _generation_start_allocated, _batch_stats = _run_generate_benchmark(
             torch,
             model,
             tokenizer,
             benchmark_config,
             device,
-            prepared_batch=None if prompt_batch is None else prompt_batch.batch,
+            prepared_batches=None if prompt_batch is None else prompt_batch.batches,
         )
         return latencies, generated_tokens
     finally:
@@ -672,11 +754,13 @@ class _SearchLatencyBenchmarkConfig:
         max_new_tokens: int,
         warmup_iterations: int,
         benchmark_iterations: int,
+        prompt_batch_size: int,
     ) -> None:
         self.prompts = prompts
         self.max_new_tokens = max_new_tokens
         self.warmup_iterations = warmup_iterations
         self.benchmark_iterations = benchmark_iterations
+        self.prompt_batch_size = prompt_batch_size
 
 
 def _tokens_per_second(generated_tokens: int, latencies: Sequence[float]) -> float:
@@ -878,6 +962,8 @@ def _log_candidate_to_mlflow(
                 "heldout_prompt_hash": str(prompt_metadata["heldout_prompt_hash"]),
                 "heldout_prompt_source": str(prompt_metadata["heldout_prompt_source"]),
                 "heldout_prompt_file": str(prompt_metadata["heldout_prompt_file"]),
+                "quality_proxy_batch_size": str(config.quality_proxy_batch_size),
+                "benchmark_prompt_batch_size": str(config.benchmark_prompt_batch_size),
                 **width_mask_summary,
             }
         )
@@ -1145,6 +1231,10 @@ def _discover_width_group_map(config: QwenQualitySearchConfig, model: Any) -> Qw
 
 
 def _validate_quality_config(config: QwenQualitySearchConfig) -> None:
+    if config.quality_proxy_batch_size <= 0:
+        raise ValueError("quality_proxy_batch_size must be positive")
+    if config.benchmark_prompt_batch_size <= 0:
+        raise ValueError("benchmark_prompt_batch_size must be positive")
     if config.benchmark_warmup_iterations < 0:
         raise ValueError("benchmark_warmup_iterations must be non-negative")
     if config.benchmark_iterations <= 0:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import statistics
 import time
 from dataclasses import dataclass, field
@@ -30,6 +31,9 @@ class QwenCandidateBenchmarkConfig:
     device: str = "cuda"
     prompts: tuple[str, ...] = DEFAULT_BENCHMARK_PROMPTS
     max_new_tokens: int = 16
+    prompt_batch_size: int = field(
+        default_factory=lambda: int(os.environ.get("SLM_QWEN_BENCHMARK_PROMPT_BATCH_SIZE", "1"))
+    )
     warmup_iterations: int = 1
     benchmark_iterations: int = 3
     local_files_only: bool = True
@@ -50,6 +54,9 @@ class QwenCandidateBenchmarkResult:
     latency_p95_seconds: float
     tokens_per_second: float
     generated_tokens: int
+    prompt_batch_size: int
+    prompt_batch_count: int
+    max_prompt_tokens: int
     gpu_memory_allocated_mb: float
     gpu_memory_peak_mb: float
     gpu_memory_model_loaded_mb: float
@@ -78,6 +85,9 @@ class QwenCandidateBenchmarkResult:
             "latency_p95_seconds": self.latency_p95_seconds,
             "tokens_per_second": self.tokens_per_second,
             "generated_tokens": self.generated_tokens,
+            "prompt_batch_size": self.prompt_batch_size,
+            "prompt_batch_count": self.prompt_batch_count,
+            "max_prompt_tokens": self.max_prompt_tokens,
             "gpu_memory_allocated_mb": self.gpu_memory_allocated_mb,
             "gpu_memory_peak_mb": self.gpu_memory_peak_mb,
             "gpu_memory_model_loaded_mb": self.gpu_memory_model_loaded_mb,
@@ -120,6 +130,14 @@ class QwenCandidateBenchmarkReport:
             "candidates": [candidate.to_dict() for candidate in self.candidates],
             "skipped_candidates": [dict(candidate) for candidate in self.skipped_candidates],
         }
+
+
+@dataclass(frozen=True)
+class QwenGenerationBatchStats:
+    prompt_batch_size: int
+    prompt_batch_count: int
+    prompt_count: int
+    max_prompt_tokens: int
 
 
 def benchmark_qwen_candidates(
@@ -171,6 +189,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="cuda")
     parser.add_argument("--max-new-tokens", type=int, default=16)
+    parser.add_argument(
+        "--benchmark-prompt-batch-size",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_BENCHMARK_PROMPT_BATCH_SIZE", "1")),
+    )
     parser.add_argument("--warmup-iterations", type=int, default=1)
     parser.add_argument("--benchmark-iterations", type=int, default=3)
     parser.add_argument("--allow-downloads", action="store_true")
@@ -190,6 +213,7 @@ def main(argv: list[str] | None = None) -> int:
             output_dir=args.output_dir,
             device=args.device,
             max_new_tokens=args.max_new_tokens,
+            prompt_batch_size=args.benchmark_prompt_batch_size,
             warmup_iterations=args.warmup_iterations,
             benchmark_iterations=args.benchmark_iterations,
             local_files_only=not args.allow_downloads,
@@ -238,7 +262,7 @@ def _benchmark_one_candidate(
         _synchronize(torch, device)
         model_loaded_allocated, _model_loaded_peak = _gpu_memory_mb(torch, device)
         load_time = time.monotonic() - load_start
-        latencies, generated_tokens, generation_start_allocated = _run_generate_benchmark(
+        latencies, generated_tokens, generation_start_allocated, batch_stats = _run_generate_benchmark(
             torch, model, tokenizer, config, device
         )
         memory_allocated, memory_peak = _gpu_memory_mb(torch, device)
@@ -251,6 +275,7 @@ def _benchmark_one_candidate(
             requested_torch_dtype=requested_dtype,
             resolved_torch_dtype=resolved_dtype,
             generated_tokens=generated_tokens,
+            batch_stats=batch_stats,
         )
         result = QwenCandidateBenchmarkResult(
             candidate_id=candidate_id,
@@ -262,6 +287,9 @@ def _benchmark_one_candidate(
             latency_p95_seconds=round(_percentile(latencies, 95), 6),
             tokens_per_second=round(generated_tokens / sum(latencies), 6) if sum(latencies) else 0.0,
             generated_tokens=int(generated_tokens),
+            prompt_batch_size=batch_stats.prompt_batch_size,
+            prompt_batch_count=batch_stats.prompt_batch_count,
+            max_prompt_tokens=batch_stats.max_prompt_tokens,
             gpu_memory_allocated_mb=round(memory_allocated, 6),
             gpu_memory_peak_mb=round(memory_peak, 6),
             gpu_memory_model_loaded_mb=round(model_loaded_allocated, 6),
@@ -287,6 +315,9 @@ def _benchmark_one_candidate(
             latency_p95_seconds=0.0,
             tokens_per_second=0.0,
             generated_tokens=0,
+            prompt_batch_size=int(config.prompt_batch_size),
+            prompt_batch_count=0,
+            max_prompt_tokens=0,
             gpu_memory_allocated_mb=0.0,
             gpu_memory_peak_mb=0.0,
             gpu_memory_model_loaded_mb=0.0,
@@ -306,6 +337,7 @@ def _benchmark_one_candidate(
                 requested_torch_dtype=config.torch_dtype,
                 resolved_torch_dtype="unknown",
                 generated_tokens=0,
+                batch_stats=_empty_generation_batch_stats(config),
             ),
             failure_modes=(str(exc),),
         )
@@ -321,6 +353,9 @@ def _benchmark_one_candidate(
             latency_p95_seconds=result.latency_p95_seconds,
             tokens_per_second=result.tokens_per_second,
             generated_tokens=result.generated_tokens,
+            prompt_batch_size=result.prompt_batch_size,
+            prompt_batch_count=result.prompt_batch_count,
+            max_prompt_tokens=result.max_prompt_tokens,
             gpu_memory_allocated_mb=result.gpu_memory_allocated_mb,
             gpu_memory_peak_mb=result.gpu_memory_peak_mb,
             gpu_memory_model_loaded_mb=result.gpu_memory_model_loaded_mb,
@@ -357,30 +392,88 @@ def _run_generate_benchmark(
     config: QwenCandidateBenchmarkConfig,
     device: str,
     prepared_batch: Mapping[str, Any] | None = None,
-) -> tuple[list[float], int, float]:
+    prepared_batches: Sequence[Mapping[str, Any]] | None = None,
+) -> tuple[list[float], int, float, QwenGenerationBatchStats]:
     if device == "cuda":
         torch.cuda.reset_peak_memory_stats()
-    if prepared_batch is None:
-        batch = tokenizer(tuple(config.prompts), return_tensors="pt", padding=True)
-        batch = {key: value.to(device) for key, value in batch.items()}
+    if prepared_batches is not None:
+        batches = tuple(dict(batch) for batch in prepared_batches)
+    elif prepared_batch is not None:
+        batches = (dict(prepared_batch),)
     else:
-        batch = dict(prepared_batch)
+        batches = tuple(
+            _tokenize_prompt_batch(tokenizer, chunk, device)
+            for chunk in _chunk_prompts(tuple(config.prompts), int(config.prompt_batch_size))
+        )
     generation_start_allocated, _generation_start_reserved = _gpu_memory_mb(torch, device)
-    for _ in range(config.warmup_iterations):
-        with torch.no_grad():
-            model.generate(**batch, max_new_tokens=config.max_new_tokens, **_generation_kwargs(tokenizer))
-        _synchronize(torch, device)
     latencies: list[float] = []
     generated_tokens = 0
-    for _ in range(config.benchmark_iterations):
-        started = time.perf_counter()
-        with torch.no_grad():
-            outputs = model.generate(**batch, max_new_tokens=config.max_new_tokens, **_generation_kwargs(tokenizer))
-        _synchronize(torch, device)
-        elapsed = time.perf_counter() - started
-        latencies.append(elapsed)
-        generated_tokens += _generated_token_count(outputs, batch["input_ids"])
-    return latencies, generated_tokens, generation_start_allocated
+    prompt_count = 0
+    max_prompt_tokens = 0
+    for batch in batches:
+        prompt_count += _input_batch_size(batch.get("input_ids"))
+        max_prompt_tokens = max(max_prompt_tokens, _input_token_length(batch.get("input_ids")))
+        for _ in range(config.warmup_iterations):
+            with torch.no_grad():
+                model.generate(**batch, max_new_tokens=config.max_new_tokens, **_generation_kwargs(tokenizer))
+            _synchronize(torch, device)
+        for _ in range(config.benchmark_iterations):
+            started = time.perf_counter()
+            with torch.no_grad():
+                outputs = model.generate(**batch, max_new_tokens=config.max_new_tokens, **_generation_kwargs(tokenizer))
+            _synchronize(torch, device)
+            elapsed = time.perf_counter() - started
+            latencies.append(elapsed)
+            generated_tokens += _generated_token_count(outputs, batch["input_ids"])
+    batch_stats = QwenGenerationBatchStats(
+        prompt_batch_size=int(config.prompt_batch_size),
+        prompt_batch_count=len(batches),
+        prompt_count=prompt_count,
+        max_prompt_tokens=max_prompt_tokens,
+    )
+    return latencies, generated_tokens, generation_start_allocated, batch_stats
+
+
+def _chunk_prompts(prompts: Sequence[str], batch_size: int) -> tuple[tuple[str, ...], ...]:
+    return tuple(tuple(prompts[index : index + batch_size]) for index in range(0, len(prompts), batch_size))
+
+
+def _tokenize_prompt_batch(tokenizer: Any, prompts: Sequence[str], device: str) -> Mapping[str, Any]:
+    batch = tokenizer(tuple(prompts), return_tensors="pt", padding=True)
+    return {key: value.to(device) for key, value in batch.items()}
+
+
+def _input_token_length(input_ids: Any) -> int:
+    if input_ids is None:
+        return 0
+    shape = getattr(input_ids, "shape", None)
+    if shape is not None and len(shape) > 1:
+        return int(shape[-1])
+    try:
+        return len(input_ids[0])
+    except (IndexError, TypeError):
+        return 0
+
+
+def _input_batch_size(input_ids: Any) -> int:
+    if input_ids is None:
+        return 0
+    shape = getattr(input_ids, "shape", None)
+    if shape is not None and len(shape) > 1:
+        return int(shape[0])
+    try:
+        return len(input_ids)
+    except TypeError:
+        return 1
+
+
+def _empty_generation_batch_stats(config: QwenCandidateBenchmarkConfig) -> QwenGenerationBatchStats:
+    return QwenGenerationBatchStats(
+        prompt_batch_size=int(config.prompt_batch_size),
+        prompt_batch_count=0,
+        prompt_count=len(tuple(config.prompts)),
+        max_prompt_tokens=0,
+    )
 
 def _generation_kwargs(tokenizer: Any) -> dict[str, int]:
     pad_token_id = getattr(tokenizer, "pad_token_id", None)
@@ -400,6 +493,7 @@ def _benchmark_contract(
     requested_torch_dtype: str,
     resolved_torch_dtype: str,
     generated_tokens: int,
+    batch_stats: QwenGenerationBatchStats,
 ) -> dict[str, object]:
     prompts = tuple(str(prompt) for prompt in config.prompts)
     prompt_payload = json.dumps(list(prompts), sort_keys=True, separators=(",", ":"))
@@ -409,6 +503,9 @@ def _benchmark_contract(
         "benchmark_report_schema_version": "qwen-candidate-benchmark-report-v1",
         "prompt_hash": hashlib.sha256(prompt_payload.encode("utf-8")).hexdigest(),
         "prompt_count": len(prompts),
+        "prompt_batch_size": int(batch_stats.prompt_batch_size),
+        "prompt_batch_count": int(batch_stats.prompt_batch_count),
+        "max_prompt_tokens": int(batch_stats.max_prompt_tokens),
         "max_new_tokens": int(config.max_new_tokens),
         "warmup_iterations": int(config.warmup_iterations),
         "benchmark_iterations": int(config.benchmark_iterations),
@@ -418,7 +515,9 @@ def _benchmark_contract(
         "tokenizer_padding_side": str(getattr(tokenizer, "padding_side", "")) if tokenizer is not None else "",
         "generation_kwargs": dict(_generation_kwargs(tokenizer)) if tokenizer is not None else {},
         "generated_tokens": int(generated_tokens),
-        "latency_semantics": "generation_complete",
+        "latency_semantics": "per_prompt_generation_complete"
+        if int(batch_stats.prompt_batch_size) <= 1
+        else "per_microbatch_generation_complete",
     }
 
 
@@ -461,6 +560,9 @@ def _rank_candidates(results: Sequence[QwenCandidateBenchmarkResult]) -> list[Qw
                 latency_p95_seconds=result.latency_p95_seconds,
                 tokens_per_second=result.tokens_per_second,
                 generated_tokens=result.generated_tokens,
+                prompt_batch_size=result.prompt_batch_size,
+                prompt_batch_count=result.prompt_batch_count,
+                max_prompt_tokens=result.max_prompt_tokens,
                 gpu_memory_allocated_mb=result.gpu_memory_allocated_mb,
                 gpu_memory_peak_mb=result.gpu_memory_peak_mb,
                 gpu_memory_model_loaded_mb=result.gpu_memory_model_loaded_mb,
@@ -494,8 +596,11 @@ def _write_reports(output_dir: Path, report: QwenCandidateBenchmarkReport) -> No
         "tokens_per_second,generated_tokens,gpu_memory_peak_mb,gpu_memory_model_loaded_mb,"
         "gpu_memory_model_load_delta_mb,gpu_memory_generation_peak_delta_mb,gpu_memory_reserved_mb,"
         "gpu_memory_peak_scope,requested_torch_dtype,resolved_torch_dtype,device,load_time_seconds,"
-        "benchmark_contract_prompt_hash,benchmark_contract_max_new_tokens,benchmark_contract_iterations,"
-        "benchmark_contract_warmup_iterations,artifact_uri,benchmark_passed,failure_modes"
+        "benchmark_contract_prompt_hash,benchmark_contract_prompt_count,benchmark_contract_prompt_batch_size,"
+        "benchmark_contract_prompt_batch_count,benchmark_contract_max_prompt_tokens,"
+        "benchmark_contract_max_new_tokens,benchmark_contract_iterations,"
+        "benchmark_contract_warmup_iterations,benchmark_contract_latency_semantics,"
+        "artifact_uri,benchmark_passed,failure_modes"
     ]
     for candidate in report.candidates:
         quality = dict(candidate.quality)
@@ -522,9 +627,14 @@ def _write_reports(output_dir: Path, report: QwenCandidateBenchmarkReport) -> No
                     candidate.device,
                     str(candidate.load_time_seconds),
                     str(contract.get("prompt_hash", "")),
+                    str(contract.get("prompt_count", "")),
+                    str(contract.get("prompt_batch_size", "")),
+                    str(contract.get("prompt_batch_count", "")),
+                    str(contract.get("max_prompt_tokens", "")),
                     str(contract.get("max_new_tokens", "")),
                     str(contract.get("benchmark_iterations", "")),
                     str(contract.get("warmup_iterations", "")),
+                    str(contract.get("latency_semantics", "")),
                     candidate.artifact_uri,
                     str(candidate.benchmark_passed).lower(),
                     "|".join(candidate.failure_modes),
@@ -574,6 +684,9 @@ def _log_benchmark_metrics(
                 "benchmark.latency_p95_seconds": result.latency_p95_seconds,
                 "benchmark.tokens_per_second": result.tokens_per_second,
                 "benchmark.generated_tokens": float(result.generated_tokens),
+                "benchmark.prompt_batch_size": float(result.prompt_batch_size),
+                "benchmark.prompt_batch_count": float(result.prompt_batch_count),
+                "benchmark.max_prompt_tokens": float(result.max_prompt_tokens),
                 "benchmark.gpu_memory_allocated_mb": result.gpu_memory_allocated_mb,
                 "benchmark.gpu_memory_peak_mb": result.gpu_memory_peak_mb,
                 "benchmark.gpu_memory_model_loaded_mb": result.gpu_memory_model_loaded_mb,
@@ -593,6 +706,9 @@ def _log_benchmark_metrics(
                 "benchmark.contract.schema_version": str(contract.get("schema_version", "")),
                 "benchmark.contract.prompt_hash": str(contract.get("prompt_hash", "")),
                 "benchmark.contract.prompt_count": str(contract.get("prompt_count", "")),
+                "benchmark.contract.prompt_batch_size": str(contract.get("prompt_batch_size", "")),
+                "benchmark.contract.prompt_batch_count": str(contract.get("prompt_batch_count", "")),
+                "benchmark.contract.max_prompt_tokens": str(contract.get("max_prompt_tokens", "")),
                 "benchmark.contract.max_new_tokens": str(contract.get("max_new_tokens", "")),
                 "benchmark.contract.iterations": str(contract.get("benchmark_iterations", "")),
                 "benchmark.contract.warmup_iterations": str(contract.get("warmup_iterations", "")),
@@ -702,6 +818,8 @@ def _percentile(values: Sequence[float], percentile: int) -> float:
 def _validate_config(config: QwenCandidateBenchmarkConfig) -> None:
     if config.max_new_tokens <= 0:
         raise ValueError("max_new_tokens must be positive")
+    if config.prompt_batch_size <= 0:
+        raise ValueError("prompt_batch_size must be positive")
     if config.warmup_iterations < 0:
         raise ValueError("warmup_iterations must be non-negative")
     if config.benchmark_iterations <= 0:

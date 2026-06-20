@@ -115,6 +115,8 @@ allow_width_dense_fallback="${SLM_QWEN_ALLOW_WIDTH_DENSE_FALLBACK:-0}"
 disable_latency_calibration="${SLM_QWEN_DISABLE_LATENCY_CALIBRATION:-0}"
 benchmark_iterations="${SLM_QWEN_BENCHMARK_ITERATIONS:-2}"
 benchmark_max_new_tokens="${SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS:-16}"
+benchmark_prompt_batch_size="${SLM_QWEN_BENCHMARK_PROMPT_BATCH_SIZE:-1}"
+quality_proxy_batch_size="${SLM_QWEN_QUALITY_PROXY_BATCH_SIZE:-8}"
 benchmark_torch_dtype="${SLM_QWEN_BENCHMARK_TORCH_DTYPE:-auto}"
 benchmark_isolation_mode="${SLM_QWEN_BENCHMARK_ISOLATION_MODE:-none}"
 benchmark_isolation_interval_trials="${SLM_QWEN_BENCHMARK_ISOLATION_INTERVAL_TRIALS:-1}"
@@ -279,6 +281,8 @@ Environment:
   SLM_QWEN_BASELINE_MAX_PARALLELISM    Max concurrent baseline workers. Default: requested GPU count
   SLM_QWEN_BENCHMARK_GPU_DEVICES       Optional comma-separated in-pod CUDA ordinals for parallel finalist benchmarking.
   SLM_QWEN_BENCHMARK_TORCH_DTYPE       Baseline/deployment benchmark model dtype: auto, default, float16, bfloat16, or float32. Default: auto
+  SLM_QWEN_BENCHMARK_PROMPT_BATCH_SIZE Prompt microbatch size for Qwen generation benchmarks. Default: 1
+  SLM_QWEN_QUALITY_PROXY_BATCH_SIZE    Prompt microbatch size for quality-proxy heldout loss. Default: 8
   SLM_QWEN_BENCHMARK_ISOLATION_MODE    Per-trial deployment isolation: none, cache_clear, or full_unload. Default: none
   SLM_QWEN_BENCHMARK_ISOLATION_INTERVAL_TRIALS Apply isolation every N per-trial deployment benchmarks. Default: 1
   SLM_QWEN_BENCHMARK_ISOLATION_SAMPLE_RATE Deterministic isolation sample rate from 0.0 to 1.0. Default: 1.0
@@ -558,6 +562,8 @@ sed \
   -e "s|__DISABLE_LATENCY_CALIBRATION__|$disable_latency_calibration|g" \
   -e "s|__BENCHMARK_ITERATIONS__|$benchmark_iterations|g" \
   -e "s|__BENCHMARK_MAX_NEW_TOKENS__|$benchmark_max_new_tokens|g" \
+  -e "s|__BENCHMARK_PROMPT_BATCH_SIZE__|$benchmark_prompt_batch_size|g" \
+  -e "s|__QUALITY_PROXY_BATCH_SIZE__|$quality_proxy_batch_size|g" \
   -e "s|__BENCHMARK_TORCH_DTYPE__|$benchmark_torch_dtype|g" \
   -e "s|__BENCHMARK_ISOLATION_MODE__|$benchmark_isolation_mode|g" \
   -e "s|__BENCHMARK_ISOLATION_INTERVAL_TRIALS__|$benchmark_isolation_interval_trials|g" \
