@@ -10,8 +10,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from slm_optimizer.optimization.qwen_candidate_benchmark import (
     BENCHMARK_DATA_SHARDING_SPLIT,
+    QwenCandidateBenchmarkResult,
     QwenCandidateBenchmarkConfig,
+    _percentile,
     benchmark_qwen_candidates,
+    merge_sharded_benchmark_results,
 )
 
 
@@ -138,6 +141,71 @@ def write_materialization_report(path: Path) -> None:
     )
 
 
+def benchmark_result_fixture(
+    *,
+    candidate_id: str = "fast",
+    prompt_indexes: tuple[int, ...],
+    latency_samples: tuple[float, ...],
+    generated_tokens: int,
+    shard_index: int,
+    shard_count: int,
+    full_prompt_hash: str,
+    benchmark_passed: bool = True,
+    failure_modes: tuple[str, ...] = (),
+    max_new_tokens: int = 16,
+    peak_memory: float = 1024.0,
+    quality: dict[str, float] | None = None,
+) -> QwenCandidateBenchmarkResult:
+    measured_latency = sum(latency_samples)
+    return QwenCandidateBenchmarkResult(
+        candidate_id=candidate_id,
+        candidate_dir=f"/tmp/{candidate_id}",
+        artifact_uri=f"s3://mlflow/artifacts/{candidate_id}",
+        passed_quality_gate=True,
+        benchmark_passed=benchmark_passed,
+        latency_p50_seconds=round(_percentile(latency_samples, 50), 6),
+        latency_p95_seconds=round(_percentile(latency_samples, 95), 6),
+        tokens_per_second=round(generated_tokens / measured_latency, 6),
+        generated_tokens=generated_tokens,
+        prompt_batch_size=1,
+        prompt_batch_count=len(prompt_indexes),
+        max_prompt_tokens=11,
+        gpu_memory_allocated_mb=peak_memory / 2,
+        gpu_memory_peak_mb=peak_memory,
+        gpu_memory_model_loaded_mb=peak_memory / 4,
+        gpu_memory_model_load_delta_mb=peak_memory / 5,
+        gpu_memory_generation_peak_delta_mb=peak_memory / 6,
+        gpu_memory_reserved_mb=peak_memory + 256.0,
+        gpu_memory_peak_scope="generation_allocator_after_reset",
+        load_time_seconds=1.0 + shard_index,
+        requested_torch_dtype="float16",
+        resolved_torch_dtype="float16",
+        device=f"cuda:{shard_index}",
+        quality=quality if quality is not None else {"loss_regression": 0.02},
+        benchmark_contract={
+            "full_prompt_hash": full_prompt_hash,
+            "prompt_hash": full_prompt_hash,
+            "prompt_indexes": list(prompt_indexes),
+            "prompt_count": len(prompt_indexes),
+            "prompt_batch_size": 1,
+            "prompt_batch_count": len(prompt_indexes),
+            "max_prompt_tokens": 11,
+            "max_new_tokens": max_new_tokens,
+            "warmup_iterations": 1,
+            "benchmark_iterations": 3,
+            "requested_torch_dtype": "float16",
+            "resolved_torch_dtype": "float16",
+            "latency_semantics": "per_prompt_generation_complete",
+            "benchmark_data_sharding_mode": BENCHMARK_DATA_SHARDING_SPLIT,
+            "shard_index": shard_index,
+            "shard_count": shard_count,
+        },
+        failure_modes=failure_modes,
+        latency_samples_seconds=latency_samples,
+        measured_latency_seconds=measured_latency,
+    )
+
+
 class QwenCandidateBenchmarkTests(unittest.TestCase):
     def test_benchmarks_only_materialized_quality_passing_candidates(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -241,6 +309,99 @@ class QwenCandidateBenchmarkTests(unittest.TestCase):
         self.assertEqual(contract["full_prompt_hash"], "f" * 64)
         self.assertEqual(contract["shard_index"], 1)
         self.assertEqual(contract["shard_count"], 2)
+
+    def test_merge_sharded_results_matches_serial_reference_for_uneven_shards(self):
+        full_hash = "a" * 64
+        serial_samples = (0.11, 0.19, 0.23, 0.41, 0.73)
+        serial = benchmark_result_fixture(
+            prompt_indexes=(0, 1, 2, 3, 4),
+            latency_samples=serial_samples,
+            generated_tokens=120,
+            shard_index=0,
+            shard_count=1,
+            full_prompt_hash=full_hash,
+            peak_memory=2222.0,
+            quality={"loss_regression": 0.015, "heldout_loss": 1.23},
+        )
+        shard0 = benchmark_result_fixture(
+            prompt_indexes=(0, 2, 4),
+            latency_samples=(0.11, 0.23, 0.73),
+            generated_tokens=70,
+            shard_index=0,
+            shard_count=2,
+            full_prompt_hash=full_hash,
+            peak_memory=1900.0,
+            quality=serial.quality,
+        )
+        shard1 = benchmark_result_fixture(
+            prompt_indexes=(1, 3),
+            latency_samples=(0.19, 0.41),
+            generated_tokens=50,
+            shard_index=1,
+            shard_count=2,
+            full_prompt_hash=full_hash,
+            peak_memory=2222.0,
+            quality=serial.quality,
+        )
+
+        merged = merge_sharded_benchmark_results((shard0, shard1))
+        worker_p95_average = (shard0.latency_p95_seconds + shard1.latency_p95_seconds) / 2.0
+
+        self.assertTrue(merged.benchmark_passed)
+        self.assertAlmostEqual(merged.latency_p50_seconds, serial.latency_p50_seconds, delta=1e-6)
+        self.assertAlmostEqual(merged.latency_p95_seconds, serial.latency_p95_seconds, delta=1e-6)
+        self.assertNotAlmostEqual(merged.latency_p95_seconds, worker_p95_average, delta=1e-6)
+        self.assertAlmostEqual(merged.tokens_per_second, serial.tokens_per_second, delta=1e-6)
+        self.assertEqual(merged.generated_tokens, serial.generated_tokens)
+        self.assertEqual(merged.prompt_batch_count, serial.prompt_batch_count)
+        self.assertEqual(merged.max_prompt_tokens, serial.max_prompt_tokens)
+        self.assertEqual(merged.gpu_memory_peak_mb, 2222.0)
+        self.assertEqual(merged.quality, serial.quality)
+        self.assertEqual(merged.benchmark_contract["prompt_indexes"], [0, 1, 2, 3, 4])
+        self.assertEqual(merged.benchmark_contract["prompt_count"], 5)
+        self.assertEqual(merged.benchmark_contract["shard_count"], 2)
+        self.assertEqual(len(merged.benchmark_contract["shards"]), 2)
+
+    def test_merge_sharded_results_rejects_empty_failed_and_incompatible_shards(self):
+        full_hash = "b" * 64
+        shard0 = benchmark_result_fixture(
+            prompt_indexes=(0,),
+            latency_samples=(0.10,),
+            generated_tokens=10,
+            shard_index=0,
+            shard_count=2,
+            full_prompt_hash=full_hash,
+        )
+        failed = benchmark_result_fixture(
+            prompt_indexes=(1,),
+            latency_samples=(0.12,),
+            generated_tokens=10,
+            shard_index=1,
+            shard_count=2,
+            full_prompt_hash=full_hash,
+            benchmark_passed=False,
+            failure_modes=("cuda_oom",),
+        )
+        mismatched = benchmark_result_fixture(
+            prompt_indexes=(1,),
+            latency_samples=(0.12,),
+            generated_tokens=10,
+            shard_index=1,
+            shard_count=2,
+            full_prompt_hash=full_hash,
+            max_new_tokens=32,
+        )
+
+        with self.assertRaises(ValueError):
+            merge_sharded_benchmark_results(())
+
+        failed_merge = merge_sharded_benchmark_results((shard0, failed))
+        self.assertFalse(failed_merge.benchmark_passed)
+        self.assertIn("shard_1:cuda_oom", failed_merge.failure_modes)
+
+        mismatched_merge = merge_sharded_benchmark_results((shard0, mismatched))
+        self.assertFalse(mismatched_merge.benchmark_passed)
+        self.assertIn("shard_1_max_new_tokens_mismatch", mismatched_merge.failure_modes)
 
     def test_prompt_microbatching_chunks_prompts_and_aggregates_throughput(self):
         prompts = tuple(f"prompt {index}" for index in range(5))

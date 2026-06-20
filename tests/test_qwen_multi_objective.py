@@ -90,6 +90,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _classify_trial_failure,
     _compute_pareto_front,
     _objective_config_hash,
+    _deployment_benchmark_metrics,
     _effective_benchmark_parallelism,
     _effective_benchmark_shard_parallelism,
     _effective_baseline_parallelism,
@@ -176,7 +177,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     run_qwen_multi_objective_optimization,
     sample_qwen_multi_objective_params,
 )
-from slm_optimizer.optimization.qwen_candidate_benchmark import QwenCandidateBenchmarkResult
+from slm_optimizer.optimization.qwen_candidate_benchmark import QwenCandidateBenchmarkResult, merge_sharded_benchmark_results
 from slm_optimizer.optimization.qwen_tinybenchmarks import TinyBenchmarksReport, TinyBenchmarksTaskScore, run_tinybenchmarks
 from slm_optimizer.optimization.qwen_quality_search import _heldout_prompt_hash
 from slm_optimizer.optimization.qwen_width_pruning import (
@@ -8263,6 +8264,103 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(merged["baseline.benchmark_prompt_count"], 3.0)
         self.assertEqual(merged["baseline.benchmark_prompt_batch_count"], 3.0)
         self.assertEqual(merged["baseline.gpu_memory_peak_mb"], 1200.0)
+
+    def test_parallel_baseline_quality_metrics_remain_weighted_when_benchmark_data_is_sharded(self):
+        full_hash = _heldout_prompt_hash(("p0", "p1", "p2", "p3"))
+        shard0 = _benchmark_result_for_merge(
+            candidate_id="baseline",
+            device="cuda:0",
+            prompt_indexes=(0, 2),
+            full_prompt_hash=full_hash,
+            latency_samples=(0.10, 0.50),
+            generated_tokens=40,
+            measured_latency=0.60,
+            shard_index=0,
+            shard_count=2,
+            prompt_batch_count=2,
+            peak_memory=900.0,
+        )
+        shard1 = _benchmark_result_for_merge(
+            candidate_id="baseline",
+            device="cuda:1",
+            prompt_indexes=(1, 3),
+            full_prompt_hash=full_hash,
+            latency_samples=(0.20, 0.30),
+            generated_tokens=60,
+            measured_latency=0.50,
+            shard_index=1,
+            shard_count=2,
+            prompt_batch_count=2,
+            peak_memory=1300.0,
+        )
+        merged = _merge_parallel_baseline_metrics(
+            (
+                (
+                    "0",
+                    {
+                        "tinybenchmarks.composite_score": 0.75,
+                        "objective.benchmark_score": 0.75,
+                        "baseline_worker.task_coverage_count": 3.0,
+                    },
+                    shard0,
+                ),
+                (
+                    "1",
+                    {
+                        "tinybenchmarks.composite_score": 0.95,
+                        "objective.benchmark_score": 0.95,
+                        "baseline_worker.task_coverage_count": 1.0,
+                    },
+                    shard1,
+                ),
+            )
+        )
+
+        self.assertAlmostEqual(merged["baseline.tinybenchmarks.composite_score"], 0.80)
+        self.assertAlmostEqual(merged["baseline.objective.benchmark_score"], 0.80)
+        self.assertAlmostEqual(merged["baseline.tokens_per_second"], 100.0 / 1.10, delta=1e-6)
+        self.assertEqual(merged["baseline.benchmark_prompt_count"], 4.0)
+        self.assertEqual(merged["baseline.benchmark_data_sharding_effective"], 1.0)
+
+    def test_deployment_metrics_preserve_sharded_merge_for_finalist_and_deferred_paths(self):
+        full_hash = _heldout_prompt_hash(("p0", "p1", "p2"))
+        shard0 = _benchmark_result_for_merge(
+            candidate_id="trial-0001",
+            device="cuda:0",
+            prompt_indexes=(0, 2),
+            full_prompt_hash=full_hash,
+            latency_samples=(0.10, 0.30),
+            generated_tokens=50,
+            measured_latency=0.40,
+            shard_index=0,
+            shard_count=2,
+            prompt_batch_count=2,
+            peak_memory=1000.0,
+        )
+        shard1 = _benchmark_result_for_merge(
+            candidate_id="trial-0001",
+            device="cuda:1",
+            prompt_indexes=(1,),
+            full_prompt_hash=full_hash,
+            latency_samples=(0.20,),
+            generated_tokens=25,
+            measured_latency=0.20,
+            shard_index=1,
+            shard_count=2,
+            prompt_batch_count=1,
+            peak_memory=1500.0,
+        )
+        merged_benchmark = merge_sharded_benchmark_results((shard0, shard1))
+        metrics = _deployment_benchmark_metrics(merged_benchmark)
+
+        self.assertEqual(metrics["deployment.benchmark_data_sharding_effective"], 1.0)
+        self.assertEqual(metrics["deployment.benchmark_shard_count"], 2.0)
+        self.assertAlmostEqual(metrics["deployment.latency_p50_seconds"], 0.20)
+        self.assertAlmostEqual(metrics["deployment.latency_p95_seconds"], 0.29)
+        self.assertAlmostEqual(metrics["deployment.tokens_per_second"], 125.0)
+        self.assertEqual(metrics["benchmark.prompt_batch_count"], 3.0)
+        self.assertEqual(metrics["benchmark.max_prompt_tokens"], 8.0)
+        self.assertEqual(metrics["benchmark.gpu_memory_peak_mb"], 1500.0)
 
     def test_parallel_baseline_metrics_preserve_gpu_metrics_and_aggregate_latency(self):
         merged = _merge_parallel_baseline_metrics(
