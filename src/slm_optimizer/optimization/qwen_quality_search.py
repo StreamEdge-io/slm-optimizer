@@ -706,7 +706,8 @@ def _heldout_next_token_loss(
 
 
 def _valid_label_token_count(labels: Any) -> int:
-    mask = labels != -100
+    shifted_labels = labels[..., 1:] if getattr(labels, "ndim", 0) >= 2 else labels[1:]
+    mask = shifted_labels != -100
     count = mask.sum()
     item = getattr(count, "item", None)
     return int(item() if callable(item) else count)

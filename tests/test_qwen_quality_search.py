@@ -254,7 +254,7 @@ class QwenQualitySearchTests(unittest.TestCase):
         self.assertEqual(prompt_batch.batch_count, 2)
         self.assertEqual(prompt_batch.prompt_batch_size, 2)
         self.assertEqual(prompt_batch.max_prompt_tokens, 3)
-        self.assertAlmostEqual(loss, ((2.0 * 4) + (5.0 * 2)) / 6)
+        self.assertAlmostEqual(loss, ((2.0 * 2) + (5.0 * 1)) / 3)
 
     def test_pruning_masks_apply_and_restore_without_reloading_model(self):
         model = TinyQwen(losses=[1.0])

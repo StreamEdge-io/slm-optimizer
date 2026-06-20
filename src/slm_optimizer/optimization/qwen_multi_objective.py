@@ -7118,6 +7118,7 @@ def _baseline_reuse_validation(
         "device": config.device,
         "max_new_tokens": config.benchmark_max_new_tokens,
         "benchmark_iterations": config.benchmark_iterations,
+        "prompt_batch_size": config.benchmark_prompt_batch_size,
         "requested_torch_dtype": config.benchmark_torch_dtype,
     }
     for field_name, expected_value in contract_expected.items():
@@ -7170,6 +7171,7 @@ def _baseline_reuse_expected_fields(config: QwenMultiObjectiveConfig) -> dict[st
             prompt_metadata.get("benchmark_prompt_hash", _heldout_prompt_hash(config.benchmark_prompts))
         ),
         "benchmark_prompt_count": int(prompt_metadata.get("benchmark_prompt_count", len(config.benchmark_prompts))),
+        "benchmark_prompt_batch_size": config.benchmark_prompt_batch_size,
         "tinybenchmarks_tasks": list(config.tinybenchmarks_tasks),
         "tinybenchmarks_limit": config.tinybenchmarks_limit,
         "tinybenchmarks_generation_max_tokens": config.tinybenchmarks_generation_max_tokens,
@@ -7217,6 +7219,10 @@ def _baseline_reuse_source_fields(
             "benchmark_prompt_count",
             benchmark_settings.get("benchmark_prompt_count"),
         ),
+        "benchmark_prompt_batch_size": run_parameters.get(
+            "benchmark_prompt_batch_size",
+            benchmark_settings.get("benchmark_prompt_batch_size"),
+        ),
         "tinybenchmarks_tasks": run_parameters.get("tinybenchmarks_tasks", benchmark_settings.get("tinybenchmarks_tasks")),
         "tinybenchmarks_limit": run_parameters.get("tinybenchmarks_limit", benchmark_settings.get("tinybenchmarks_limit")),
         "tinybenchmarks_generation_max_tokens": run_parameters.get(
@@ -7263,6 +7269,9 @@ def _baseline_reuse_mismatch_reason(field_name: str, current_value: object, sour
     elif "benchmark_prompt_count" in field_name:
         code = "benchmark_prompt_count_mismatch"
         why = "Baseline latency and throughput depend on the number of normalized benchmark prompts."
+    elif "benchmark_prompt_batch_size" in field_name or "prompt_batch_size" in field_name:
+        code = "benchmark_prompt_batch_size_mismatch"
+        why = "Baseline latency semantics change when Qwen generation benchmark prompt microbatch size changes."
     elif "tinybenchmarks_limit" in field_name:
         code = "tinybenchmarks_limit_mismatch"
         why = "Baseline quality can change when the tinyBenchmarks sample limit changes."
@@ -7345,6 +7354,7 @@ def _model_config_hash(model_id: str) -> str:
 BENCHMARK_EQUIVALENCE_FIELDS = (
     "prompt_hash",
     "prompt_count",
+    "prompt_batch_size",
     "max_new_tokens",
     "warmup_iterations",
     "benchmark_iterations",

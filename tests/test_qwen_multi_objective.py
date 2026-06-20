@@ -7303,6 +7303,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         benchmark_max_new_tokens: int = 16,
         benchmark_iterations: int = 3,
         benchmark_device: str = "cpu",
+        benchmark_prompt_batch_size: int = 1,
         heldout_prompt_hash: str | None = None,
         heldout_prompt_count: int | None = None,
         benchmark_prompt_hash: str | None = None,
@@ -7333,8 +7334,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             "device": benchmark_device,
             "max_new_tokens": benchmark_max_new_tokens,
             "benchmark_iterations": benchmark_iterations,
+            "prompt_batch_size": benchmark_prompt_batch_size,
             "requested_torch_dtype": "auto",
-            "latency_semantics": "generation_complete",
+            "latency_semantics": "per_prompt_generation_complete",
         }
         benchmark_settings = {
             "model_id": "Qwen/Qwen2-1.5B",
@@ -7344,6 +7346,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             "heldout_prompt_count": heldout_prompt_count,
             "benchmark_prompt_hash": benchmark_prompt_hash,
             "benchmark_prompt_count": benchmark_prompt_count,
+            "benchmark_prompt_batch_size": benchmark_prompt_batch_size,
             "tinybenchmarks_tasks": ["tinyBenchmarks"],
             "tinybenchmarks_limit": None,
             "tinybenchmarks_generation_max_tokens": None,
@@ -7428,6 +7431,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("heldout_prompt_count", result["reuse"]["matched_fields"])
         self.assertIn("benchmark_prompt_hash", result["reuse"]["matched_fields"])
         self.assertIn("benchmark_prompt_count", result["reuse"]["matched_fields"])
+        self.assertIn("benchmark_prompt_batch_size", result["reuse"]["matched_fields"])
+        self.assertIn("baseline_benchmark_contract.prompt_batch_size", result["reuse"]["matched_fields"])
 
     def test_reuse_baseline_evaluation_rejects_mismatched_heldout_prompt_metadata(self):
         with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
@@ -7497,6 +7502,35 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         )
         self.assertTrue(
             any(field["field"] == "benchmark_prompt_count" for field in validation["mismatched_fields"])
+        )
+
+    def test_reuse_baseline_evaluation_rejects_mismatched_benchmark_prompt_batch_size(self):
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
+            source_dir = Path(source)
+            self._write_reusable_baseline_source(source_dir, benchmark_prompt_batch_size=2)
+            with self.assertRaisesRegex(RuntimeError, "benchmark_prompt_batch_size_mismatch"):
+                _reuse_baseline_evaluation(
+                    QwenMultiObjectiveConfig(
+                        output_dir=Path(output),
+                        device="cpu",
+                        skip_baseline_benchmark=True,
+                        baseline_reuse_source_dir=source_dir,
+                        benchmark_prompt_batch_size=1,
+                    )
+                )
+            validation = json.loads(
+                (Path(output) / "baseline" / "qwen-baseline-reuse-validation.json").read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(validation["verification_result"], "rejected")
+        self.assertTrue(
+            any(reason["code"] == "benchmark_prompt_batch_size_mismatch" for reason in validation["reasons"])
+        )
+        self.assertTrue(
+            any(field["field"] == "benchmark_prompt_batch_size" for field in validation["mismatched_fields"])
+        )
+        self.assertTrue(
+            any(field["field"] == "baseline_benchmark_contract.prompt_batch_size" for field in validation["mismatched_fields"])
         )
 
     def test_reuse_baseline_evaluation_fails_with_descriptive_reason_on_mismatch(self):
