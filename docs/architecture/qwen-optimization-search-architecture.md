@@ -14,6 +14,7 @@ This document explains the Qwen optimization search process from structural widt
 | 0.6 | 2026-06-18 | Issue #417 / PR #425 | Codex implementation from benchmark isolation requirements | Documented per-trial deployment benchmark isolation mode, deterministic sampling controls, CUDA device resolution, and applied/not-applied reporting semantics. | 8 and reporting |
 | 0.7 | 2026-06-19 | Issue #436 / PR #440 | Codex implementation from split-aware tinyBenchmarks prompt requirements | Documented split-aware prompt resolution for quality proxy, KD, and benchmark inputs, including split lineage in reports and baseline reuse validation. | 8 and reporting |
 | 0.8 | 2026-06-19 | Issue #437 / PR #439 | Codex implementation from deferred per-trial deployment benchmark requirements | Documented deferred per-trial deployment benchmark execution, temporary proxy objective latency, benchmark GPU assignment, and post-benchmark finalist/Pareto recomputation. | 8 and reporting |
+| 0.9 | 2026-06-20 | Issue #443 / PR #444 | Codex implementation from benchmark microbatching requirements | Documented quality-proxy and generation benchmark prompt microbatching, shifted-label loss weighting, search latency semantics, and prompt-batch comparability for baseline reuse. | 8 and reporting |
 
 ## Scope
 
@@ -368,6 +369,13 @@ Prompt split resolution:
 - Baseline reuse treats benchmark prompt count and hash as part of the reusable baseline contract. A skipped baseline may only be reused without warning or failure when the current job and source baseline use the same normalized benchmark prompt set.
 - When `prompt_source` is not `prompt_file`, stale `SLM_QWEN_HELDOUT_PROMPT_FILE` values are cleared from downstream quality-search configs after split resolution so the resolved split, not an unrelated file, controls search quality prompts.
 - Replay resolves prompt splits before materialization so replay benchmarks do not inherit an empty dataclass default prompt tuple.
+
+Prompt microbatching:
+
+- `SLM_QWEN_QUALITY_PROXY_BATCH_SIZE` controls held-out quality-proxy prompt batching during search. The proxy loss is aggregated by shifted valid-label token count, matching causal language-model next-token loss semantics instead of weighting each microbatch equally.
+- `SLM_QWEN_BENCHMARK_PROMPT_BATCH_SIZE` controls prompt batching for Qwen generation latency benchmarks. The default is `1`, which records latency semantics as `per_prompt_generation_complete`. Values above `1` record `per_microbatch_generation_complete` because each latency sample is the completion time for a prompt microbatch, not a single prompt.
+- Search latency rows must carry the semantics measured by the quality-search path into multi-objective JSON, CSV, Markdown, MLflow, and Prometheus artifacts. This keeps masked search-proxy latency distinguishable from deployment benchmark latency when prompt batching changes.
+- Baseline reuse treats the benchmark prompt batch size as part of the benchmark equivalence contract. A reused baseline benchmark is valid only when prompt identity, max tokens, benchmark iterations, torch dtype, device semantics, and prompt batch size are compatible with the current run.
 
 Deferred per-trial deployment benchmarking:
 

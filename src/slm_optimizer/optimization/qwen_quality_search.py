@@ -16,6 +16,7 @@ from typing import Any, Mapping, Sequence
 
 from .qwen_candidate_benchmark import (
     DEFAULT_BENCHMARK_PROMPTS,
+    QwenGenerationBatchStats,
     _chunk_prompts,
     _input_token_length,
     _percentile,
@@ -135,6 +136,10 @@ class QwenCandidateQualityResult:
     search_benchmark_iterations: int
     search_benchmark_warmup_iterations: int
     search_generated_tokens: int = 0
+    search_latency_semantics: str = ""
+    search_prompt_batch_size: int = 0
+    search_prompt_batch_count: int = 0
+    search_max_prompt_tokens: int = 0
     search_latency_skipped: bool = False
     search_latency_skip_reason: str = ""
     width_group_ids: tuple[str, ...] = ()
@@ -160,6 +165,10 @@ class QwenCandidateQualityResult:
             "search_benchmark_iterations": self.search_benchmark_iterations,
             "search_benchmark_warmup_iterations": self.search_benchmark_warmup_iterations,
             "search_generated_tokens": self.search_generated_tokens,
+            "search_latency_semantics": self.search_latency_semantics,
+            "search_prompt_batch_size": self.search_prompt_batch_size,
+            "search_prompt_batch_count": self.search_prompt_batch_count,
+            "search_max_prompt_tokens": self.search_max_prompt_tokens,
             "search_latency_skipped": self.search_latency_skipped,
             "search_latency_skip_reason": self.search_latency_skip_reason,
             "width_mask_metadata": dict(self.width_mask_metadata),
@@ -372,7 +381,7 @@ class QwenResidentQualityEvaluator:
                 search_latency_skipped = False
                 search_latency_skip_reason = ""
                 if accepted or _should_benchmark_rejected_candidate(config, candidate):
-                    search_latencies, search_generated_tokens = _masked_generation_latency(
+                    search_latencies, search_generated_tokens, search_batch_stats = _masked_generation_latency(
                         self.torch,
                         self.model,
                         self.tokenizer,
@@ -382,9 +391,17 @@ class QwenResidentQualityEvaluator:
                     )
                     search_benchmark_iterations = config.benchmark_iterations
                     search_benchmark_warmup_iterations = config.benchmark_warmup_iterations
+                    search_latency_semantics = _generation_latency_semantics(search_batch_stats.prompt_batch_size)
+                    search_prompt_batch_size = int(search_batch_stats.prompt_batch_size)
+                    search_prompt_batch_count = int(search_batch_stats.prompt_batch_count)
+                    search_max_prompt_tokens = int(search_batch_stats.max_prompt_tokens)
                 else:
                     search_latencies = []
                     search_generated_tokens = 0
+                    search_latency_semantics = ""
+                    search_prompt_batch_size = 0
+                    search_prompt_batch_count = 0
+                    search_max_prompt_tokens = 0
                     search_benchmark_iterations = 0
                     search_benchmark_warmup_iterations = 0
                     search_latency_skipped = True
@@ -422,6 +439,10 @@ class QwenResidentQualityEvaluator:
                     search_benchmark_iterations=search_benchmark_iterations,
                     search_benchmark_warmup_iterations=search_benchmark_warmup_iterations,
                     search_generated_tokens=int(search_generated_tokens),
+                    search_latency_semantics=search_latency_semantics,
+                    search_prompt_batch_size=search_prompt_batch_size,
+                    search_prompt_batch_count=search_prompt_batch_count,
+                    search_max_prompt_tokens=search_max_prompt_tokens,
                     search_latency_skipped=search_latency_skipped,
                     search_latency_skip_reason=search_latency_skip_reason,
                     width_mask_metadata=masks.width_mask_metadata,
@@ -721,7 +742,7 @@ def _masked_generation_latency(
     device: str,
     *,
     prompt_batch: _ResidentPromptBatch | None = None,
-) -> tuple[list[float], int]:
+) -> tuple[list[float], int, QwenGenerationBatchStats]:
     benchmark_config = _SearchLatencyBenchmarkConfig(
         prompts=config.benchmark_prompts,
         max_new_tokens=config.benchmark_max_new_tokens,
@@ -733,7 +754,7 @@ def _masked_generation_latency(
     if hasattr(tokenizer, "padding_side"):
         tokenizer.padding_side = "left"
     try:
-        latencies, generated_tokens, _generation_start_allocated, _batch_stats = _run_generate_benchmark(
+        latencies, generated_tokens, _generation_start_allocated, batch_stats = _run_generate_benchmark(
             torch,
             model,
             tokenizer,
@@ -741,10 +762,14 @@ def _masked_generation_latency(
             device,
             prepared_batches=None if prompt_batch is None else prompt_batch.batches,
         )
-        return latencies, generated_tokens
+        return latencies, generated_tokens, batch_stats
     finally:
         if original_padding_side is not None:
             tokenizer.padding_side = original_padding_side
+
+
+def _generation_latency_semantics(prompt_batch_size: int) -> str:
+    return "per_prompt_generation_complete" if int(prompt_batch_size) <= 1 else "per_microbatch_generation_complete"
 
 
 class _SearchLatencyBenchmarkConfig:

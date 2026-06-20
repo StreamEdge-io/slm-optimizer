@@ -10812,6 +10812,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             search_worker_index=1,
             search_started_at=100.0,
             search_finished_at=160.0,
+            search_latency_semantics="per_microbatch_generation_complete",
             benchmark_gpu_device="1",
             benchmark_started_at=10.0,
             benchmark_finished_at=20.0,
@@ -10826,6 +10827,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "search.benchmark_iterations": 2.0,
                 "search.benchmark_warmup_iterations": 0.0,
                 "search.generated_tokens": 640.0,
+                "search.prompt_batch_size": 2.0,
+                "search.prompt_batch_count": 1.0,
+                "search.max_prompt_tokens": 24.0,
                 "deployment.latency_p50_seconds": 0.2,
                 "deployment.latency_p95_seconds": 0.25,
                 "deployment.tokens_per_second": 80.0,
@@ -11048,7 +11052,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(payload["run_parameters"]["heldout_prompt_count"], 2)
         self.assertEqual(payload["run_parameters"]["heldout_prompt_hash"], "heldout-hash")
         self.assertEqual(payload["trials"][0]["benchmark_contract"]["prompt_hash"], "abc123")
-        self.assertEqual(payload["generation_latency_summary"][0]["latency_semantics"], "generation_complete")
+        self.assertEqual(
+            payload["generation_latency_summary"][0]["latency_semantics"],
+            "per_microbatch_generation_complete",
+        )
         self.assertEqual(payload["search_workers_per_gpu"], 2)
         self.assertEqual(payload["search_worker_gpu_assignments"], ["0"])
         self.assertEqual(payload["search_worker_gpu_density"], {"0": 1})
@@ -11058,6 +11065,13 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(payload["generation_latency_summary"][0]["benchmark_iterations"], 2)
         self.assertEqual(payload["generation_latency_summary"][0]["benchmark_warmup_iterations"], 0)
         self.assertEqual(payload["generation_latency_summary"][0]["generated_tokens"], 640)
+        self.assertTrue(
+            any(
+                item["latency_source"] == "search"
+                and item["latency_semantics"] == "per_microbatch_generation_complete"
+                for item in payload["generation_latency_summary"]
+            )
+        )
         self.assertTrue(
             any(
                 item["latency_source"] == "deployment"
@@ -11076,12 +11090,14 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(metrics["summary.quality_gate_rejection_count"], 0.0)
         self.assertIn("slm_qwen_optimizer_generation_latency_seconds", prometheus)
         self.assertIn(
-            'latency_source="search",quantile="0.95",max_tokens="16",benchmark_iterations="2",'
+            'latency_source="search",latency_semantics="per_microbatch_generation_complete",'
+            'quantile="0.95",max_tokens="16",benchmark_iterations="2",'
             'benchmark_warmup_iterations="0"',
             prometheus,
         )
         self.assertIn(
-            'latency_source="deployment",quantile="0.95",max_tokens="64",benchmark_iterations="10",'
+            'latency_source="deployment",latency_semantics="generation_complete",'
+            'quantile="0.95",max_tokens="64",benchmark_iterations="10",'
             'benchmark_warmup_iterations="1"',
             prometheus,
         )
