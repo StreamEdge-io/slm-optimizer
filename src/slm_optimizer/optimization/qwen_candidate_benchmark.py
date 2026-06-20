@@ -21,6 +21,9 @@ MLFLOW_LOGGING_STANDALONE = "standalone"
 MLFLOW_LOGGING_CALLER_OWNED = "caller-owned"
 MLFLOW_LOGGING_MODES = (MLFLOW_LOGGING_STANDALONE, MLFLOW_LOGGING_CALLER_OWNED)
 BENCHMARK_TORCH_DTYPES = ("auto", "default", "float16", "bfloat16", "float32")
+BENCHMARK_DATA_SHARDING_SPLIT = "split"
+BENCHMARK_DATA_SHARDING_REPLICATE = "replicate"
+BENCHMARK_DATA_SHARDING_MODES = (BENCHMARK_DATA_SHARDING_SPLIT, BENCHMARK_DATA_SHARDING_REPLICATE)
 
 
 @dataclass(frozen=True)
@@ -38,6 +41,11 @@ class QwenCandidateBenchmarkConfig:
     benchmark_iterations: int = 3
     local_files_only: bool = True
     torch_dtype: str = "auto"
+    benchmark_data_sharding_mode: str = BENCHMARK_DATA_SHARDING_REPLICATE
+    prompt_indexes: tuple[int, ...] = ()
+    full_prompt_hash: str = ""
+    shard_index: int = 0
+    shard_count: int = 1
     mlflow_tracking_uri: str | None = None
     mlflow_experiment_name: str = "qwen-candidate-benchmark"
     mlflow_logging_mode: str = MLFLOW_LOGGING_STANDALONE
@@ -73,6 +81,8 @@ class QwenCandidateBenchmarkResult:
     mlflow: Mapping[str, object] = field(default_factory=dict)
     benchmark_contract: Mapping[str, object] = field(default_factory=dict)
     failure_modes: tuple[str, ...] = ()
+    latency_samples_seconds: tuple[float, ...] = ()
+    measured_latency_seconds: float = 0.0
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -104,6 +114,8 @@ class QwenCandidateBenchmarkResult:
             "mlflow": dict(self.mlflow),
             "benchmark_contract": dict(self.benchmark_contract),
             "failure_modes": list(self.failure_modes),
+            "latency_samples_seconds": list(self.latency_samples_seconds),
+            "measured_latency_seconds": self.measured_latency_seconds,
         }
 
 
@@ -287,6 +299,8 @@ def _benchmark_one_candidate(
             latency_p95_seconds=round(_percentile(latencies, 95), 6),
             tokens_per_second=round(generated_tokens / sum(latencies), 6) if sum(latencies) else 0.0,
             generated_tokens=int(generated_tokens),
+            latency_samples_seconds=tuple(round(float(latency), 9) for latency in latencies),
+            measured_latency_seconds=round(sum(latencies), 9),
             prompt_batch_size=batch_stats.prompt_batch_size,
             prompt_batch_count=batch_stats.prompt_batch_count,
             max_prompt_tokens=batch_stats.max_prompt_tokens,
@@ -315,6 +329,8 @@ def _benchmark_one_candidate(
             latency_p95_seconds=0.0,
             tokens_per_second=0.0,
             generated_tokens=0,
+            latency_samples_seconds=(),
+            measured_latency_seconds=0.0,
             prompt_batch_size=int(config.prompt_batch_size),
             prompt_batch_count=0,
             max_prompt_tokens=0,
@@ -372,6 +388,8 @@ def _benchmark_one_candidate(
             mlflow=mlflow_payload,
             benchmark_contract=result.benchmark_contract,
             failure_modes=result.failure_modes,
+            latency_samples_seconds=result.latency_samples_seconds,
+            measured_latency_seconds=result.measured_latency_seconds,
         )
     return result
 
@@ -496,12 +514,16 @@ def _benchmark_contract(
     batch_stats: QwenGenerationBatchStats,
 ) -> dict[str, object]:
     prompts = tuple(str(prompt) for prompt in config.prompts)
-    prompt_payload = json.dumps(list(prompts), sort_keys=True, separators=(",", ":"))
+    prompt_hash = _prompt_hash(prompts)
+    prompt_indexes = tuple(config.prompt_indexes) or tuple(range(len(prompts)))
+    full_prompt_hash = config.full_prompt_hash or prompt_hash
     return {
         "schema_version": "qwen-generation-benchmark-contract-v1",
         "benchmark_helper": "qwen_candidate_benchmark",
         "benchmark_report_schema_version": "qwen-candidate-benchmark-report-v1",
-        "prompt_hash": hashlib.sha256(prompt_payload.encode("utf-8")).hexdigest(),
+        "prompt_hash": prompt_hash,
+        "full_prompt_hash": full_prompt_hash,
+        "prompt_indexes": list(prompt_indexes),
         "prompt_count": len(prompts),
         "prompt_batch_size": int(batch_stats.prompt_batch_size),
         "prompt_batch_count": int(batch_stats.prompt_batch_count),
@@ -515,10 +537,149 @@ def _benchmark_contract(
         "tokenizer_padding_side": str(getattr(tokenizer, "padding_side", "")) if tokenizer is not None else "",
         "generation_kwargs": dict(_generation_kwargs(tokenizer)) if tokenizer is not None else {},
         "generated_tokens": int(generated_tokens),
+        "benchmark_data_sharding_mode": str(config.benchmark_data_sharding_mode),
+        "shard_index": int(config.shard_index),
+        "shard_count": int(config.shard_count),
         "latency_semantics": "per_prompt_generation_complete"
         if int(batch_stats.prompt_batch_size) <= 1
         else "per_microbatch_generation_complete",
     }
+
+
+def _prompt_hash(prompts: Sequence[str]) -> str:
+    prompt_payload = json.dumps(list(prompts), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(prompt_payload.encode("utf-8")).hexdigest()
+
+
+def benchmark_result_from_dict(payload: Mapping[str, object]) -> QwenCandidateBenchmarkResult:
+    return QwenCandidateBenchmarkResult(
+        candidate_id=str(payload.get("candidate_id", "")),
+        candidate_dir=str(payload.get("candidate_dir", "")),
+        artifact_uri=str(payload.get("artifact_uri", "")),
+        passed_quality_gate=bool(payload.get("passed_quality_gate", False)),
+        benchmark_passed=bool(payload.get("benchmark_passed", False)),
+        latency_p50_seconds=float(payload.get("latency_p50_seconds", 0.0) or 0.0),
+        latency_p95_seconds=float(payload.get("latency_p95_seconds", 0.0) or 0.0),
+        tokens_per_second=float(payload.get("tokens_per_second", 0.0) or 0.0),
+        generated_tokens=int(payload.get("generated_tokens", 0) or 0),
+        prompt_batch_size=int(payload.get("prompt_batch_size", 0) or 0),
+        prompt_batch_count=int(payload.get("prompt_batch_count", 0) or 0),
+        max_prompt_tokens=int(payload.get("max_prompt_tokens", 0) or 0),
+        gpu_memory_allocated_mb=float(payload.get("gpu_memory_allocated_mb", 0.0) or 0.0),
+        gpu_memory_peak_mb=float(payload.get("gpu_memory_peak_mb", 0.0) or 0.0),
+        gpu_memory_model_loaded_mb=float(payload.get("gpu_memory_model_loaded_mb", 0.0) or 0.0),
+        gpu_memory_model_load_delta_mb=float(payload.get("gpu_memory_model_load_delta_mb", 0.0) or 0.0),
+        gpu_memory_generation_peak_delta_mb=float(payload.get("gpu_memory_generation_peak_delta_mb", 0.0) or 0.0),
+        gpu_memory_reserved_mb=float(payload.get("gpu_memory_reserved_mb", 0.0) or 0.0),
+        gpu_memory_peak_scope=str(payload.get("gpu_memory_peak_scope", "")),
+        load_time_seconds=float(payload.get("load_time_seconds", 0.0) or 0.0),
+        requested_torch_dtype=str(payload.get("requested_torch_dtype", "")),
+        resolved_torch_dtype=str(payload.get("resolved_torch_dtype", "")),
+        device=str(payload.get("device", "")),
+        quality=dict(payload.get("quality", {}) or {}),
+        rank=int(payload["rank"]) if payload.get("rank") is not None else None,
+        mlflow=dict(payload.get("mlflow", {}) or {}),
+        benchmark_contract=dict(payload.get("benchmark_contract", {}) or {}),
+        failure_modes=tuple(str(value) for value in payload.get("failure_modes", ()) or ()),
+        latency_samples_seconds=tuple(float(value) for value in payload.get("latency_samples_seconds", ()) or ()),
+        measured_latency_seconds=float(payload.get("measured_latency_seconds", 0.0) or 0.0),
+    )
+
+
+def merge_sharded_benchmark_results(results: Sequence[QwenCandidateBenchmarkResult]) -> QwenCandidateBenchmarkResult:
+    shards = tuple(results)
+    if not shards:
+        raise ValueError("cannot merge an empty benchmark shard set")
+    base = shards[0]
+    failure_modes: list[str] = []
+    for index, shard in enumerate(shards):
+        if shard.candidate_id != base.candidate_id:
+            failure_modes.append(f"shard_{index}_candidate_id_mismatch")
+        if not shard.benchmark_passed:
+            failure_modes.extend(f"shard_{index}:{mode}" for mode in shard.failure_modes or ("benchmark_failed",))
+    base_contract = dict(base.benchmark_contract)
+    compatibility_fields = (
+        "full_prompt_hash",
+        "max_new_tokens",
+        "warmup_iterations",
+        "benchmark_iterations",
+        "prompt_batch_size",
+        "requested_torch_dtype",
+        "resolved_torch_dtype",
+        "latency_semantics",
+    )
+    for index, shard in enumerate(shards[1:], start=1):
+        contract = dict(shard.benchmark_contract)
+        for field in compatibility_fields:
+            if contract.get(field) != base_contract.get(field):
+                failure_modes.append(f"shard_{index}_{field}_mismatch")
+    latency_samples = tuple(float(latency) for shard in shards for latency in shard.latency_samples_seconds)
+    measured_latency = sum(float(shard.measured_latency_seconds or sum(shard.latency_samples_seconds)) for shard in shards)
+    generated_tokens = sum(int(shard.generated_tokens) for shard in shards)
+    prompt_batch_count = sum(int(shard.prompt_batch_count) for shard in shards)
+    max_prompt_tokens = max(int(shard.max_prompt_tokens) for shard in shards)
+    prompt_indexes = tuple(
+        int(prompt_index)
+        for shard in shards
+        for prompt_index in dict(shard.benchmark_contract).get("prompt_indexes", ()) or ()
+    )
+    if len(prompt_indexes) != len(set(prompt_indexes)):
+        failure_modes.append("shard_prompt_indexes_overlap")
+    if not latency_samples:
+        failure_modes.append("missing_latency_samples")
+    if measured_latency <= 0.0:
+        failure_modes.append("missing_measured_latency")
+    contract = dict(base_contract)
+    contract.update(
+        {
+            "prompt_hash": str(base_contract.get("full_prompt_hash", base_contract.get("prompt_hash", ""))),
+            "prompt_indexes": sorted(prompt_indexes),
+            "prompt_count": len(prompt_indexes),
+            "prompt_batch_count": prompt_batch_count,
+            "max_prompt_tokens": max_prompt_tokens,
+            "generated_tokens": generated_tokens,
+            "benchmark_data_sharding_mode": BENCHMARK_DATA_SHARDING_SPLIT,
+            "shard_index": 0,
+            "shard_count": len(shards),
+            "shards": [dict(shard.benchmark_contract) for shard in shards],
+        }
+    )
+    benchmark_passed = not failure_modes
+    return QwenCandidateBenchmarkResult(
+        candidate_id=base.candidate_id,
+        candidate_dir=base.candidate_dir,
+        artifact_uri=base.artifact_uri,
+        passed_quality_gate=all(shard.passed_quality_gate for shard in shards),
+        benchmark_passed=benchmark_passed,
+        latency_p50_seconds=round(_percentile(latency_samples, 50), 6) if latency_samples else 0.0,
+        latency_p95_seconds=round(_percentile(latency_samples, 95), 6) if latency_samples else 0.0,
+        tokens_per_second=round(generated_tokens / measured_latency, 6) if measured_latency > 0.0 else 0.0,
+        generated_tokens=generated_tokens,
+        prompt_batch_size=base.prompt_batch_size,
+        prompt_batch_count=prompt_batch_count,
+        max_prompt_tokens=max_prompt_tokens,
+        gpu_memory_allocated_mb=round(max(float(shard.gpu_memory_allocated_mb) for shard in shards), 6),
+        gpu_memory_peak_mb=round(max(float(shard.gpu_memory_peak_mb) for shard in shards), 6),
+        gpu_memory_model_loaded_mb=round(max(float(shard.gpu_memory_model_loaded_mb) for shard in shards), 6),
+        gpu_memory_model_load_delta_mb=round(max(float(shard.gpu_memory_model_load_delta_mb) for shard in shards), 6),
+        gpu_memory_generation_peak_delta_mb=round(
+            max(float(shard.gpu_memory_generation_peak_delta_mb) for shard in shards),
+            6,
+        ),
+        gpu_memory_reserved_mb=round(max(float(shard.gpu_memory_reserved_mb) for shard in shards), 6),
+        gpu_memory_peak_scope="generation_allocator_after_reset_sharded_max",
+        load_time_seconds=round(max(float(shard.load_time_seconds) for shard in shards), 6),
+        requested_torch_dtype=base.requested_torch_dtype,
+        resolved_torch_dtype=base.resolved_torch_dtype,
+        device=",".join(str(shard.device) for shard in shards),
+        quality=base.quality,
+        rank=base.rank,
+        mlflow=base.mlflow,
+        benchmark_contract=contract,
+        failure_modes=tuple(failure_modes),
+        latency_samples_seconds=tuple(round(float(latency), 9) for latency in latency_samples),
+        measured_latency_seconds=round(measured_latency, 9),
+    )
 
 
 def _eligible_candidates(report: Mapping[str, object]) -> tuple[list[Mapping[str, object]], list[Mapping[str, object]]]:
@@ -579,6 +740,8 @@ def _rank_candidates(results: Sequence[QwenCandidateBenchmarkResult]) -> list[Qw
                 mlflow=result.mlflow,
                 benchmark_contract=result.benchmark_contract,
                 failure_modes=result.failure_modes,
+                latency_samples_seconds=result.latency_samples_seconds,
+                measured_latency_seconds=result.measured_latency_seconds,
             )
         )
     return ranked
@@ -600,6 +763,8 @@ def _write_reports(output_dir: Path, report: QwenCandidateBenchmarkReport) -> No
         "benchmark_contract_prompt_batch_count,benchmark_contract_max_prompt_tokens,"
         "benchmark_contract_max_new_tokens,benchmark_contract_iterations,"
         "benchmark_contract_warmup_iterations,benchmark_contract_latency_semantics,"
+        "benchmark_contract_data_sharding_mode,benchmark_contract_shard_count,"
+        "benchmark_contract_shard_index,benchmark_contract_full_prompt_hash,"
         "artifact_uri,benchmark_passed,failure_modes"
     ]
     for candidate in report.candidates:
@@ -635,6 +800,10 @@ def _write_reports(output_dir: Path, report: QwenCandidateBenchmarkReport) -> No
                     str(contract.get("benchmark_iterations", "")),
                     str(contract.get("warmup_iterations", "")),
                     str(contract.get("latency_semantics", "")),
+                    str(contract.get("benchmark_data_sharding_mode", "")),
+                    str(contract.get("shard_count", "")),
+                    str(contract.get("shard_index", "")),
+                    str(contract.get("full_prompt_hash", "")),
                     candidate.artifact_uri,
                     str(candidate.benchmark_passed).lower(),
                     "|".join(candidate.failure_modes),
@@ -684,6 +853,8 @@ def _log_benchmark_metrics(
                 "benchmark.latency_p95_seconds": result.latency_p95_seconds,
                 "benchmark.tokens_per_second": result.tokens_per_second,
                 "benchmark.generated_tokens": float(result.generated_tokens),
+                "benchmark.measured_latency_seconds": result.measured_latency_seconds,
+                "benchmark.latency_sample_count": float(len(result.latency_samples_seconds)),
                 "benchmark.prompt_batch_size": float(result.prompt_batch_size),
                 "benchmark.prompt_batch_count": float(result.prompt_batch_count),
                 "benchmark.max_prompt_tokens": float(result.max_prompt_tokens),
@@ -705,6 +876,7 @@ def _log_benchmark_metrics(
                 "benchmark.gpu_memory_peak_scope": result.gpu_memory_peak_scope,
                 "benchmark.contract.schema_version": str(contract.get("schema_version", "")),
                 "benchmark.contract.prompt_hash": str(contract.get("prompt_hash", "")),
+                "benchmark.contract.full_prompt_hash": str(contract.get("full_prompt_hash", "")),
                 "benchmark.contract.prompt_count": str(contract.get("prompt_count", "")),
                 "benchmark.contract.prompt_batch_size": str(contract.get("prompt_batch_size", "")),
                 "benchmark.contract.prompt_batch_count": str(contract.get("prompt_batch_count", "")),
@@ -713,6 +885,9 @@ def _log_benchmark_metrics(
                 "benchmark.contract.iterations": str(contract.get("benchmark_iterations", "")),
                 "benchmark.contract.warmup_iterations": str(contract.get("warmup_iterations", "")),
                 "benchmark.contract.latency_semantics": str(contract.get("latency_semantics", "")),
+                "benchmark.contract.data_sharding_mode": str(contract.get("benchmark_data_sharding_mode", "")),
+                "benchmark.contract.shard_index": str(contract.get("shard_index", "")),
+                "benchmark.contract.shard_count": str(contract.get("shard_count", "")),
             }
         )
         mlflow.set_tags(
@@ -830,6 +1005,12 @@ def _validate_config(config: QwenCandidateBenchmarkConfig) -> None:
         raise ValueError(f"mlflow_logging_mode must be one of {', '.join(MLFLOW_LOGGING_MODES)}")
     if config.torch_dtype not in BENCHMARK_TORCH_DTYPES:
         raise ValueError(f"torch_dtype must be one of {', '.join(BENCHMARK_TORCH_DTYPES)}")
+    if config.benchmark_data_sharding_mode not in BENCHMARK_DATA_SHARDING_MODES:
+        raise ValueError(f"benchmark_data_sharding_mode must be one of {', '.join(BENCHMARK_DATA_SHARDING_MODES)}")
+    if config.shard_count <= 0:
+        raise ValueError("shard_count must be positive")
+    if config.shard_index < 0 or config.shard_index >= config.shard_count:
+        raise ValueError("shard_index must be within shard_count")
 
 
 if __name__ == "__main__":
