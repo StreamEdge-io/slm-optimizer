@@ -12890,7 +12890,7 @@ def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict
                 "accuracy_proportion_of_baseline": accuracy_proportion,
                 "quality_validated": quality_validated,
                 "latency_p95_seconds": latency,
-                "latency_semantics": "generation_complete",
+                "latency_semantics": _trial_deployment_latency_semantics(trial),
                 "generation_max_tokens": _generation_max_tokens(report),
                 "generation_benchmark_iterations": _generation_benchmark_iterations(report),
                 "generation_benchmark_warmup_iterations": _generation_benchmark_warmup_iterations(report),
@@ -12902,7 +12902,7 @@ def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict
                 "kd_loss_final": _optional_float(metrics.get("kd.loss_final")),
                 "width_materialization": _width_materialization_label(metrics),
                 "latency_claim_ready": _latency_claim_ready_label(metrics),
-                "latency_semantics": "generation_complete",
+                "latency_semantics": _trial_deployment_latency_semantics(trial),
                 "generation_max_tokens": _generation_max_tokens(report),
                 "generation_benchmark_iterations": _generation_benchmark_iterations(report),
                 "generation_benchmark_warmup_iterations": _generation_benchmark_warmup_iterations(report),
@@ -12974,7 +12974,7 @@ def _structural_materialization_validation_summary(report: QwenMultiObjectiveRep
                 "candidate_id": trial.candidate_id,
                 "width_materialization": _width_materialization_label(metrics),
                 "latency_claim_ready": _latency_claim_ready_label(metrics),
-                "latency_semantics": "generation_complete",
+                "latency_semantics": _trial_deployment_latency_semantics(trial),
                 "generation_max_tokens": _generation_max_tokens(report),
                 "generation_benchmark_iterations": _generation_benchmark_iterations(report),
                 "generation_benchmark_warmup_iterations": _generation_benchmark_warmup_iterations(report),
@@ -14110,6 +14110,18 @@ def _trial_search_latency_semantics(trial: QwenMultiObjectiveTrialResult) -> str
     return "generation_complete"
 
 
+def _trial_deployment_latency_semantics(trial: QwenMultiObjectiveTrialResult) -> str:
+    contract_semantics = str(trial.benchmark_contract.get("latency_semantics", "") or "")
+    if contract_semantics:
+        return contract_semantics
+    prompt_batch_size = _optional_int(
+        trial.metrics.get("deployment.prompt_batch_size", trial.metrics.get("benchmark.prompt_batch_size"))
+    )
+    if prompt_batch_size is not None:
+        return _latency_semantics_for_prompt_batch_size(prompt_batch_size)
+    return "generation_complete"
+
+
 def _latency_semantics_for_prompt_batch_size(prompt_batch_size: int) -> str:
     return "per_prompt_generation_complete" if int(prompt_batch_size) <= 1 else "per_microbatch_generation_complete"
 
@@ -14416,7 +14428,7 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "kd_started_at": trial.metrics.get("kd.started_at", ""),
                     "kd_finished_at": trial.metrics.get("kd.finished_at", ""),
                     "kd_wall_clock_seconds": trial.metrics.get("kd.wall_clock_seconds", ""),
-                    "latency_semantics": "generation_complete",
+                    "latency_semantics": _trial_deployment_latency_semantics(trial),
                     "generation_max_tokens": _generation_max_tokens(report) or "",
                     "generation_benchmark_iterations": _generation_benchmark_iterations(report) or "",
                     "generation_benchmark_warmup_iterations": _csv_optional_value(
@@ -14530,7 +14542,7 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
             "kd_started_at": trial.metrics.get("kd.started_at"),
             "kd_finished_at": trial.metrics.get("kd.finished_at"),
             "kd_wall_clock_seconds": trial.metrics.get("kd.wall_clock_seconds"),
-            "latency_semantics": "generation_complete",
+            "latency_semantics": _trial_deployment_latency_semantics(trial),
             "generation_max_tokens": _generation_max_tokens(report),
             "generation_benchmark_iterations": _generation_benchmark_iterations(report),
             "generation_benchmark_warmup_iterations": _generation_benchmark_warmup_iterations(report),

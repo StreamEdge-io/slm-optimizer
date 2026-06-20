@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import math
 import os
 import random
@@ -39,6 +40,7 @@ MLFLOW_LOGGING_CALLER_OWNED = "caller-owned"
 MLFLOW_LOGGING_MODES = (MLFLOW_LOGGING_STANDALONE, MLFLOW_LOGGING_CALLER_OWNED)
 WIDTH_MASK_METADATA_ARTIFACT = "width-mask-metadata.json"
 HELDOUT_PROMPT_HASH_ALGORITHM = "sha256"
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -716,6 +718,12 @@ def _heldout_next_token_loss(
             else batch["input_ids"].clone()
         )
         valid_tokens = _valid_label_token_count(labels)
+        if valid_tokens <= 0:
+            LOGGER.warning(
+                "Skipping quality proxy microbatch %s with zero valid shifted label tokens",
+                index,
+            )
+            continue
         with torch.no_grad():
             outputs = model(**dict(batch), labels=labels)
         batch_loss = float(outputs.loss.detach().cpu().item())

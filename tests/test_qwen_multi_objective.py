@@ -10796,7 +10796,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             "device": "cuda",
             "tokenizer_padding_side": "left",
             "generation_kwargs": {"pad_token_id": 151643},
-            "latency_semantics": "generation_complete",
+            "latency_semantics": "per_microbatch_generation_complete",
         }
         trial = QwenMultiObjectiveTrialResult(
             trial_number=0,
@@ -11096,7 +11096,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             prometheus,
         )
         self.assertIn(
-            'latency_source="deployment",latency_semantics="generation_complete",'
+            'latency_source="deployment",latency_semantics="per_microbatch_generation_complete",'
             'quantile="0.95",max_tokens="64",benchmark_iterations="10",'
             'benchmark_warmup_iterations="1"',
             prometheus,
@@ -11294,7 +11294,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             "device": "cuda",
             "tokenizer_padding_side": "left",
             "generation_kwargs": {"pad_token_id": 151643},
-            "latency_semantics": "generation_complete",
+            "latency_semantics": "per_microbatch_generation_complete",
         }
         pareto_trial = QwenMultiObjectiveTrialResult(
             trial_number=0,
@@ -11502,7 +11502,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(row["selection_reason"], "pareto")
         self.assertEqual(row["accuracy_proportion_of_baseline"], 0.9)
         self.assertEqual(row["latency_proportion_of_baseline"], 0.5)
-        self.assertEqual(row["latency_semantics"], "generation_complete")
+        self.assertEqual(row["latency_semantics"], "per_microbatch_generation_complete")
         self.assertEqual(row["generation_max_tokens"], 64)
         self.assertEqual(row["generation_benchmark_iterations"], 10)
         self.assertEqual(row["generation_benchmark_warmup_iterations"], 1)
@@ -11519,14 +11519,14 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(row["latency_calibration_error_percent"], -19.354839)
         self.assertEqual(validation_row["width_materialization"], "structural_tensor_surgery")
         self.assertTrue(validation_row["latency_claim_ready"])
-        self.assertEqual(validation_row["latency_semantics"], "generation_complete")
+        self.assertEqual(validation_row["latency_semantics"], "per_microbatch_generation_complete")
         self.assertEqual(validation_row["generation_max_tokens"], 64)
         self.assertEqual(validation_row["generation_benchmark_iterations"], 10)
         self.assertEqual(validation_row["generation_benchmark_warmup_iterations"], 1)
         self.assertEqual(validation_row["search_latency_p95_seconds"], 0.31)
         self.assertEqual(validation_row["deployment_latency_p95_seconds"], 0.25)
         self.assertEqual(validation_row["width_surgery_group_count"], 1.0)
-        self.assertEqual(csv_rows[0]["latency_semantics"], "generation_complete")
+        self.assertEqual(csv_rows[0]["latency_semantics"], "per_microbatch_generation_complete")
         self.assertEqual(csv_rows[0]["finalist_selection_mode"], FINALIST_SELECTION_THROUGHPUT_FIRST)
         self.assertEqual(csv_rows[0]["finalist_selection_reason"], "pareto")
         self.assertEqual(csv_rows[0]["generation_max_tokens"], "64")
@@ -11543,7 +11543,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(tradeoff[0]["selection_mode"], FINALIST_SELECTION_THROUGHPUT_FIRST)
         self.assertEqual(tradeoff[0]["selection_reason"], "pareto")
         self.assertTrue(tradeoff[0]["latency_claim_ready"])
-        self.assertEqual(tradeoff[0]["latency_semantics"], "generation_complete")
+        self.assertEqual(tradeoff[0]["latency_semantics"], "per_microbatch_generation_complete")
         self.assertEqual(tradeoff[0]["generation_max_tokens"], 64)
         self.assertEqual(tradeoff[0]["generation_benchmark_iterations"], 10)
         self.assertEqual(tradeoff[0]["generation_benchmark_warmup_iterations"], 1)

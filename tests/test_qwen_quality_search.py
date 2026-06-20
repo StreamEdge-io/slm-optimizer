@@ -151,6 +151,16 @@ class SequenceLossModel(torch.nn.Module):
         return types.SimpleNamespace(loss=torch.tensor(loss, dtype=torch.float32))
 
 
+class RecordingLossModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.forward_lengths = []
+
+    def forward(self, **kwargs):
+        self.forward_lengths.append(int(kwargs["input_ids"].shape[-1]))
+        return types.SimpleNamespace(loss=torch.tensor(3.0, dtype=torch.float32))
+
+
 class QwenQualitySearchTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -255,6 +265,32 @@ class QwenQualitySearchTests(unittest.TestCase):
         self.assertEqual(prompt_batch.prompt_batch_size, 2)
         self.assertEqual(prompt_batch.max_prompt_tokens, 3)
         self.assertAlmostEqual(loss, ((2.0 * 2) + (5.0 * 1)) / 3)
+
+    def test_quality_proxy_loss_skips_zero_valid_token_microbatches_before_forward(self):
+        tokenizer = VariableLengthTokenizer()
+        prompt_batch = _prepare_prompt_batch(
+            torch,
+            tokenizer,
+            ("tokens:1", "tokens:3"),
+            "cpu",
+            batch_size=1,
+            include_labels=True,
+        )
+        model = RecordingLossModel()
+
+        with self.assertLogs("slm_optimizer.optimization.qwen_quality_search", level="WARNING") as logs:
+            loss = _heldout_next_token_loss(
+                torch,
+                model,
+                tokenizer,
+                ("tokens:1", "tokens:3"),
+                "cpu",
+                prompt_batch=prompt_batch,
+            )
+
+        self.assertEqual(loss, 3.0)
+        self.assertEqual(model.forward_lengths, [3])
+        self.assertTrue(any("zero valid shifted label tokens" in message for message in logs.output))
 
     def test_pruning_masks_apply_and_restore_without_reloading_model(self):
         model = TinyQwen(losses=[1.0])
