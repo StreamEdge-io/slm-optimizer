@@ -9,6 +9,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from slm_optimizer.optimization.qwen_candidate_benchmark import (
+    BENCHMARK_DATA_SHARDING_SPLIT,
     QwenCandidateBenchmarkConfig,
     benchmark_qwen_candidates,
 )
@@ -188,6 +189,13 @@ class QwenCandidateBenchmarkTests(unittest.TestCase):
         self.assertEqual(contract["tokenizer_padding_side"], "left")
         self.assertEqual(contract["generation_kwargs"], {"pad_token_id": 151643})
         self.assertEqual(len(contract["prompt_hash"]), 64)
+        self.assertEqual(contract["benchmark_data_sharding_mode"], "replicate")
+        self.assertEqual(contract["shard_index"], 0)
+        self.assertEqual(contract["shard_count"], 1)
+        self.assertEqual(contract["prompt_indexes"], [0, 1])
+        self.assertEqual(contract["full_prompt_hash"], contract["prompt_hash"])
+        self.assertEqual(len(payload["candidates"][0]["latency_samples_seconds"]), 4)
+        self.assertGreater(payload["candidates"][0]["measured_latency_seconds"], 0.0)
         self.assertIn("candidate_id", table)
         self.assertIn("generated_tokens", table)
         self.assertIn("gpu_memory_model_loaded_mb", table)
@@ -200,6 +208,39 @@ class QwenCandidateBenchmarkTests(unittest.TestCase):
         self.assertEqual(FakeModel.load_kwargs[-1]["dtype"], "torch.float16")
         self.assertEqual(FakeTokenizer.instances[-1].padding_side, "left")
         self.assertEqual(FakeTokenizer.load_kwargs[-1]["fix_mistral_regex"], True)
+
+    def test_benchmark_contract_records_prompt_shard_metadata(self):
+        prompts = ("a", "b")
+        with tempfile.TemporaryDirectory() as directory:
+            report_path = Path(directory) / "materialization.json"
+            output_dir = Path(directory) / "benchmark"
+            write_materialization_report(report_path)
+
+            report = benchmark_qwen_candidates(
+                QwenCandidateBenchmarkConfig(
+                    run_id="benchmark-shard",
+                    materialization_report_path=report_path,
+                    output_dir=output_dir,
+                    prompts=prompts,
+                    benchmark_iterations=1,
+                    warmup_iterations=0,
+                    benchmark_data_sharding_mode=BENCHMARK_DATA_SHARDING_SPLIT,
+                    prompt_indexes=(1, 3),
+                    full_prompt_hash="f" * 64,
+                    shard_index=1,
+                    shard_count=2,
+                ),
+                tokenizer_cls=FakeTokenizer,
+                model_cls=FakeModel,
+                torch_module=FakeTorch(),
+            )
+
+        contract = dict(report.candidates[0].benchmark_contract)
+        self.assertEqual(contract["benchmark_data_sharding_mode"], "split")
+        self.assertEqual(contract["prompt_indexes"], [1, 3])
+        self.assertEqual(contract["full_prompt_hash"], "f" * 64)
+        self.assertEqual(contract["shard_index"], 1)
+        self.assertEqual(contract["shard_count"], 2)
 
     def test_prompt_microbatching_chunks_prompts_and_aggregates_throughput(self):
         prompts = tuple(f"prompt {index}" for index in range(5))

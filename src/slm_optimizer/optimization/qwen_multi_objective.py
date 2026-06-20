@@ -37,10 +37,15 @@ from .kd import (
 )
 from .pruning import PruningMetadata
 from .qwen_candidate_benchmark import (
+    BENCHMARK_DATA_SHARDING_MODES,
+    BENCHMARK_DATA_SHARDING_REPLICATE,
+    BENCHMARK_DATA_SHARDING_SPLIT,
     BENCHMARK_TORCH_DTYPES,
     QwenCandidateBenchmarkConfig,
     _percentile,
+    benchmark_result_from_dict,
     benchmark_qwen_candidates,
+    merge_sharded_benchmark_results,
 )
 from .qwen_candidate_materialization import (
     QwenCandidateMaterializationConfig,
@@ -162,6 +167,8 @@ MATERIALIZATION_WORKER_REQUEST_SCHEMA_VERSION = "qwen-materialization-worker-req
 MATERIALIZATION_WORKER_RESULT_SCHEMA_VERSION = "qwen-materialization-worker-result-v1"
 BASELINE_WORKER_REQUEST_SCHEMA_VERSION = "qwen-baseline-worker-request-v1"
 BASELINE_WORKER_RESULT_SCHEMA_VERSION = "qwen-baseline-worker-result-v1"
+BENCHMARK_SHARD_WORKER_REQUEST_SCHEMA_VERSION = "qwen-benchmark-shard-worker-request-v1"
+BENCHMARK_SHARD_WORKER_RESULT_SCHEMA_VERSION = "qwen-benchmark-shard-worker-result-v1"
 SUCCESSFUL_OPTIMIZER_STOP_REASONS = frozenset(
     {
         "trial_count_reached",
@@ -368,6 +375,9 @@ class QwenMultiObjectiveConfig:
     benchmark_prompt_batch_size: int = 1
     quality_proxy_batch_size: int = 8
     benchmark_torch_dtype: str = "auto"
+    benchmark_data_sharding_mode: str = field(
+        default_factory=lambda: os.environ.get("SLM_QWEN_BENCHMARK_DATA_SHARDING_MODE", BENCHMARK_DATA_SHARDING_SPLIT)
+    )
     benchmark_isolation_mode: str = BENCHMARK_ISOLATION_NONE
     benchmark_isolation_interval_trials: int = 1
     benchmark_isolation_sample_rate: float = 1.0
@@ -3272,26 +3282,12 @@ def run_qwen_multi_objective_trial(
         metrics["per_trial.deployment_benchmark.ran"] = 1.0
         metrics["per_trial.deployment_benchmark.failed"] = 1.0
         metrics.update(_benchmark_isolation_metrics(config, trial_number=trial_number))
-        benchmark_report = benchmark_qwen_candidates(
-            QwenCandidateBenchmarkConfig(
-                run_id=f"{config.run_id}-{candidate_id}",
-                materialization_report_path=materialization_dir / "qwen-candidate-materialization-report.json",
-                output_dir=benchmark_dir,
-                device=config.device,
-                prompts=config.benchmark_prompts,
-                benchmark_iterations=config.benchmark_iterations,
-                max_new_tokens=config.benchmark_max_new_tokens,
-                prompt_batch_size=config.benchmark_prompt_batch_size,
-                torch_dtype=config.benchmark_torch_dtype,
-                local_files_only=config.local_files_only,
-                mlflow_tracking_uri=config.mlflow_tracking_uri,
-                mlflow_experiment_name=config.mlflow_experiment_name,
-                mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
-            )
+        benchmark = _benchmark_materialization_report(
+            config,
+            run_id=f"{config.run_id}-{candidate_id}",
+            materialization_report_path=materialization_dir / "qwen-candidate-materialization-report.json",
+            output_dir=benchmark_dir,
         )
-        if benchmark_report.failed_count:
-            raise RuntimeError(";".join(_benchmark_report_failure_modes(benchmark_report)))
-        benchmark = benchmark_report.candidates[0]
         metrics.update(_deployment_benchmark_metrics(benchmark))
         metrics.update(_candidate_materialization_metrics(candidate_manifest))
         metrics.update(
@@ -3523,6 +3519,7 @@ def _use_parallel_benchmarking(
     return bool(
         candidate_count > 1
         and config.benchmark_gpu_devices
+        and config.benchmark_data_sharding_mode != BENCHMARK_DATA_SHARDING_SPLIT
         and _effective_benchmark_parallelism(config, candidate_count) > 1
         and tinybenchmarks_runner is run_tinybenchmarks
     )
@@ -3556,6 +3553,7 @@ def _benchmark_deferred_per_trial_candidates(
     if (
         len(work) > 1
         and config.benchmark_gpu_devices
+        and config.benchmark_data_sharding_mode != BENCHMARK_DATA_SHARDING_SPLIT
         and _effective_benchmark_parallelism(config, len(work)) > 1
     ):
         benchmarked = _benchmark_deferred_per_trial_candidates_parallel(config, work, baseline_metrics)
@@ -3722,6 +3720,14 @@ def _effective_benchmark_parallelism(config: QwenMultiObjectiveConfig, candidate
     return max(1, min(config.benchmark_max_parallelism, len(config.benchmark_gpu_devices), candidate_count))
 
 
+def _effective_benchmark_shard_parallelism(config: QwenMultiObjectiveConfig) -> int:
+    if config.benchmark_data_sharding_mode != BENCHMARK_DATA_SHARDING_SPLIT:
+        return 1
+    if not config.benchmark_gpu_devices or not config.benchmark_prompts:
+        return 1
+    return max(1, min(config.benchmark_max_parallelism, len(config.benchmark_gpu_devices), len(config.benchmark_prompts)))
+
+
 def _effective_finalist_materialization_parallelism(config: QwenMultiObjectiveConfig, candidate_count: int) -> int:
     if candidate_count <= 0:
         return 0
@@ -3731,7 +3737,48 @@ def _effective_finalist_materialization_parallelism(config: QwenMultiObjectiveCo
 def _effective_baseline_parallelism(config: QwenMultiObjectiveConfig) -> int:
     if not config.baseline_gpu_devices:
         return 1
-    return max(1, min(config.baseline_max_parallelism, len(config.baseline_gpu_devices)))
+    parallelism = max(1, min(config.baseline_max_parallelism, len(config.baseline_gpu_devices)))
+    if config.benchmark_data_sharding_mode == BENCHMARK_DATA_SHARDING_SPLIT and config.benchmark_prompts:
+        return max(1, min(parallelism, len(config.benchmark_prompts)))
+    return parallelism
+
+
+def _benchmark_prompt_shards(
+    prompts: Sequence[str],
+    *,
+    worker_count: int,
+    mode: str,
+) -> tuple[dict[str, object], ...]:
+    normalized = tuple(str(prompt) for prompt in prompts)
+    if worker_count <= 0 or not normalized:
+        return ()
+    full_prompt_hash = _heldout_prompt_hash(normalized)
+    if mode == BENCHMARK_DATA_SHARDING_REPLICATE:
+        return tuple(
+            {
+                "prompts": normalized,
+                "prompt_indexes": tuple(range(len(normalized))),
+                "full_prompt_hash": full_prompt_hash,
+                "shard_index": index,
+                "shard_count": worker_count,
+            }
+            for index in range(worker_count)
+        )
+    shard_count = min(worker_count, len(normalized))
+    shards: list[list[tuple[int, str]]] = [[] for _ in range(shard_count)]
+    for index, prompt in enumerate(normalized):
+        shards[index % shard_count].append((index, prompt))
+    return tuple(
+        {
+            "prompts": tuple(prompt for _, prompt in shard),
+            "prompt_indexes": tuple(index for index, _ in shard),
+            "full_prompt_hash": full_prompt_hash,
+            "shard_index": shard_index,
+            "shard_count": shard_count,
+        }
+        for shard_index, shard in enumerate(shards)
+        if shard
+    )
 
 
 def _use_parallel_baseline(
@@ -3984,6 +4031,167 @@ def _launch_benchmark_worker_subprocess(
         "device": gpu_device,
         "batch": tuple(batch),
         "worker_log_path": worker_log_path,
+        "request_path": request_path,
+        "result_path": result_path,
+        "stdout_path": stdout_path,
+        "stderr_path": stderr_path,
+        "thread_env": dict(BENCHMARK_WORKER_THREAD_ENV),
+    }
+
+
+def _benchmark_materialization_report(
+    config: QwenMultiObjectiveConfig,
+    *,
+    run_id: str,
+    materialization_report_path: Path,
+    output_dir: Path,
+) -> object:
+    if _effective_benchmark_shard_parallelism(config) <= 1:
+        report = benchmark_qwen_candidates(
+            QwenCandidateBenchmarkConfig(
+                run_id=run_id,
+                materialization_report_path=materialization_report_path,
+                output_dir=output_dir,
+                device=config.device,
+                prompts=config.benchmark_prompts,
+                benchmark_iterations=config.benchmark_iterations,
+                max_new_tokens=config.benchmark_max_new_tokens,
+                prompt_batch_size=config.benchmark_prompt_batch_size,
+                torch_dtype=config.benchmark_torch_dtype,
+                benchmark_data_sharding_mode=config.benchmark_data_sharding_mode,
+                local_files_only=config.local_files_only,
+                mlflow_tracking_uri=config.mlflow_tracking_uri,
+                mlflow_experiment_name=config.mlflow_experiment_name,
+                mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
+            )
+        )
+        if report.failed_count:
+            raise RuntimeError(";".join(_benchmark_report_failure_modes(report)))
+        return report.candidates[0]
+    return _benchmark_materialization_report_sharded(
+        config,
+        run_id=run_id,
+        materialization_report_path=materialization_report_path,
+        output_dir=output_dir,
+    )
+
+
+def _benchmark_materialization_report_sharded(
+    config: QwenMultiObjectiveConfig,
+    *,
+    run_id: str,
+    materialization_report_path: Path,
+    output_dir: Path,
+) -> object:
+    worker_count = _effective_benchmark_shard_parallelism(config)
+    devices = config.benchmark_gpu_devices[:worker_count]
+    prompt_shards = _benchmark_prompt_shards(
+        config.benchmark_prompts,
+        worker_count=len(devices),
+        mode=config.benchmark_data_sharding_mode,
+    )
+    if len(prompt_shards) != len(devices):
+        raise RuntimeError(
+            "parallel baseline benchmarking requires resolved benchmark prompts for each worker; "
+            "run prompt split resolution before launching baseline workers"
+        )
+    workers = [
+        _launch_benchmark_shard_worker_subprocess(
+            config,
+            run_id=f"{run_id}-shard-{int(shard['shard_index'])}",
+            materialization_report_path=materialization_report_path,
+            output_dir=output_dir / f"benchmark-shard-gpu-{_safe_evidence_token(device)}",
+            gpu_device=device,
+            prompt_shard=shard,
+        )
+        for device, shard in zip(devices, prompt_shards, strict=True)
+    ]
+    shard_results = []
+    failures: list[str] = []
+    for worker in workers:
+        return_code = worker["process"].wait()
+        result_path = Path(worker["result_path"])
+        stderr_path = Path(worker["stderr_path"])
+        device = str(worker["device"])
+        if return_code == 0 and result_path.exists():
+            try:
+                payload = json.loads(result_path.read_text(encoding="utf-8"))
+                if payload.get("schema_version") != BENCHMARK_SHARD_WORKER_RESULT_SCHEMA_VERSION:
+                    raise ValueError(f"unsupported benchmark shard result schema: {payload.get('schema_version')}")
+                report_payload = dict(payload.get("benchmark_report", {}))
+                candidates = tuple(report_payload.get("candidates", ()) or ())
+                if not candidates:
+                    raise ValueError("benchmark shard result missing candidate")
+                shard_results.append(benchmark_result_from_dict(dict(candidates[0])))
+                continue
+            except Exception as exc:
+                failures.append(f"{device}:{type(exc).__name__}:{exc}")
+                continue
+        stderr_tail = stderr_path.read_text(encoding="utf-8")[-500:] if stderr_path.exists() else ""
+        failures.append(f"{device}:exit_{return_code}:{stderr_tail}")
+    if failures:
+        raise RuntimeError(f"benchmark_shard_worker_failed:{';'.join(failures)}")
+    merged = merge_sharded_benchmark_results(shard_results)
+    if not getattr(merged, "benchmark_passed", False):
+        raise RuntimeError(";".join(getattr(merged, "failure_modes", ()) or ("benchmark_shard_merge_failed",)))
+    return merged
+
+
+def _launch_benchmark_shard_worker_subprocess(
+    config: QwenMultiObjectiveConfig,
+    *,
+    run_id: str,
+    materialization_report_path: Path,
+    output_dir: Path,
+    gpu_device: str,
+    prompt_shard: Mapping[str, object],
+) -> dict[str, object]:
+    worker_dir = config.output_dir / "benchmark-shard-worker-subprocesses"
+    request_dir = worker_dir / "requests"
+    result_dir = worker_dir / "results"
+    stdout_dir = worker_dir / "stdout"
+    stderr_dir = worker_dir / "stderr"
+    for directory in (request_dir, result_dir, stdout_dir, stderr_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+    token = f"{_safe_evidence_token(gpu_device)}-{int(prompt_shard.get('shard_index', 0) or 0)}"
+    request_path = request_dir / f"worker-gpu-{token}.json"
+    result_path = result_dir / f"worker-gpu-{token}.json"
+    stdout_path = stdout_dir / f"worker-gpu-{token}.log"
+    stderr_path = stderr_dir / f"worker-gpu-{token}.log"
+    request_payload = {
+        "schema_version": BENCHMARK_SHARD_WORKER_REQUEST_SCHEMA_VERSION,
+        "config": _config_to_worker_payload(config),
+        "run_id": run_id,
+        "materialization_report_path": str(materialization_report_path),
+        "output_dir": str(output_dir),
+        "gpu_device": gpu_device,
+        "prompt_shard": dict(prompt_shard),
+    }
+    request_path.write_text(json.dumps(request_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    env = os.environ.copy()
+    env.update(BENCHMARK_WORKER_THREAD_ENV)
+    env["CUDA_VISIBLE_DEVICES"] = gpu_device
+    command = [
+        sys.executable,
+        "-m",
+        "slm_optimizer.optimization.qwen_multi_objective_benchmark_worker",
+        "--benchmark-shard-request-path",
+        str(request_path),
+        "--result-path",
+        str(result_path),
+    ]
+    stdout_handle = stdout_path.open("wb")
+    stderr_handle = stderr_path.open("wb")
+    try:
+        process = subprocess.Popen(command, env=env, stdout=stdout_handle, stderr=stderr_handle)
+    finally:
+        stdout_handle.close()
+        stderr_handle.close()
+    return {
+        "process": process,
+        "command": command,
+        "device": gpu_device,
+        "prompt_shard": dict(prompt_shard),
         "request_path": request_path,
         "result_path": result_path,
         "stdout_path": stdout_path,
@@ -4359,6 +4567,53 @@ def _run_benchmark_worker_request(request_path: Path, result_path: Path) -> None
     result_path.write_text(json.dumps(result_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def _run_benchmark_shard_worker_request(request_path: Path, result_path: Path) -> None:
+    payload = json.loads(request_path.read_text(encoding="utf-8"))
+    if payload.get("schema_version") != BENCHMARK_SHARD_WORKER_REQUEST_SCHEMA_VERSION:
+        raise ValueError(f"unsupported benchmark shard worker request schema: {payload.get('schema_version')}")
+    config = _config_from_worker_payload(payload["config"])
+    shard = dict(payload["prompt_shard"])
+    gpu_device = str(payload["gpu_device"])
+    previous = os.environ.get("CUDA_VISIBLE_DEVICES")
+    os.environ["CUDA_VISIBLE_DEVICES"] = gpu_device
+    try:
+        report = benchmark_qwen_candidates(
+            QwenCandidateBenchmarkConfig(
+                run_id=str(payload["run_id"]),
+                materialization_report_path=Path(str(payload["materialization_report_path"])),
+                output_dir=Path(str(payload["output_dir"])),
+                device=config.device,
+                prompts=tuple(str(prompt) for prompt in shard.get("prompts", ())),
+                benchmark_iterations=config.benchmark_iterations,
+                max_new_tokens=config.benchmark_max_new_tokens,
+                prompt_batch_size=config.benchmark_prompt_batch_size,
+                torch_dtype=config.benchmark_torch_dtype,
+                benchmark_data_sharding_mode=config.benchmark_data_sharding_mode,
+                prompt_indexes=tuple(int(index) for index in shard.get("prompt_indexes", ()) or ()),
+                full_prompt_hash=str(shard.get("full_prompt_hash", "")),
+                shard_index=int(shard.get("shard_index", 0) or 0),
+                shard_count=int(shard.get("shard_count", 1) or 1),
+                local_files_only=config.local_files_only,
+                mlflow_tracking_uri=config.mlflow_tracking_uri,
+                mlflow_experiment_name=config.mlflow_experiment_name,
+                mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
+            )
+        )
+    finally:
+        if previous is None:
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        else:
+            os.environ["CUDA_VISIBLE_DEVICES"] = previous
+    result_payload = {
+        "schema_version": BENCHMARK_SHARD_WORKER_RESULT_SCHEMA_VERSION,
+        "gpu_device": gpu_device,
+        "prompt_shard": shard,
+        "benchmark_report": report.to_dict(),
+    }
+    result_path.parent.mkdir(parents=True, exist_ok=True)
+    result_path.write_text(json.dumps(result_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
 def _run_per_trial_benchmark_worker_request(request_path: Path, result_path: Path) -> None:
     payload = json.loads(request_path.read_text(encoding="utf-8"))
     if payload.get("schema_version") != PER_TRIAL_BENCHMARK_WORKER_REQUEST_SCHEMA_VERSION:
@@ -4432,6 +4687,7 @@ def _launch_baseline_worker_subprocess(
     quality_metrics: Mapping[str, float],
     gpu_device: str,
     tasks: Sequence[str],
+    prompt_shard: Mapping[str, object],
 ) -> dict[str, object]:
     worker_dir = config.output_dir / "baseline-worker-subprocesses"
     request_dir = worker_dir / "requests"
@@ -4452,6 +4708,7 @@ def _launch_baseline_worker_subprocess(
         "quality_metrics": dict(quality_metrics),
         "gpu_device": gpu_device,
         "tasks": list(tasks),
+        "prompt_shard": dict(prompt_shard),
     }
     request_path.write_text(json.dumps(request_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     env = os.environ.copy()
@@ -4490,17 +4747,19 @@ def _run_baseline_worker_request(request_path: Path, result_path: Path) -> None:
         raise ValueError(f"unsupported baseline worker request schema: {payload.get('schema_version')}")
     config = _config_from_worker_payload(payload["config"])
     gpu_device = str(payload["gpu_device"])
-    metrics = _run_baseline_worker(
+    metrics, benchmark_result = _run_baseline_worker(
         config,
         Path(str(payload["baseline_materialization_report"])),
         dict(payload.get("quality_metrics", {})),
         gpu_device,
         tuple(str(task) for task in payload.get("tasks", config.tinybenchmarks_tasks)),
+        dict(payload.get("prompt_shard", {})),
     )
     result_payload = {
         "schema_version": BASELINE_WORKER_RESULT_SCHEMA_VERSION,
         "gpu_device": gpu_device,
         "metrics": metrics,
+        "benchmark_result": benchmark_result.to_dict(),
     }
     result_path.parent.mkdir(parents=True, exist_ok=True)
     result_path.write_text(json.dumps(result_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -4512,7 +4771,8 @@ def _run_baseline_worker(
     quality_metrics: Mapping[str, float],
     gpu_device: str,
     tasks: Sequence[str] | None = None,
-) -> dict[str, float]:
+    prompt_shard: Mapping[str, object] | None = None,
+) -> tuple[dict[str, float], object]:
     token = _safe_evidence_token(gpu_device)
     benchmark_tasks = tuple(tasks or config.tinybenchmarks_tasks)
     metrics: dict[str, float] = {}
@@ -4534,6 +4794,12 @@ def _run_baseline_worker(
         raise RuntimeError(";".join(tinybench_report.failure_modes))
     metrics.update(tinybench_report.mlflow_metrics())
     metrics["baseline_worker.task_coverage_count"] = float(max(1, len(benchmark_tasks)))
+    shard = dict(prompt_shard or {})
+    shard_prompts = tuple(str(prompt) for prompt in shard.get("prompts", config.benchmark_prompts))
+    shard_indexes = tuple(int(index) for index in shard.get("prompt_indexes", ()) or ())
+    shard_index = int(shard.get("shard_index", 0) or 0)
+    shard_count = int(shard.get("shard_count", 1) or 1)
+    full_prompt_hash = str(shard.get("full_prompt_hash", _heldout_prompt_hash(config.benchmark_prompts)))
 
     benchmark_report = benchmark_qwen_candidates(
         QwenCandidateBenchmarkConfig(
@@ -4543,9 +4809,14 @@ def _run_baseline_worker(
             device=config.device,
             benchmark_iterations=config.benchmark_iterations,
             max_new_tokens=config.benchmark_max_new_tokens,
-            prompts=config.benchmark_prompts,
+            prompts=shard_prompts,
             prompt_batch_size=config.benchmark_prompt_batch_size,
             torch_dtype=config.benchmark_torch_dtype,
+            benchmark_data_sharding_mode=config.benchmark_data_sharding_mode,
+            prompt_indexes=shard_indexes,
+            full_prompt_hash=full_prompt_hash,
+            shard_index=shard_index,
+            shard_count=shard_count,
             local_files_only=config.local_files_only,
             mlflow_tracking_uri=config.mlflow_tracking_uri,
             mlflow_experiment_name=config.mlflow_experiment_name,
@@ -4575,16 +4846,27 @@ def _run_baseline_worker(
             "benchmark_prompt_batch_size": float(contract.get("prompt_batch_size", 0.0) or 0.0),
             "benchmark_prompt_batch_count": float(contract.get("prompt_batch_count", 0.0) or 0.0),
             "benchmark_max_prompt_tokens": float(contract.get("max_prompt_tokens", 0.0) or 0.0),
+            "benchmark_data_sharding_effective": 1.0
+            if contract.get("benchmark_data_sharding_mode") == BENCHMARK_DATA_SHARDING_SPLIT
+            else 0.0,
+            "benchmark_shard_index": float(contract.get("shard_index", 0.0) or 0.0),
+            "benchmark_shard_count": float(contract.get("shard_count", 1.0) or 1.0),
         }
     )
     metrics.update({key.removeprefix("baseline."): value for key, value in quality_metrics.items() if key.startswith("baseline.")})
-    return {key: float(value) for key, value in metrics.items()}
+    return {key: float(value) for key, value in metrics.items()}, benchmark
 
 
-def _baseline_worker_metrics_from_payload(payload: Mapping[str, object]) -> tuple[str, dict[str, float]]:
+def _baseline_worker_metrics_from_payload(payload: Mapping[str, object]) -> tuple[str, dict[str, float], object | None]:
     if payload.get("schema_version") != BASELINE_WORKER_RESULT_SCHEMA_VERSION:
         raise ValueError(f"unsupported baseline worker result schema: {payload.get('schema_version')}")
-    return str(payload["gpu_device"]), {str(key): float(value) for key, value in dict(payload.get("metrics", {})).items()}
+    benchmark_payload = payload.get("benchmark_result")
+    benchmark_result = benchmark_result_from_dict(dict(benchmark_payload)) if isinstance(benchmark_payload, Mapping) else None
+    return (
+        str(payload["gpu_device"]),
+        {str(key): float(value) for key, value in dict(payload.get("metrics", {})).items()},
+        benchmark_result,
+    )
 
 
 def _benchmark_worker_results_from_payload(payload: Mapping[str, object]) -> dict[int, QwenMultiObjectiveTrialResult]:
@@ -5614,26 +5896,12 @@ def _benchmark_materialized_lean_calibration_candidate(
             metrics["tinybenchmarks.skipped_structural_manifest_loader"] = 0.0
 
         failure_stage = f"{stage_name}_benchmark"
-        benchmark_report = benchmark_qwen_candidates(
-            QwenCandidateBenchmarkConfig(
-                run_id=f"{config.run_id}-{result.candidate_id}-{stage_name}",
-                materialization_report_path=materialization_report_path,
-                output_dir=benchmark_dir,
-                device=config.device,
-                prompts=config.benchmark_prompts,
-                benchmark_iterations=config.benchmark_iterations,
-                max_new_tokens=config.benchmark_max_new_tokens,
-                prompt_batch_size=config.benchmark_prompt_batch_size,
-                torch_dtype=config.benchmark_torch_dtype,
-                local_files_only=config.local_files_only,
-                mlflow_tracking_uri=config.mlflow_tracking_uri,
-                mlflow_experiment_name=config.mlflow_experiment_name,
-                mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
-            )
+        benchmark = _benchmark_materialization_report(
+            config,
+            run_id=f"{config.run_id}-{result.candidate_id}-{stage_name}",
+            materialization_report_path=materialization_report_path,
+            output_dir=benchmark_dir,
         )
-        if benchmark_report.failed_count:
-            raise RuntimeError(";".join(benchmark_report.candidates[0].failure_modes))
-        benchmark = benchmark_report.candidates[0]
         metrics.update(_deployment_benchmark_metrics(benchmark))
         metrics.update(_candidate_materialization_metrics(candidate_manifest))
         metrics.update(
@@ -5793,26 +6061,12 @@ def _benchmark_deferred_per_trial_candidate(
         metrics["per_trial.deployment_benchmark.failed"] = 1.0
         metrics["per_trial.deployment_benchmark.skipped"] = 0.0
         metrics.update(_benchmark_isolation_metrics(config, trial_number=result.trial_number))
-        benchmark_report = benchmark_qwen_candidates(
-            QwenCandidateBenchmarkConfig(
-                run_id=f"{config.run_id}-{result.candidate_id}-deferred",
-                materialization_report_path=materialization_report_path,
-                output_dir=benchmark_dir,
-                device=config.device,
-                prompts=config.benchmark_prompts,
-                benchmark_iterations=config.benchmark_iterations,
-                max_new_tokens=config.benchmark_max_new_tokens,
-                prompt_batch_size=config.benchmark_prompt_batch_size,
-                torch_dtype=config.benchmark_torch_dtype,
-                local_files_only=config.local_files_only,
-                mlflow_tracking_uri=config.mlflow_tracking_uri,
-                mlflow_experiment_name=config.mlflow_experiment_name,
-                mlflow_logging_mode=MLFLOW_LOGGING_CALLER_OWNED,
-            )
+        benchmark = _benchmark_materialization_report(
+            config,
+            run_id=f"{config.run_id}-{result.candidate_id}-deferred",
+            materialization_report_path=materialization_report_path,
+            output_dir=benchmark_dir,
         )
-        if benchmark_report.failed_count:
-            raise RuntimeError(";".join(_benchmark_report_failure_modes(benchmark_report)))
-        benchmark = benchmark_report.candidates[0]
         metrics.update(_deployment_benchmark_metrics(benchmark))
         metrics.update(_candidate_materialization_metrics(candidate_manifest))
         metrics.update(
@@ -6713,6 +6967,7 @@ def _run_baseline_evaluation(
                 prompts=config.benchmark_prompts,
                 prompt_batch_size=config.benchmark_prompt_batch_size,
                 torch_dtype=config.benchmark_torch_dtype,
+                benchmark_data_sharding_mode=config.benchmark_data_sharding_mode,
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
                 mlflow_experiment_name=config.mlflow_experiment_name,
@@ -6804,11 +7059,23 @@ def _run_parallel_baseline_workers(
     worker_count = _effective_baseline_parallelism(config)
     devices = config.baseline_gpu_devices[:worker_count]
     task_batches = _baseline_worker_task_batches(config.tinybenchmarks_tasks, len(devices))
+    prompt_shards = _benchmark_prompt_shards(
+        config.benchmark_prompts,
+        worker_count=len(devices),
+        mode=config.benchmark_data_sharding_mode,
+    )
     workers = [
-        _launch_baseline_worker_subprocess(config, baseline_materialization_report, quality_metrics, device, tasks)
-        for device, tasks in zip(devices, task_batches, strict=True)
+        _launch_baseline_worker_subprocess(
+            config,
+            baseline_materialization_report,
+            quality_metrics,
+            device,
+            tasks,
+            prompt_shard,
+        )
+        for device, tasks, prompt_shard in zip(devices, task_batches, prompt_shards, strict=True)
     ]
-    worker_metrics: list[tuple[str, dict[str, float]]] = []
+    worker_metrics: list[tuple[str, dict[str, float], object | None]] = []
     failures: list[str] = []
     for worker in workers:
         return_code = worker["process"].wait()
@@ -6844,7 +7111,7 @@ def _baseline_worker_task_batches(tasks: Sequence[str], worker_count: int) -> tu
     return tuple(normalized for _ in range(worker_count))
 
 
-def _merge_parallel_baseline_metrics(worker_metrics: Sequence[tuple[str, Mapping[str, float]]]) -> dict[str, float]:
+def _merge_parallel_baseline_metrics(worker_metrics: Sequence[tuple[object, ...]]) -> dict[str, float]:
     merged: dict[str, float] = {
         "baseline.parallel_worker_count": float(len(worker_metrics)),
         "baseline.parallel_enabled": 1.0,
@@ -6864,8 +7131,14 @@ def _merge_parallel_baseline_metrics(worker_metrics: Sequence[tuple[str, Mapping
     benchmark_max_new_tokens: list[float] = []
     benchmark_iterations: list[float] = []
     benchmark_warmup_iterations: list[float] = []
+    benchmark_results: list[object] = []
 
-    for gpu_device, metrics in worker_metrics:
+    for item in worker_metrics:
+        gpu_device = str(item[0])
+        metrics = dict(item[1])
+        benchmark_result = item[2] if len(item) > 2 else None
+        if benchmark_result is not None:
+            benchmark_results.append(benchmark_result)
         token = _safe_metric_key(_safe_evidence_token(gpu_device))
         coverage_weight = _positive_float(metrics.get("baseline_worker.task_coverage_count")) or 1.0
         for key, value in metrics.items():
@@ -6899,6 +7172,42 @@ def _merge_parallel_baseline_metrics(worker_metrics: Sequence[tuple[str, Mapping
             )
     if "baseline.tinybenchmarks.composite_score" in merged:
         merged["baseline.objective.benchmark_score"] = merged["baseline.tinybenchmarks.composite_score"]
+
+    if benchmark_results and all(getattr(result, "benchmark_passed", False) for result in benchmark_results):
+        merged_benchmark = merge_sharded_benchmark_results(benchmark_results) if len(benchmark_results) > 1 else benchmark_results[0]
+        contract = dict(getattr(merged_benchmark, "benchmark_contract", {}) or {})
+        merged.update(
+            {
+                "baseline.latency_p50_seconds": float(getattr(merged_benchmark, "latency_p50_seconds", 0.0)),
+                "baseline.latency_p95_seconds": float(getattr(merged_benchmark, "latency_p95_seconds", 0.0)),
+                "baseline.tokens_per_second": float(getattr(merged_benchmark, "tokens_per_second", 0.0)),
+                "baseline.gpu_memory_allocated_mb": float(getattr(merged_benchmark, "gpu_memory_allocated_mb", 0.0)),
+                "baseline.gpu_memory_peak_mb": float(getattr(merged_benchmark, "gpu_memory_peak_mb", 0.0)),
+                "baseline.gpu_memory_model_loaded_mb": float(getattr(merged_benchmark, "gpu_memory_model_loaded_mb", 0.0)),
+                "baseline.gpu_memory_model_load_delta_mb": float(
+                    getattr(merged_benchmark, "gpu_memory_model_load_delta_mb", 0.0)
+                ),
+                "baseline.gpu_memory_generation_peak_delta_mb": float(
+                    getattr(merged_benchmark, "gpu_memory_generation_peak_delta_mb", 0.0)
+                ),
+                "baseline.gpu_memory_reserved_mb": float(getattr(merged_benchmark, "gpu_memory_reserved_mb", 0.0)),
+                "baseline.load_time_seconds": float(getattr(merged_benchmark, "load_time_seconds", 0.0)),
+                "baseline.benchmark_max_new_tokens": float(contract.get("max_new_tokens", 0.0) or 0.0),
+                "baseline.benchmark_iterations": float(contract.get("benchmark_iterations", 0.0) or 0.0),
+                "baseline.benchmark_warmup_iterations": float(contract.get("warmup_iterations", 0.0) or 0.0),
+                "baseline.benchmark_prompt_count": float(contract.get("prompt_count", 0.0) or 0.0),
+                "baseline.benchmark_prompt_batch_size": float(contract.get("prompt_batch_size", 0.0) or 0.0),
+                "baseline.benchmark_prompt_batch_count": float(contract.get("prompt_batch_count", 0.0) or 0.0),
+                "baseline.benchmark_max_prompt_tokens": float(contract.get("max_prompt_tokens", 0.0) or 0.0),
+                "baseline.benchmark_data_sharding_effective": 1.0
+                if contract.get("benchmark_data_sharding_mode") == BENCHMARK_DATA_SHARDING_SPLIT
+                else 0.0,
+                "baseline.benchmark_shard_count": float(contract.get("shard_count", len(benchmark_results)) or 0.0),
+            }
+        )
+        if not getattr(merged_benchmark, "benchmark_passed", True):
+            merged["baseline.benchmark.failed"] = 1.0
+        return merged
 
     if latencies:
         latency_mean = sum(latencies) / len(latencies)
@@ -7602,6 +7911,10 @@ def _deployment_benchmark_metrics(benchmark: object) -> dict[str, float]:
         "deployment.prompt_batch_size": float(contract.get("prompt_batch_size", 0.0) or 0.0),
         "deployment.prompt_batch_count": float(contract.get("prompt_batch_count", 0.0) or 0.0),
         "deployment.max_prompt_tokens": float(contract.get("max_prompt_tokens", 0.0) or 0.0),
+        "deployment.benchmark_data_sharding_effective": 1.0
+        if contract.get("benchmark_data_sharding_mode") == BENCHMARK_DATA_SHARDING_SPLIT
+        else 0.0,
+        "deployment.benchmark_shard_count": float(contract.get("shard_count", 1.0) or 1.0),
         "benchmark.latency_p50_seconds": float(getattr(benchmark, "latency_p50_seconds", 0.0)),
         "benchmark.latency_p95_seconds": float(getattr(benchmark, "latency_p95_seconds")),
         "benchmark.tokens_per_second": float(getattr(benchmark, "tokens_per_second", 0.0)),
@@ -7622,6 +7935,10 @@ def _deployment_benchmark_metrics(benchmark: object) -> dict[str, float]:
         "benchmark.prompt_batch_size": float(contract.get("prompt_batch_size", 0.0) or 0.0),
         "benchmark.prompt_batch_count": float(contract.get("prompt_batch_count", 0.0) or 0.0),
         "benchmark.max_prompt_tokens": float(contract.get("max_prompt_tokens", 0.0) or 0.0),
+        "benchmark.data_sharding_effective": 1.0
+        if contract.get("benchmark_data_sharding_mode") == BENCHMARK_DATA_SHARDING_SPLIT
+        else 0.0,
+        "benchmark.shard_count": float(contract.get("shard_count", 1.0) or 1.0),
     }
 
 
@@ -10802,6 +11119,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Prompt microbatch size for quality-proxy heldout loss. Default: 8.",
     )
     parser.add_argument(
+        "--benchmark-data-sharding-mode",
+        choices=BENCHMARK_DATA_SHARDING_MODES,
+        default=os.environ.get("SLM_QWEN_BENCHMARK_DATA_SHARDING_MODE", BENCHMARK_DATA_SHARDING_SPLIT),
+        help="How parallel deployment benchmark workers handle prompt data: split or replicate. Default: split.",
+    )
+    parser.add_argument(
         "--search-benchmark-iterations",
         type=int,
         default=_parse_optional_int_env("SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS"),
@@ -11460,6 +11783,7 @@ def main(argv: list[str] | None = None) -> int:
             benchmark_prompt_batch_size=args.benchmark_prompt_batch_size,
             quality_proxy_batch_size=args.quality_proxy_batch_size,
             benchmark_torch_dtype=args.benchmark_torch_dtype,
+            benchmark_data_sharding_mode=args.benchmark_data_sharding_mode,
             benchmark_isolation_mode=args.benchmark_isolation_mode,
             benchmark_isolation_interval_trials=args.benchmark_isolation_interval_trials,
             benchmark_isolation_sample_rate=args.benchmark_isolation_sample_rate,
@@ -12100,6 +12424,7 @@ def _log_baseline_to_mlflow(config: QwenMultiObjectiveConfig, metrics: Mapping[s
                 "benchmark_iterations": str(config.benchmark_iterations),
                 "benchmark_max_new_tokens": str(config.benchmark_max_new_tokens),
                 "benchmark_torch_dtype": config.benchmark_torch_dtype,
+                "benchmark_data_sharding_mode": config.benchmark_data_sharding_mode,
                 "save_baseline_artifact": str(config.save_baseline_artifact).lower(),
                 "skip_baseline_benchmark": str(config.skip_baseline_benchmark).lower(),
                 "baseline_reuse_source_job": config.baseline_reuse_source_job or "",
@@ -12321,6 +12646,7 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         ),
         "benchmark_gpu_devices": ",".join(report.benchmark_gpu_devices),
         "benchmark_max_parallelism": str(report.benchmark_max_parallelism),
+        "benchmark_data_sharding_mode": str(report.run_parameters.get("benchmark_data_sharding_mode", "")),
         "benchmark_isolation_mode": benchmark_isolation_mode,
         "benchmark_isolation_interval_trials": str(report.benchmark_isolation_interval_trials),
         "benchmark_isolation_sample_rate": str(report.benchmark_isolation_sample_rate),
@@ -12740,6 +13066,12 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
                 ),
                 sum(1 for trial in report.trials if trial.benchmark_started_at is not None),
             )
+        ),
+        "summary.benchmark_data_sharding_split_requested": 1.0
+        if report.run_parameters.get("benchmark_data_sharding_mode") == BENCHMARK_DATA_SHARDING_SPLIT
+        else 0.0,
+        "summary.benchmark_data_sharding_effective_count": float(
+            sum(1 for trial in report.trials if float(trial.metrics.get("benchmark.data_sharding_effective", 0.0) or 0.0) > 0.0)
         ),
         "summary.search_timed_trial_count": float(search_throughput["timed_trial_count"]),
         "summary.search_trial_throughput_per_minute": float(search_throughput["trial_throughput_per_minute"]),
@@ -13778,6 +14110,7 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "benchmark_prompt_count": int(prompt_metadata.get("benchmark_prompt_count", len(config.benchmark_prompts))),
         "benchmark_prompt_hash": str(prompt_metadata.get("benchmark_prompt_hash", _heldout_prompt_hash(config.benchmark_prompts))),
         "benchmark_prompt_batch_size": config.benchmark_prompt_batch_size,
+        "benchmark_data_sharding_mode": config.benchmark_data_sharding_mode,
         "quality_proxy_batch_size": config.quality_proxy_batch_size,
         "tinybenchmarks_split_datasets": list(prompt_metadata.get("tinybenchmarks_split_datasets", config.tinybenchmarks_split_datasets)),
         "tinybenchmarks_split_dataset_weights": dict(
@@ -13862,6 +14195,7 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "benchmark_iterations": config.benchmark_iterations,
         "benchmark_max_new_tokens": config.benchmark_max_new_tokens,
         "benchmark_torch_dtype": config.benchmark_torch_dtype,
+        "benchmark_data_sharding_mode": config.benchmark_data_sharding_mode,
         "benchmark_isolation_mode": _parse_benchmark_isolation_mode(config.benchmark_isolation_mode),
         "benchmark_isolation_interval_trials": config.benchmark_isolation_interval_trials,
         "benchmark_isolation_sample_rate": config.benchmark_isolation_sample_rate,
@@ -15995,6 +16329,11 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
     search_worker_density = _search_worker_density_rows(report)
     search_worker_utilization = _search_worker_utilization_rows(report)
     timing = _stage_timing_summary(report)
+    benchmark_sharded_count = sum(
+        1
+        for trial in report.trials
+        if float(trial.metrics.get("benchmark.data_sharding_effective", 0.0) or 0.0) > 0.0
+    )
     exit_decision = dict(report.exit_decision) or _optimizer_exit_decision(report).to_dict()
     search_assignments = _search_worker_gpu_assignments(
         QwenMultiObjectiveConfig(
@@ -16028,6 +16367,8 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
         f"| search proxy benchmark iterations | {_format_report_value(_search_generation_benchmark_iterations(report))} |",
         f"| search proxy benchmark warmup iterations | {_format_report_value(_search_generation_benchmark_warmup_iterations(report))} |",
         f"| benchmark torch dtype policy | {_format_report_value(report.run_parameters.get('benchmark_torch_dtype'))} |",
+        f"| benchmark data sharding mode | {_format_report_value(report.run_parameters.get('benchmark_data_sharding_mode'))} |",
+        f"| benchmark sharded finalist count | {_format_report_value(benchmark_sharded_count)} |",
         f"| benchmark resolved torch dtype | {_format_report_value(baseline_contract.get('resolved_torch_dtype'))} |",
         f"| benchmark prompt hash | {_format_report_value(baseline_contract.get('prompt_hash'))} |",
         f"| benchmark prompt batch size | {_format_report_value(report.run_parameters.get('benchmark_prompt_batch_size'))} |",
@@ -16578,6 +16919,8 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("search_benchmark_max_new_tokens must be positive")
     if config.benchmark_torch_dtype not in BENCHMARK_TORCH_DTYPES:
         raise ValueError(f"benchmark_torch_dtype must be one of {', '.join(BENCHMARK_TORCH_DTYPES)}")
+    if config.benchmark_data_sharding_mode not in BENCHMARK_DATA_SHARDING_MODES:
+        raise ValueError(f"benchmark_data_sharding_mode must be one of {', '.join(BENCHMARK_DATA_SHARDING_MODES)}")
     _parse_benchmark_isolation_mode(config.benchmark_isolation_mode)
     if config.benchmark_isolation_interval_trials <= 0:
         raise ValueError("benchmark_isolation_interval_trials must be positive")
@@ -17547,6 +17890,14 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_benchmark_worker_failed Qwen optimizer benchmark worker failures.",
         "# TYPE slm_qwen_optimizer_benchmark_worker_failed gauge",
         f"slm_qwen_optimizer_benchmark_worker_failed {summary_metrics['summary.benchmark_worker_failed_count']}",
+        "# HELP slm_qwen_optimizer_benchmark_data_sharding_split_requested Benchmark prompt data sharding split mode requested.",
+        "# TYPE slm_qwen_optimizer_benchmark_data_sharding_split_requested gauge",
+        "slm_qwen_optimizer_benchmark_data_sharding_split_requested "
+        f"{summary_metrics['summary.benchmark_data_sharding_split_requested']}",
+        "# HELP slm_qwen_optimizer_benchmark_data_sharding_effective_count Finalist benchmarks with effective prompt data sharding.",
+        "# TYPE slm_qwen_optimizer_benchmark_data_sharding_effective_count gauge",
+        "slm_qwen_optimizer_benchmark_data_sharding_effective_count "
+        f"{summary_metrics['summary.benchmark_data_sharding_effective_count']}",
         "# HELP slm_qwen_optimizer_finalist_materialization_parallelism_requested Requested finalist materialization worker parallelism.",
         "# TYPE slm_qwen_optimizer_finalist_materialization_parallelism_requested gauge",
         "slm_qwen_optimizer_finalist_materialization_parallelism_requested "
