@@ -2945,6 +2945,12 @@ def run_qwen_multi_objective_trial(
                         "quality.heldout_loss": float(rejected_candidate.heldout_loss),
                         "quality.perplexity": float(rejected_candidate.perplexity),
                         "quality.heldout_prompt_count": float(prompt_metadata.get("heldout_prompt_count", 0)),
+                        "quality.proxy_microbatch_count": float(
+                            getattr(rejected_candidate, "quality_proxy_microbatch_count", 0.0)
+                        ),
+                        "quality.proxy_skipped_zero_token_microbatch_count": float(
+                            getattr(rejected_candidate, "quality_proxy_skipped_zero_token_microbatch_count", 0.0)
+                        ),
                         "search.wall_clock_seconds": float(getattr(quality_report, "wall_clock_seconds", 0.0)),
                         "search.latency_skipped": 1.0
                         if bool(getattr(rejected_candidate, "search_latency_skipped", False))
@@ -2981,6 +2987,12 @@ def run_qwen_multi_objective_trial(
                 "quality.perplexity": float(accepted_candidate.perplexity),
                 "quality.proxy_score": quality_proxy_score,
                 "quality.heldout_prompt_count": float(prompt_metadata.get("heldout_prompt_count", 0)),
+                "quality.proxy_microbatch_count": float(
+                    getattr(accepted_candidate, "quality_proxy_microbatch_count", 0.0)
+                ),
+                "quality.proxy_skipped_zero_token_microbatch_count": float(
+                    getattr(accepted_candidate, "quality_proxy_skipped_zero_token_microbatch_count", 0.0)
+                ),
                 "search.wall_clock_seconds": float(getattr(quality_report, "wall_clock_seconds", 0.0)),
                 "search.latency_p50_seconds": float(accepted_candidate.search_latency_p50_seconds),
                 "search.latency_p95_seconds": float(accepted_candidate.search_latency_p95_seconds),
@@ -14111,6 +14123,11 @@ def _trial_search_latency_semantics(trial: QwenMultiObjectiveTrialResult) -> str
 
 
 def _trial_deployment_latency_semantics(trial: QwenMultiObjectiveTrialResult) -> str:
+    if (
+        _optional_float(trial.metrics.get("deployment.latency_p95_seconds")) is None
+        and _optional_float(trial.metrics.get("benchmark.latency_p95_seconds")) is None
+    ):
+        return _trial_search_latency_semantics(trial)
     contract_semantics = str(trial.benchmark_contract.get("latency_semantics", "") or "")
     if contract_semantics:
         return contract_semantics
@@ -17355,6 +17372,13 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         quality_calibration_summary.get("calibration_health_status", "unknown") or "unknown"
     )
     layer_local_attention_status = str(layer_local_attention_summary.get("availability_status", "") or "unknown")
+    quality_proxy_microbatch_count = sum(
+        _optional_float(trial.metrics.get("quality.proxy_microbatch_count")) or 0.0 for trial in report.trials
+    )
+    quality_proxy_skipped_zero_token_microbatch_count = sum(
+        _optional_float(trial.metrics.get("quality.proxy_skipped_zero_token_microbatch_count")) or 0.0
+        for trial in report.trials
+    )
     lines = [
         "# HELP slm_qwen_optimizer_trials Total Qwen optimizer trials in the run.",
         "# TYPE slm_qwen_optimizer_trials gauge",
@@ -17558,6 +17582,17 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_quality_gate_rejections Qwen optimizer quality-gate rejections.",
         "# TYPE slm_qwen_optimizer_quality_gate_rejections gauge",
         f"slm_qwen_optimizer_quality_gate_rejections {summary_metrics['summary.quality_gate_rejection_count']}",
+        "# HELP slm_qwen_optimizer_quality_proxy_microbatches_total Quality-proxy microbatches evaluated across trials.",
+        "# TYPE slm_qwen_optimizer_quality_proxy_microbatches_total gauge",
+        f"slm_qwen_optimizer_quality_proxy_microbatches_total {quality_proxy_microbatch_count}",
+        "# HELP slm_qwen_optimizer_quality_proxy_skipped_zero_token_microbatches_total Quality-proxy microbatches skipped because shifted labels had zero valid tokens.",
+        "# TYPE slm_qwen_optimizer_quality_proxy_skipped_zero_token_microbatches_total gauge",
+        "slm_qwen_optimizer_quality_proxy_skipped_zero_token_microbatches_total "
+        f"{quality_proxy_skipped_zero_token_microbatch_count}",
+        "# HELP slm_qwen_optimizer_trial_quality_proxy_microbatches Quality-proxy microbatches evaluated for a trial.",
+        "# TYPE slm_qwen_optimizer_trial_quality_proxy_microbatches gauge",
+        "# HELP slm_qwen_optimizer_trial_quality_proxy_skipped_zero_token_microbatches Quality-proxy microbatches skipped for a trial because shifted labels had zero valid tokens.",
+        "# TYPE slm_qwen_optimizer_trial_quality_proxy_skipped_zero_token_microbatches gauge",
         "# HELP slm_qwen_optimizer_search_trial_throughput_per_minute Search trials evaluated per minute across active workers.",
         "# TYPE slm_qwen_optimizer_search_trial_throughput_per_minute gauge",
         f"slm_qwen_optimizer_search_trial_throughput_per_minute {summary_metrics['summary.search_trial_throughput_per_minute']}",
@@ -17965,6 +18000,10 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
                 f"{float(trial.metrics.get('benchmark.isolation.applied', 0.0))}",
                 f"slm_qwen_optimizer_trial_checkpoint_materialized{{{labels}}} "
                 f"{float(trial.metrics.get('checkpoint.materialized', 0.0))}",
+                f"slm_qwen_optimizer_trial_quality_proxy_microbatches{{{labels}}} "
+                f"{float(trial.metrics.get('quality.proxy_microbatch_count', 0.0))}",
+                f"slm_qwen_optimizer_trial_quality_proxy_skipped_zero_token_microbatches{{{labels}}} "
+                f"{float(trial.metrics.get('quality.proxy_skipped_zero_token_microbatch_count', 0.0))}",
             ]
         )
     return "\n".join(lines) + "\n"

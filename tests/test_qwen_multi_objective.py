@@ -125,6 +125,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _run_qwen_teacher_student_kd,
     _reuse_baseline_evaluation,
     _trial_result_from_report_payload,
+    _trial_deployment_latency_semantics,
     _validate_kd_memory_mode,
     _validate_or_set_optuna_objective_config,
     _prometheus_metrics,
@@ -10842,6 +10843,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "materialization.retained_artifact": 1.0,
                 "materialization.worker_count": 2.0,
                 "benchmark.worker_failed": 1.0,
+                "quality.proxy_microbatch_count": 3.0,
+                "quality.proxy_skipped_zero_token_microbatch_count": 1.0,
                 "kd.started_at": 100.0,
                 "kd.finished_at": 112.5,
                 "kd.wall_clock_seconds": 12.5,
@@ -11112,6 +11115,19 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("slm_qwen_optimizer_search_completed_trial_throughput_per_minute 1.0", prometheus)
         self.assertIn("slm_qwen_optimizer_search_worker_utilization_ratio 1.0", prometheus)
         self.assertIn("slm_qwen_optimizer_search_latency_skipped_total 0.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_quality_proxy_microbatches_total 3.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_quality_proxy_skipped_zero_token_microbatches_total 1.0", prometheus)
+        self.assertIn(
+            'slm_qwen_optimizer_trial_quality_proxy_microbatches{candidate_id="trial-0",trial_number="0",'
+            'failure_classification="pruning_runtime_exception",failure_category="pruning_runtime"} 3.0',
+            prometheus,
+        )
+        self.assertIn(
+            'slm_qwen_optimizer_trial_quality_proxy_skipped_zero_token_microbatches{candidate_id="trial-0",'
+            'trial_number="0",failure_classification="pruning_runtime_exception",'
+            'failure_category="pruning_runtime"} 1.0',
+            prometheus,
+        )
         self.assertIn('slm_qwen_optimizer_search_gpu_worker_density{gpu_device="0"} 1.0', prometheus)
         self.assertIn('slm_qwen_optimizer_search_worker_trials{worker_index="1",gpu_device="0"} 1.0', prometheus)
         self.assertIn(
@@ -11135,6 +11151,25 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             prometheus,
         )
         self.assertIn("slm_qwen_optimizer_disk_free_gb", prometheus)
+
+    def test_deployment_latency_semantics_fall_back_to_search_when_deployment_latency_absent(self):
+        trial = QwenMultiObjectiveTrialResult(
+            trial_number=7,
+            candidate_id="search-only",
+            params={"depth_layer": 12},
+            benchmark_score=0.75,
+            latency_p95_seconds=0.19,
+            state="COMPLETE",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            search_latency_semantics="per_microbatch_generation_complete",
+            metrics={
+                "search.latency_p95_seconds": 0.19,
+                "search.prompt_batch_size": 4.0,
+            },
+        )
+
+        self.assertEqual(_trial_deployment_latency_semantics(trial), "per_microbatch_generation_complete")
 
     def test_search_throughput_uses_duration_fallback_without_timestamps(self):
         trials = (

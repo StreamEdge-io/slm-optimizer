@@ -132,6 +132,8 @@ class QwenCandidateQualityResult:
     width_targets: tuple[str, ...]
     masks_applied: int
     masks_restored: bool
+    quality_proxy_microbatch_count: int
+    quality_proxy_skipped_zero_token_microbatch_count: int
     search_latency_p50_seconds: float
     search_latency_p95_seconds: float
     search_tokens_per_second: float
@@ -161,6 +163,8 @@ class QwenCandidateQualityResult:
             "width_group_ids": list(self.width_group_ids),
             "masks_applied": self.masks_applied,
             "masks_restored": self.masks_restored,
+            "quality_proxy_microbatch_count": self.quality_proxy_microbatch_count,
+            "quality_proxy_skipped_zero_token_microbatch_count": self.quality_proxy_skipped_zero_token_microbatch_count,
             "search_latency_p50_seconds": self.search_latency_p50_seconds,
             "search_latency_p95_seconds": self.search_latency_p95_seconds,
             "search_tokens_per_second": self.search_tokens_per_second,
@@ -360,6 +364,8 @@ class QwenResidentQualityEvaluator:
             base_perplexity = _perplexity(base_loss)
         max_loss = base_loss * config.max_candidate_loss
         benchmark_batch = self._benchmark_batch_for(config)
+        quality_proxy_microbatch_count = int(heldout_batch.batch_count)
+        quality_proxy_skipped_zero_token_microbatch_count = _zero_valid_label_microbatch_count(heldout_batch)
         results: list[QwenCandidateQualityResult] = []
         for candidate in config.candidates:
             with apply_qwen_pruning_masks(
@@ -435,6 +441,8 @@ class QwenResidentQualityEvaluator:
                     width_group_ids=candidate.width_group_ids,
                     masks_applied=masks.count,
                     masks_restored=masks.restored,
+                    quality_proxy_microbatch_count=quality_proxy_microbatch_count,
+                    quality_proxy_skipped_zero_token_microbatch_count=quality_proxy_skipped_zero_token_microbatch_count,
                     search_latency_p50_seconds=round(_percentile(search_latencies, 50), 6),
                     search_latency_p95_seconds=round(_percentile(search_latencies, 95), 6),
                     search_tokens_per_second=round(_tokens_per_second(search_generated_tokens, search_latencies), 6),
@@ -472,6 +480,7 @@ class QwenResidentQualityEvaluator:
                 "heldout_prompt_hash": _heldout_prompt_hash(config.heldout_prompts),
                 "heldout_prompt_batch_size": heldout_batch.prompt_batch_size,
                 "heldout_prompt_batch_count": heldout_batch.batch_count,
+                "heldout_skipped_zero_token_microbatch_count": quality_proxy_skipped_zero_token_microbatch_count,
                 "heldout_max_prompt_tokens": heldout_batch.max_prompt_tokens,
                 "benchmark_prompt_count": len(config.benchmark_prompts),
                 "benchmark_prompt_batch_size": benchmark_batch.prompt_batch_size,
@@ -740,6 +749,15 @@ def _valid_label_token_count(labels: Any) -> int:
     count = mask.sum()
     item = getattr(count, "item", None)
     return int(item() if callable(item) else count)
+
+
+def _zero_valid_label_microbatch_count(prompt_batch: _ResidentPromptBatch) -> int:
+    count = 0
+    for index, batch in enumerate(prompt_batch.batches):
+        labels = prompt_batch.labels[index] if index < len(prompt_batch.labels) else batch["input_ids"]
+        if _valid_label_token_count(labels) <= 0:
+            count += 1
+    return count
 
 
 def _masked_generation_latency(
