@@ -15,7 +15,9 @@ from slm_optimizer.optimization.qwen_quality_search import (
     QwenPruningMaskSpec,
     QwenQualitySearchConfig,
     QwenResidentQualityEvaluator,
+    _heldout_next_token_loss,
     _heldout_prompt_hash,
+    _prepare_prompt_batch,
     apply_qwen_pruning_masks,
     load_qwen_heldout_prompts,
     run_qwen_quality_search,
@@ -124,6 +126,41 @@ class TinyTokenizer:
         }
 
 
+class VariableLengthTokenizer:
+    pad_token_id = 0
+
+    def __call__(self, prompts, return_tensors=None, padding=False):
+        lengths = [int(str(prompt).split(":")[-1]) for prompt in prompts]
+        max_length = max(lengths)
+        rows = []
+        for length in lengths:
+            rows.append([1] * length + [0] * (max_length - length))
+        input_ids = torch.tensor(rows, dtype=torch.long)
+        return {"input_ids": input_ids, "attention_mask": (input_ids != 0).long()}
+
+
+class SequenceLossModel(torch.nn.Module):
+    def __init__(self, losses):
+        super().__init__()
+        self.losses = list(losses)
+        self.index = 0
+
+    def forward(self, **kwargs):
+        loss = self.losses[self.index]
+        self.index += 1
+        return types.SimpleNamespace(loss=torch.tensor(loss, dtype=torch.float32))
+
+
+class RecordingLossModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.forward_lengths = []
+
+    def forward(self, **kwargs):
+        self.forward_lengths.append(int(kwargs["input_ids"].shape[-1]))
+        return types.SimpleNamespace(loss=torch.tensor(3.0, dtype=torch.float32))
+
+
 class QwenQualitySearchTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -203,6 +240,58 @@ class QwenQualitySearchTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "heldout prompt 1 must be a string"):
                 load_qwen_heldout_prompts(prompt_file)
 
+    def test_quality_proxy_loss_is_token_weighted_across_microbatches(self):
+        tokenizer = VariableLengthTokenizer()
+        prompt_batch = _prepare_prompt_batch(
+            torch,
+            tokenizer,
+            ("tokens:3", "tokens:1", "tokens:2"),
+            "cpu",
+            batch_size=2,
+            include_labels=True,
+        )
+        model = SequenceLossModel([2.0, 5.0])
+
+        loss = _heldout_next_token_loss(
+            torch,
+            model,
+            tokenizer,
+            ("tokens:3", "tokens:1", "tokens:2"),
+            "cpu",
+            prompt_batch=prompt_batch,
+        )
+
+        self.assertEqual(prompt_batch.batch_count, 2)
+        self.assertEqual(prompt_batch.prompt_batch_size, 2)
+        self.assertEqual(prompt_batch.max_prompt_tokens, 3)
+        self.assertAlmostEqual(loss, ((2.0 * 2) + (5.0 * 1)) / 3)
+
+    def test_quality_proxy_loss_skips_zero_valid_token_microbatches_before_forward(self):
+        tokenizer = VariableLengthTokenizer()
+        prompt_batch = _prepare_prompt_batch(
+            torch,
+            tokenizer,
+            ("tokens:1", "tokens:3"),
+            "cpu",
+            batch_size=1,
+            include_labels=True,
+        )
+        model = RecordingLossModel()
+
+        with self.assertLogs("slm_optimizer.optimization.qwen_quality_search", level="WARNING") as logs:
+            loss = _heldout_next_token_loss(
+                torch,
+                model,
+                tokenizer,
+                ("tokens:1", "tokens:3"),
+                "cpu",
+                prompt_batch=prompt_batch,
+            )
+
+        self.assertEqual(loss, 3.0)
+        self.assertEqual(model.forward_lengths, [3])
+        self.assertTrue(any("zero valid shifted label tokens" in message for message in logs.output))
+
     def test_pruning_masks_apply_and_restore_without_reloading_model(self):
         model = TinyQwen(losses=[1.0])
         spec = QwenPruningMaskSpec(
@@ -259,17 +348,32 @@ class QwenQualitySearchTests(unittest.TestCase):
         self.assertTrue(group_map_written)
         self.assertEqual(payload["prompt_cache"]["heldout_prompts_reused"], True)
         self.assertEqual(payload["prompt_cache"]["benchmark_prompts_reused"], True)
+        self.assertEqual(payload["prompt_cache"]["heldout_prompt_batch_size"], 8)
+        self.assertEqual(payload["prompt_cache"]["heldout_prompt_batch_count"], 1)
+        self.assertEqual(payload["prompt_cache"]["heldout_skipped_zero_token_microbatch_count"], 0)
+        self.assertEqual(payload["prompt_cache"]["benchmark_prompt_batch_size"], 1)
+        self.assertEqual(payload["prompt_cache"]["benchmark_prompt_batch_count"], 2)
+        self.assertEqual(payload["candidates"][0]["quality_proxy_microbatch_count"], 1)
+        self.assertEqual(payload["candidates"][0]["quality_proxy_skipped_zero_token_microbatch_count"], 0)
         self.assertEqual(payload["candidates"][0]["search_benchmark_iterations"], 3)
         self.assertGreater(payload["candidates"][0]["search_generated_tokens"], 0)
+        self.assertEqual(payload["candidates"][0]["search_latency_semantics"], "per_prompt_generation_complete")
+        self.assertEqual(payload["candidates"][0]["search_prompt_batch_size"], 1)
+        self.assertEqual(payload["candidates"][0]["search_prompt_batch_count"], 2)
+        self.assertGreater(payload["candidates"][0]["search_max_prompt_tokens"], 0)
         self.assertFalse(payload["candidates"][0]["search_latency_skipped"])
         self.assertIn("search_latency_p95_seconds", payload["candidates"][0])
         self.assertEqual(payload["candidates"][1]["search_benchmark_iterations"], 0)
+        self.assertEqual(payload["candidates"][1]["quality_proxy_microbatch_count"], 1)
+        self.assertEqual(payload["candidates"][1]["quality_proxy_skipped_zero_token_microbatch_count"], 0)
         self.assertEqual(payload["candidates"][1]["search_generated_tokens"], 0)
+        self.assertEqual(payload["candidates"][1]["search_latency_semantics"], "")
+        self.assertEqual(payload["candidates"][1]["search_prompt_batch_size"], 0)
         self.assertTrue(payload["candidates"][1]["search_latency_skipped"])
         self.assertEqual(payload["candidates"][1]["search_latency_skip_reason"], "quality_gate_rejected")
         self.assertEqual(benchmark_mock.call_count, 1)
-        self.assertEqual(TinyTokenizer.call_count, 2)
-        self.assertEqual(TinyTokenizer.padding_sides, ["right", "left"])
+        self.assertEqual(TinyTokenizer.call_count, 3)
+        self.assertEqual(TinyTokenizer.padding_sides, ["right", "left", "left"])
 
     def test_resident_quality_search_reuses_cached_prompt_batches(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch(
@@ -395,6 +499,8 @@ class QwenQualitySearchTests(unittest.TestCase):
         self.assertIn("search.latency_p95_seconds", logged_metrics)
         self.assertEqual(logged_metrics["search.benchmark_iterations"], 3.0)
         self.assertEqual(logged_params["heldout_prompt_count"], "3")
+        self.assertEqual(logged_params["quality_proxy_batch_size"], "8")
+        self.assertEqual(logged_params["benchmark_prompt_batch_size"], "1")
         self.assertEqual(logged_params["heldout_prompt_hash"], report.heldout_prompt_hash)
         self.assertEqual(report.candidates[0].mlflow["run_id"], "mlflow-candidate-1")
 

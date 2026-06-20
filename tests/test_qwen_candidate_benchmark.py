@@ -25,10 +25,12 @@ class FakeTensor:
 class FakeTokenizer:
     instances = []
     load_kwargs = []
+    call_sizes = []
 
     @classmethod
     def from_pretrained(cls, candidate_dir, **kwargs):
         cls.load_kwargs.append(kwargs)
+        cls.call_sizes = []
         tokenizer = cls()
         tokenizer.padding_side = "right"
         tokenizer.eos_token_id = 151643
@@ -36,6 +38,7 @@ class FakeTokenizer:
         return tokenizer
 
     def __call__(self, prompts, return_tensors, padding):
+        self.__class__.call_sizes.append(len(tuple(prompts)))
         return {"input_ids": FakeTensor(rows=len(prompts), columns=4)}
 
 
@@ -56,7 +59,7 @@ class FakeModel:
         return self
 
     def generate(self, **kwargs):
-        return FakeTensor(rows=2, columns=10)
+        return FakeTensor(rows=kwargs["input_ids"].shape[0], columns=10)
 
     def parameters(self):
         return iter((types.SimpleNamespace(dtype="torch.float16"),))
@@ -177,6 +180,10 @@ class QwenCandidateBenchmarkTests(unittest.TestCase):
         self.assertEqual(contract["max_new_tokens"], 16)
         self.assertEqual(contract["benchmark_iterations"], 2)
         self.assertEqual(contract["warmup_iterations"], 1)
+        self.assertEqual(contract["prompt_batch_size"], 1)
+        self.assertEqual(contract["prompt_batch_count"], 2)
+        self.assertEqual(contract["max_prompt_tokens"], 4)
+        self.assertEqual(contract["latency_semantics"], "per_prompt_generation_complete")
         self.assertEqual(contract["resolved_torch_dtype"], "float16")
         self.assertEqual(contract["tokenizer_padding_side"], "left")
         self.assertEqual(contract["generation_kwargs"], {"pad_token_id": 151643})
@@ -186,11 +193,73 @@ class QwenCandidateBenchmarkTests(unittest.TestCase):
         self.assertIn("gpu_memory_model_loaded_mb", table)
         self.assertIn("resolved_torch_dtype", table)
         self.assertIn("benchmark_contract_prompt_hash", table)
+        self.assertIn("benchmark_contract_prompt_batch_size", table)
+        self.assertIn("benchmark_contract_latency_semantics", table)
         self.assertIn("fast", table)
         self.assertEqual(FakeModel.load_calls[-1], "/tmp/fast")
         self.assertEqual(FakeModel.load_kwargs[-1]["dtype"], "torch.float16")
         self.assertEqual(FakeTokenizer.instances[-1].padding_side, "left")
         self.assertEqual(FakeTokenizer.load_kwargs[-1]["fix_mistral_regex"], True)
+
+    def test_prompt_microbatching_chunks_prompts_and_aggregates_throughput(self):
+        prompts = tuple(f"prompt {index}" for index in range(5))
+        with tempfile.TemporaryDirectory() as directory:
+            report_path = Path(directory) / "materialization.json"
+            output_dir = Path(directory) / "benchmark"
+            write_materialization_report(report_path)
+
+            report = benchmark_qwen_candidates(
+                QwenCandidateBenchmarkConfig(
+                    run_id="benchmark-batched",
+                    materialization_report_path=report_path,
+                    output_dir=output_dir,
+                    prompts=prompts,
+                    prompt_batch_size=2,
+                    benchmark_iterations=2,
+                    warmup_iterations=0,
+                ),
+                tokenizer_cls=FakeTokenizer,
+                model_cls=FakeModel,
+                torch_module=FakeTorch(),
+            )
+            payload = json.loads((output_dir / "qwen-candidate-benchmark-report.json").read_text(encoding="utf-8"))
+
+        candidate = report.candidates[0]
+        self.assertEqual(FakeTokenizer.call_sizes, [2, 2, 1])
+        self.assertEqual(candidate.generated_tokens, 60)
+        self.assertEqual(candidate.prompt_batch_size, 2)
+        self.assertEqual(candidate.prompt_batch_count, 3)
+        self.assertGreater(candidate.tokens_per_second, 0.0)
+        contract = payload["candidates"][0]["benchmark_contract"]
+        self.assertEqual(contract["prompt_count"], 5)
+        self.assertEqual(contract["prompt_batch_size"], 2)
+        self.assertEqual(contract["prompt_batch_count"], 3)
+        self.assertEqual(contract["latency_semantics"], "per_microbatch_generation_complete")
+
+    def test_large_prompt_set_is_not_tokenized_as_one_gpu_batch(self):
+        prompts = tuple(f"prompt {index}" for index in range(576))
+        with tempfile.TemporaryDirectory() as directory:
+            report_path = Path(directory) / "materialization.json"
+            write_materialization_report(report_path)
+
+            report = benchmark_qwen_candidates(
+                QwenCandidateBenchmarkConfig(
+                    run_id="benchmark-large-prompt-set",
+                    materialization_report_path=report_path,
+                    output_dir=Path(directory) / "benchmark",
+                    prompts=prompts,
+                    prompt_batch_size=64,
+                    benchmark_iterations=1,
+                    warmup_iterations=0,
+                ),
+                tokenizer_cls=FakeTokenizer,
+                model_cls=FakeModel,
+                torch_module=FakeTorch(),
+            )
+
+        self.assertNotIn(576, FakeTokenizer.call_sizes)
+        self.assertEqual(len(FakeTokenizer.call_sizes), 9)
+        self.assertEqual(report.candidates[0].prompt_batch_count, 9)
 
     def test_records_failure_modes_when_benchmarking_fails(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -240,12 +309,15 @@ class QwenCandidateBenchmarkTests(unittest.TestCase):
         self.assertIn("benchmark.tokens_per_second", logged_metrics)
         self.assertIn("benchmark.gpu_memory_model_loaded_mb", logged_metrics)
         self.assertIn("benchmark.gpu_memory_generation_peak_delta_mb", logged_metrics)
+        self.assertIn("benchmark.prompt_batch_size", logged_metrics)
+        self.assertIn("benchmark.prompt_batch_count", logged_metrics)
         self.assertEqual(logged_metrics["benchmark.generated_tokens"], 36.0)
         logged_params = mlflow.log_params.call_args.args[0]
         self.assertEqual(logged_params["benchmark.requested_torch_dtype"], "float16")
         self.assertEqual(logged_params["benchmark.resolved_torch_dtype"], "float16")
         self.assertEqual(logged_params["benchmark.contract.schema_version"], "qwen-generation-benchmark-contract-v1")
         self.assertEqual(logged_params["benchmark.contract.max_new_tokens"], "16")
+        self.assertEqual(logged_params["benchmark.contract.prompt_batch_size"], "1")
 
     def test_caller_owned_mlflow_mode_returns_metrics_without_stage_run(self):
         mlflow = mock.MagicMock()

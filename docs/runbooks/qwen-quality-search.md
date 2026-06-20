@@ -6,6 +6,18 @@ The implementation loads the base model once from the local Hugging Face cache, 
 
 Quality search is quality-first. Each candidate computes heldout loss before search generation latency. Candidates that exceed `max_loss_regression` are rejected without running generation latency benchmarking by default, and their quality report records `search_latency_skipped=true`, `search_latency_skip_reason=quality_gate_rejected`, zero measured benchmark iterations, and zero generated tokens. Set `--reject-latency-sample-rate` above `0.0` only when diagnostic reject-latency samples are needed; `1.0` benchmarks every rejected candidate.
 
+## Prompt microbatching
+
+Quality-proxy heldout loss uses `--quality-proxy-batch-size`, default `8`. The evaluator computes a token-weighted aggregate across microbatches:
+
+```text
+sum(batch_loss * valid_label_tokens) / sum(valid_label_tokens)
+```
+
+This preserves the same score definition as one full heldout batch while avoiding a single all-prompts GPU tensor. The quality report `prompt_cache` records heldout prompt count, batch size, batch count, max prompt tokens, and reuse status.
+
+Search generation latency uses `--benchmark-prompt-batch-size`, default `1`, so search proxy latency remains request-like unless explicitly configured otherwise. Increasing it can improve throughput-oriented smoke runs, but latency p50/p95 then represent microbatch completion rather than a single prompt request.
+
 ## Local CUDA Smoke
 
 Run on toaster with the local Hugging Face cache:
@@ -14,7 +26,9 @@ Run on toaster with the local Hugging Face cache:
 PYTHONPATH=src python3 -m slm_optimizer.optimization.qwen_quality_search \
   --run-id issue-136-live-smoke-defaults \
   --output-dir /tmp/slm-optimizer-issue-136-live-smoke-defaults \
-  --device cuda
+  --device cuda \
+  --quality-proxy-batch-size 8 \
+  --benchmark-prompt-batch-size 1
 ```
 
 Observed issue #136 smoke:

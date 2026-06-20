@@ -20,6 +20,7 @@ PYTHONPATH=src python3 -m slm_optimizer.optimization.qwen_candidate_benchmark \
   --output-dir /tmp/slm-optimizer-issue-138-qwen-candidate-benchmark \
   --device cuda \
   --benchmark-iterations 3 \
+  --benchmark-prompt-batch-size 1 \
   --max-new-tokens 16
 ```
 
@@ -37,6 +38,14 @@ Each candidate result includes:
 - artifact URI
 - quality metrics from the materialization manifest
 - failure modes, if loading or generation fails
+
+## Prompt microbatching
+
+`--benchmark-prompt-batch-size` controls how many benchmark prompts are tokenized and sent to `model.generate` at one time. The default is `1` so latency p50/p95 remain request-like: one measured generation completion per prompt per iteration.
+
+When the prompt set is large, larger values reduce tokenizer/generation loop overhead but change the latency semantics to microbatch completion. Throughput is still aggregated as total generated tokens divided by total measured generation time across all microbatches and iterations.
+
+The benchmark contract in JSON, CSV, and MLflow records `prompt_count`, `prompt_batch_size`, `prompt_batch_count`, `max_prompt_tokens`, `max_new_tokens`, generated tokens, and `latency_semantics`.
 
 ## Toaster MLflow Command
 

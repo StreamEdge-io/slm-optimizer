@@ -125,6 +125,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _run_qwen_teacher_student_kd,
     _reuse_baseline_evaluation,
     _trial_result_from_report_payload,
+    _trial_deployment_latency_semantics,
     _validate_kd_memory_mode,
     _validate_or_set_optuna_objective_config,
     _prometheus_metrics,
@@ -7303,6 +7304,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         benchmark_max_new_tokens: int = 16,
         benchmark_iterations: int = 3,
         benchmark_device: str = "cpu",
+        benchmark_prompt_batch_size: int = 1,
         heldout_prompt_hash: str | None = None,
         heldout_prompt_count: int | None = None,
         benchmark_prompt_hash: str | None = None,
@@ -7333,8 +7335,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             "device": benchmark_device,
             "max_new_tokens": benchmark_max_new_tokens,
             "benchmark_iterations": benchmark_iterations,
+            "prompt_batch_size": benchmark_prompt_batch_size,
             "requested_torch_dtype": "auto",
-            "latency_semantics": "generation_complete",
+            "latency_semantics": "per_prompt_generation_complete",
         }
         benchmark_settings = {
             "model_id": "Qwen/Qwen2-1.5B",
@@ -7344,6 +7347,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             "heldout_prompt_count": heldout_prompt_count,
             "benchmark_prompt_hash": benchmark_prompt_hash,
             "benchmark_prompt_count": benchmark_prompt_count,
+            "benchmark_prompt_batch_size": benchmark_prompt_batch_size,
             "tinybenchmarks_tasks": ["tinyBenchmarks"],
             "tinybenchmarks_limit": None,
             "tinybenchmarks_generation_max_tokens": None,
@@ -7428,6 +7432,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("heldout_prompt_count", result["reuse"]["matched_fields"])
         self.assertIn("benchmark_prompt_hash", result["reuse"]["matched_fields"])
         self.assertIn("benchmark_prompt_count", result["reuse"]["matched_fields"])
+        self.assertIn("benchmark_prompt_batch_size", result["reuse"]["matched_fields"])
+        self.assertIn("baseline_benchmark_contract.prompt_batch_size", result["reuse"]["matched_fields"])
 
     def test_reuse_baseline_evaluation_rejects_mismatched_heldout_prompt_metadata(self):
         with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
@@ -7497,6 +7503,35 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         )
         self.assertTrue(
             any(field["field"] == "benchmark_prompt_count" for field in validation["mismatched_fields"])
+        )
+
+    def test_reuse_baseline_evaluation_rejects_mismatched_benchmark_prompt_batch_size(self):
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
+            source_dir = Path(source)
+            self._write_reusable_baseline_source(source_dir, benchmark_prompt_batch_size=2)
+            with self.assertRaisesRegex(RuntimeError, "benchmark_prompt_batch_size_mismatch"):
+                _reuse_baseline_evaluation(
+                    QwenMultiObjectiveConfig(
+                        output_dir=Path(output),
+                        device="cpu",
+                        skip_baseline_benchmark=True,
+                        baseline_reuse_source_dir=source_dir,
+                        benchmark_prompt_batch_size=1,
+                    )
+                )
+            validation = json.loads(
+                (Path(output) / "baseline" / "qwen-baseline-reuse-validation.json").read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(validation["verification_result"], "rejected")
+        self.assertTrue(
+            any(reason["code"] == "benchmark_prompt_batch_size_mismatch" for reason in validation["reasons"])
+        )
+        self.assertTrue(
+            any(field["field"] == "benchmark_prompt_batch_size" for field in validation["mismatched_fields"])
+        )
+        self.assertTrue(
+            any(field["field"] == "baseline_benchmark_contract.prompt_batch_size" for field in validation["mismatched_fields"])
         )
 
     def test_reuse_baseline_evaluation_fails_with_descriptive_reason_on_mismatch(self):
@@ -8829,6 +8864,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "SLM_QWEN_BENCHMARK_GPU_DEVICES": "1,2",
                 "SLM_QWEN_BENCHMARK_MAX_PARALLELISM": "2",
                 "SLM_QWEN_BENCHMARK_TORCH_DTYPE": "bfloat16",
+                "SLM_QWEN_BENCHMARK_PROMPT_BATCH_SIZE": "2",
+                "SLM_QWEN_QUALITY_PROXY_BATCH_SIZE": "16",
                 "SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS": "2",
                 "SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS": "0",
                 "SLM_QWEN_SEARCH_BENCHMARK_MAX_NEW_TOKENS": "8",
@@ -8844,6 +8881,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.benchmark_gpu_devices, ("1", "2"))
         self.assertEqual(config.benchmark_max_parallelism, 2)
         self.assertEqual(config.benchmark_torch_dtype, "bfloat16")
+        self.assertEqual(config.benchmark_prompt_batch_size, 2)
+        self.assertEqual(config.quality_proxy_batch_size, 16)
         self.assertEqual(config.search_benchmark_iterations, 2)
         self.assertEqual(config.search_benchmark_warmup_iterations, 0)
         self.assertEqual(config.search_benchmark_max_new_tokens, 8)
@@ -10758,7 +10797,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             "device": "cuda",
             "tokenizer_padding_side": "left",
             "generation_kwargs": {"pad_token_id": 151643},
-            "latency_semantics": "generation_complete",
+            "latency_semantics": "per_microbatch_generation_complete",
         }
         trial = QwenMultiObjectiveTrialResult(
             trial_number=0,
@@ -10774,6 +10813,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             search_worker_index=1,
             search_started_at=100.0,
             search_finished_at=160.0,
+            search_latency_semantics="per_microbatch_generation_complete",
             benchmark_gpu_device="1",
             benchmark_started_at=10.0,
             benchmark_finished_at=20.0,
@@ -10788,6 +10828,9 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "search.benchmark_iterations": 2.0,
                 "search.benchmark_warmup_iterations": 0.0,
                 "search.generated_tokens": 640.0,
+                "search.prompt_batch_size": 2.0,
+                "search.prompt_batch_count": 1.0,
+                "search.max_prompt_tokens": 24.0,
                 "deployment.latency_p50_seconds": 0.2,
                 "deployment.latency_p95_seconds": 0.25,
                 "deployment.tokens_per_second": 80.0,
@@ -10800,6 +10843,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "materialization.retained_artifact": 1.0,
                 "materialization.worker_count": 2.0,
                 "benchmark.worker_failed": 1.0,
+                "quality.proxy_microbatch_count": 3.0,
+                "quality.proxy_skipped_zero_token_microbatch_count": 1.0,
                 "kd.started_at": 100.0,
                 "kd.finished_at": 112.5,
                 "kd.wall_clock_seconds": 12.5,
@@ -11010,7 +11055,10 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(payload["run_parameters"]["heldout_prompt_count"], 2)
         self.assertEqual(payload["run_parameters"]["heldout_prompt_hash"], "heldout-hash")
         self.assertEqual(payload["trials"][0]["benchmark_contract"]["prompt_hash"], "abc123")
-        self.assertEqual(payload["generation_latency_summary"][0]["latency_semantics"], "generation_complete")
+        self.assertEqual(
+            payload["generation_latency_summary"][0]["latency_semantics"],
+            "per_microbatch_generation_complete",
+        )
         self.assertEqual(payload["search_workers_per_gpu"], 2)
         self.assertEqual(payload["search_worker_gpu_assignments"], ["0"])
         self.assertEqual(payload["search_worker_gpu_density"], {"0": 1})
@@ -11020,6 +11068,13 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(payload["generation_latency_summary"][0]["benchmark_iterations"], 2)
         self.assertEqual(payload["generation_latency_summary"][0]["benchmark_warmup_iterations"], 0)
         self.assertEqual(payload["generation_latency_summary"][0]["generated_tokens"], 640)
+        self.assertTrue(
+            any(
+                item["latency_source"] == "search"
+                and item["latency_semantics"] == "per_microbatch_generation_complete"
+                for item in payload["generation_latency_summary"]
+            )
+        )
         self.assertTrue(
             any(
                 item["latency_source"] == "deployment"
@@ -11038,12 +11093,14 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(metrics["summary.quality_gate_rejection_count"], 0.0)
         self.assertIn("slm_qwen_optimizer_generation_latency_seconds", prometheus)
         self.assertIn(
-            'latency_source="search",quantile="0.95",max_tokens="16",benchmark_iterations="2",'
+            'latency_source="search",latency_semantics="per_microbatch_generation_complete",'
+            'quantile="0.95",max_tokens="16",benchmark_iterations="2",'
             'benchmark_warmup_iterations="0"',
             prometheus,
         )
         self.assertIn(
-            'latency_source="deployment",quantile="0.95",max_tokens="64",benchmark_iterations="10",'
+            'latency_source="deployment",latency_semantics="per_microbatch_generation_complete",'
+            'quantile="0.95",max_tokens="64",benchmark_iterations="10",'
             'benchmark_warmup_iterations="1"',
             prometheus,
         )
@@ -11058,6 +11115,19 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertIn("slm_qwen_optimizer_search_completed_trial_throughput_per_minute 1.0", prometheus)
         self.assertIn("slm_qwen_optimizer_search_worker_utilization_ratio 1.0", prometheus)
         self.assertIn("slm_qwen_optimizer_search_latency_skipped_total 0.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_quality_proxy_microbatches_total 3.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_quality_proxy_skipped_zero_token_microbatches_total 1.0", prometheus)
+        self.assertIn(
+            'slm_qwen_optimizer_trial_quality_proxy_microbatches{candidate_id="trial-0",trial_number="0",'
+            'failure_classification="pruning_runtime_exception",failure_category="pruning_runtime"} 3.0',
+            prometheus,
+        )
+        self.assertIn(
+            'slm_qwen_optimizer_trial_quality_proxy_skipped_zero_token_microbatches{candidate_id="trial-0",'
+            'trial_number="0",failure_classification="pruning_runtime_exception",'
+            'failure_category="pruning_runtime"} 1.0',
+            prometheus,
+        )
         self.assertIn('slm_qwen_optimizer_search_gpu_worker_density{gpu_device="0"} 1.0', prometheus)
         self.assertIn('slm_qwen_optimizer_search_worker_trials{worker_index="1",gpu_device="0"} 1.0', prometheus)
         self.assertIn(
@@ -11081,6 +11151,25 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             prometheus,
         )
         self.assertIn("slm_qwen_optimizer_disk_free_gb", prometheus)
+
+    def test_deployment_latency_semantics_fall_back_to_search_when_deployment_latency_absent(self):
+        trial = QwenMultiObjectiveTrialResult(
+            trial_number=7,
+            candidate_id="search-only",
+            params={"depth_layer": 12},
+            benchmark_score=0.75,
+            latency_p95_seconds=0.19,
+            state="COMPLETE",
+            pareto_candidate=False,
+            materialization_policy=MATERIALIZATION_POLICY_LEAN,
+            search_latency_semantics="per_microbatch_generation_complete",
+            metrics={
+                "search.latency_p95_seconds": 0.19,
+                "search.prompt_batch_size": 4.0,
+            },
+        )
+
+        self.assertEqual(_trial_deployment_latency_semantics(trial), "per_microbatch_generation_complete")
 
     def test_search_throughput_uses_duration_fallback_without_timestamps(self):
         trials = (
@@ -11240,7 +11329,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             "device": "cuda",
             "tokenizer_padding_side": "left",
             "generation_kwargs": {"pad_token_id": 151643},
-            "latency_semantics": "generation_complete",
+            "latency_semantics": "per_microbatch_generation_complete",
         }
         pareto_trial = QwenMultiObjectiveTrialResult(
             trial_number=0,
@@ -11448,7 +11537,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(row["selection_reason"], "pareto")
         self.assertEqual(row["accuracy_proportion_of_baseline"], 0.9)
         self.assertEqual(row["latency_proportion_of_baseline"], 0.5)
-        self.assertEqual(row["latency_semantics"], "generation_complete")
+        self.assertEqual(row["latency_semantics"], "per_microbatch_generation_complete")
         self.assertEqual(row["generation_max_tokens"], 64)
         self.assertEqual(row["generation_benchmark_iterations"], 10)
         self.assertEqual(row["generation_benchmark_warmup_iterations"], 1)
@@ -11465,14 +11554,14 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(row["latency_calibration_error_percent"], -19.354839)
         self.assertEqual(validation_row["width_materialization"], "structural_tensor_surgery")
         self.assertTrue(validation_row["latency_claim_ready"])
-        self.assertEqual(validation_row["latency_semantics"], "generation_complete")
+        self.assertEqual(validation_row["latency_semantics"], "per_microbatch_generation_complete")
         self.assertEqual(validation_row["generation_max_tokens"], 64)
         self.assertEqual(validation_row["generation_benchmark_iterations"], 10)
         self.assertEqual(validation_row["generation_benchmark_warmup_iterations"], 1)
         self.assertEqual(validation_row["search_latency_p95_seconds"], 0.31)
         self.assertEqual(validation_row["deployment_latency_p95_seconds"], 0.25)
         self.assertEqual(validation_row["width_surgery_group_count"], 1.0)
-        self.assertEqual(csv_rows[0]["latency_semantics"], "generation_complete")
+        self.assertEqual(csv_rows[0]["latency_semantics"], "per_microbatch_generation_complete")
         self.assertEqual(csv_rows[0]["finalist_selection_mode"], FINALIST_SELECTION_THROUGHPUT_FIRST)
         self.assertEqual(csv_rows[0]["finalist_selection_reason"], "pareto")
         self.assertEqual(csv_rows[0]["generation_max_tokens"], "64")
@@ -11489,7 +11578,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(tradeoff[0]["selection_mode"], FINALIST_SELECTION_THROUGHPUT_FIRST)
         self.assertEqual(tradeoff[0]["selection_reason"], "pareto")
         self.assertTrue(tradeoff[0]["latency_claim_ready"])
-        self.assertEqual(tradeoff[0]["latency_semantics"], "generation_complete")
+        self.assertEqual(tradeoff[0]["latency_semantics"], "per_microbatch_generation_complete")
         self.assertEqual(tradeoff[0]["generation_max_tokens"], 64)
         self.assertEqual(tradeoff[0]["generation_benchmark_iterations"], 10)
         self.assertEqual(tradeoff[0]["generation_benchmark_warmup_iterations"], 1)
@@ -12141,24 +12230,24 @@ class QwenBaselineMetricsTests(unittest.TestCase):
             "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
             return_value=benchmark_result,
         ):
-            report = run_qwen_multi_objective_optimization(
-                QwenMultiObjectiveConfig(
-                    run_id="baseline-rejected",
-                    output_dir=Path(directory),
-                    device="cpu",
-                    trial_count=1,
-                    use_optuna=False,
-                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
-                    min_free_disk_gb=0.0,
-                ),
-                tinybenchmarks_runner=fake_tinybenchmarks,
-            )
+            with self.assertRaisesRegex(RuntimeError, "baseline_quality_failed"):
+                run_qwen_multi_objective_optimization(
+                    QwenMultiObjectiveConfig(
+                        run_id="baseline-rejected",
+                        output_dir=Path(directory),
+                        device="cpu",
+                        trial_count=1,
+                        use_optuna=False,
+                        materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                        min_free_disk_gb=0.0,
+                    ),
+                    tinybenchmarks_runner=fake_tinybenchmarks,
+                )
             baseline_payload = json.loads(
                 (Path(directory) / "baseline" / "qwen-baseline-report.json").read_text(encoding="utf-8")
             )
 
-        self.assertEqual(report.baseline_metrics["baseline.quality.failed"], 1.0)
-        self.assertNotIn("baseline.search.latency_p95_seconds", report.baseline_metrics)
+        self.assertEqual(baseline_payload["metrics"]["baseline.quality.failed"], 1.0)
         self.assertNotIn("baseline.search.latency_p95_seconds", baseline_payload["metrics"])
 
     def test_original_model_baseline_metrics_and_candidate_deltas_are_reported(self):

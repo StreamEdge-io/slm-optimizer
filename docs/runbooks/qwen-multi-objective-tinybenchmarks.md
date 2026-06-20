@@ -39,6 +39,8 @@ PYTHONPATH=src python3 -m slm_optimizer.optimization.qwen_multi_objective \
   --width-keep-ratios 1.0 \
   --width-targets self_attn,mlp \
   --benchmark-iterations 3 \
+  --benchmark-prompt-batch-size 1 \
+  --quality-proxy-batch-size 8 \
   --materialization-policy lean \
   --finalist-top-k 3 \
   --latency-calibration-count 3 \
@@ -47,6 +49,21 @@ PYTHONPATH=src python3 -m slm_optimizer.optimization.qwen_multi_objective \
   --mlflow-tracking-uri http://127.0.0.1:15000 \
   --mlflow-experiment-name issue-142-qwen-multi-objective
 ```
+
+## Qwen prompt microbatching
+
+Use `SLM_QWEN_BENCHMARK_PROMPT_BATCH_SIZE` or `--benchmark-prompt-batch-size` for Qwen generation latency benchmarks in baseline, search proxy, per-trial deployment, finalist deployment, and replay materialization runs. The default is `1` to preserve request-like p50/p95 latency. Larger values are useful when a diagnostic run needs lower memory fragmentation or fewer generation calls, but reported latency becomes microbatch-completion latency.
+
+Use `SLM_QWEN_QUALITY_PROXY_BATCH_SIZE` or `--quality-proxy-batch-size` for quality-proxy heldout loss. The default is `8`. The optimizer aggregates heldout loss by valid label tokens, not by averaging batch losses, so uneven prompt lengths and uneven final microbatches do not bias the quality proxy.
+
+For memory-safe toaster runs, start with:
+
+```bash
+SLM_QWEN_BENCHMARK_PROMPT_BATCH_SIZE=1
+SLM_QWEN_QUALITY_PROXY_BATCH_SIZE=8
+```
+
+Raise `SLM_QWEN_QUALITY_PROXY_BATCH_SIZE` only after observing stable GPU memory during search. Keep `SLM_QWEN_BENCHMARK_PROMPT_BATCH_SIZE=1` when comparing latency to prior jobs unless the report explicitly calls out the changed latency semantics.
 
 For compatibility testing of the original per-trial path, set:
 

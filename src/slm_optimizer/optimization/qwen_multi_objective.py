@@ -365,6 +365,8 @@ class QwenMultiObjectiveConfig:
     tinybenchmarks_generation_max_tokens: int | None = None
     benchmark_iterations: int = 3
     benchmark_max_new_tokens: int = 16
+    benchmark_prompt_batch_size: int = 1
+    quality_proxy_batch_size: int = 8
     benchmark_torch_dtype: str = "auto"
     benchmark_isolation_mode: str = BENCHMARK_ISOLATION_NONE
     benchmark_isolation_interval_trials: int = 1
@@ -558,6 +560,7 @@ class QwenMultiObjectiveTrialResult:
     search_worker_index: int | None = None
     search_started_at: float | None = None
     search_finished_at: float | None = None
+    search_latency_semantics: str = ""
     benchmark_gpu_device: str | None = None
     benchmark_started_at: float | None = None
     benchmark_finished_at: float | None = None
@@ -601,6 +604,7 @@ class QwenMultiObjectiveTrialResult:
             "search_worker_index": self.search_worker_index,
             "search_started_at": self.search_started_at,
             "search_finished_at": self.search_finished_at,
+            "search_latency_semantics": self.search_latency_semantics,
             "benchmark_gpu_device": self.benchmark_gpu_device,
             "benchmark_started_at": self.benchmark_started_at,
             "benchmark_finished_at": self.benchmark_finished_at,
@@ -1516,6 +1520,7 @@ def _trial_result_from_report_payload(payload: Mapping[str, object]) -> QwenMult
         search_worker_index=_optional_int(payload.get("search_worker_index")),
         search_started_at=_optional_float(payload.get("search_started_at")),
         search_finished_at=_optional_float(payload.get("search_finished_at")),
+        search_latency_semantics=str(payload.get("search_latency_semantics", "") or ""),
         benchmark_gpu_device=_optional_str(payload.get("benchmark_gpu_device")),
         benchmark_started_at=_optional_float(payload.get("benchmark_started_at")),
         benchmark_finished_at=_optional_float(payload.get("benchmark_finished_at")),
@@ -2663,6 +2668,8 @@ def _resident_quality_evaluator_for_lean(config: QwenMultiObjectiveConfig) -> Qw
         benchmark_warmup_iterations=_effective_search_benchmark_warmup_iterations(config),
         benchmark_max_new_tokens=_effective_search_benchmark_max_new_tokens(config),
         benchmark_prompts=config.benchmark_prompts,
+        benchmark_prompt_batch_size=config.benchmark_prompt_batch_size,
+        quality_proxy_batch_size=config.quality_proxy_batch_size,
         candidates=(
             QwenPruningMaskSpec(
                 candidate_id="resident-width-discovery",
@@ -2804,6 +2811,7 @@ def _rank_trials(
             search_worker_index=result.search_worker_index,
             search_started_at=result.search_started_at,
             search_finished_at=result.search_finished_at,
+            search_latency_semantics=result.search_latency_semantics,
             benchmark_gpu_device=result.benchmark_gpu_device,
             benchmark_started_at=result.benchmark_started_at,
             benchmark_finished_at=result.benchmark_finished_at,
@@ -2902,6 +2910,8 @@ def run_qwen_multi_objective_trial(
             benchmark_warmup_iterations=_effective_search_benchmark_warmup_iterations(config),
             benchmark_max_new_tokens=_effective_search_benchmark_max_new_tokens(config),
             benchmark_prompts=config.benchmark_prompts,
+            benchmark_prompt_batch_size=config.benchmark_prompt_batch_size,
+            quality_proxy_batch_size=config.quality_proxy_batch_size,
             candidates=(
                 QwenPruningMaskSpec(
                     candidate_id=candidate_id,
@@ -2935,6 +2945,12 @@ def run_qwen_multi_objective_trial(
                         "quality.heldout_loss": float(rejected_candidate.heldout_loss),
                         "quality.perplexity": float(rejected_candidate.perplexity),
                         "quality.heldout_prompt_count": float(prompt_metadata.get("heldout_prompt_count", 0)),
+                        "quality.proxy_microbatch_count": float(
+                            getattr(rejected_candidate, "quality_proxy_microbatch_count", 0.0)
+                        ),
+                        "quality.proxy_skipped_zero_token_microbatch_count": float(
+                            getattr(rejected_candidate, "quality_proxy_skipped_zero_token_microbatch_count", 0.0)
+                        ),
                         "search.wall_clock_seconds": float(getattr(quality_report, "wall_clock_seconds", 0.0)),
                         "search.latency_skipped": 1.0
                         if bool(getattr(rejected_candidate, "search_latency_skipped", False))
@@ -2953,6 +2969,10 @@ def run_qwen_multi_objective_trial(
 
         quality_proxy_score = max(0.0, 1.0 - float(accepted_candidate.loss_regression))
         search_latency = float(accepted_candidate.search_latency_p95_seconds)
+        search_latency_semantics = str(
+            getattr(accepted_candidate, "search_latency_semantics", "")
+            or _latency_semantics_for_prompt_batch_size(config.benchmark_prompt_batch_size)
+        )
         metrics.update(
             {
                 "materialization.policy.lean": 1.0
@@ -2967,6 +2987,12 @@ def run_qwen_multi_objective_trial(
                 "quality.perplexity": float(accepted_candidate.perplexity),
                 "quality.proxy_score": quality_proxy_score,
                 "quality.heldout_prompt_count": float(prompt_metadata.get("heldout_prompt_count", 0)),
+                "quality.proxy_microbatch_count": float(
+                    getattr(accepted_candidate, "quality_proxy_microbatch_count", 0.0)
+                ),
+                "quality.proxy_skipped_zero_token_microbatch_count": float(
+                    getattr(accepted_candidate, "quality_proxy_skipped_zero_token_microbatch_count", 0.0)
+                ),
                 "search.wall_clock_seconds": float(getattr(quality_report, "wall_clock_seconds", 0.0)),
                 "search.latency_p50_seconds": float(accepted_candidate.search_latency_p50_seconds),
                 "search.latency_p95_seconds": float(accepted_candidate.search_latency_p95_seconds),
@@ -2974,6 +3000,9 @@ def run_qwen_multi_objective_trial(
                 "search.benchmark_iterations": float(accepted_candidate.search_benchmark_iterations),
                 "search.benchmark_warmup_iterations": float(accepted_candidate.search_benchmark_warmup_iterations),
                 "search.generated_tokens": float(getattr(accepted_candidate, "search_generated_tokens", 0.0)),
+                "search.prompt_batch_size": float(getattr(accepted_candidate, "search_prompt_batch_size", 0.0)),
+                "search.prompt_batch_count": float(getattr(accepted_candidate, "search_prompt_batch_count", 0.0)),
+                "search.max_prompt_tokens": float(getattr(accepted_candidate, "search_max_prompt_tokens", 0.0)),
             }
         )
 
@@ -3017,6 +3046,7 @@ def run_qwen_multi_objective_trial(
                 pareto_candidate=False,
                 materialization_policy=config.materialization_policy,
                 finalist_candidate=False,
+                search_latency_semantics=search_latency_semantics,
                 materialized=False,
                 artifact_uri=None,
                 mlflow_run_id=mlflow_run_id,
@@ -3089,6 +3119,7 @@ def run_qwen_multi_objective_trial(
             pareto_candidate=False,
             materialization_policy=config.materialization_policy,
             finalist_candidate=False,
+            search_latency_semantics=search_latency_semantics,
             materialized=True,
             artifact_uri=artifact_uri,
             recipe=recipe,
@@ -3224,6 +3255,7 @@ def run_qwen_multi_objective_trial(
                     pareto_candidate=False,
                     materialization_policy=config.materialization_policy,
                     finalist_candidate=False,
+                    search_latency_semantics=search_latency_semantics,
                     materialized=True,
                     artifact_uri=artifact_uri,
                     mlflow_run_id=mlflow_run_id,
@@ -3249,6 +3281,7 @@ def run_qwen_multi_objective_trial(
                 prompts=config.benchmark_prompts,
                 benchmark_iterations=config.benchmark_iterations,
                 max_new_tokens=config.benchmark_max_new_tokens,
+                prompt_batch_size=config.benchmark_prompt_batch_size,
                 torch_dtype=config.benchmark_torch_dtype,
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
@@ -3304,6 +3337,7 @@ def run_qwen_multi_objective_trial(
             pareto_candidate=False,
             materialization_policy=config.materialization_policy,
             finalist_candidate=False,
+            search_latency_semantics=search_latency_semantics,
             materialized=True,
             artifact_uri=artifact_uri,
             mlflow_run_id=mlflow_run_id,
@@ -4510,6 +4544,7 @@ def _run_baseline_worker(
             benchmark_iterations=config.benchmark_iterations,
             max_new_tokens=config.benchmark_max_new_tokens,
             prompts=config.benchmark_prompts,
+            prompt_batch_size=config.benchmark_prompt_batch_size,
             torch_dtype=config.benchmark_torch_dtype,
             local_files_only=config.local_files_only,
             mlflow_tracking_uri=config.mlflow_tracking_uri,
@@ -4536,6 +4571,10 @@ def _run_baseline_worker(
             "benchmark_max_new_tokens": float(contract.get("max_new_tokens", 0.0) or 0.0),
             "benchmark_iterations": float(contract.get("benchmark_iterations", 0.0) or 0.0),
             "benchmark_warmup_iterations": float(contract.get("warmup_iterations", 0.0) or 0.0),
+            "benchmark_prompt_count": float(contract.get("prompt_count", 0.0) or 0.0),
+            "benchmark_prompt_batch_size": float(contract.get("prompt_batch_size", 0.0) or 0.0),
+            "benchmark_prompt_batch_count": float(contract.get("prompt_batch_count", 0.0) or 0.0),
+            "benchmark_max_prompt_tokens": float(contract.get("max_prompt_tokens", 0.0) or 0.0),
         }
     )
     metrics.update({key.removeprefix("baseline."): value for key, value in quality_metrics.items() if key.startswith("baseline.")})
@@ -5584,6 +5623,7 @@ def _benchmark_materialized_lean_calibration_candidate(
                 prompts=config.benchmark_prompts,
                 benchmark_iterations=config.benchmark_iterations,
                 max_new_tokens=config.benchmark_max_new_tokens,
+                prompt_batch_size=config.benchmark_prompt_batch_size,
                 torch_dtype=config.benchmark_torch_dtype,
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
@@ -5762,6 +5802,7 @@ def _benchmark_deferred_per_trial_candidate(
                 prompts=config.benchmark_prompts,
                 benchmark_iterations=config.benchmark_iterations,
                 max_new_tokens=config.benchmark_max_new_tokens,
+                prompt_batch_size=config.benchmark_prompt_batch_size,
                 torch_dtype=config.benchmark_torch_dtype,
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
@@ -6554,6 +6595,8 @@ def _run_baseline_evaluation(
                 benchmark_iterations=config.benchmark_iterations,
                 benchmark_max_new_tokens=config.benchmark_max_new_tokens,
                 benchmark_prompts=config.benchmark_prompts,
+                benchmark_prompt_batch_size=config.benchmark_prompt_batch_size,
+                quality_proxy_batch_size=config.quality_proxy_batch_size,
                 candidates=(QwenPruningMaskSpec(candidate_id="baseline-original", depth_layers=(), width_keep_ratio=1.0),),
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
                 mlflow_experiment_name=config.mlflow_experiment_name,
@@ -6579,8 +6622,13 @@ def _run_baseline_evaluation(
                 "baseline.search.tokens_per_second": float(getattr(accepted, "search_tokens_per_second", 0.0)),
             }
         )
-    except Exception:
+    except Exception as exc:
         metrics["baseline.quality.failed"] = 1.0
+        metrics["baseline.failure_stage"] = 1.0
+        metrics["baseline.failure_reason_hash"] = float(_stable_int_hash(str(exc), modulo=1000000))
+        _write_baseline_report(baseline_dir, metrics, config=config)
+        _log_baseline_to_mlflow(config, metrics)
+        raise RuntimeError(f"baseline_quality_failed: {exc}") from exc
 
     baseline_materialization_report = baseline_dir / "baseline-materialization-report.json"
     baseline_candidate_dir = config.model_id
@@ -6628,6 +6676,7 @@ def _run_baseline_evaluation(
         metrics.update(_run_parallel_baseline_workers(config, baseline_materialization_report, metrics))
         _write_baseline_report(baseline_dir, metrics, config=config)
         _log_baseline_to_mlflow(config, metrics)
+        _raise_for_failed_baseline_metrics(metrics)
         return metrics
 
     try:
@@ -6648,8 +6697,10 @@ def _run_baseline_evaluation(
         if tinybench_report.failure_modes:
             raise RuntimeError(";".join(tinybench_report.failure_modes))
         metrics.update(_prefix_metrics(tinybench_report.mlflow_metrics(), "baseline."))
-    except Exception:
+    except Exception as exc:
         metrics["baseline.tinybenchmarks.failed"] = 1.0
+        metrics["baseline.failure_stage"] = 2.0
+        metrics["baseline.failure_reason_hash"] = float(_stable_int_hash(str(exc), modulo=1000000))
     try:
         benchmark_report = benchmark_qwen_candidates(
             QwenCandidateBenchmarkConfig(
@@ -6660,6 +6711,7 @@ def _run_baseline_evaluation(
                 benchmark_iterations=config.benchmark_iterations,
                 max_new_tokens=config.benchmark_max_new_tokens,
                 prompts=config.benchmark_prompts,
+                prompt_batch_size=config.benchmark_prompt_batch_size,
                 torch_dtype=config.benchmark_torch_dtype,
                 local_files_only=config.local_files_only,
                 mlflow_tracking_uri=config.mlflow_tracking_uri,
@@ -6686,14 +6738,41 @@ def _run_baseline_evaluation(
                 "baseline.benchmark_max_new_tokens": float(contract.get("max_new_tokens", 0.0) or 0.0),
                 "baseline.benchmark_iterations": float(contract.get("benchmark_iterations", 0.0) or 0.0),
                 "baseline.benchmark_warmup_iterations": float(contract.get("warmup_iterations", 0.0) or 0.0),
+                "baseline.benchmark_prompt_count": float(contract.get("prompt_count", 0.0) or 0.0),
+                "baseline.benchmark_prompt_batch_size": float(contract.get("prompt_batch_size", 0.0) or 0.0),
+                "baseline.benchmark_prompt_batch_count": float(contract.get("prompt_batch_count", 0.0) or 0.0),
+                "baseline.benchmark_max_prompt_tokens": float(contract.get("max_prompt_tokens", 0.0) or 0.0),
             }
         )
-    except Exception:
+    except Exception as exc:
         metrics["baseline.benchmark.failed"] = 1.0
+        metrics["baseline.failure_stage"] = 3.0
+        metrics["baseline.failure_reason_hash"] = float(_stable_int_hash(str(exc), modulo=1000000))
 
     _write_baseline_report(baseline_dir, metrics, config=config)
     _log_baseline_to_mlflow(config, metrics)
+    _raise_for_failed_baseline_metrics(metrics)
     return metrics
+
+
+def _raise_for_failed_baseline_metrics(metrics: Mapping[str, float]) -> None:
+    failed = [
+        name
+        for name in (
+            "baseline.quality.failed",
+            "baseline.tinybenchmarks.failed",
+            "baseline.benchmark.failed",
+            "baseline.parallel_worker_failed_count",
+        )
+        if float(metrics.get(name, 0.0) or 0.0) > 0.0
+    ]
+    if failed:
+        raise RuntimeError(f"baseline_evaluation_failed: {','.join(failed)}")
+
+
+def _stable_int_hash(value: str, *, modulo: int) -> int:
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+    return int(digest[:12], 16) % modulo
 
 
 def _save_baseline_artifact(config: QwenMultiObjectiveConfig, artifact_dir: Path) -> Path:
@@ -7066,6 +7145,7 @@ def _baseline_reuse_validation(
         "device": config.device,
         "max_new_tokens": config.benchmark_max_new_tokens,
         "benchmark_iterations": config.benchmark_iterations,
+        "prompt_batch_size": config.benchmark_prompt_batch_size,
         "requested_torch_dtype": config.benchmark_torch_dtype,
     }
     for field_name, expected_value in contract_expected.items():
@@ -7118,6 +7198,7 @@ def _baseline_reuse_expected_fields(config: QwenMultiObjectiveConfig) -> dict[st
             prompt_metadata.get("benchmark_prompt_hash", _heldout_prompt_hash(config.benchmark_prompts))
         ),
         "benchmark_prompt_count": int(prompt_metadata.get("benchmark_prompt_count", len(config.benchmark_prompts))),
+        "benchmark_prompt_batch_size": config.benchmark_prompt_batch_size,
         "tinybenchmarks_tasks": list(config.tinybenchmarks_tasks),
         "tinybenchmarks_limit": config.tinybenchmarks_limit,
         "tinybenchmarks_generation_max_tokens": config.tinybenchmarks_generation_max_tokens,
@@ -7165,6 +7246,10 @@ def _baseline_reuse_source_fields(
             "benchmark_prompt_count",
             benchmark_settings.get("benchmark_prompt_count"),
         ),
+        "benchmark_prompt_batch_size": run_parameters.get(
+            "benchmark_prompt_batch_size",
+            benchmark_settings.get("benchmark_prompt_batch_size"),
+        ),
         "tinybenchmarks_tasks": run_parameters.get("tinybenchmarks_tasks", benchmark_settings.get("tinybenchmarks_tasks")),
         "tinybenchmarks_limit": run_parameters.get("tinybenchmarks_limit", benchmark_settings.get("tinybenchmarks_limit")),
         "tinybenchmarks_generation_max_tokens": run_parameters.get(
@@ -7211,6 +7296,9 @@ def _baseline_reuse_mismatch_reason(field_name: str, current_value: object, sour
     elif "benchmark_prompt_count" in field_name:
         code = "benchmark_prompt_count_mismatch"
         why = "Baseline latency and throughput depend on the number of normalized benchmark prompts."
+    elif "benchmark_prompt_batch_size" in field_name or "prompt_batch_size" in field_name:
+        code = "benchmark_prompt_batch_size_mismatch"
+        why = "Baseline latency semantics change when Qwen generation benchmark prompt microbatch size changes."
     elif "tinybenchmarks_limit" in field_name:
         code = "tinybenchmarks_limit_mismatch"
         why = "Baseline quality can change when the tinyBenchmarks sample limit changes."
@@ -7293,6 +7381,7 @@ def _model_config_hash(model_id: str) -> str:
 BENCHMARK_EQUIVALENCE_FIELDS = (
     "prompt_hash",
     "prompt_count",
+    "prompt_batch_size",
     "max_new_tokens",
     "warmup_iterations",
     "benchmark_iterations",
@@ -7509,6 +7598,10 @@ def _deployment_benchmark_metrics(benchmark: object) -> dict[str, float]:
         "deployment.max_new_tokens": float(contract.get("max_new_tokens", 0.0) or 0.0),
         "deployment.benchmark_iterations": float(contract.get("benchmark_iterations", 0.0) or 0.0),
         "deployment.benchmark_warmup_iterations": float(contract.get("warmup_iterations", 0.0) or 0.0),
+        "deployment.prompt_count": float(contract.get("prompt_count", 0.0) or 0.0),
+        "deployment.prompt_batch_size": float(contract.get("prompt_batch_size", 0.0) or 0.0),
+        "deployment.prompt_batch_count": float(contract.get("prompt_batch_count", 0.0) or 0.0),
+        "deployment.max_prompt_tokens": float(contract.get("max_prompt_tokens", 0.0) or 0.0),
         "benchmark.latency_p50_seconds": float(getattr(benchmark, "latency_p50_seconds", 0.0)),
         "benchmark.latency_p95_seconds": float(getattr(benchmark, "latency_p95_seconds")),
         "benchmark.tokens_per_second": float(getattr(benchmark, "tokens_per_second", 0.0)),
@@ -7525,6 +7618,10 @@ def _deployment_benchmark_metrics(benchmark: object) -> dict[str, float]:
         "benchmark.max_new_tokens": float(contract.get("max_new_tokens", 0.0) or 0.0),
         "benchmark.iterations": float(contract.get("benchmark_iterations", 0.0) or 0.0),
         "benchmark.warmup_iterations": float(contract.get("warmup_iterations", 0.0) or 0.0),
+        "benchmark.prompt_count": float(contract.get("prompt_count", 0.0) or 0.0),
+        "benchmark.prompt_batch_size": float(contract.get("prompt_batch_size", 0.0) or 0.0),
+        "benchmark.prompt_batch_count": float(contract.get("prompt_batch_count", 0.0) or 0.0),
+        "benchmark.max_prompt_tokens": float(contract.get("max_prompt_tokens", 0.0) or 0.0),
     }
 
 
@@ -10690,8 +10787,20 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("SLM_QWEN_WIDTH_TARGETS", "self_attn,mlp"),
         help="Comma-separated width targets for the Qwen search space. Default: self_attn,mlp",
     )
-    parser.add_argument("--benchmark-iterations", type=int, default=3)
-    parser.add_argument("--benchmark-max-new-tokens", type=int, default=16)
+    parser.add_argument("--benchmark-iterations", type=int, default=int(os.environ.get("SLM_QWEN_BENCHMARK_ITERATIONS", "3")))
+    parser.add_argument("--benchmark-max-new-tokens", type=int, default=int(os.environ.get("SLM_QWEN_BENCHMARK_MAX_NEW_TOKENS", "16")))
+    parser.add_argument(
+        "--benchmark-prompt-batch-size",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_BENCHMARK_PROMPT_BATCH_SIZE", "1")),
+        help="Prompt microbatch size for Qwen generation latency benchmarks. Default: 1.",
+    )
+    parser.add_argument(
+        "--quality-proxy-batch-size",
+        type=int,
+        default=int(os.environ.get("SLM_QWEN_QUALITY_PROXY_BATCH_SIZE", "8")),
+        help="Prompt microbatch size for quality-proxy heldout loss. Default: 8.",
+    )
     parser.add_argument(
         "--search-benchmark-iterations",
         type=int,
@@ -11348,6 +11457,8 @@ def main(argv: list[str] | None = None) -> int:
             tinybenchmarks_generation_max_tokens=args.tinybenchmarks_generation_max_tokens,
             benchmark_iterations=args.benchmark_iterations,
             benchmark_max_new_tokens=args.benchmark_max_new_tokens,
+            benchmark_prompt_batch_size=args.benchmark_prompt_batch_size,
+            quality_proxy_batch_size=args.quality_proxy_batch_size,
             benchmark_torch_dtype=args.benchmark_torch_dtype,
             benchmark_isolation_mode=args.benchmark_isolation_mode,
             benchmark_isolation_interval_trials=args.benchmark_isolation_interval_trials,
@@ -12167,6 +12278,8 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "benchmark_prompt_file": str(report.run_parameters.get("benchmark_prompt_file", "")),
         "benchmark_prompt_count": str(report.run_parameters.get("benchmark_prompt_count", "")),
         "benchmark_prompt_hash": str(report.run_parameters.get("benchmark_prompt_hash", "")),
+        "benchmark_prompt_batch_size": str(report.run_parameters.get("benchmark_prompt_batch_size", "")),
+        "quality_proxy_batch_size": str(report.run_parameters.get("quality_proxy_batch_size", "")),
         "tinybenchmarks_split_datasets": _mlflow_param_value(
             report.run_parameters.get("tinybenchmarks_split_datasets", ())
         ),
@@ -12789,7 +12902,7 @@ def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict
                 "accuracy_proportion_of_baseline": accuracy_proportion,
                 "quality_validated": quality_validated,
                 "latency_p95_seconds": latency,
-                "latency_semantics": "generation_complete",
+                "latency_semantics": _trial_deployment_latency_semantics(trial),
                 "generation_max_tokens": _generation_max_tokens(report),
                 "generation_benchmark_iterations": _generation_benchmark_iterations(report),
                 "generation_benchmark_warmup_iterations": _generation_benchmark_warmup_iterations(report),
@@ -12801,7 +12914,7 @@ def _finalist_performance_summary(report: QwenMultiObjectiveReport) -> list[dict
                 "kd_loss_final": _optional_float(metrics.get("kd.loss_final")),
                 "width_materialization": _width_materialization_label(metrics),
                 "latency_claim_ready": _latency_claim_ready_label(metrics),
-                "latency_semantics": "generation_complete",
+                "latency_semantics": _trial_deployment_latency_semantics(trial),
                 "generation_max_tokens": _generation_max_tokens(report),
                 "generation_benchmark_iterations": _generation_benchmark_iterations(report),
                 "generation_benchmark_warmup_iterations": _generation_benchmark_warmup_iterations(report),
@@ -12873,7 +12986,7 @@ def _structural_materialization_validation_summary(report: QwenMultiObjectiveRep
                 "candidate_id": trial.candidate_id,
                 "width_materialization": _width_materialization_label(metrics),
                 "latency_claim_ready": _latency_claim_ready_label(metrics),
-                "latency_semantics": "generation_complete",
+                "latency_semantics": _trial_deployment_latency_semantics(trial),
                 "generation_max_tokens": _generation_max_tokens(report),
                 "generation_benchmark_iterations": _generation_benchmark_iterations(report),
                 "generation_benchmark_warmup_iterations": _generation_benchmark_warmup_iterations(report),
@@ -13664,6 +13777,8 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         ),
         "benchmark_prompt_count": int(prompt_metadata.get("benchmark_prompt_count", len(config.benchmark_prompts))),
         "benchmark_prompt_hash": str(prompt_metadata.get("benchmark_prompt_hash", _heldout_prompt_hash(config.benchmark_prompts))),
+        "benchmark_prompt_batch_size": config.benchmark_prompt_batch_size,
+        "quality_proxy_batch_size": config.quality_proxy_batch_size,
         "tinybenchmarks_split_datasets": list(prompt_metadata.get("tinybenchmarks_split_datasets", config.tinybenchmarks_split_datasets)),
         "tinybenchmarks_split_dataset_weights": dict(
             prompt_metadata.get("tinybenchmarks_split_dataset_weights", config.tinybenchmarks_split_dataset_weights)
@@ -13909,6 +14024,7 @@ def _generation_latency_rows(report: QwenMultiObjectiveReport) -> list[dict[str,
                     benchmark_iterations=baseline_iterations,
                     benchmark_warmup_iterations=baseline_warmup_iterations,
                     tokens_per_second=_optional_float(report.baseline_metrics.get("baseline.tokens_per_second")),
+                    latency_semantics=_benchmark_contract_latency_semantics(report.baseline_benchmark_contract),
                 )
             )
     for trial in report.trials:
@@ -13930,6 +14046,7 @@ def _generation_latency_rows(report: QwenMultiObjectiveReport) -> list[dict[str,
                         benchmark_warmup_iterations=search_warmup_iterations,
                         generated_tokens=_optional_int(trial.metrics.get("search.generated_tokens")),
                         tokens_per_second=_optional_float(trial.metrics.get("search.tokens_per_second")),
+                        latency_semantics=_trial_search_latency_semantics(trial),
                         trial=trial,
                     )
                 )
@@ -13955,6 +14072,7 @@ def _generation_latency_rows(report: QwenMultiObjectiveReport) -> list[dict[str,
                         tokens_per_second=_optional_float(
                             trial.metrics.get("deployment.tokens_per_second", trial.metrics.get("benchmark.tokens_per_second"))
                         ),
+                        latency_semantics=_benchmark_contract_latency_semantics(trial.benchmark_contract),
                         trial=trial,
                     )
                 )
@@ -13970,11 +14088,12 @@ def _generation_latency_row(
     benchmark_iterations: int | None,
     benchmark_warmup_iterations: int | None,
     tokens_per_second: float | None,
+    latency_semantics: str = "generation_complete",
     generated_tokens: int | None = None,
     trial: QwenMultiObjectiveTrialResult | None = None,
 ) -> dict[str, object]:
     return {
-        "latency_semantics": "generation_complete",
+        "latency_semantics": latency_semantics,
         "latency_source": latency_source,
         "quantile": quantile,
         "generation_latency_seconds": latency_seconds,
@@ -13988,6 +14107,40 @@ def _generation_latency_row(
         "finalist_candidate": bool(trial.finalist_candidate) if trial else False,
         "calibration_candidate": bool(trial and "deployment.latency_p95_seconds" in trial.metrics),
     }
+
+
+def _benchmark_contract_latency_semantics(contract: Mapping[str, object]) -> str:
+    return str(contract.get("latency_semantics", "") or "generation_complete")
+
+
+def _trial_search_latency_semantics(trial: QwenMultiObjectiveTrialResult) -> str:
+    if trial.search_latency_semantics:
+        return trial.search_latency_semantics
+    prompt_batch_size = _optional_int(trial.metrics.get("search.prompt_batch_size"))
+    if prompt_batch_size is not None:
+        return _latency_semantics_for_prompt_batch_size(prompt_batch_size)
+    return "generation_complete"
+
+
+def _trial_deployment_latency_semantics(trial: QwenMultiObjectiveTrialResult) -> str:
+    if (
+        _optional_float(trial.metrics.get("deployment.latency_p95_seconds")) is None
+        and _optional_float(trial.metrics.get("benchmark.latency_p95_seconds")) is None
+    ):
+        return _trial_search_latency_semantics(trial)
+    contract_semantics = str(trial.benchmark_contract.get("latency_semantics", "") or "")
+    if contract_semantics:
+        return contract_semantics
+    prompt_batch_size = _optional_int(
+        trial.metrics.get("deployment.prompt_batch_size", trial.metrics.get("benchmark.prompt_batch_size"))
+    )
+    if prompt_batch_size is not None:
+        return _latency_semantics_for_prompt_batch_size(prompt_batch_size)
+    return "generation_complete"
+
+
+def _latency_semantics_for_prompt_batch_size(prompt_batch_size: int) -> str:
+    return "per_prompt_generation_complete" if int(prompt_batch_size) <= 1 else "per_microbatch_generation_complete"
 
 
 def _generation_max_tokens(report: QwenMultiObjectiveReport) -> int | None:
@@ -14292,7 +14445,7 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     "kd_started_at": trial.metrics.get("kd.started_at", ""),
                     "kd_finished_at": trial.metrics.get("kd.finished_at", ""),
                     "kd_wall_clock_seconds": trial.metrics.get("kd.wall_clock_seconds", ""),
-                    "latency_semantics": "generation_complete",
+                    "latency_semantics": _trial_deployment_latency_semantics(trial),
                     "generation_max_tokens": _generation_max_tokens(report) or "",
                     "generation_benchmark_iterations": _generation_benchmark_iterations(report) or "",
                     "generation_benchmark_warmup_iterations": _csv_optional_value(
@@ -14406,7 +14559,7 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
             "kd_started_at": trial.metrics.get("kd.started_at"),
             "kd_finished_at": trial.metrics.get("kd.finished_at"),
             "kd_wall_clock_seconds": trial.metrics.get("kd.wall_clock_seconds"),
-            "latency_semantics": "generation_complete",
+            "latency_semantics": _trial_deployment_latency_semantics(trial),
             "generation_max_tokens": _generation_max_tokens(report),
             "generation_benchmark_iterations": _generation_benchmark_iterations(report),
             "generation_benchmark_warmup_iterations": _generation_benchmark_warmup_iterations(report),
@@ -15877,6 +16030,10 @@ def _markdown_report_summary(report: QwenMultiObjectiveReport) -> str:
         f"| benchmark torch dtype policy | {_format_report_value(report.run_parameters.get('benchmark_torch_dtype'))} |",
         f"| benchmark resolved torch dtype | {_format_report_value(baseline_contract.get('resolved_torch_dtype'))} |",
         f"| benchmark prompt hash | {_format_report_value(baseline_contract.get('prompt_hash'))} |",
+        f"| benchmark prompt batch size | {_format_report_value(report.run_parameters.get('benchmark_prompt_batch_size'))} |",
+        f"| benchmark prompt batch count | {_format_report_value(baseline_contract.get('prompt_batch_count'))} |",
+        f"| benchmark max prompt tokens | {_format_report_value(baseline_contract.get('max_prompt_tokens'))} |",
+        f"| quality proxy batch size | {_format_report_value(report.run_parameters.get('quality_proxy_batch_size'))} |",
         f"| heldout prompt count | {_format_report_value(report.run_parameters.get('heldout_prompt_count'))} |",
         f"| heldout prompt hash | {_format_report_value(report.run_parameters.get('heldout_prompt_hash'))} |",
         f"| save baseline artifact | {_format_report_value(report.run_parameters.get('save_baseline_artifact'))} |",
@@ -16401,6 +16558,10 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
         raise ValueError("benchmark_iterations must be positive")
     if config.benchmark_max_new_tokens <= 0:
         raise ValueError("benchmark_max_new_tokens must be positive")
+    if config.benchmark_prompt_batch_size <= 0:
+        raise ValueError("benchmark_prompt_batch_size must be positive")
+    if config.quality_proxy_batch_size <= 0:
+        raise ValueError("quality_proxy_batch_size must be positive")
     if config.max_loss_regression < 0.0:
         raise ValueError("max_loss_regression must be non-negative")
     if config.prompt_source not in PROMPT_SOURCES:
@@ -17211,6 +17372,13 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         quality_calibration_summary.get("calibration_health_status", "unknown") or "unknown"
     )
     layer_local_attention_status = str(layer_local_attention_summary.get("availability_status", "") or "unknown")
+    quality_proxy_microbatch_count = sum(
+        _optional_float(trial.metrics.get("quality.proxy_microbatch_count")) or 0.0 for trial in report.trials
+    )
+    quality_proxy_skipped_zero_token_microbatch_count = sum(
+        _optional_float(trial.metrics.get("quality.proxy_skipped_zero_token_microbatch_count")) or 0.0
+        for trial in report.trials
+    )
     lines = [
         "# HELP slm_qwen_optimizer_trials Total Qwen optimizer trials in the run.",
         "# TYPE slm_qwen_optimizer_trials gauge",
@@ -17414,6 +17582,17 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_quality_gate_rejections Qwen optimizer quality-gate rejections.",
         "# TYPE slm_qwen_optimizer_quality_gate_rejections gauge",
         f"slm_qwen_optimizer_quality_gate_rejections {summary_metrics['summary.quality_gate_rejection_count']}",
+        "# HELP slm_qwen_optimizer_quality_proxy_microbatches_total Quality-proxy microbatches evaluated across trials.",
+        "# TYPE slm_qwen_optimizer_quality_proxy_microbatches_total gauge",
+        f"slm_qwen_optimizer_quality_proxy_microbatches_total {quality_proxy_microbatch_count}",
+        "# HELP slm_qwen_optimizer_quality_proxy_skipped_zero_token_microbatches_total Quality-proxy microbatches skipped because shifted labels had zero valid tokens.",
+        "# TYPE slm_qwen_optimizer_quality_proxy_skipped_zero_token_microbatches_total gauge",
+        "slm_qwen_optimizer_quality_proxy_skipped_zero_token_microbatches_total "
+        f"{quality_proxy_skipped_zero_token_microbatch_count}",
+        "# HELP slm_qwen_optimizer_trial_quality_proxy_microbatches Quality-proxy microbatches evaluated for a trial.",
+        "# TYPE slm_qwen_optimizer_trial_quality_proxy_microbatches gauge",
+        "# HELP slm_qwen_optimizer_trial_quality_proxy_skipped_zero_token_microbatches Quality-proxy microbatches skipped for a trial because shifted labels had zero valid tokens.",
+        "# TYPE slm_qwen_optimizer_trial_quality_proxy_skipped_zero_token_microbatches gauge",
         "# HELP slm_qwen_optimizer_search_trial_throughput_per_minute Search trials evaluated per minute across active workers.",
         "# TYPE slm_qwen_optimizer_search_trial_throughput_per_minute gauge",
         f"slm_qwen_optimizer_search_trial_throughput_per_minute {summary_metrics['summary.search_trial_throughput_per_minute']}",
@@ -17749,8 +17928,10 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
             "" if row["benchmark_warmup_iterations"] is None else str(row["benchmark_warmup_iterations"])
         )
         generated_tokens = "" if row["generated_tokens"] is None else str(row["generated_tokens"])
+        latency_semantics = str(row.get("latency_semantics", "generation_complete") or "generation_complete")
         labels = (
             f'latency_source="{_prometheus_label_value(str(row["latency_source"]))}",'
+            f'latency_semantics="{_prometheus_label_value(latency_semantics)}",'
             f'quantile="{_prometheus_label_value(str(row["quantile"]))}",'
             f'max_tokens="{_prometheus_label_value(max_tokens)}",'
             f'benchmark_iterations="{_prometheus_label_value(iterations)}",'
@@ -17761,6 +17942,7 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         )
         context_labels = (
             f'latency_source="{_prometheus_label_value(str(row["latency_source"]))}",'
+            f'latency_semantics="{_prometheus_label_value(latency_semantics)}",'
             f'quantile="{_prometheus_label_value(str(row["quantile"]))}",'
             f'max_tokens="{_prometheus_label_value(max_tokens)}",'
             f'benchmark_iterations="{_prometheus_label_value(iterations)}",'
@@ -17818,6 +18000,10 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
                 f"{float(trial.metrics.get('benchmark.isolation.applied', 0.0))}",
                 f"slm_qwen_optimizer_trial_checkpoint_materialized{{{labels}}} "
                 f"{float(trial.metrics.get('checkpoint.materialized', 0.0))}",
+                f"slm_qwen_optimizer_trial_quality_proxy_microbatches{{{labels}}} "
+                f"{float(trial.metrics.get('quality.proxy_microbatch_count', 0.0))}",
+                f"slm_qwen_optimizer_trial_quality_proxy_skipped_zero_token_microbatches{{{labels}}} "
+                f"{float(trial.metrics.get('quality.proxy_skipped_zero_token_microbatch_count', 0.0))}",
             ]
         )
     return "\n".join(lines) + "\n"
