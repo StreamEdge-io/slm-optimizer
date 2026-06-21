@@ -56,6 +56,7 @@ from .qwen_quality_search import (
     _heldout_next_token_loss,
     _heldout_prompt_hash,
     _require_hf_runtime,
+    _resolve_device as _resolve_quality_device,
     run_qwen_quality_search,
 )
 from .qwen_prompt_splits import (
@@ -1911,7 +1912,8 @@ def _baseline_objective_quality_score_for_result(
     if result.materialization_policy == MATERIALIZATION_POLICY_PER_TRIAL:
         tinybench_skipped = _optional_float(metrics.get("tinybenchmarks.skipped")) == 1.0
         quality_source_proxy = _optional_float(metrics.get("objective.quality_source.search_proxy")) == 1.0
-        if tinybench_skipped and quality_source_proxy:
+        quality_source_materialized = _optional_float(metrics.get("objective.quality_source.materialized_heldout")) == 1.0
+        if tinybench_skipped and (quality_source_proxy or quality_source_materialized):
             return 1.0
     return _baseline_objective_quality_score(baseline_metrics)
 
@@ -2965,7 +2967,7 @@ def _materialized_heldout_quality_metrics(
     if not candidate_dir.exists():
         return {"quality.materialized.skipped_missing_candidate_dir": 1.0}
     torch, tokenizer_cls, model_cls = _require_hf_runtime()
-    device = config.device
+    device = _resolve_quality_device(torch, config.device)
     model_kwargs: dict[str, object] = {"trust_remote_code": True}
     if device.startswith("cuda"):
         dtype = _benchmark_torch_dtype(torch, config.benchmark_torch_dtype, device)
@@ -3063,8 +3065,17 @@ def _apply_materialized_quality_gate(
     return materialized_score, metrics
 
 
-def _per_trial_materialization_dir(config: QwenMultiObjectiveConfig, trial: QwenMultiObjectiveTrialResult) -> Path:
-    return config.output_dir / f"trial-{trial.trial_number:04d}" / "materialization"
+def _delete_per_trial_materialization_dir(
+    config: QwenMultiObjectiveConfig,
+    trial_number: int,
+    metrics: dict[str, float],
+) -> dict[str, float]:
+    materialization_dir = config.output_dir / f"trial-{trial_number:04d}" / "materialization"
+    metrics["materialization.retention.deleted"] = 0.0
+    if materialization_dir.exists():
+        shutil.rmtree(materialization_dir)
+        metrics["materialization.retention.deleted"] = 1.0
+    return metrics
 
 
 def _apply_per_trial_artifact_retention(
@@ -3076,8 +3087,14 @@ def _apply_per_trial_artifact_retention(
     retained: list[QwenMultiObjectiveTrialResult] = []
     for trial in ranked:
         metrics = dict(trial.metrics)
-        if trial.state != "COMPLETE" or not trial.materialized:
+        if not trial.materialized:
             retained.append(trial)
+            continue
+        if trial.state != "COMPLETE":
+            metrics = _delete_per_trial_materialization_dir(config, trial.trial_number, metrics)
+            metrics["materialization.retained_artifact"] = 0.0
+            metrics["materialization.retention.non_complete"] = 1.0
+            retained.append(replace(trial, metrics=metrics))
             continue
         should_retain = bool(trial.finalist_candidate or trial.pareto_finalist_retained)
         metrics.update(
@@ -3090,10 +3107,7 @@ def _apply_per_trial_artifact_retention(
             }
         )
         if not should_retain:
-            materialization_dir = _per_trial_materialization_dir(config, trial)
-            if materialization_dir.exists():
-                shutil.rmtree(materialization_dir)
-                metrics["materialization.retention.deleted"] = 1.0
+            metrics = _delete_per_trial_materialization_dir(config, trial.trial_number, metrics)
         retained.append(replace(trial, metrics=metrics))
     return tuple(retained)
 
@@ -3617,6 +3631,15 @@ def run_qwen_multi_objective_trial(
                 **_trial_failure_metrics(failure_details),
             }
         )
+        if (
+            config.materialization_policy == MATERIALIZATION_POLICY_PER_TRIAL
+            and artifact_uri is not None
+            and failure_details.get("category") == "quality_gate"
+            and str(failure_details.get("stage", "")).endswith("quality_gate")
+        ):
+            metrics = _delete_per_trial_materialization_dir(config, trial_number, metrics)
+            metrics["materialization.retained_artifact"] = 0.0
+            metrics["materialization.retention.quality_gate_reject"] = 1.0
         failure_score, metrics = _metrics_with_adaptive_reject_decision(
             metrics,
             0.0,
