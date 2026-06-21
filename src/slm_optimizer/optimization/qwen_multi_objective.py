@@ -129,6 +129,12 @@ DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCES = (
     DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE_SEARCH_PROXY,
     DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE_PLACEHOLDER,
 )
+PER_TRIAL_OPTIMIZER_LATENCY_SOURCE_SEARCH_PROXY = "search_proxy"
+PER_TRIAL_OPTIMIZER_LATENCY_SOURCE_MATERIALIZED_PROBE = "materialized_probe"
+PER_TRIAL_OPTIMIZER_LATENCY_SOURCES = (
+    PER_TRIAL_OPTIMIZER_LATENCY_SOURCE_SEARCH_PROXY,
+    PER_TRIAL_OPTIMIZER_LATENCY_SOURCE_MATERIALIZED_PROBE,
+)
 FINALIST_SELECTION_QUALITY_FIRST = "quality_first"
 FINALIST_SELECTION_LATENCY_FIRST = "latency_first"
 FINALIST_SELECTION_THROUGHPUT_FIRST = "throughput_first"
@@ -441,6 +447,10 @@ class QwenMultiObjectiveConfig:
     per_trial_deployment_benchmark_mode: str = PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DEFERRED
     per_trial_quality_gate_stage: str = ""
     deferred_benchmark_objective_latency_source: str = DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE_SEARCH_PROXY
+    per_trial_optimizer_latency_source: str = PER_TRIAL_OPTIMIZER_LATENCY_SOURCE_SEARCH_PROXY
+    materialized_probe_benchmark_iterations: int | None = None
+    materialized_probe_benchmark_warmup_iterations: int | None = None
+    materialized_probe_max_new_tokens: int | None = None
     kd_mode: str = KD_MODE_QWEN_TEACHER_STUDENT
     kd_epochs: int = 100
     kd_device_strategy: str = KD_DEVICE_STRATEGY_AUTO
@@ -724,6 +734,7 @@ class QwenMultiObjectiveReport:
     per_trial_deployment_benchmark_mode: str = PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DEFERRED
     per_trial_quality_gate_stage: str = PER_TRIAL_QUALITY_GATE_STAGE_MASKED_PROXY
     deferred_benchmark_objective_latency_source: str = DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE_SEARCH_PROXY
+    per_trial_optimizer_latency_source: str = PER_TRIAL_OPTIMIZER_LATENCY_SOURCE_SEARCH_PROXY
     objective_priority_mode: str = OBJECTIVE_PRIORITY_MODE_PARETO
     objective_quality_target_retention: float | None = None
     objective_quality_weight: float = 1.0
@@ -811,6 +822,7 @@ class QwenMultiObjectiveReport:
             "per_trial_deployment_benchmark_mode": self.per_trial_deployment_benchmark_mode,
             "per_trial_quality_gate_stage": self.per_trial_quality_gate_stage,
             "deferred_benchmark_objective_latency_source": self.deferred_benchmark_objective_latency_source,
+            "per_trial_optimizer_latency_source": self.per_trial_optimizer_latency_source,
             "finalist_top_k": self.finalist_top_k,
             "objective_priority_mode": self.objective_priority_mode,
             "objective_quality_target_retention": self.objective_quality_target_retention,
@@ -1095,6 +1107,7 @@ def run_qwen_multi_objective_optimization(
         per_trial_deployment_benchmark_mode=run_config.per_trial_deployment_benchmark_mode,
         per_trial_quality_gate_stage=_effective_per_trial_quality_gate_stage(run_config),
         deferred_benchmark_objective_latency_source=run_config.deferred_benchmark_objective_latency_source,
+        per_trial_optimizer_latency_source=run_config.per_trial_optimizer_latency_source,
         finalist_top_k=run_config.finalist_top_k,
         objective_priority_mode=run_config.objective_priority_mode,
         objective_quality_target_retention=run_config.objective_quality_target_retention,
@@ -1338,6 +1351,10 @@ def run_qwen_multi_objective_replay(
         materialization_policy=replay_config_effective.materialization_policy,
         per_trial_kd_enabled=replay_config_effective.per_trial_kd_enabled,
         per_trial_tinybenchmarks_enabled=replay_config_effective.per_trial_tinybenchmarks_enabled,
+        per_trial_deployment_benchmark_mode=replay_config_effective.per_trial_deployment_benchmark_mode,
+        per_trial_quality_gate_stage=_effective_per_trial_quality_gate_stage(replay_config_effective),
+        deferred_benchmark_objective_latency_source=replay_config_effective.deferred_benchmark_objective_latency_source,
+        per_trial_optimizer_latency_source=replay_config_effective.per_trial_optimizer_latency_source,
         objective_priority_mode=replay_config_effective.objective_priority_mode,
         objective_quality_target_retention=replay_config_effective.objective_quality_target_retention,
         objective_quality_weight=replay_config_effective.objective_quality_weight,
@@ -2748,6 +2765,30 @@ def _effective_search_benchmark_max_new_tokens(config: QwenMultiObjectiveConfig)
     return int(config.search_benchmark_max_new_tokens or config.benchmark_max_new_tokens)
 
 
+def _effective_materialized_probe_benchmark_iterations(config: QwenMultiObjectiveConfig) -> int:
+    return int(config.materialized_probe_benchmark_iterations or _effective_search_benchmark_iterations(config))
+
+
+def _effective_materialized_probe_benchmark_warmup_iterations(config: QwenMultiObjectiveConfig) -> int:
+    if config.materialized_probe_benchmark_warmup_iterations is not None:
+        return int(config.materialized_probe_benchmark_warmup_iterations)
+    return _effective_search_benchmark_warmup_iterations(config)
+
+
+def _effective_materialized_probe_max_new_tokens(config: QwenMultiObjectiveConfig) -> int:
+    return int(config.materialized_probe_max_new_tokens or _effective_search_benchmark_max_new_tokens(config))
+
+
+def _materialized_probe_config(config: QwenMultiObjectiveConfig) -> QwenMultiObjectiveConfig:
+    return replace(
+        config,
+        benchmark_iterations=_effective_materialized_probe_benchmark_iterations(config),
+        benchmark_max_new_tokens=_effective_materialized_probe_max_new_tokens(config),
+        benchmark_data_sharding_mode=BENCHMARK_DATA_SHARDING_REPLICATE,
+        benchmark_max_parallelism=1,
+    )
+
+
 def _with_resident_width_pruning_group_map(
     config: QwenMultiObjectiveConfig,
     evaluator: QwenResidentQualityEvaluator,
@@ -3156,6 +3197,7 @@ def run_qwen_multi_objective_trial(
     quality_dir = trial_root / "quality"
     materialization_dir = trial_root / "materialization"
     tinybench_dir = trial_root / "tinybenchmarks"
+    materialized_probe_dir = trial_root / "materialized-probe"
     benchmark_dir = trial_root / "benchmark"
     failure_modes: list[str] = []
     artifact_uri: str | None = None
@@ -3350,6 +3392,7 @@ def run_qwen_multi_objective_trial(
         artifact_uri = candidate_manifest.artifact_uri
         kd_loss_curve: tuple[float, ...] = ()
         materialized_quality_score: float | None = None
+        materialized_probe_latency: float | None = None
         metrics.update(
             {
                 "per_trial.kd.enabled": 1.0 if config.per_trial_kd_enabled else 0.0,
@@ -3376,6 +3419,15 @@ def run_qwen_multi_objective_trial(
                 "per_trial.deployment_benchmark.mode.disabled": 1.0
                 if config.per_trial_deployment_benchmark_mode == PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DISABLED
                 else 0.0,
+                "per_trial.optimizer_latency_source.search_proxy": 1.0
+                if config.per_trial_optimizer_latency_source == PER_TRIAL_OPTIMIZER_LATENCY_SOURCE_SEARCH_PROXY
+                else 0.0,
+                "per_trial.optimizer_latency_source.materialized_probe": 1.0
+                if config.per_trial_optimizer_latency_source == PER_TRIAL_OPTIMIZER_LATENCY_SOURCE_MATERIALIZED_PROBE
+                else 0.0,
+                "per_trial.materialized_probe.ran": 0.0,
+                "per_trial.materialized_probe.completed": 0.0,
+                "per_trial.materialized_probe.failed": 0.0,
             }
         )
         pre_benchmark_result = QwenMultiObjectiveTrialResult(
@@ -3477,6 +3529,33 @@ def run_qwen_multi_objective_trial(
                 }
             )
 
+        if (
+            config.per_trial_deployment_benchmark_mode == PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DEFERRED
+            and config.per_trial_optimizer_latency_source == PER_TRIAL_OPTIMIZER_LATENCY_SOURCE_MATERIALIZED_PROBE
+        ):
+            failure_stage = "materialized_latency_probe"
+            metrics["per_trial.materialized_probe.ran"] = 1.0
+            metrics["per_trial.materialized_probe.failed"] = 1.0
+            probe_config = _materialized_probe_config(config)
+            probe_benchmark = _benchmark_materialization_report(
+                probe_config,
+                run_id=f"{config.run_id}-{candidate_id}-materialized-probe",
+                materialization_report_path=materialization_dir / "qwen-candidate-materialization-report.json",
+                output_dir=materialized_probe_dir,
+                warmup_iterations=_effective_materialized_probe_benchmark_warmup_iterations(config),
+            )
+            materialized_probe_latency = float(probe_benchmark.latency_p95_seconds)
+            metrics.update(_materialized_probe_benchmark_metrics(probe_benchmark))
+            metrics.update(
+                {
+                    "per_trial.materialized_probe.completed": 1.0,
+                    "per_trial.materialized_probe.failed": 0.0,
+                    "objective.latency_source.materialized_probe": 1.0,
+                    "objective.latency_source.search_masked": 0.0,
+                    "objective.latency_source.deployment": 0.0,
+                }
+            )
+
         if config.per_trial_deployment_benchmark_mode != PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_INLINE:
             metrics.update(_candidate_materialization_metrics(candidate_manifest))
             metrics.update(
@@ -3488,19 +3567,28 @@ def run_qwen_multi_objective_trial(
                 }
             )
             if config.per_trial_deployment_benchmark_mode == PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DEFERRED:
-                deferred_latency = _deferred_per_trial_objective_latency(config, search_latency)
+                deferred_latency = (
+                    materialized_probe_latency
+                    if materialized_probe_latency is not None
+                    else _deferred_per_trial_objective_latency(config, search_latency)
+                )
                 metrics.update(
                     {
                         "per_trial.deployment_benchmark.deferred": 1.0,
                         "per_trial.deployment_benchmark.skipped": 1.0,
                         "objective.latency_p95_seconds": deferred_latency,
                         "objective.latency_source.search_masked": 1.0
-                        if config.deferred_benchmark_objective_latency_source
+                        if materialized_probe_latency is None
+                        and config.deferred_benchmark_objective_latency_source
                         == DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE_SEARCH_PROXY
                         else 0.0,
                         "objective.latency_source.placeholder": 1.0
-                        if config.deferred_benchmark_objective_latency_source
+                        if materialized_probe_latency is None
+                        and config.deferred_benchmark_objective_latency_source
                         == DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE_PLACEHOLDER
+                        else 0.0,
+                        "objective.latency_source.materialized_probe": 1.0
+                        if materialized_probe_latency is not None
                         else 0.0,
                         "objective.latency_source.deployment": 0.0,
                     }
@@ -3512,6 +3600,7 @@ def run_qwen_multi_objective_trial(
                         "per_trial.deployment_benchmark.skipped_disabled": 1.0,
                         "objective.latency_p95_seconds": search_latency,
                         "objective.latency_source.search_masked": 1.0,
+                        "objective.latency_source.materialized_probe": 0.0,
                         "objective.latency_source.deployment": 0.0,
                     }
                 )
@@ -3580,6 +3669,7 @@ def run_qwen_multi_objective_trial(
                 "objective.benchmark_score": benchmark_score,
                 "objective.latency_p95_seconds": benchmark.latency_p95_seconds,
                 "objective.latency_source.search_masked": 0.0,
+                "objective.latency_source.materialized_probe": 0.0,
                 "objective.latency_source.deployment": 1.0,
                 "quality.loss_regression": inline_quality_loss_regression,
                 "materialization.skipped_per_trial": 0.0,
@@ -3645,6 +3735,7 @@ def run_qwen_multi_objective_trial(
             {
                 "objective.benchmark_score": 0.0,
                 "objective.latency_p95_seconds": FAILED_TRIAL_LATENCY_P95_SECONDS,
+                "objective.latency_source.materialized_probe": 0.0,
                 **_trial_failure_metrics(failure_details),
             }
         )
@@ -4338,6 +4429,7 @@ def _benchmark_materialization_report(
     run_id: str,
     materialization_report_path: Path,
     output_dir: Path,
+    warmup_iterations: int | None = None,
 ) -> object:
     if _effective_benchmark_shard_parallelism(config) <= 1:
         report = benchmark_qwen_candidates(
@@ -4348,6 +4440,11 @@ def _benchmark_materialization_report(
                 device=config.device,
                 prompts=config.benchmark_prompts,
                 benchmark_iterations=config.benchmark_iterations,
+                warmup_iterations=(
+                    QwenCandidateBenchmarkConfig.__dataclass_fields__["warmup_iterations"].default
+                    if warmup_iterations is None
+                    else warmup_iterations
+                ),
                 max_new_tokens=config.benchmark_max_new_tokens,
                 prompt_batch_size=config.benchmark_prompt_batch_size,
                 torch_dtype=config.benchmark_torch_dtype,
@@ -6371,6 +6468,7 @@ def _benchmark_deferred_per_trial_candidate(
                 "objective.latency_p95_seconds": benchmark.latency_p95_seconds,
                 "objective.latency_source.search_masked": 0.0,
                 "objective.latency_source.placeholder": 0.0,
+                "objective.latency_source.materialized_probe": 0.0,
                 "objective.latency_source.deployment": 1.0,
                 "materialization.skipped_per_trial": 0.0,
                 "materialization.retained_artifact": 1.0,
@@ -8232,6 +8330,31 @@ def _deployment_benchmark_metrics(benchmark: object) -> dict[str, float]:
         if contract.get("benchmark_data_sharding_mode") == BENCHMARK_DATA_SHARDING_SPLIT
         else 0.0,
         "benchmark.shard_count": float(contract.get("shard_count", 1.0) or 1.0),
+    }
+
+
+def _materialized_probe_benchmark_metrics(benchmark: object) -> dict[str, float]:
+    contract = dict(getattr(benchmark, "benchmark_contract", {}) or {})
+    return {
+        "materialized_probe.latency_p50_seconds": float(getattr(benchmark, "latency_p50_seconds", 0.0)),
+        "materialized_probe.latency_p95_seconds": float(getattr(benchmark, "latency_p95_seconds")),
+        "materialized_probe.tokens_per_second": float(getattr(benchmark, "tokens_per_second", 0.0)),
+        "materialized_probe.generated_tokens": float(getattr(benchmark, "generated_tokens", 0.0)),
+        "materialized_probe.gpu_memory_allocated_mb": float(getattr(benchmark, "gpu_memory_allocated_mb", 0.0)),
+        "materialized_probe.gpu_memory_peak_mb": float(getattr(benchmark, "gpu_memory_peak_mb", 0.0)),
+        "materialized_probe.gpu_memory_model_loaded_mb": float(
+            getattr(benchmark, "gpu_memory_model_loaded_mb", 0.0)
+        ),
+        "materialized_probe.gpu_memory_generation_peak_delta_mb": float(
+            getattr(benchmark, "gpu_memory_generation_peak_delta_mb", 0.0)
+        ),
+        "materialized_probe.max_new_tokens": float(contract.get("max_new_tokens", 0.0) or 0.0),
+        "materialized_probe.benchmark_iterations": float(contract.get("benchmark_iterations", 0.0) or 0.0),
+        "materialized_probe.benchmark_warmup_iterations": float(contract.get("warmup_iterations", 0.0) or 0.0),
+        "materialized_probe.prompt_count": float(contract.get("prompt_count", 0.0) or 0.0),
+        "materialized_probe.prompt_batch_size": float(contract.get("prompt_batch_size", 0.0) or 0.0),
+        "materialized_probe.prompt_batch_count": float(contract.get("prompt_batch_count", 0.0) or 0.0),
+        "materialized_probe.max_prompt_tokens": float(contract.get("max_prompt_tokens", 0.0) or 0.0),
     }
 
 
@@ -11975,6 +12098,33 @@ def main(argv: list[str] | None = None) -> int:
         help="Objective latency source while per-trial deployment benchmarks are deferred. Default: search_proxy.",
     )
     parser.add_argument(
+        "--per-trial-optimizer-latency-source",
+        choices=PER_TRIAL_OPTIMIZER_LATENCY_SOURCES,
+        default=os.environ.get(
+            "SLM_QWEN_PER_TRIAL_OPTIMIZER_LATENCY_SOURCE",
+            PER_TRIAL_OPTIMIZER_LATENCY_SOURCE_SEARCH_PROXY,
+        ),
+        help="Latency source returned to Optuna for per-trial deferred candidates. Default: search_proxy.",
+    )
+    parser.add_argument(
+        "--materialized-probe-benchmark-iterations",
+        type=int,
+        default=_parse_optional_int_env("SLM_QWEN_MATERIALIZED_PROBE_BENCHMARK_ITERATIONS", default=None),
+        help="Materialized latency-probe iterations. Default: effective search benchmark iterations.",
+    )
+    parser.add_argument(
+        "--materialized-probe-benchmark-warmup-iterations",
+        type=int,
+        default=_parse_optional_int_env("SLM_QWEN_MATERIALIZED_PROBE_BENCHMARK_WARMUP_ITERATIONS", default=None),
+        help="Materialized latency-probe warmup iterations. Default: effective search benchmark warmup iterations.",
+    )
+    parser.add_argument(
+        "--materialized-probe-max-new-tokens",
+        type=int,
+        default=_parse_optional_int_env("SLM_QWEN_MATERIALIZED_PROBE_MAX_NEW_TOKENS", default=None),
+        help="Materialized latency-probe max_new_tokens. Default: effective search benchmark max_new_tokens.",
+    )
+    parser.add_argument(
         "--kd-mode",
         choices=KD_MODES,
         default=os.environ.get("SLM_QWEN_KD_MODE", KD_MODE_QWEN_TEACHER_STUDENT),
@@ -12136,6 +12286,10 @@ def main(argv: list[str] | None = None) -> int:
             per_trial_deployment_benchmark_mode=args.per_trial_deployment_benchmark_mode,
             per_trial_quality_gate_stage=args.per_trial_quality_gate_stage,
             deferred_benchmark_objective_latency_source=args.deferred_benchmark_objective_latency_source,
+            per_trial_optimizer_latency_source=args.per_trial_optimizer_latency_source,
+            materialized_probe_benchmark_iterations=args.materialized_probe_benchmark_iterations,
+            materialized_probe_benchmark_warmup_iterations=args.materialized_probe_benchmark_warmup_iterations,
+            materialized_probe_max_new_tokens=args.materialized_probe_max_new_tokens,
             kd_mode=args.kd_mode,
             kd_epochs=args.kd_epochs,
             kd_device_strategy=args.kd_device_strategy,
@@ -12944,6 +13098,14 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "per_trial_deployment_benchmark_mode": report.per_trial_deployment_benchmark_mode,
         "per_trial_quality_gate_stage": report.per_trial_quality_gate_stage,
         "deferred_benchmark_objective_latency_source": report.deferred_benchmark_objective_latency_source,
+        "per_trial_optimizer_latency_source": report.per_trial_optimizer_latency_source,
+        "materialized_probe_benchmark_iterations": str(
+            report.run_parameters.get("materialized_probe_benchmark_iterations", "")
+        ),
+        "materialized_probe_benchmark_warmup_iterations": str(
+            report.run_parameters.get("materialized_probe_benchmark_warmup_iterations", "")
+        ),
+        "materialized_probe_max_new_tokens": str(report.run_parameters.get("materialized_probe_max_new_tokens", "")),
         "max_loss_regression": str(report.run_parameters.get("max_loss_regression", "")),
         "heldout_prompt_count": str(report.run_parameters.get("heldout_prompt_count", "")),
         "heldout_prompt_hash": str(report.run_parameters.get("heldout_prompt_hash", "")),
@@ -13231,6 +13393,18 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
         ),
         "summary.per_trial_deployment_benchmark_skipped_count": float(
             sum(1 for trial in report.trials if trial.metrics.get("per_trial.deployment_benchmark.skipped") == 1.0)
+        ),
+        "summary.per_trial_optimizer_latency_source_materialized_probe": 1.0
+        if report.per_trial_optimizer_latency_source == PER_TRIAL_OPTIMIZER_LATENCY_SOURCE_MATERIALIZED_PROBE
+        else 0.0,
+        "summary.per_trial_materialized_probe_ran_count": float(
+            sum(1 for trial in report.trials if trial.metrics.get("per_trial.materialized_probe.ran") == 1.0)
+        ),
+        "summary.per_trial_materialized_probe_completed_count": float(
+            sum(1 for trial in report.trials if trial.metrics.get("per_trial.materialized_probe.completed") == 1.0)
+        ),
+        "summary.per_trial_materialized_probe_failed_count": float(
+            sum(1 for trial in report.trials if trial.metrics.get("per_trial.materialized_probe.failed") == 1.0)
         ),
         "summary.per_trial_quality_gate_stage_masked_proxy": 1.0
         if report.per_trial_quality_gate_stage == PER_TRIAL_QUALITY_GATE_STAGE_MASKED_PROXY
@@ -14536,6 +14710,12 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "per_trial_deployment_benchmark_mode": config.per_trial_deployment_benchmark_mode,
         "per_trial_quality_gate_stage": _effective_per_trial_quality_gate_stage(config),
         "deferred_benchmark_objective_latency_source": config.deferred_benchmark_objective_latency_source,
+        "per_trial_optimizer_latency_source": config.per_trial_optimizer_latency_source,
+        "materialized_probe_benchmark_iterations": _effective_materialized_probe_benchmark_iterations(config),
+        "materialized_probe_benchmark_warmup_iterations": _effective_materialized_probe_benchmark_warmup_iterations(
+            config
+        ),
+        "materialized_probe_max_new_tokens": _effective_materialized_probe_max_new_tokens(config),
         "width_materialization_policy": config.width_materialization_policy,
         "width_group_search_mode": config.search_space.width_group_search_mode,
         "width_recipe_bundle_catalog_summary": _width_recipe_bundle_catalog_summary(config.search_space),
@@ -14770,6 +14950,31 @@ def _generation_latency_rows(report: QwenMultiObjectiveReport) -> list[dict[str,
                         trial=trial,
                     )
                 )
+        probe_iterations = _optional_int(trial.metrics.get("materialized_probe.benchmark_iterations"))
+        probe_warmup_iterations = _optional_int(trial.metrics.get("materialized_probe.benchmark_warmup_iterations"))
+        probe_max_tokens = _optional_int(trial.metrics.get("materialized_probe.max_new_tokens"))
+        for quantile, metric_key in (
+            ("0.50", "materialized_probe.latency_p50_seconds"),
+            ("0.95", "materialized_probe.latency_p95_seconds"),
+        ):
+            latency = _optional_float(trial.metrics.get(metric_key))
+            if latency is not None:
+                rows.append(
+                    _generation_latency_row(
+                        latency_source="materialized_probe",
+                        quantile=quantile,
+                        latency_seconds=latency,
+                        max_tokens=probe_max_tokens or search_max_tokens,
+                        benchmark_iterations=probe_iterations or default_search_iterations,
+                        benchmark_warmup_iterations=probe_warmup_iterations or default_search_warmup_iterations,
+                        generated_tokens=_optional_int(trial.metrics.get("materialized_probe.generated_tokens")),
+                        tokens_per_second=_optional_float(trial.metrics.get("materialized_probe.tokens_per_second")),
+                        latency_semantics=_latency_semantics_for_prompt_batch_size(
+                            int(trial.metrics.get("materialized_probe.prompt_batch_size", 1.0) or 1)
+                        ),
+                        trial=trial,
+                    )
+                )
         deployment_iterations = _optional_int(trial.metrics.get("benchmark.iterations")) or default_iterations
         deployment_warmup_iterations = _first_optional_int(
             trial.metrics.get("benchmark.warmup_iterations"),
@@ -15000,6 +15205,10 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "per_trial_deployment_benchmark_completed",
                 "per_trial_deployment_benchmark_failed",
                 "per_trial_deployment_benchmark_skipped",
+                "per_trial_optimizer_latency_source",
+                "per_trial_materialized_probe_ran",
+                "per_trial_materialized_probe_completed",
+                "per_trial_materialized_probe_failed",
                 "finalist_candidate",
                 "benchmark_gpu_device",
                 "benchmark_started_at",
@@ -15059,6 +15268,12 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                 "deployment_generation_benchmark_iterations",
                 "deployment_generation_benchmark_warmup_iterations",
                 "search_latency_p95_seconds",
+                "materialized_probe_latency_p50_seconds",
+                "materialized_probe_latency_p95_seconds",
+                "materialized_probe_tokens_per_second",
+                "materialized_probe_generation_max_tokens",
+                "materialized_probe_generation_benchmark_iterations",
+                "materialized_probe_generation_benchmark_warmup_iterations",
                 "deployment_latency_p50_seconds",
                 "deployment_latency_p95_seconds",
                 "deployment_tokens_per_second",
@@ -15112,6 +15327,14 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                     ),
                     "per_trial_deployment_benchmark_skipped": trial.metrics.get(
                         "per_trial.deployment_benchmark.skipped", ""
+                    ),
+                    "per_trial_optimizer_latency_source": report.per_trial_optimizer_latency_source,
+                    "per_trial_materialized_probe_ran": trial.metrics.get("per_trial.materialized_probe.ran", ""),
+                    "per_trial_materialized_probe_completed": trial.metrics.get(
+                        "per_trial.materialized_probe.completed", ""
+                    ),
+                    "per_trial_materialized_probe_failed": trial.metrics.get(
+                        "per_trial.materialized_probe.failed", ""
                     ),
                     "finalist_candidate": trial.finalist_candidate,
                     "benchmark_gpu_device": trial.benchmark_gpu_device or "",
@@ -15182,6 +15405,24 @@ def _write_reports(output_dir: Path, report: QwenMultiObjectiveReport, pareto_fr
                         _generation_benchmark_warmup_iterations(report)
                     ),
                     "search_latency_p95_seconds": trial.metrics.get("search.latency_p95_seconds", ""),
+                    "materialized_probe_latency_p50_seconds": trial.metrics.get(
+                        "materialized_probe.latency_p50_seconds", ""
+                    ),
+                    "materialized_probe_latency_p95_seconds": trial.metrics.get(
+                        "materialized_probe.latency_p95_seconds", ""
+                    ),
+                    "materialized_probe_tokens_per_second": trial.metrics.get(
+                        "materialized_probe.tokens_per_second", ""
+                    ),
+                    "materialized_probe_generation_max_tokens": trial.metrics.get(
+                        "materialized_probe.max_new_tokens", ""
+                    ),
+                    "materialized_probe_generation_benchmark_iterations": trial.metrics.get(
+                        "materialized_probe.benchmark_iterations", ""
+                    ),
+                    "materialized_probe_generation_benchmark_warmup_iterations": trial.metrics.get(
+                        "materialized_probe.benchmark_warmup_iterations", ""
+                    ),
                     "deployment_latency_p50_seconds": trial.metrics.get("deployment.latency_p50_seconds", ""),
                     "deployment_latency_p95_seconds": trial.metrics.get("deployment.latency_p95_seconds", ""),
                     "deployment_tokens_per_second": trial.metrics.get("deployment.tokens_per_second", ""),
@@ -17485,6 +17726,20 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
             "deferred_benchmark_objective_latency_source must be one of "
             f"{', '.join(DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCES)}"
         )
+    if config.per_trial_optimizer_latency_source not in PER_TRIAL_OPTIMIZER_LATENCY_SOURCES:
+        raise ValueError(
+            "per_trial_optimizer_latency_source must be one of "
+            f"{', '.join(PER_TRIAL_OPTIMIZER_LATENCY_SOURCES)}"
+        )
+    if config.materialized_probe_benchmark_iterations is not None and config.materialized_probe_benchmark_iterations <= 0:
+        raise ValueError("materialized_probe_benchmark_iterations must be positive")
+    if (
+        config.materialized_probe_benchmark_warmup_iterations is not None
+        and config.materialized_probe_benchmark_warmup_iterations < 0
+    ):
+        raise ValueError("materialized_probe_benchmark_warmup_iterations must be non-negative")
+    if config.materialized_probe_max_new_tokens is not None and config.materialized_probe_max_new_tokens <= 0:
+        raise ValueError("materialized_probe_max_new_tokens must be positive")
     if config.kd_mode not in KD_MODES:
         raise ValueError(f"kd_mode must be one of {', '.join(KD_MODES)}")
     if config.kd_epochs <= 0:
@@ -18375,6 +18630,22 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# HELP slm_qwen_optimizer_search_latency_skipped_total Search candidates whose latency benchmark was intentionally skipped.",
         "# TYPE slm_qwen_optimizer_search_latency_skipped_total gauge",
         f"slm_qwen_optimizer_search_latency_skipped_total {summary_metrics['summary.search_latency_skipped_count']}",
+        "# HELP slm_qwen_optimizer_per_trial_optimizer_latency_source Configured latency source used for per-trial deferred optimizer feedback.",
+        "# TYPE slm_qwen_optimizer_per_trial_optimizer_latency_source gauge",
+        "slm_qwen_optimizer_per_trial_optimizer_latency_source"
+        f'{{source="{_prometheus_label_value(report.per_trial_optimizer_latency_source)}"}} 1.0',
+        "# HELP slm_qwen_optimizer_per_trial_materialized_probe_ran Materialized latency probes started during per-trial search.",
+        "# TYPE slm_qwen_optimizer_per_trial_materialized_probe_ran gauge",
+        "slm_qwen_optimizer_per_trial_materialized_probe_ran "
+        f"{summary_metrics['summary.per_trial_materialized_probe_ran_count']}",
+        "# HELP slm_qwen_optimizer_per_trial_materialized_probe_completed Materialized latency probes completed during per-trial search.",
+        "# TYPE slm_qwen_optimizer_per_trial_materialized_probe_completed gauge",
+        "slm_qwen_optimizer_per_trial_materialized_probe_completed "
+        f"{summary_metrics['summary.per_trial_materialized_probe_completed_count']}",
+        "# HELP slm_qwen_optimizer_per_trial_materialized_probe_failed Materialized latency probes failed during per-trial search.",
+        "# TYPE slm_qwen_optimizer_per_trial_materialized_probe_failed gauge",
+        "slm_qwen_optimizer_per_trial_materialized_probe_failed "
+        f"{summary_metrics['summary.per_trial_materialized_probe_failed_count']}",
         "# HELP slm_qwen_optimizer_search_active_workers Search workers that processed at least one timed trial.",
         "# TYPE slm_qwen_optimizer_search_active_workers gauge",
         f"slm_qwen_optimizer_search_active_workers {summary_metrics['summary.search_active_worker_count']}",

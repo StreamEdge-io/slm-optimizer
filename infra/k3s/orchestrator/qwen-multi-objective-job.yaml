@@ -76,6 +76,10 @@ spec:
               per_trial_stage_args+=(
                 --per-trial-deployment-benchmark-mode "$SLM_QWEN_PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE"
                 --deferred-benchmark-objective-latency-source "$SLM_QWEN_DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE"
+                --per-trial-optimizer-latency-source "$SLM_QWEN_PER_TRIAL_OPTIMIZER_LATENCY_SOURCE"
+                --materialized-probe-benchmark-iterations "$SLM_QWEN_MATERIALIZED_PROBE_BENCHMARK_ITERATIONS"
+                --materialized-probe-benchmark-warmup-iterations "$SLM_QWEN_MATERIALIZED_PROBE_BENCHMARK_WARMUP_ITERATIONS"
+                --materialized-probe-max-new-tokens "$SLM_QWEN_MATERIALIZED_PROBE_MAX_NEW_TOKENS"
               )
               if [[ -n "${SLM_QWEN_PER_TRIAL_QUALITY_GATE_STAGE:-}" ]]; then
                 per_trial_stage_args+=(--per-trial-quality-gate-stage "$SLM_QWEN_PER_TRIAL_QUALITY_GATE_STAGE")
@@ -498,6 +502,14 @@ spec:
               value: "__PER_TRIAL_QUALITY_GATE_STAGE__"
             - name: SLM_QWEN_DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE
               value: "__DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE__"
+            - name: SLM_QWEN_PER_TRIAL_OPTIMIZER_LATENCY_SOURCE
+              value: "__PER_TRIAL_OPTIMIZER_LATENCY_SOURCE__"
+            - name: SLM_QWEN_MATERIALIZED_PROBE_BENCHMARK_ITERATIONS
+              value: "__MATERIALIZED_PROBE_BENCHMARK_ITERATIONS__"
+            - name: SLM_QWEN_MATERIALIZED_PROBE_BENCHMARK_WARMUP_ITERATIONS
+              value: "__MATERIALIZED_PROBE_BENCHMARK_WARMUP_ITERATIONS__"
+            - name: SLM_QWEN_MATERIALIZED_PROBE_MAX_NEW_TOKENS
+              value: "__MATERIALIZED_PROBE_MAX_NEW_TOKENS__"
             - name: SLM_QWEN_MAX_LOSS_REGRESSION
               value: "__MAX_LOSS_REGRESSION__"
             - name: SLM_QWEN_HELDOUT_PROMPT_FILE

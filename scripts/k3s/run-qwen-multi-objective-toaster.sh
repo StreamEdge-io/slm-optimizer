@@ -28,6 +28,10 @@ baseline_reuse_mismatch_policy="${SLM_QWEN_BASELINE_REUSE_MISMATCH_POLICY:-fail}
 search_benchmark_iterations="${SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS:-$benchmark_iterations}"
 search_benchmark_warmup_iterations="${SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS:-1}"
 search_benchmark_tokens="${SLM_QWEN_SEARCH_BENCHMARK_MAX_NEW_TOKENS:-$benchmark_tokens}"
+per_trial_optimizer_latency_source="${SLM_QWEN_PER_TRIAL_OPTIMIZER_LATENCY_SOURCE:-search_proxy}"
+materialized_probe_benchmark_iterations="${SLM_QWEN_MATERIALIZED_PROBE_BENCHMARK_ITERATIONS:-$search_benchmark_iterations}"
+materialized_probe_benchmark_warmup_iterations="${SLM_QWEN_MATERIALIZED_PROBE_BENCHMARK_WARMUP_ITERATIONS:-$search_benchmark_warmup_iterations}"
+materialized_probe_max_new_tokens="${SLM_QWEN_MATERIALIZED_PROBE_MAX_NEW_TOKENS:-$search_benchmark_tokens}"
 baseline_gpu_devices="${SLM_QWEN_BASELINE_GPU_DEVICES:-}"
 baseline_max_parallelism="${SLM_QWEN_BASELINE_MAX_PARALLELISM:-2}"
 benchmark_gpu_devices="${SLM_QWEN_BENCHMARK_GPU_DEVICES:-}"
@@ -177,6 +181,10 @@ Environment:
   SLM_QWEN_BENCHMARK_GPU_DEVICES     Optional comma-separated GPU IDs for parallel finalist benchmarking.
   SLM_QWEN_BENCHMARK_MAX_PARALLELISM Max concurrent benchmark workers. Default: 2
   SLM_QWEN_MATERIALIZATION_POLICY    lean or per-trial. Default: lean
+  SLM_QWEN_PER_TRIAL_OPTIMIZER_LATENCY_SOURCE Per-trial deferred optimizer latency source: search_proxy or materialized_probe. Default: search_proxy
+  SLM_QWEN_MATERIALIZED_PROBE_BENCHMARK_ITERATIONS Materialized latency probe iterations. Default: SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS
+  SLM_QWEN_MATERIALIZED_PROBE_BENCHMARK_WARMUP_ITERATIONS Materialized latency probe warmup iterations. Default: SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS
+  SLM_QWEN_MATERIALIZED_PROBE_MAX_NEW_TOKENS Materialized latency probe max_new_tokens. Default: SLM_QWEN_SEARCH_BENCHMARK_MAX_NEW_TOKENS
   SLM_QWEN_KD_MODE                   qwen-teacher-student, primitive, or disabled. Default: qwen-teacher-student
   SLM_QWEN_KD_EPOCHS                 KD epochs for materialized finalists. Default: 100
   SLM_QWEN_KD_DEVICE_STRATEGY        auto, single, or split. Default: auto
@@ -375,6 +383,10 @@ args=(
   --search-benchmark-iterations "$search_benchmark_iterations"
   --search-benchmark-warmup-iterations "$search_benchmark_warmup_iterations"
   --search-benchmark-max-new-tokens "$search_benchmark_tokens"
+  --per-trial-optimizer-latency-source "$per_trial_optimizer_latency_source"
+  --materialized-probe-benchmark-iterations "$materialized_probe_benchmark_iterations"
+  --materialized-probe-benchmark-warmup-iterations "$materialized_probe_benchmark_warmup_iterations"
+  --materialized-probe-max-new-tokens "$materialized_probe_max_new_tokens"
   --baseline-max-parallelism "$baseline_max_parallelism"
   --benchmark-max-parallelism "$benchmark_max_parallelism"
   --materialization-policy "$materialization_policy"
