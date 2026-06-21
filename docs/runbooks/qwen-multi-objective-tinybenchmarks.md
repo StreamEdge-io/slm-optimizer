@@ -1180,7 +1180,13 @@ Ranking and finalist selection conclude successfully when the Pareto front is co
 
 `finalist_materialization` runs only in lean mode and concludes successfully when selected finalists are materialized, finalist KD has completed or been skipped according to `SLM_QWEN_KD_MODE`, KD-complete candidates have been handed to the benchmark-ready queue, tinyBenchmarks and deployment latency benchmarking are attempted by benchmark workers or the serial fallback, retained finalist artifacts are preserved, non-finalist calibration materializations are cleaned up, failures are attached to affected trial results, and `finalist_materialization complete` is emitted. In per-trial mode this stage is skipped because candidates were already materialized during trial execution.
 
-Per-trial mode defaults to materialization plus deployment latency benchmarking only for accepted trials. `SLM_QWEN_PER_TRIAL_KD_ENABLED=0` and `SLM_QWEN_PER_TRIAL_TINYBENCHMARKS_ENABLED=0` skip per-trial KD and tinyBenchmarks by default. Set either variable to `1`, or pass `--per-trial-kd-enabled` / `--per-trial-tinybenchmarks-enabled`, only when a per-trial run needs those stages. When per-trial tinyBenchmarks are skipped, `objective.benchmark_score` remains the search quality proxy and `objective.latency_p95_seconds` still comes from the materialized deployment benchmark.
+Per-trial mode defaults to materialization plus deployment latency benchmarking only for candidates that pass the effective quality-gate stage. `SLM_QWEN_PER_TRIAL_QUALITY_GATE_STAGE` controls that stage with values `masked_proxy`, `post_materialization`, `post_kd_materialized`, or `disabled`. Leave it unset for the policy-aware default: `lean` uses the historical masked-proxy gate, while `per-trial` uses `post_kd_materialized` so structurally materialized candidates are not rejected only by pre-materialization masking behavior.
+
+The masked proxy is still always logged for per-trial candidates. Use `quality.proxy.accepted`, `quality.proxy.loss_regression`, `per_trial.quality_gate.masked_proxy_rejection_deferred`, `quality.materialized.gate_applied`, and `quality.materialized.accepted` to distinguish proxy diagnostics from the final materialized quality decision. `SLM_QWEN_PER_TRIAL_KD_ENABLED=0` and `SLM_QWEN_PER_TRIAL_TINYBENCHMARKS_ENABLED=0` skip per-trial KD and tinyBenchmarks by default. Set either variable to `1`, or pass `--per-trial-kd-enabled` / `--per-trial-tinybenchmarks-enabled`, only when a per-trial run needs those stages. When per-trial tinyBenchmarks are skipped and materialized heldout quality is available, `objective.benchmark_score` uses the materialized heldout score; otherwise it falls back to the search quality proxy. `objective.latency_p95_seconds` still comes from the configured per-trial deployment benchmark mode.
+
+For deferred deployment benchmarking, set `SLM_QWEN_PER_TRIAL_OPTIMIZER_LATENCY_SOURCE=materialized_probe` when Optuna should receive latency feedback from the actual materialized/KD candidate before the full deferred benchmark batch runs. The materialized probe is intentionally lightweight and inherits `SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS`, `SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS`, and `SLM_QWEN_SEARCH_BENCHMARK_MAX_NEW_TOKENS` unless overridden with `SLM_QWEN_MATERIALIZED_PROBE_BENCHMARK_ITERATIONS`, `SLM_QWEN_MATERIALIZED_PROBE_BENCHMARK_WARMUP_ITERATIONS`, and `SLM_QWEN_MATERIALIZED_PROBE_MAX_NEW_TOKENS`. Use `SLM_QWEN_PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE=inline` only when the full deployment benchmark must be part of the trial itself; otherwise use `deferred` plus `materialized_probe` to keep final deployment benchmarking batchable.
+
+After per-trial ranking, only selected top-k finalists and retained Pareto candidates remain marked with `materialization.retained_artifact=1`. Local materialization directories for completed non-retained per-trial candidates are deleted and counted by `materialization.retention.deleted` and `slm_qwen_optimizer_per_trial_retention_deleted`.
 
 `reporting` concludes successfully when the final report, Pareto/trade-off artifacts, Prometheus metrics, and MLflow summary are written, `reporting complete` is emitted, and the command returns a `QwenMultiObjectiveReport`.
 
@@ -1293,6 +1299,11 @@ Summary MLflow runs include `slm.run_status`, `slm.failed_count`, `slm.completed
 - `materialization.skipped_per_trial`
 - `materialization.finalist_retained`
 - `materialization.retained_artifact`
+- `materialization.retention.deleted`
+- `per_trial.quality_gate.masked_proxy_rejection_deferred`
+- `quality.proxy.accepted`
+- `quality.materialized.accepted`
+- `quality.materialized.gate_applied`
 - `materialization.width_structural_tensor_surgery`
 - `materialization.width_dense_fallback`
 - `materialization.width_surgery_group_count`

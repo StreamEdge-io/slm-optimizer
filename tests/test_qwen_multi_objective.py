@@ -37,6 +37,11 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DEFERRED,
     PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DISABLED,
     PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_INLINE,
+    PER_TRIAL_OPTIMIZER_LATENCY_SOURCE_MATERIALIZED_PROBE,
+    PER_TRIAL_OPTIMIZER_LATENCY_SOURCE_SEARCH_PROXY,
+    PER_TRIAL_QUALITY_GATE_STAGE_MASKED_PROXY,
+    PER_TRIAL_QUALITY_GATE_STAGE_POST_KD_MATERIALIZED,
+    PER_TRIAL_QUALITY_GATE_STAGE_POST_MATERIALIZATION,
     REPLAY_SELECTION_MODE_EXPLICIT,
     REPLAY_SELECTION_MODE_HEURISTIC,
     REPLAY_SOURCE_PRIORITY_JOB_DIR_ONLY,
@@ -67,6 +72,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _adaptive_search_weight_rows,
     _adaptive_search_weights_summary,
     _benchmark_worker_failure_result,
+    _baseline_objective_quality_score_for_result,
     _benchmark_prompt_shards,
     _benchmark_deferred_per_trial_candidate,
     _benchmark_deferred_per_trial_candidate_serial,
@@ -81,11 +87,13 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _launch_materialization_worker_subprocess,
     _latency_calibration_analysis,
     _latency_calibration_pair_rows,
+    _materialized_heldout_quality_metrics,
     _quality_calibration_analysis,
     _baseline_worker_task_batches,
     _benchmark_isolation_metrics,
     _CheckpointTrigger,
     _align_qwen_kd_logits_and_mask,
+    _apply_per_trial_artifact_retention,
     _checkpoint_selection_for_trigger,
     _classify_trial_failure,
     _compute_pareto_front,
@@ -94,6 +102,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _effective_benchmark_parallelism,
     _effective_benchmark_shard_parallelism,
     _effective_baseline_parallelism,
+    _effective_per_trial_quality_gate_stage,
     _effective_search_parallelism,
     _ensure_quality_report_width_group_map,
     _finalist_performance_summary,
@@ -3143,6 +3152,333 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(trial.metrics["per_trial.tinybenchmarks.enabled"], 0.0)
         self.assertEqual(trial.metrics["per_trial.tinybenchmarks.skipped"], 1.0)
         self.assertEqual(trial.metrics["tinybenchmarks.skipped_per_trial_disabled"], 1.0)
+        self.assertEqual(trial.metrics["per_trial.optimizer_latency_source.search_proxy"], 1.0)
+        self.assertEqual(trial.metrics["per_trial.optimizer_latency_source.materialized_probe"], 0.0)
+        self.assertEqual(trial.metrics["per_trial.materialized_probe.ran"], 0.0)
+        self.assertEqual(
+            trial.metrics[f"per_trial.quality_gate.stage.{PER_TRIAL_QUALITY_GATE_STAGE_POST_KD_MATERIALIZED}"],
+            1.0,
+        )
+
+    def test_per_trial_deferred_materialized_probe_sets_objective_latency(self):
+        params = {
+            "depth_layer": 20,
+            "depth_layers": (20,),
+            "depth_removed_layer_count": 1,
+            "width_keep_ratio": 0.95,
+            "width_targets": ("self_attn",),
+            "recipe_id": "materialized-probe",
+        }
+        manifest = types.SimpleNamespace(candidate_dir=Path("/tmp/candidate"), artifact_uri="s3://candidate")
+        materialization_result = types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
+        benchmark_candidate = types.SimpleNamespace(
+            latency_p50_seconds=0.18,
+            latency_p95_seconds=0.22,
+            tokens_per_second=91.0,
+            generated_tokens=32,
+            gpu_memory_allocated_mb=100.0,
+            gpu_memory_peak_mb=120.0,
+            gpu_memory_model_loaded_mb=110.0,
+            gpu_memory_generation_peak_delta_mb=10.0,
+            quality={"loss_regression": 0.01},
+            benchmark_contract={
+                "max_new_tokens": 8,
+                "benchmark_iterations": 2,
+                "warmup_iterations": 0,
+                "prompt_batch_size": 1,
+            },
+        )
+        benchmark_result = types.SimpleNamespace(failed_count=0, candidates=(benchmark_candidate,))
+
+        with mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+            return_value=fake_quality_report(0.01),
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            return_value=materialization_result,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+            return_value=benchmark_result,
+        ) as benchmark_mock:
+            trial = run_qwen_multi_objective_trial(
+                0,
+                params,
+                QwenMultiObjectiveConfig(
+                    run_id="materialized-probe",
+                    device="cpu",
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    per_trial_optimizer_latency_source=PER_TRIAL_OPTIMIZER_LATENCY_SOURCE_MATERIALIZED_PROBE,
+                    materialized_probe_benchmark_iterations=2,
+                    materialized_probe_benchmark_warmup_iterations=0,
+                    materialized_probe_max_new_tokens=8,
+                ),
+            )
+
+        benchmark_config = benchmark_mock.call_args.args[0]
+        self.assertEqual(benchmark_config.benchmark_iterations, 2)
+        self.assertEqual(benchmark_config.warmup_iterations, 0)
+        self.assertEqual(benchmark_config.max_new_tokens, 8)
+        self.assertEqual(trial.latency_p95_seconds, 0.22)
+        self.assertEqual(trial.metrics["objective.latency_p95_seconds"], 0.22)
+        self.assertEqual(trial.metrics["objective.latency_source.search_masked"], 0.0)
+        self.assertEqual(trial.metrics["objective.latency_source.materialized_probe"], 1.0)
+        self.assertEqual(trial.metrics["objective.latency_source.deployment"], 0.0)
+        self.assertEqual(trial.metrics["per_trial.deployment_benchmark.deferred"], 1.0)
+        self.assertEqual(trial.metrics["per_trial.materialized_probe.completed"], 1.0)
+        self.assertEqual(trial.metrics["materialized_probe.latency_p95_seconds"], 0.22)
+        self.assertNotIn("deployment.latency_p95_seconds", trial.metrics)
+
+    def test_per_trial_default_quality_gate_stage_is_post_kd_materialized(self):
+        self.assertEqual(
+            _effective_per_trial_quality_gate_stage(
+                QwenMultiObjectiveConfig(materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL)
+            ),
+            PER_TRIAL_QUALITY_GATE_STAGE_POST_KD_MATERIALIZED,
+        )
+        self.assertEqual(
+            _effective_per_trial_quality_gate_stage(QwenMultiObjectiveConfig(materialization_policy=MATERIALIZATION_POLICY_LEAN)),
+            PER_TRIAL_QUALITY_GATE_STAGE_MASKED_PROXY,
+        )
+
+    def test_per_trial_post_kd_quality_gate_allows_rejected_proxy_to_materialize(self):
+        params = {
+            "depth_layer": 20,
+            "depth_layers": (20,),
+            "depth_removed_layer_count": 1,
+            "width_keep_ratio": 0.95,
+            "width_targets": ("self_attn",),
+            "recipe_id": "post-kd-gate",
+        }
+        manifest = types.SimpleNamespace(candidate_dir=Path("/tmp/candidate"), artifact_uri="s3://candidate")
+        materialization_result = types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
+
+        with mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+            return_value=fake_rejected_quality_report(),
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            return_value=materialization_result,
+        ) as materialize_mock:
+            trial = run_qwen_multi_objective_trial(
+                0,
+                params,
+                QwenMultiObjectiveConfig(
+                    run_id="post-kd-gate",
+                    device="cpu",
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    per_trial_deployment_benchmark_mode=PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DISABLED,
+                ),
+            )
+
+        materialize_mock.assert_called_once()
+        self.assertEqual(trial.state, "COMPLETE")
+        self.assertTrue(trial.materialized)
+        self.assertEqual(trial.metrics["quality.proxy.accepted"], 0.0)
+        self.assertEqual(trial.metrics["per_trial.quality_gate.masked_proxy_rejection_deferred"], 1.0)
+        self.assertEqual(trial.latency_p95_seconds, FAILED_TRIAL_LATENCY_P95_SECONDS)
+        self.assertEqual(trial.objective_latency_score, FAILED_TRIAL_LATENCY_P95_SECONDS)
+        self.assertEqual(trial.metrics["objective.latency_p95_seconds"], FAILED_TRIAL_LATENCY_P95_SECONDS)
+        self.assertEqual(trial.metrics["search.latency_p95_seconds"], 0.5)
+        self.assertEqual(trial.metrics["search.latency_skipped"], 1.0)
+        self.assertEqual(
+            trial.metrics[f"per_trial.quality_gate.stage.{PER_TRIAL_QUALITY_GATE_STAGE_POST_KD_MATERIALIZED}"],
+            1.0,
+        )
+        self.assertEqual(trial.metrics["quality.materialized.gate_skipped_missing_baseline"], 1.0)
+
+    def test_per_trial_masked_proxy_stage_still_rejects_before_materialization(self):
+        params = {
+            "depth_layer": 20,
+            "depth_layers": (20,),
+            "depth_removed_layer_count": 1,
+            "width_keep_ratio": 0.95,
+            "width_targets": ("self_attn",),
+            "recipe_id": "masked-proxy-gate",
+        }
+
+        with mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+            return_value=fake_rejected_quality_report(),
+        ), mock.patch("slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates") as materialize_mock:
+            trial = run_qwen_multi_objective_trial(
+                0,
+                params,
+                QwenMultiObjectiveConfig(
+                    run_id="masked-proxy-gate",
+                    device="cpu",
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    per_trial_quality_gate_stage=PER_TRIAL_QUALITY_GATE_STAGE_MASKED_PROXY,
+                ),
+            )
+
+        materialize_mock.assert_not_called()
+        self.assertEqual(trial.state, "FAIL")
+        self.assertEqual(trial.failure_details["category"], "quality_gate")
+        self.assertEqual(trial.metrics["per_trial.quality_gate.rejected_by_masked_proxy"], 1.0)
+
+    def test_per_trial_post_materialization_quality_gate_uses_materialized_score(self):
+        params = {
+            "depth_layer": 20,
+            "depth_layers": (20,),
+            "depth_removed_layer_count": 1,
+            "width_keep_ratio": 0.95,
+            "width_targets": ("self_attn",),
+            "recipe_id": "post-materialization-gate",
+        }
+        manifest = types.SimpleNamespace(candidate_dir=Path("/tmp/candidate"), artifact_uri="s3://candidate")
+        materialization_result = types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
+
+        with mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+            return_value=fake_rejected_quality_report(),
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            return_value=materialization_result,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._materialized_heldout_quality_metrics",
+            return_value={
+                "quality.materialized.skipped_missing_baseline": 0.0,
+                "quality.materialized.heldout_loss": 1.02,
+                "quality.materialized.loss_regression": 0.02,
+                "quality.materialized.perplexity": 2.8,
+                "quality.materialized.score": 0.98,
+                "quality.materialized.accepted": 1.0,
+            },
+        ):
+            trial = run_qwen_multi_objective_trial(
+                0,
+                params,
+                QwenMultiObjectiveConfig(
+                    run_id="post-materialization-gate",
+                    device="cpu",
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    per_trial_quality_gate_stage=PER_TRIAL_QUALITY_GATE_STAGE_POST_MATERIALIZATION,
+                    per_trial_deployment_benchmark_mode=PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DISABLED,
+                ),
+                baseline_metrics={"baseline.heldout_loss": 1.0},
+            )
+
+        self.assertEqual(trial.state, "COMPLETE")
+        self.assertAlmostEqual(trial.benchmark_score, 0.98)
+        self.assertEqual(trial.metrics["quality.materialized.gate_applied"], 1.0)
+        self.assertEqual(trial.metrics["objective.quality_source.materialized_heldout"], 1.0)
+
+    def test_materialized_heldout_quality_resolves_auto_device(self):
+        fake_torch = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(is_available=lambda: False),
+        )
+        fake_tokenizer_cls = types.SimpleNamespace(from_pretrained=mock.Mock(return_value=object()))
+        fake_model = mock.Mock()
+        fake_model.to = mock.Mock()
+        fake_model.eval = mock.Mock()
+        fake_model_cls = object()
+        fake_prompt_batch = object()
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._require_hf_runtime",
+            return_value=(fake_torch, fake_tokenizer_cls, fake_model_cls),
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.load_materialized_qwen_candidate_model",
+            return_value=fake_model,
+        ) as load_mock, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._prepare_prompt_batch",
+            return_value=fake_prompt_batch,
+        ) as prepare_batch_mock, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._heldout_next_token_loss",
+            return_value=1.02,
+        ) as loss_mock:
+            metrics = _materialized_heldout_quality_metrics(
+                QwenMultiObjectiveConfig(device="auto", heldout_prompts=("prompt",)),
+                Path(directory),
+                {"baseline.heldout_loss": 1.0},
+            )
+
+        fake_model.to.assert_called_once_with("cpu")
+        self.assertEqual(load_mock.call_args.args, (Path(directory),))
+        self.assertIs(load_mock.call_args.kwargs["model_cls"], fake_model_cls)
+        self.assertNotIn("trust_remote_code", load_mock.call_args.kwargs["model_kwargs"])
+        prepare_batch_mock.assert_called_once()
+        self.assertEqual(prepare_batch_mock.call_args.kwargs["batch_size"], 8)
+        self.assertEqual(loss_mock.call_args.args[4], "cpu")
+        self.assertIs(loss_mock.call_args.kwargs["prompt_batch"], fake_prompt_batch)
+        self.assertAlmostEqual(metrics["quality.materialized.score"], 0.98)
+
+    def test_materialized_heldout_objective_uses_unit_baseline_scale(self):
+        result = QwenMultiObjectiveTrialResult(
+            trial_number=0,
+            candidate_id="materialized-heldout",
+            params={},
+            benchmark_score=0.9,
+            latency_p95_seconds=0.2,
+            state="COMPLETE",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+            metrics={
+                "tinybenchmarks.skipped": 1.0,
+                "objective.quality_source.search_proxy": 0.0,
+                "objective.quality_source.materialized_heldout": 1.0,
+            },
+        )
+
+        self.assertEqual(
+            _baseline_objective_quality_score_for_result(
+                result,
+                {"baseline.tinybenchmarks.composite_score": 0.42},
+            ),
+            1.0,
+        )
+
+    def test_materialized_quality_gate_failure_deletes_local_artifact(self):
+        params = {
+            "depth_layer": 20,
+            "depth_layers": (20,),
+            "depth_removed_layer_count": 1,
+            "width_keep_ratio": 0.95,
+            "width_targets": ("self_attn",),
+            "recipe_id": "post-materialization-reject",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            candidate_dir = Path(directory) / "trial-0000" / "materialization" / "candidate"
+            candidate_dir.mkdir(parents=True)
+            (candidate_dir / "model.safetensors").write_text("placeholder", encoding="utf-8")
+            manifest = types.SimpleNamespace(candidate_dir=candidate_dir, artifact_uri="s3://candidate")
+            materialization_result = types.SimpleNamespace(materialized_count=1, skipped_candidates=(), candidates=(manifest,))
+
+            with mock.patch(
+                "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+                return_value=fake_quality_report(0.01),
+            ), mock.patch(
+                "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+                return_value=materialization_result,
+            ), mock.patch(
+                "slm_optimizer.optimization.qwen_multi_objective._materialized_heldout_quality_metrics",
+                return_value={
+                    "quality.materialized.skipped_missing_baseline": 0.0,
+                    "quality.materialized.heldout_loss": 1.2,
+                    "quality.materialized.loss_regression": 0.2,
+                    "quality.materialized.perplexity": 3.3,
+                    "quality.materialized.score": 0.8,
+                    "quality.materialized.accepted": 0.0,
+                },
+            ):
+                trial = run_qwen_multi_objective_trial(
+                    0,
+                    params,
+                    QwenMultiObjectiveConfig(
+                        run_id="post-materialization-reject",
+                        output_dir=Path(directory),
+                        device="cpu",
+                        materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                        per_trial_quality_gate_stage=PER_TRIAL_QUALITY_GATE_STAGE_POST_MATERIALIZATION,
+                    ),
+                    baseline_metrics={"baseline.heldout_loss": 1.0},
+                )
+
+            self.assertEqual(trial.state, "FAIL")
+            self.assertFalse(trial.materialized)
+            self.assertIsNone(trial.artifact_uri)
+            self.assertFalse((Path(directory) / "trial-0000" / "materialization").exists())
+            self.assertEqual(trial.metrics["materialization.retention.deleted"], 1.0)
+            self.assertEqual(trial.metrics["materialization.retention.quality_gate_reject"], 1.0)
 
     def test_per_trial_deployment_benchmark_disabled_skips_inline_and_deferred_work(self):
         params = {
@@ -3254,8 +3590,11 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     "per_trial.deployment_benchmark.failed": 0.0,
                     "per_trial.deployment_benchmark.skipped": 1.0,
                     "search.latency_p95_seconds": 0.11,
+                    "materialized_probe.latency_p95_seconds": 0.22,
+                    "per_trial.materialized_probe.completed": 1.0,
                     "objective.benchmark_score": 0.99,
-                    "objective.latency_p95_seconds": 0.11,
+                    "objective.latency_p95_seconds": 0.22,
+                    "objective.latency_source.materialized_probe": 1.0,
                 },
             )
             benchmark_prompts = ("deferred benchmark prompt", "second deferred benchmark prompt")
@@ -3283,6 +3622,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(benchmarked.metrics["per_trial.deployment_benchmark.completed"], 1.0)
         self.assertEqual(benchmarked.metrics["per_trial.deployment_benchmark.failed"], 0.0)
         self.assertEqual(benchmarked.metrics["objective.latency_source.deployment"], 1.0)
+        self.assertEqual(benchmarked.metrics["objective.latency_source.materialized_probe"], 0.0)
+        self.assertEqual(benchmarked.metrics["materialized_probe.latency_p95_seconds"], 0.22)
         self.assertEqual(benchmarked.metrics["deployment.latency_p95_seconds"], 0.25)
         self.assertEqual(benchmarked.benchmark_contract["prompt_hash"], "abc123")
         self.assertEqual(benchmark_mock.call_args.args[0].prompts, benchmark_prompts)
@@ -3605,6 +3946,69 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(quality_mock.call_args.args[0].benchmark_prompts, benchmark_prompts)
         self.assertEqual(benchmark_mock.call_args.args[0].prompts, benchmark_prompts)
 
+    def test_inline_benchmark_preserves_materialized_heldout_quality_metrics(self):
+        params = {
+            "depth_layer": 20,
+            "depth_layers": (20,),
+            "depth_removed_layer_count": 1,
+            "width_keep_ratio": 0.95,
+            "width_targets": ("self_attn",),
+            "recipe_id": "inline-materialized-quality",
+        }
+        materialization_result = types.SimpleNamespace(
+            materialized_count=1,
+            skipped_candidates=(),
+            candidates=(types.SimpleNamespace(candidate_dir=Path("/tmp/candidate"), artifact_uri="s3://candidate"),),
+        )
+        benchmark_result = types.SimpleNamespace(
+            failed_count=0,
+            candidates=(
+                types.SimpleNamespace(
+                    latency_p95_seconds=0.42,
+                    tokens_per_second=80.0,
+                    quality={"loss_regression": 0.91},
+                ),
+            ),
+        )
+
+        with mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+            return_value=fake_rejected_quality_report(),
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            return_value=materialization_result,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._materialized_heldout_quality_metrics",
+            return_value={
+                "quality.materialized.skipped_missing_baseline": 0.0,
+                "quality.materialized.heldout_loss": 1.08,
+                "quality.materialized.loss_regression": 0.08,
+                "quality.materialized.perplexity": 2.95,
+                "quality.materialized.score": 0.92,
+                "quality.materialized.accepted": 1.0,
+            },
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+            return_value=benchmark_result,
+        ):
+            trial = run_qwen_multi_objective_trial(
+                0,
+                params,
+                QwenMultiObjectiveConfig(
+                    run_id="inline-materialized-quality",
+                    device="cpu",
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    per_trial_deployment_benchmark_mode=PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_INLINE,
+                ),
+                baseline_metrics={"baseline.heldout_loss": 1.0},
+            )
+
+        self.assertEqual(trial.state, "COMPLETE")
+        self.assertEqual(trial.metrics["objective.quality_source.materialized_heldout"], 1.0)
+        self.assertAlmostEqual(trial.metrics["quality.loss_regression"], 0.08)
+        self.assertNotEqual(trial.metrics["quality.loss_regression"], 0.91)
+        self.assertAlmostEqual(trial.latency_p95_seconds, 0.42)
+
     def test_per_trial_stage_state_is_reported_to_summary_mlflow_metrics(self):
         trial = QwenMultiObjectiveTrialResult(
             trial_number=0,
@@ -3666,6 +4070,157 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(metrics["summary.per_trial_deployment_benchmark_completed_count"], 0.0)
         self.assertEqual(metrics["summary.per_trial_deployment_benchmark_failed_count"], 0.0)
         self.assertEqual(metrics["summary.per_trial_deployment_benchmark_skipped_count"], 1.0)
+        self.assertEqual(payload["per_trial_quality_gate_stage"], PER_TRIAL_QUALITY_GATE_STAGE_MASKED_PROXY)
+        self.assertEqual(params["per_trial_quality_gate_stage"], PER_TRIAL_QUALITY_GATE_STAGE_MASKED_PROXY)
+        self.assertEqual(metrics["summary.per_trial_quality_gate_stage_masked_proxy"], 1.0)
+
+    def test_per_trial_retention_deletes_non_retained_materialization_dirs(self):
+        fake_run = mock.MagicMock()
+        fake_run.info.run_id = "retention-run"
+        fake_run.__enter__.return_value = fake_run
+        fake_mlflow = types.SimpleNamespace(
+            set_tracking_uri=mock.MagicMock(),
+            set_experiment=mock.MagicMock(),
+            start_run=mock.MagicMock(return_value=fake_run),
+            log_metrics=mock.MagicMock(),
+            set_tags=mock.MagicMock(),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            retained_dir = output_dir / "trial-0001" / "materialization"
+            deleted_dir = output_dir / "trial-0002" / "materialization"
+            retained_dir.mkdir(parents=True)
+            deleted_dir.mkdir(parents=True)
+            (deleted_dir / "model.safetensors").write_text("placeholder", encoding="utf-8")
+            trials = (
+                QwenMultiObjectiveTrialResult(
+                    trial_number=1,
+                    candidate_id="retained",
+                    params={},
+                    benchmark_score=0.9,
+                    latency_p95_seconds=0.2,
+                    state="COMPLETE",
+                    pareto_candidate=True,
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    finalist_candidate=True,
+                    pareto_finalist_retained=True,
+                    materialized=True,
+                    metrics={"materialization.retained_artifact": 1.0},
+                ),
+                QwenMultiObjectiveTrialResult(
+                    trial_number=2,
+                    candidate_id="deleted",
+                    params={},
+                    benchmark_score=0.8,
+                    latency_p95_seconds=0.3,
+                    state="COMPLETE",
+                    pareto_candidate=False,
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    materialized=True,
+                    mlflow_run_id="mlflow-deleted",
+                    metrics={"materialization.retained_artifact": 1.0},
+                ),
+                QwenMultiObjectiveTrialResult(
+                    trial_number=3,
+                    candidate_id="already-deleted",
+                    params={},
+                    benchmark_score=0.0,
+                    latency_p95_seconds=0.0,
+                    state="FAIL",
+                    pareto_candidate=False,
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    materialized=True,
+                    mlflow_run_id="mlflow-already-deleted",
+                    metrics={
+                        "materialization.retention.deleted": 1.0,
+                        "materialization.retention.quality_gate_reject": 1.0,
+                    },
+                ),
+            )
+
+            with mock.patch.dict(sys.modules, {"mlflow": fake_mlflow}):
+                retained = _apply_per_trial_artifact_retention(
+                    QwenMultiObjectiveConfig(
+                        output_dir=output_dir,
+                        materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                        mlflow_tracking_uri="http://mlflow.example:5000",
+                    ),
+                    trials,
+                )
+
+            self.assertTrue(retained_dir.exists())
+            self.assertFalse(deleted_dir.exists())
+            by_trial = {trial.trial_number: trial for trial in retained}
+            self.assertEqual(by_trial[1].metrics["materialization.retained_artifact"], 1.0)
+            self.assertEqual(by_trial[2].metrics["materialization.retained_artifact"], 0.0)
+            self.assertEqual(by_trial[2].metrics["materialization.retention.deleted"], 1.0)
+            self.assertEqual(by_trial[3].metrics["materialization.retained_artifact"], 0.0)
+            self.assertEqual(by_trial[3].metrics["materialization.retention.non_complete"], 1.0)
+            self.assertEqual(by_trial[3].metrics["materialization.retention.deleted"], 1.0)
+            self.assertEqual(by_trial[3].metrics["materialization.retention.quality_gate_reject"], 1.0)
+            logged_metrics = [call.args[0] for call in fake_mlflow.log_metrics.call_args_list]
+            self.assertIn(
+                {
+                    "materialization.retained_artifact": 0.0,
+                    "materialization.retention.finalist": 0.0,
+                    "materialization.retention.pareto": 0.0,
+                    "materialization.retention.deleted": 1.0,
+                    "materialization.retention.non_retained": 1.0,
+                },
+                logged_metrics,
+            )
+            self.assertTrue(
+                any(
+                    metrics.get("materialization.retention.quality_gate_reject") == 1.0
+                    and metrics.get("materialization.retention.deleted") == 1.0
+                    for metrics in logged_metrics
+                )
+            )
+
+    def test_per_trial_quality_gate_metrics_are_reported_to_prometheus(self):
+        trial = QwenMultiObjectiveTrialResult(
+            trial_number=0,
+            candidate_id="trial-0",
+            params={},
+            benchmark_score=0.8,
+            latency_p95_seconds=0.3,
+            state="COMPLETE",
+            pareto_candidate=True,
+            materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+            materialized=True,
+            metrics={
+                "per_trial.quality_gate.masked_proxy_rejection_deferred": 1.0,
+                "per_trial.materialized_probe.ran": 1.0,
+                "per_trial.materialized_probe.completed": 1.0,
+                "per_trial.materialized_probe.failed": 0.0,
+                "quality.materialized.gate_applied": 1.0,
+                "materialization.retention.deleted": 1.0,
+            },
+        )
+        report = qwen_report_with_trials(
+            (trial,),
+            materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+            per_trial_optimizer_latency_source=PER_TRIAL_OPTIMIZER_LATENCY_SOURCE_MATERIALIZED_PROBE,
+            per_trial_quality_gate_stage=PER_TRIAL_QUALITY_GATE_STAGE_POST_KD_MATERIALIZED,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            prometheus = _prometheus_metrics(Path(directory), report)
+
+        self.assertIn(
+            'slm_qwen_optimizer_per_trial_quality_gate_stage{stage="post_kd_materialized"} 1.0',
+            prometheus,
+        )
+        self.assertIn("slm_qwen_optimizer_per_trial_masked_proxy_rejections_deferred 1.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_per_trial_materialized_quality_gate_applied 1.0", prometheus)
+        self.assertIn(
+            'slm_qwen_optimizer_per_trial_optimizer_latency_source{source="materialized_probe"} 1.0',
+            prometheus,
+        )
+        self.assertIn("slm_qwen_optimizer_per_trial_materialized_probe_ran 1.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_per_trial_materialized_probe_completed 1.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_per_trial_materialized_probe_failed 0.0", prometheus)
+        self.assertIn("slm_qwen_optimizer_per_trial_retention_deleted 1.0", prometheus)
 
     def test_default_lean_policy_materializes_only_finalists_after_search(self):
         quality_results = [fake_quality_report(loss_regression) for loss_regression in (0.01, 0.02, 0.03)]
@@ -7094,7 +7649,12 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "SLM_QWEN_PER_TRIAL_KD_ENABLED": "1",
                 "SLM_QWEN_PER_TRIAL_TINYBENCHMARKS_ENABLED": "1",
                 "SLM_QWEN_PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE": "inline",
+                "SLM_QWEN_PER_TRIAL_QUALITY_GATE_STAGE": PER_TRIAL_QUALITY_GATE_STAGE_POST_KD_MATERIALIZED,
                 "SLM_QWEN_DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE": "placeholder",
+                "SLM_QWEN_PER_TRIAL_OPTIMIZER_LATENCY_SOURCE": PER_TRIAL_OPTIMIZER_LATENCY_SOURCE_MATERIALIZED_PROBE,
+                "SLM_QWEN_MATERIALIZED_PROBE_BENCHMARK_ITERATIONS": "2",
+                "SLM_QWEN_MATERIALIZED_PROBE_BENCHMARK_WARMUP_ITERATIONS": "0",
+                "SLM_QWEN_MATERIALIZED_PROBE_MAX_NEW_TOKENS": "8",
             },
         ), mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
             run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
@@ -7113,7 +7673,15 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertTrue(config.per_trial_kd_enabled)
         self.assertTrue(config.per_trial_tinybenchmarks_enabled)
         self.assertEqual(config.per_trial_deployment_benchmark_mode, PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_INLINE)
+        self.assertEqual(config.per_trial_quality_gate_stage, PER_TRIAL_QUALITY_GATE_STAGE_POST_KD_MATERIALIZED)
         self.assertEqual(config.deferred_benchmark_objective_latency_source, "placeholder")
+        self.assertEqual(
+            config.per_trial_optimizer_latency_source,
+            PER_TRIAL_OPTIMIZER_LATENCY_SOURCE_MATERIALIZED_PROBE,
+        )
+        self.assertEqual(config.materialized_probe_benchmark_iterations, 2)
+        self.assertEqual(config.materialized_probe_benchmark_warmup_iterations, 0)
+        self.assertEqual(config.materialized_probe_max_new_tokens, 8)
 
         with mock.patch("slm_optimizer.optimization.qwen_multi_objective.run_qwen_multi_objective_optimization") as run_mock:
             run_mock.return_value = types.SimpleNamespace(failed_count=0, to_dict=lambda: {"ok": True})
@@ -7143,8 +7711,18 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     "--per-trial-tinybenchmarks-enabled",
                     "--per-trial-deployment-benchmark-mode",
                     "disabled",
+                    "--per-trial-quality-gate-stage",
+                    "post_materialization",
                     "--deferred-benchmark-objective-latency-source",
                     "search_proxy",
+                    "--per-trial-optimizer-latency-source",
+                    PER_TRIAL_OPTIMIZER_LATENCY_SOURCE_SEARCH_PROXY,
+                    "--materialized-probe-benchmark-iterations",
+                    "4",
+                    "--materialized-probe-benchmark-warmup-iterations",
+                    "1",
+                    "--materialized-probe-max-new-tokens",
+                    "12",
                 ]
             )
 
@@ -7161,7 +7739,12 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertTrue(config.per_trial_kd_enabled)
         self.assertTrue(config.per_trial_tinybenchmarks_enabled)
         self.assertEqual(config.per_trial_deployment_benchmark_mode, PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DISABLED)
+        self.assertEqual(config.per_trial_quality_gate_stage, PER_TRIAL_QUALITY_GATE_STAGE_POST_MATERIALIZATION)
         self.assertEqual(config.deferred_benchmark_objective_latency_source, "search_proxy")
+        self.assertEqual(config.per_trial_optimizer_latency_source, PER_TRIAL_OPTIMIZER_LATENCY_SOURCE_SEARCH_PROXY)
+        self.assertEqual(config.materialized_probe_benchmark_iterations, 4)
+        self.assertEqual(config.materialized_probe_benchmark_warmup_iterations, 1)
+        self.assertEqual(config.materialized_probe_max_new_tokens, 12)
 
     def test_default_kd_mode_is_qwen_teacher_student(self):
         config = QwenMultiObjectiveConfig()
@@ -7171,6 +7754,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertFalse(config.per_trial_kd_enabled)
         self.assertFalse(config.per_trial_tinybenchmarks_enabled)
         self.assertEqual(config.per_trial_deployment_benchmark_mode, PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DEFERRED)
+        self.assertEqual(config.per_trial_optimizer_latency_source, PER_TRIAL_OPTIMIZER_LATENCY_SOURCE_SEARCH_PROXY)
+        self.assertEqual(_effective_per_trial_quality_gate_stage(config), PER_TRIAL_QUALITY_GATE_STAGE_MASKED_PROXY)
 
     def test_kd_device_resolution_splits_auto_when_two_cuda_devices_are_visible(self):
         teacher_device, student_device = _resolve_kd_devices(

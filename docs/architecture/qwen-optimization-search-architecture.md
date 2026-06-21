@@ -15,6 +15,7 @@ This document explains the Qwen optimization search process from structural widt
 | 0.7 | 2026-06-19 | Issue #436 / PR #440 | Codex implementation from split-aware tinyBenchmarks prompt requirements | Documented split-aware prompt resolution for quality proxy, KD, and benchmark inputs, including split lineage in reports and baseline reuse validation. | 8 and reporting |
 | 0.8 | 2026-06-19 | Issue #437 / PR #439 | Codex implementation from deferred per-trial deployment benchmark requirements | Documented deferred per-trial deployment benchmark execution, temporary proxy objective latency, benchmark GPU assignment, and post-benchmark finalist/Pareto recomputation. | 8 and reporting |
 | 0.9 | 2026-06-20 | Issue #443 / PR #444 | Codex implementation from benchmark microbatching requirements | Documented quality-proxy and generation benchmark prompt microbatching, shifted-label loss weighting, search latency semantics, and prompt-batch comparability for baseline reuse. | 8 and reporting |
+| 1.0 | 2026-06-21 | Issue #449 / implementation PR | Codex implementation from per-trial materialized quality-gate requirements | Documented per-trial quality gate staging, post-KD materialized default behavior, masked-proxy telemetry, and per-trial artifact retention cleanup. | 8 and reporting/materialization |
 
 ## Scope
 
@@ -382,10 +383,20 @@ Deferred per-trial deployment benchmarking:
 - `SLM_QWEN_PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE` controls when deployment latency is measured for `materialization_policy=per-trial`. The supported modes are `deferred`, `inline`, and `disabled`; the default is `deferred`.
 - In deferred mode, the search trial still materializes and quality-scores an accepted candidate, but it does not immediately run the deployment benchmark in the search worker loop. This keeps the expensive deployment latency phase batchable after search.
 - While deployment benchmarks are deferred, `SLM_QWEN_DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE` chooses the temporary latency objective used by Optuna. `search_proxy` uses the masked search latency and `placeholder` uses the failed-trial latency sentinel until the deferred benchmark phase replaces it.
+- `SLM_QWEN_PER_TRIAL_OPTIMIZER_LATENCY_SOURCE=materialized_probe` adds a hybrid deferred mode: after materialization, optional KD, and the materialized quality gate, the trial runs a lightweight latency probe against the actual materialized artifact and returns that p95 latency to Optuna while the full deployment benchmark remains deferred. `search_proxy` is the default for backward compatibility.
+- Materialized probe fidelity is controlled by `SLM_QWEN_MATERIALIZED_PROBE_BENCHMARK_ITERATIONS`, `SLM_QWEN_MATERIALIZED_PROBE_BENCHMARK_WARMUP_ITERATIONS`, and `SLM_QWEN_MATERIALIZED_PROBE_MAX_NEW_TOKENS`. When unset, these inherit the effective search benchmark settings.
 - After search ranking is initially computed, the deferred deployment benchmark phase benchmarks all completed deferred per-trial candidates, updates deployment latency/throughput metrics, records benchmark contracts, and then recomputes Pareto membership, retained Pareto finalists, extra finalists, and ranked report annotations from the post-benchmark results.
 - Deferred benchmark results can fail a candidate. Failed candidates must not remain marked as Pareto or finalists after the recomputation step.
 - `SLM_QWEN_BENCHMARK_GPU_DEVICES` and `SLM_QWEN_BENCHMARK_MAX_PARALLELISM` control the deferred benchmark worker pool. Parallel workers pin `CUDA_VISIBLE_DEVICES` to their assigned benchmark GPU; serial deferred runs use the first configured benchmark GPU when one is configured, so one-candidate runs preserve the same GPU assignment semantics.
 - Reports, MLflow, and CSV artifacts expose per-trial deferred benchmark state through `per_trial.deployment_benchmark.*` metrics and `benchmark_gpu_device` fields so operators can distinguish search-proxy latency from measured deployment latency.
+
+Per-trial materialized quality gates:
+
+- `SLM_QWEN_PER_TRIAL_QUALITY_GATE_STAGE` controls where per-trial quality acceptance is enforced. Supported values are `masked_proxy`, `post_materialization`, `post_kd_materialized`, and `disabled`.
+- The empty default is policy-aware: `lean` keeps historical `masked_proxy` behavior, while `per-trial` resolves to `post_kd_materialized`. This prevents per-trial structural candidates from being rejected solely by the masked proxy before tensor surgery and KD have run.
+- The masked proxy is still always measured and reported. Metrics such as `quality.proxy.accepted`, `quality.proxy.loss_regression`, and `per_trial.quality_gate.masked_proxy_rejection_deferred` distinguish proxy diagnostics from the final materialized quality decision.
+- In `post_materialization`, the candidate is structurally materialized before heldout loss is evaluated against the configured quality gate. In `post_kd_materialized`, KD runs first and the KD-updated materialized candidate is evaluated. `disabled` skips hard quality gating while preserving telemetry.
+- Per-trial reports and summary metrics record the configured stage, materialized gate application count, materialized quality rejections, and non-retained local artifact deletion count. After deferred deployment benchmarking and final ranking, only selected top-k or retained Pareto per-trial artifacts remain marked as retained; local materialization directories for non-retained candidates are deleted.
 
 Benchmark isolation controls:
 
