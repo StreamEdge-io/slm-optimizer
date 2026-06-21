@@ -77,6 +77,9 @@ spec:
                 --per-trial-deployment-benchmark-mode "$SLM_QWEN_PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE"
                 --deferred-benchmark-objective-latency-source "$SLM_QWEN_DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE"
               )
+              if [[ -n "${SLM_QWEN_PER_TRIAL_QUALITY_GATE_STAGE:-}" ]]; then
+                per_trial_stage_args+=(--per-trial-quality-gate-stage "$SLM_QWEN_PER_TRIAL_QUALITY_GATE_STAGE")
+              fi
               if [[ "${SLM_QWEN_DISABLE_LATENCY_CALIBRATION:-0}" == "1" ]]; then
                 latency_calibration_args=(--disable-latency-calibration)
               else
@@ -491,6 +494,8 @@ spec:
               value: "__PER_TRIAL_TINYBENCHMARKS_ENABLED__"
             - name: SLM_QWEN_PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE
               value: "__PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE__"
+            - name: SLM_QWEN_PER_TRIAL_QUALITY_GATE_STAGE
+              value: "__PER_TRIAL_QUALITY_GATE_STAGE__"
             - name: SLM_QWEN_DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE
               value: "__DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE__"
             - name: SLM_QWEN_MAX_LOSS_REGRESSION
