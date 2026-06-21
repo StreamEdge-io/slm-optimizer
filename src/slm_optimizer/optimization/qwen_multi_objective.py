@@ -3185,13 +3185,17 @@ def run_qwen_multi_objective_trial(
         proxy_candidate = _select_proxy_quality_candidate(quality_report)
         proxy_accepted = bool(getattr(proxy_candidate, "accepted", False))
         quality_proxy_score = max(0.0, 1.0 - float(proxy_candidate.loss_regression))
-        search_latency = float(proxy_candidate.search_latency_p95_seconds)
         search_latency_semantics = str(
             getattr(proxy_candidate, "search_latency_semantics", "")
             or _latency_semantics_for_prompt_batch_size(config.benchmark_prompt_batch_size)
         )
         search_latency_skipped = bool(getattr(proxy_candidate, "search_latency_skipped", False))
         search_latency_skip_reason = str(getattr(proxy_candidate, "search_latency_skip_reason", ""))
+        search_latency = (
+            FAILED_TRIAL_LATENCY_P95_SECONDS
+            if search_latency_skipped
+            else float(proxy_candidate.search_latency_p95_seconds)
+        )
         metrics.update(
             {
                 "materialization.policy.lean": 1.0

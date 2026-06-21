@@ -3134,6 +3134,11 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertTrue(trial.materialized)
         self.assertEqual(trial.metrics["quality.proxy.accepted"], 0.0)
         self.assertEqual(trial.metrics["per_trial.quality_gate.masked_proxy_rejection_deferred"], 1.0)
+        self.assertEqual(trial.latency_p95_seconds, FAILED_TRIAL_LATENCY_P95_SECONDS)
+        self.assertEqual(trial.objective_latency_score, FAILED_TRIAL_LATENCY_P95_SECONDS)
+        self.assertEqual(trial.metrics["objective.latency_p95_seconds"], FAILED_TRIAL_LATENCY_P95_SECONDS)
+        self.assertEqual(trial.metrics["search.latency_p95_seconds"], 0.5)
+        self.assertEqual(trial.metrics["search.latency_skipped"], 1.0)
         self.assertEqual(
             trial.metrics[f"per_trial.quality_gate.stage.{PER_TRIAL_QUALITY_GATE_STAGE_POST_KD_MATERIALIZED}"],
             1.0,
