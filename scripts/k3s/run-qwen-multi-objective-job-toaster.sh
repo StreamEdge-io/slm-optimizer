@@ -68,6 +68,7 @@ materialization_policy="${SLM_QWEN_MATERIALIZATION_POLICY:-lean}"
 per_trial_kd_enabled="${SLM_QWEN_PER_TRIAL_KD_ENABLED:-0}"
 per_trial_tinybenchmarks_enabled="${SLM_QWEN_PER_TRIAL_TINYBENCHMARKS_ENABLED:-0}"
 per_trial_deployment_benchmark_mode="${SLM_QWEN_PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE:-deferred}"
+per_trial_quality_gate_stage="${SLM_QWEN_PER_TRIAL_QUALITY_GATE_STAGE:-}"
 deferred_benchmark_objective_latency_source="${SLM_QWEN_DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE:-search_proxy}"
 objective_priority_mode="${SLM_QWEN_OBJECTIVE_PRIORITY_MODE:-pareto}"
 objective_quality_target_retention="${SLM_QWEN_OBJECTIVE_QUALITY_TARGET_RETENTION:-}"
@@ -342,6 +343,7 @@ Environment:
   SLM_QWEN_PER_TRIAL_KD_ENABLED        Set to 1 to run KD for accepted per-trial candidates. Default: 0
   SLM_QWEN_PER_TRIAL_TINYBENCHMARKS_ENABLED Set to 1 to run tinyBenchmarks for accepted per-trial candidates. Default: 0
   SLM_QWEN_PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE Per-trial deployment benchmark mode: deferred, inline, disabled. Default: deferred
+  SLM_QWEN_PER_TRIAL_QUALITY_GATE_STAGE Per-trial quality gate stage: masked_proxy, post_materialization, post_kd_materialized, disabled. Default: policy-aware
   SLM_QWEN_DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE Objective latency source while deferred: search_proxy or placeholder. Default: search_proxy
 USAGE
 }
@@ -515,6 +517,7 @@ sed \
   -e "s|__PER_TRIAL_KD_ENABLED__|$per_trial_kd_enabled|g" \
   -e "s|__PER_TRIAL_TINYBENCHMARKS_ENABLED__|$per_trial_tinybenchmarks_enabled|g" \
   -e "s|__PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE__|$per_trial_deployment_benchmark_mode|g" \
+  -e "s|__PER_TRIAL_QUALITY_GATE_STAGE__|$per_trial_quality_gate_stage|g" \
   -e "s|__DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE__|$deferred_benchmark_objective_latency_source|g" \
   -e "s|__OBJECTIVE_PRIORITY_MODE__|$objective_priority_mode|g" \
   -e "s|__OBJECTIVE_QUALITY_TARGET_RETENTION__|$objective_quality_target_retention|g" \

@@ -58,8 +58,11 @@ from .qwen_quality_search import (
     QwenPruningMaskSpec,
     QwenQualitySearchConfig,
     QwenResidentQualityEvaluator,
+    _heldout_next_token_loss,
     _heldout_prompt_hash,
+    _prepare_prompt_batch,
     _require_hf_runtime,
+    _resolve_device as _resolve_quality_device,
     run_qwen_quality_search,
 )
 from .qwen_prompt_splits import (
@@ -109,6 +112,16 @@ PER_TRIAL_DEPLOYMENT_BENCHMARK_MODES = (
     PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DEFERRED,
     PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_INLINE,
     PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DISABLED,
+)
+PER_TRIAL_QUALITY_GATE_STAGE_MASKED_PROXY = "masked_proxy"
+PER_TRIAL_QUALITY_GATE_STAGE_POST_MATERIALIZATION = "post_materialization"
+PER_TRIAL_QUALITY_GATE_STAGE_POST_KD_MATERIALIZED = "post_kd_materialized"
+PER_TRIAL_QUALITY_GATE_STAGE_DISABLED = "disabled"
+PER_TRIAL_QUALITY_GATE_STAGES = (
+    PER_TRIAL_QUALITY_GATE_STAGE_MASKED_PROXY,
+    PER_TRIAL_QUALITY_GATE_STAGE_POST_MATERIALIZATION,
+    PER_TRIAL_QUALITY_GATE_STAGE_POST_KD_MATERIALIZED,
+    PER_TRIAL_QUALITY_GATE_STAGE_DISABLED,
 )
 DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE_SEARCH_PROXY = "search_proxy"
 DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE_PLACEHOLDER = "placeholder"
@@ -426,6 +439,7 @@ class QwenMultiObjectiveConfig:
     per_trial_kd_enabled: bool = False
     per_trial_tinybenchmarks_enabled: bool = False
     per_trial_deployment_benchmark_mode: str = PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DEFERRED
+    per_trial_quality_gate_stage: str = ""
     deferred_benchmark_objective_latency_source: str = DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE_SEARCH_PROXY
     kd_mode: str = KD_MODE_QWEN_TEACHER_STUDENT
     kd_epochs: int = 100
@@ -708,6 +722,7 @@ class QwenMultiObjectiveReport:
     per_trial_kd_enabled: bool = False
     per_trial_tinybenchmarks_enabled: bool = False
     per_trial_deployment_benchmark_mode: str = PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_DEFERRED
+    per_trial_quality_gate_stage: str = PER_TRIAL_QUALITY_GATE_STAGE_MASKED_PROXY
     deferred_benchmark_objective_latency_source: str = DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCE_SEARCH_PROXY
     objective_priority_mode: str = OBJECTIVE_PRIORITY_MODE_PARETO
     objective_quality_target_retention: float | None = None
@@ -794,6 +809,7 @@ class QwenMultiObjectiveReport:
             "per_trial_kd_enabled": self.per_trial_kd_enabled,
             "per_trial_tinybenchmarks_enabled": self.per_trial_tinybenchmarks_enabled,
             "per_trial_deployment_benchmark_mode": self.per_trial_deployment_benchmark_mode,
+            "per_trial_quality_gate_stage": self.per_trial_quality_gate_stage,
             "deferred_benchmark_objective_latency_source": self.deferred_benchmark_objective_latency_source,
             "finalist_top_k": self.finalist_top_k,
             "objective_priority_mode": self.objective_priority_mode,
@@ -1050,6 +1066,8 @@ def run_qwen_multi_objective_optimization(
         _emit_optimizer_stage("finalist_materialization", "start", run_config, finalist_count=len(finalist_numbers))
         ranked = _materialize_lean_finalists(run_config, ranked, tinybenchmarks_runner, baseline_metrics)
         _emit_optimizer_stage("finalist_materialization", "complete", run_config, finalist_count=len(finalist_numbers))
+    else:
+        ranked = _apply_per_trial_artifact_retention(run_config, ranked)
 
     wall_clock_seconds = round(time.monotonic() - start, 6)
     report = QwenMultiObjectiveReport(
@@ -1075,6 +1093,7 @@ def run_qwen_multi_objective_optimization(
         per_trial_kd_enabled=run_config.per_trial_kd_enabled,
         per_trial_tinybenchmarks_enabled=run_config.per_trial_tinybenchmarks_enabled,
         per_trial_deployment_benchmark_mode=run_config.per_trial_deployment_benchmark_mode,
+        per_trial_quality_gate_stage=_effective_per_trial_quality_gate_stage(run_config),
         deferred_benchmark_objective_latency_source=run_config.deferred_benchmark_objective_latency_source,
         finalist_top_k=run_config.finalist_top_k,
         objective_priority_mode=run_config.objective_priority_mode,
@@ -1747,6 +1766,7 @@ def _objective_config_payload(
                 "per_trial_kd_enabled": bool(config.per_trial_kd_enabled),
                 "per_trial_tinybenchmarks_enabled": bool(config.per_trial_tinybenchmarks_enabled),
                 "per_trial_deployment_benchmark_mode": config.per_trial_deployment_benchmark_mode,
+                "per_trial_quality_gate_stage": _effective_per_trial_quality_gate_stage(config),
                 "deferred_benchmark_objective_latency_source": (
                     config.deferred_benchmark_objective_latency_source
                 ),
@@ -1903,7 +1923,8 @@ def _baseline_objective_quality_score_for_result(
     if result.materialization_policy == MATERIALIZATION_POLICY_PER_TRIAL:
         tinybench_skipped = _optional_float(metrics.get("tinybenchmarks.skipped")) == 1.0
         quality_source_proxy = _optional_float(metrics.get("objective.quality_source.search_proxy")) == 1.0
-        if tinybench_skipped and quality_source_proxy:
+        quality_source_materialized = _optional_float(metrics.get("objective.quality_source.materialized_heldout")) == 1.0
+        if tinybench_skipped and (quality_source_proxy or quality_source_materialized):
             return 1.0
     return _baseline_objective_quality_score(baseline_metrics)
 
@@ -2877,6 +2898,244 @@ def _finalist_selection_reason(
     return ""
 
 
+def _effective_per_trial_quality_gate_stage(config: QwenMultiObjectiveConfig) -> str:
+    configured = str(config.per_trial_quality_gate_stage or "").strip()
+    if configured:
+        return configured
+    if config.materialization_policy == MATERIALIZATION_POLICY_PER_TRIAL:
+        return PER_TRIAL_QUALITY_GATE_STAGE_POST_KD_MATERIALIZED
+    return PER_TRIAL_QUALITY_GATE_STAGE_MASKED_PROXY
+
+
+def _per_trial_quality_gate_stage_metrics(stage: str) -> dict[str, float]:
+    return {
+        f"per_trial.quality_gate.stage.{candidate_stage}": 1.0 if stage == candidate_stage else 0.0
+        for candidate_stage in PER_TRIAL_QUALITY_GATE_STAGES
+    }
+
+
+def _quality_candidate_metrics(candidate: object, *, prefix: str) -> dict[str, float]:
+    return {
+        f"{prefix}.loss_regression": float(getattr(candidate, "loss_regression")),
+        f"{prefix}.heldout_loss": float(getattr(candidate, "heldout_loss")),
+        f"{prefix}.perplexity": float(getattr(candidate, "perplexity")),
+        f"{prefix}.accepted": 1.0 if bool(getattr(candidate, "accepted", False)) else 0.0,
+        f"{prefix}.score": max(0.0, 1.0 - float(getattr(candidate, "loss_regression"))),
+        f"{prefix}.microbatch_count": float(getattr(candidate, "quality_proxy_microbatch_count", 0.0)),
+        f"{prefix}.skipped_zero_token_microbatch_count": float(
+            getattr(candidate, "quality_proxy_skipped_zero_token_microbatch_count", 0.0)
+        ),
+    }
+
+
+def _select_proxy_quality_candidate(quality_report: object) -> object:
+    accepted = next((candidate for candidate in quality_report.candidates if candidate.accepted), None)
+    if accepted is not None:
+        return accepted
+    rejected = next((candidate for candidate in quality_report.candidates if not candidate.accepted), None)
+    if rejected is not None:
+        return rejected
+    raise RuntimeError("quality_candidate_missing")
+
+
+def _prepare_quality_report_for_materialization(
+    quality_dir: Path,
+    *,
+    candidate_id: str,
+    quality_gate_stage: str,
+) -> None:
+    report_path = quality_dir / "qwen-quality-search-report.json"
+    if not report_path.exists():
+        return
+    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    updated = False
+    for candidate in payload.get("candidates", []):
+        if str(candidate.get("candidate_id", "")) != candidate_id:
+            continue
+        original_accepted = bool(candidate.get("accepted", False))
+        candidate["accepted_by_masked_proxy"] = original_accepted
+        candidate["accepted_for_materialization"] = True
+        candidate["quality_gate_stage"] = quality_gate_stage
+        candidate["accepted"] = True
+        updated = True
+        break
+    if updated:
+        payload["per_trial_quality_gate_stage"] = quality_gate_stage
+        payload["accepted_for_materialization_count"] = sum(
+            1 for candidate in payload.get("candidates", []) if bool(candidate.get("accepted_for_materialization", False))
+        )
+        report_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _materialized_heldout_quality_metrics(
+    config: QwenMultiObjectiveConfig,
+    candidate_dir: Path,
+    baseline_metrics: Mapping[str, float] | None,
+) -> dict[str, float]:
+    baseline_loss = None if baseline_metrics is None else baseline_metrics.get("baseline.heldout_loss")
+    if baseline_loss is None or float(baseline_loss) <= 0.0:
+        return {"quality.materialized.skipped_missing_baseline": 1.0}
+    if not candidate_dir.exists():
+        return {"quality.materialized.skipped_missing_candidate_dir": 1.0}
+    torch, tokenizer_cls, model_cls = _require_hf_runtime()
+    device = _resolve_quality_device(torch, config.device)
+    model_kwargs: dict[str, object] = {}
+    if device.startswith("cuda"):
+        dtype = _benchmark_torch_dtype(torch, config.benchmark_torch_dtype, device)
+        if dtype is not None:
+            model_kwargs["torch_dtype"] = dtype
+    tokenizer = tokenizer_cls.from_pretrained(candidate_dir, local_files_only=config.local_files_only, trust_remote_code=True)
+    model = load_materialized_qwen_candidate_model(
+        candidate_dir,
+        model_cls=model_cls,
+        local_files_only=config.local_files_only,
+        model_kwargs=model_kwargs,
+    )
+    try:
+        model.to(device)
+        model.eval()
+        heldout_batch = _prepare_prompt_batch(
+            torch,
+            tokenizer,
+            config.heldout_prompts,
+            device,
+            batch_size=max(1, int(config.quality_proxy_batch_size)),
+            include_labels=True,
+        )
+        heldout_loss = float(
+            _heldout_next_token_loss(
+                torch,
+                model,
+                tokenizer,
+                config.heldout_prompts,
+                device,
+                prompt_batch=heldout_batch,
+            )
+        )
+    finally:
+        del model
+        gc.collect()
+        if device.startswith("cuda") and getattr(torch, "cuda", None) is not None and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    loss_regression = (heldout_loss - float(baseline_loss)) / float(baseline_loss)
+    score = max(0.0, 1.0 - loss_regression)
+    return {
+        "quality.materialized.skipped_missing_baseline": 0.0,
+        "quality.materialized.heldout_loss": heldout_loss,
+        "quality.materialized.loss_regression": loss_regression,
+        "quality.materialized.perplexity": math.exp(heldout_loss) if heldout_loss < 700 else float("inf"),
+        "quality.materialized.score": score,
+        "quality.materialized.accepted": 1.0 if loss_regression <= config.max_loss_regression else 0.0,
+    }
+
+
+def _benchmark_torch_dtype(torch: object, dtype_name: str, device: str) -> object | None:
+    normalized = str(dtype_name or "auto").strip().lower()
+    if normalized in {"", "auto"}:
+        return getattr(torch, "float16", None) if device.startswith("cuda") else None
+    if normalized in {"default", "none"}:
+        return None
+    if normalized == "float16":
+        return getattr(torch, "float16")
+    if normalized == "bfloat16":
+        return getattr(torch, "bfloat16")
+    if normalized == "float32":
+        return getattr(torch, "float32")
+    return None
+
+
+def _apply_materialized_quality_gate(
+    config: QwenMultiObjectiveConfig,
+    metrics: dict[str, float],
+    candidate_dir: Path,
+    baseline_metrics: Mapping[str, float] | None,
+    *,
+    stage: str,
+) -> tuple[float | None, dict[str, float]]:
+    if stage == PER_TRIAL_QUALITY_GATE_STAGE_DISABLED:
+        metrics.update(
+            {
+                "per_trial.quality_gate.disabled": 1.0,
+                "quality.materialized.gate_applied": 0.0,
+            }
+        )
+        return None, metrics
+    metrics["quality.materialized.gate_applied"] = 1.0
+    materialized_metrics = _materialized_heldout_quality_metrics(config, candidate_dir, baseline_metrics)
+    metrics.update(materialized_metrics)
+    if metrics.get("quality.materialized.skipped_missing_baseline") == 1.0:
+        metrics["quality.materialized.gate_skipped_missing_baseline"] = 1.0
+        return None, metrics
+    if metrics.get("quality.materialized.skipped_missing_candidate_dir") == 1.0:
+        metrics["quality.materialized.gate_skipped_missing_candidate_dir"] = 1.0
+        return None, metrics
+    metrics.update(
+        {
+            "quality.loss_regression": float(materialized_metrics["quality.materialized.loss_regression"]),
+            "quality.heldout_loss": float(materialized_metrics["quality.materialized.heldout_loss"]),
+            "quality.perplexity": float(materialized_metrics["quality.materialized.perplexity"]),
+            "objective.quality_source.materialized_heldout": 1.0,
+            "objective.quality_source.search_proxy": 0.0,
+        }
+    )
+    materialized_score = float(materialized_metrics["quality.materialized.score"])
+    if materialized_metrics["quality.materialized.accepted"] != 1.0:
+        raise RuntimeError(f"quality_gate_rejected:{stage}")
+    return materialized_score, metrics
+
+
+def _delete_per_trial_materialization_dir(
+    config: QwenMultiObjectiveConfig,
+    trial_number: int,
+    metrics: dict[str, float],
+) -> dict[str, float]:
+    materialization_dir = config.output_dir / f"trial-{trial_number:04d}" / "materialization"
+    previously_deleted = float(metrics.get("materialization.retention.deleted", 0.0) or 0.0)
+    metrics["materialization.retention.deleted"] = previously_deleted
+    if materialization_dir.exists():
+        shutil.rmtree(materialization_dir)
+        metrics["materialization.retention.deleted"] = 1.0
+    return metrics
+
+
+def _apply_per_trial_artifact_retention(
+    config: QwenMultiObjectiveConfig,
+    ranked: Sequence[QwenMultiObjectiveTrialResult],
+) -> tuple[QwenMultiObjectiveTrialResult, ...]:
+    if config.materialization_policy != MATERIALIZATION_POLICY_PER_TRIAL:
+        return tuple(ranked)
+    retained: list[QwenMultiObjectiveTrialResult] = []
+    for trial in ranked:
+        metrics = dict(trial.metrics)
+        if not trial.materialized:
+            retained.append(trial)
+            continue
+        if trial.state != "COMPLETE":
+            metrics = _delete_per_trial_materialization_dir(config, trial.trial_number, metrics)
+            metrics["materialization.retained_artifact"] = 0.0
+            metrics["materialization.retention.non_complete"] = 1.0
+            updated = replace(trial, metrics=metrics)
+            _log_per_trial_retention_to_mlflow(config, updated)
+            retained.append(updated)
+            continue
+        should_retain = bool(trial.finalist_candidate or trial.pareto_finalist_retained)
+        metrics.update(
+            {
+                "materialization.retained_artifact": 1.0 if should_retain else 0.0,
+                "materialization.retention.finalist": 1.0 if trial.finalist_candidate else 0.0,
+                "materialization.retention.pareto": 1.0 if trial.pareto_finalist_retained else 0.0,
+                "materialization.retention.deleted": 0.0,
+                "materialization.retention.non_retained": 0.0 if should_retain else 1.0,
+            }
+        )
+        if not should_retain:
+            metrics = _delete_per_trial_materialization_dir(config, trial.trial_number, metrics)
+        updated = replace(trial, metrics=metrics)
+        _log_per_trial_retention_to_mlflow(config, updated)
+        retained.append(updated)
+    return tuple(retained)
+
+
 def run_qwen_multi_objective_trial(
     trial_number: int,
     params: Mapping[str, object],
@@ -2903,9 +3162,11 @@ def run_qwen_multi_objective_trial(
     metrics: dict[str, float] = {}
     recipe = _candidate_recipe(candidate_id, params, config, architecture=architecture)
     prompt_metadata = _multi_objective_heldout_prompt_metadata(config)
+    quality_gate_stage = _effective_per_trial_quality_gate_stage(config)
     failure_stage = "quality_search"
 
     try:
+        metrics.update(_per_trial_quality_gate_stage_metrics(quality_gate_stage))
         quality_config = QwenQualitySearchConfig(
             run_id=f"{config.run_id}-{candidate_id}",
             output_dir=quality_dir,
@@ -2945,43 +3206,19 @@ def run_qwen_multi_objective_trial(
             quality_report = run_qwen_quality_search(quality_config)
         if quality_report.failure_modes:
             raise RuntimeError(";".join(quality_report.failure_modes))
-        if quality_report.accepted_count == 0:
-            rejected_candidate = next((candidate for candidate in quality_report.candidates if not candidate.accepted), None)
-            if rejected_candidate is not None:
-                metrics.update(
-                    {
-                        "quality.loss_regression": float(rejected_candidate.loss_regression),
-                        "quality.max_loss_regression": float(config.max_loss_regression),
-                        "quality.heldout_loss": float(rejected_candidate.heldout_loss),
-                        "quality.perplexity": float(rejected_candidate.perplexity),
-                        "quality.heldout_prompt_count": float(prompt_metadata.get("heldout_prompt_count", 0)),
-                        "quality.proxy_microbatch_count": float(
-                            getattr(rejected_candidate, "quality_proxy_microbatch_count", 0.0)
-                        ),
-                        "quality.proxy_skipped_zero_token_microbatch_count": float(
-                            getattr(rejected_candidate, "quality_proxy_skipped_zero_token_microbatch_count", 0.0)
-                        ),
-                        "search.wall_clock_seconds": float(getattr(quality_report, "wall_clock_seconds", 0.0)),
-                        "search.latency_skipped": 1.0
-                        if bool(getattr(rejected_candidate, "search_latency_skipped", False))
-                        else 0.0,
-                        "search.latency_skip_reason.quality_gate_rejected": 1.0
-                        if str(getattr(rejected_candidate, "search_latency_skip_reason", ""))
-                        == "quality_gate_rejected"
-                        else 0.0,
-                    }
-                )
-            raise RuntimeError("quality_gate_rejected")
-
-        accepted_candidate = next((candidate for candidate in quality_report.candidates if candidate.accepted), None)
-        if accepted_candidate is None:
-            raise RuntimeError("accepted_candidate_missing")
-
-        quality_proxy_score = max(0.0, 1.0 - float(accepted_candidate.loss_regression))
-        search_latency = float(accepted_candidate.search_latency_p95_seconds)
+        proxy_candidate = _select_proxy_quality_candidate(quality_report)
+        proxy_accepted = bool(getattr(proxy_candidate, "accepted", False))
+        quality_proxy_score = max(0.0, 1.0 - float(proxy_candidate.loss_regression))
         search_latency_semantics = str(
-            getattr(accepted_candidate, "search_latency_semantics", "")
+            getattr(proxy_candidate, "search_latency_semantics", "")
             or _latency_semantics_for_prompt_batch_size(config.benchmark_prompt_batch_size)
+        )
+        search_latency_skipped = bool(getattr(proxy_candidate, "search_latency_skipped", False))
+        search_latency_skip_reason = str(getattr(proxy_candidate, "search_latency_skip_reason", ""))
+        search_latency = (
+            FAILED_TRIAL_LATENCY_P95_SECONDS
+            if search_latency_skipped
+            else float(proxy_candidate.search_latency_p95_seconds)
         )
         metrics.update(
             {
@@ -2991,30 +3228,45 @@ def run_qwen_multi_objective_trial(
                 "materialization.policy.per_trial": 1.0
                 if config.materialization_policy == MATERIALIZATION_POLICY_PER_TRIAL
                 else 0.0,
-                "quality.loss_regression": float(accepted_candidate.loss_regression),
+                "quality.loss_regression": float(proxy_candidate.loss_regression),
                 "quality.max_loss_regression": float(config.max_loss_regression),
-                "quality.heldout_loss": float(accepted_candidate.heldout_loss),
-                "quality.perplexity": float(accepted_candidate.perplexity),
+                "quality.heldout_loss": float(proxy_candidate.heldout_loss),
+                "quality.perplexity": float(proxy_candidate.perplexity),
                 "quality.proxy_score": quality_proxy_score,
+                "quality.proxy.accepted": 1.0 if proxy_accepted else 0.0,
+                "quality.proxy.rejected": 0.0 if proxy_accepted else 1.0,
                 "quality.heldout_prompt_count": float(prompt_metadata.get("heldout_prompt_count", 0)),
                 "quality.proxy_microbatch_count": float(
-                    getattr(accepted_candidate, "quality_proxy_microbatch_count", 0.0)
+                    getattr(proxy_candidate, "quality_proxy_microbatch_count", 0.0)
                 ),
                 "quality.proxy_skipped_zero_token_microbatch_count": float(
-                    getattr(accepted_candidate, "quality_proxy_skipped_zero_token_microbatch_count", 0.0)
+                    getattr(proxy_candidate, "quality_proxy_skipped_zero_token_microbatch_count", 0.0)
                 ),
+                **_quality_candidate_metrics(proxy_candidate, prefix="quality.proxy"),
                 "search.wall_clock_seconds": float(getattr(quality_report, "wall_clock_seconds", 0.0)),
-                "search.latency_p50_seconds": float(accepted_candidate.search_latency_p50_seconds),
-                "search.latency_p95_seconds": float(accepted_candidate.search_latency_p95_seconds),
-                "search.tokens_per_second": float(accepted_candidate.search_tokens_per_second),
-                "search.benchmark_iterations": float(accepted_candidate.search_benchmark_iterations),
-                "search.benchmark_warmup_iterations": float(accepted_candidate.search_benchmark_warmup_iterations),
-                "search.generated_tokens": float(getattr(accepted_candidate, "search_generated_tokens", 0.0)),
-                "search.prompt_batch_size": float(getattr(accepted_candidate, "search_prompt_batch_size", 0.0)),
-                "search.prompt_batch_count": float(getattr(accepted_candidate, "search_prompt_batch_count", 0.0)),
-                "search.max_prompt_tokens": float(getattr(accepted_candidate, "search_max_prompt_tokens", 0.0)),
+                "search.latency_p50_seconds": float(proxy_candidate.search_latency_p50_seconds),
+                "search.latency_p95_seconds": float(proxy_candidate.search_latency_p95_seconds),
+                "search.tokens_per_second": float(proxy_candidate.search_tokens_per_second),
+                "search.benchmark_iterations": float(proxy_candidate.search_benchmark_iterations),
+                "search.benchmark_warmup_iterations": float(proxy_candidate.search_benchmark_warmup_iterations),
+                "search.generated_tokens": float(getattr(proxy_candidate, "search_generated_tokens", 0.0)),
+                "search.prompt_batch_size": float(getattr(proxy_candidate, "search_prompt_batch_size", 0.0)),
+                "search.prompt_batch_count": float(getattr(proxy_candidate, "search_prompt_batch_count", 0.0)),
+                "search.max_prompt_tokens": float(getattr(proxy_candidate, "search_max_prompt_tokens", 0.0)),
+                "search.latency_skipped": 1.0 if search_latency_skipped else 0.0,
+                "search.latency_skip_reason.quality_gate_rejected": 1.0
+                if search_latency_skip_reason == "quality_gate_rejected"
+                else 0.0,
             }
         )
+        if not proxy_accepted and (
+            config.materialization_policy == MATERIALIZATION_POLICY_LEAN
+            or quality_gate_stage == PER_TRIAL_QUALITY_GATE_STAGE_MASKED_PROXY
+        ):
+            metrics["per_trial.quality_gate.rejected_by_masked_proxy"] = 1.0
+            raise RuntimeError("quality_gate_rejected")
+        if not proxy_accepted:
+            metrics["per_trial.quality_gate.masked_proxy_rejection_deferred"] = 1.0
 
         if config.materialization_policy == MATERIALIZATION_POLICY_LEAN:
             metrics.update(
@@ -3070,6 +3322,12 @@ def run_qwen_multi_objective_trial(
 
         failure_stage = "materialization"
         _ensure_quality_report_width_group_map(config, quality_dir)
+        if not proxy_accepted:
+            _prepare_quality_report_for_materialization(
+                quality_dir,
+                candidate_id=candidate_id,
+                quality_gate_stage=quality_gate_stage,
+            )
         materialization_report = materialize_qwen_candidates(
             QwenCandidateMaterializationConfig(
                 run_id=f"{config.run_id}-{candidate_id}",
@@ -3091,6 +3349,7 @@ def run_qwen_multi_objective_trial(
         candidate_manifest = materialization_report.candidates[0]
         artifact_uri = candidate_manifest.artifact_uri
         kd_loss_curve: tuple[float, ...] = ()
+        materialized_quality_score: float | None = None
         metrics.update(
             {
                 "per_trial.kd.enabled": 1.0 if config.per_trial_kd_enabled else 0.0,
@@ -3137,8 +3396,17 @@ def run_qwen_multi_objective_trial(
             failure_details={},
             architecture_hash=str(architecture["hash"]),
             architecture_hash_suffix=str(architecture["hash_suffix"]),
-            architecture_descriptor=dict(architecture["descriptor"]),
-        )
+                architecture_descriptor=dict(architecture["descriptor"]),
+            )
+        if quality_gate_stage == PER_TRIAL_QUALITY_GATE_STAGE_POST_MATERIALIZATION:
+            failure_stage = "materialized_quality_gate"
+            materialized_quality_score, metrics = _apply_materialized_quality_gate(
+                config,
+                metrics,
+                Path(candidate_manifest.candidate_dir),
+                baseline_metrics,
+                stage=quality_gate_stage,
+            )
         if config.per_trial_kd_enabled:
             failure_stage = "kd"
             metrics["per_trial.kd.ran"] = 1.0
@@ -3153,6 +3421,15 @@ def run_qwen_multi_objective_trial(
                     "kd.enabled": 0.0,
                     "kd.skipped_per_trial_disabled": 1.0,
                 }
+            )
+        if quality_gate_stage == PER_TRIAL_QUALITY_GATE_STAGE_POST_KD_MATERIALIZED:
+            failure_stage = "post_kd_materialized_quality_gate"
+            materialized_quality_score, metrics = _apply_materialized_quality_gate(
+                config,
+                metrics,
+                Path(candidate_manifest.candidate_dir),
+                baseline_metrics,
+                stage=quality_gate_stage,
             )
 
         if config.per_trial_tinybenchmarks_enabled:
@@ -3187,12 +3464,15 @@ def run_qwen_multi_objective_trial(
                 }
             )
         else:
-            benchmark_score = quality_proxy_score
+            benchmark_score = materialized_quality_score if materialized_quality_score is not None else quality_proxy_score
             metrics.update(
                 {
                     "tinybenchmarks.skipped": 1.0,
                     "tinybenchmarks.skipped_per_trial_disabled": 1.0,
-                    "objective.quality_source.search_proxy": 1.0,
+                    "objective.quality_source.search_proxy": 0.0 if materialized_quality_score is not None else 1.0,
+                    "objective.quality_source.materialized_heldout": 1.0
+                    if materialized_quality_score is not None
+                    else float(metrics.get("objective.quality_source.materialized_heldout", 0.0)),
                     "objective.quality_source.tinybenchmarks": 0.0,
                 }
             )
@@ -3290,6 +3570,9 @@ def run_qwen_multi_objective_trial(
         )
         metrics.update(_deployment_benchmark_metrics(benchmark))
         metrics.update(_candidate_materialization_metrics(candidate_manifest))
+        inline_quality_loss_regression = float(dict(benchmark.quality).get("loss_regression", 0.0))
+        if float(metrics.get("objective.quality_source.materialized_heldout", 0.0) or 0.0) == 1.0:
+            inline_quality_loss_regression = float(metrics.get("quality.loss_regression", inline_quality_loss_regression))
         metrics.update(
             {
                 "per_trial.deployment_benchmark.completed": 1.0,
@@ -3298,7 +3581,7 @@ def run_qwen_multi_objective_trial(
                 "objective.latency_p95_seconds": benchmark.latency_p95_seconds,
                 "objective.latency_source.search_masked": 0.0,
                 "objective.latency_source.deployment": 1.0,
-                "quality.loss_regression": float(dict(benchmark.quality).get("loss_regression", 0.0)),
+                "quality.loss_regression": inline_quality_loss_regression,
                 "materialization.skipped_per_trial": 0.0,
                 "materialization.retained_artifact": 1.0,
             }
@@ -3365,6 +3648,16 @@ def run_qwen_multi_objective_trial(
                 **_trial_failure_metrics(failure_details),
             }
         )
+        if (
+            config.materialization_policy == MATERIALIZATION_POLICY_PER_TRIAL
+            and artifact_uri is not None
+            and failure_details.get("category") == "quality_gate"
+            and str(failure_details.get("stage", "")).endswith("quality_gate")
+        ):
+            metrics = _delete_per_trial_materialization_dir(config, trial_number, metrics)
+            metrics["materialization.retained_artifact"] = 0.0
+            metrics["materialization.retention.quality_gate_reject"] = 1.0
+            artifact_uri = None
         failure_score, metrics = _metrics_with_adaptive_reject_decision(
             metrics,
             0.0,
@@ -11664,6 +11957,15 @@ def main(argv: list[str] | None = None) -> int:
         help="Deployment benchmark mode for accepted per-trial materialized candidates. Default: deferred.",
     )
     parser.add_argument(
+        "--per-trial-quality-gate-stage",
+        choices=PER_TRIAL_QUALITY_GATE_STAGES,
+        default=os.environ.get("SLM_QWEN_PER_TRIAL_QUALITY_GATE_STAGE", ""),
+        help=(
+            "Quality gate stage for per-trial mode. Empty default resolves to post_kd_materialized for "
+            "per-trial mode and masked_proxy for lean mode."
+        ),
+    )
+    parser.add_argument(
         "--deferred-benchmark-objective-latency-source",
         choices=DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCES,
         default=os.environ.get(
@@ -11832,6 +12134,7 @@ def main(argv: list[str] | None = None) -> int:
             per_trial_kd_enabled=args.per_trial_kd_enabled,
             per_trial_tinybenchmarks_enabled=args.per_trial_tinybenchmarks_enabled,
             per_trial_deployment_benchmark_mode=args.per_trial_deployment_benchmark_mode,
+            per_trial_quality_gate_stage=args.per_trial_quality_gate_stage,
             deferred_benchmark_objective_latency_source=args.deferred_benchmark_objective_latency_source,
             kd_mode=args.kd_mode,
             kd_epochs=args.kd_epochs,
@@ -12398,6 +12701,54 @@ def _log_objective_scores_to_mlflow(config: QwenMultiObjectiveConfig, result: Qw
         )
 
 
+def _log_per_trial_retention_to_mlflow(config: QwenMultiObjectiveConfig, result: QwenMultiObjectiveTrialResult) -> None:
+    if (
+        config.materialization_policy != MATERIALIZATION_POLICY_PER_TRIAL
+        or not config.mlflow_tracking_uri
+        or not result.mlflow_run_id
+    ):
+        return
+    metrics = {
+        str(key): float(value)
+        for key, value in dict(result.metrics).items()
+        if (
+            str(key) == "materialization.retained_artifact"
+            or str(key).startswith("materialization.retention.")
+        )
+        and _optional_float(value) is not None
+    }
+    if not metrics:
+        return
+    try:
+        import mlflow
+    except ImportError as exc:  # pragma: no cover - optional dependency surface
+        raise RuntimeError("install tracking optional dependencies to log Qwen retention state") from exc
+    mlflow.set_tracking_uri(config.mlflow_tracking_uri)
+    mlflow.set_experiment(config.mlflow_experiment_name)
+    retained = float(metrics.get("materialization.retained_artifact", 0.0) or 0.0) == 1.0
+    deleted = float(metrics.get("materialization.retention.deleted", 0.0) or 0.0) == 1.0
+    with mlflow.start_run(run_id=result.mlflow_run_id, run_name=result.candidate_id):
+        mlflow.log_metrics(metrics)
+        mlflow.set_tags(
+            {
+                "slm.materialization.retained_artifact": str(retained).lower(),
+                "slm.materialization.retention.deleted": str(deleted).lower(),
+                "slm.materialization.retention.finalist": str(
+                    float(metrics.get("materialization.retention.finalist", 0.0) or 0.0) == 1.0
+                ).lower(),
+                "slm.materialization.retention.pareto": str(
+                    float(metrics.get("materialization.retention.pareto", 0.0) or 0.0) == 1.0
+                ).lower(),
+                "slm.materialization.retention.non_retained": str(
+                    float(metrics.get("materialization.retention.non_retained", 0.0) or 0.0) == 1.0
+                ).lower(),
+                "slm.materialization.retention.non_complete": str(
+                    float(metrics.get("materialization.retention.non_complete", 0.0) or 0.0) == 1.0
+                ).lower(),
+            }
+        )
+
+
 def _log_baseline_to_mlflow(config: QwenMultiObjectiveConfig, metrics: Mapping[str, float]) -> None:
     if not config.mlflow_tracking_uri:
         return
@@ -12591,6 +12942,7 @@ def _mlflow_summary_params(report: QwenMultiObjectiveReport) -> dict[str, str]:
         "per_trial_kd_enabled": str(report.per_trial_kd_enabled).lower(),
         "per_trial_tinybenchmarks_enabled": str(report.per_trial_tinybenchmarks_enabled).lower(),
         "per_trial_deployment_benchmark_mode": report.per_trial_deployment_benchmark_mode,
+        "per_trial_quality_gate_stage": report.per_trial_quality_gate_stage,
         "deferred_benchmark_objective_latency_source": report.deferred_benchmark_objective_latency_source,
         "max_loss_regression": str(report.run_parameters.get("max_loss_regression", "")),
         "heldout_prompt_count": str(report.run_parameters.get("heldout_prompt_count", "")),
@@ -12879,6 +13231,39 @@ def _mlflow_summary_metrics(output_dir: Path, report: QwenMultiObjectiveReport) 
         ),
         "summary.per_trial_deployment_benchmark_skipped_count": float(
             sum(1 for trial in report.trials if trial.metrics.get("per_trial.deployment_benchmark.skipped") == 1.0)
+        ),
+        "summary.per_trial_quality_gate_stage_masked_proxy": 1.0
+        if report.per_trial_quality_gate_stage == PER_TRIAL_QUALITY_GATE_STAGE_MASKED_PROXY
+        else 0.0,
+        "summary.per_trial_quality_gate_stage_post_materialization": 1.0
+        if report.per_trial_quality_gate_stage == PER_TRIAL_QUALITY_GATE_STAGE_POST_MATERIALIZATION
+        else 0.0,
+        "summary.per_trial_quality_gate_stage_post_kd_materialized": 1.0
+        if report.per_trial_quality_gate_stage == PER_TRIAL_QUALITY_GATE_STAGE_POST_KD_MATERIALIZED
+        else 0.0,
+        "summary.per_trial_quality_gate_stage_disabled": 1.0
+        if report.per_trial_quality_gate_stage == PER_TRIAL_QUALITY_GATE_STAGE_DISABLED
+        else 0.0,
+        "summary.per_trial_masked_proxy_rejection_deferred_count": float(
+            sum(
+                1
+                for trial in report.trials
+                if trial.metrics.get("per_trial.quality_gate.masked_proxy_rejection_deferred") == 1.0
+            )
+        ),
+        "summary.per_trial_materialized_quality_gate_applied_count": float(
+            sum(1 for trial in report.trials if trial.metrics.get("quality.materialized.gate_applied") == 1.0)
+        ),
+        "summary.per_trial_materialized_quality_gate_rejected_count": float(
+            sum(
+                1
+                for trial in report.trials
+                if trial.failure_details.get("category") == "quality_gate"
+                and str(trial.failure_details.get("stage", "")).endswith("quality_gate")
+            )
+        ),
+        "summary.per_trial_retention_deleted_count": float(
+            sum(1 for trial in report.trials if trial.metrics.get("materialization.retention.deleted") == 1.0)
         ),
         "summary.benchmark_isolation_applied_count": float(
             sum(1 for trial in report.trials if trial.metrics.get("benchmark.isolation.applied") == 1.0)
@@ -14149,6 +14534,7 @@ def _run_parameters(config: QwenMultiObjectiveConfig) -> dict[str, object]:
         "per_trial_kd_enabled": config.per_trial_kd_enabled,
         "per_trial_tinybenchmarks_enabled": config.per_trial_tinybenchmarks_enabled,
         "per_trial_deployment_benchmark_mode": config.per_trial_deployment_benchmark_mode,
+        "per_trial_quality_gate_stage": _effective_per_trial_quality_gate_stage(config),
         "deferred_benchmark_objective_latency_source": config.deferred_benchmark_objective_latency_source,
         "width_materialization_policy": config.width_materialization_policy,
         "width_group_search_mode": config.search_space.width_group_search_mode,
@@ -17089,6 +17475,11 @@ def _validate_config(config: QwenMultiObjectiveConfig) -> None:
             "per_trial_deployment_benchmark_mode must be one of "
             f"{', '.join(PER_TRIAL_DEPLOYMENT_BENCHMARK_MODES)}"
         )
+    if config.per_trial_quality_gate_stage and config.per_trial_quality_gate_stage not in PER_TRIAL_QUALITY_GATE_STAGES:
+        raise ValueError(
+            "per_trial_quality_gate_stage must be empty or one of "
+            f"{', '.join(PER_TRIAL_QUALITY_GATE_STAGES)}"
+        )
     if config.deferred_benchmark_objective_latency_source not in DEFERRED_BENCHMARK_OBJECTIVE_LATENCY_SOURCES:
         raise ValueError(
             "deferred_benchmark_objective_latency_source must be one of "
@@ -17790,6 +18181,31 @@ def _prometheus_metrics(output_dir: Path, report: QwenMultiObjectiveReport) -> s
         "# TYPE slm_qwen_optimizer_per_trial_deployment_benchmark_skipped gauge",
         "slm_qwen_optimizer_per_trial_deployment_benchmark_skipped "
         f"{summary_metrics['summary.per_trial_deployment_benchmark_skipped_count']}",
+        "# HELP slm_qwen_optimizer_per_trial_quality_gate_stage Configured per-trial quality gate stage.",
+        "# TYPE slm_qwen_optimizer_per_trial_quality_gate_stage gauge",
+        *[
+            (
+                f'slm_qwen_optimizer_per_trial_quality_gate_stage{{stage="{_prometheus_label_value(stage)}"}} '
+                f"{1.0 if report.per_trial_quality_gate_stage == stage else 0.0}"
+            )
+            for stage in PER_TRIAL_QUALITY_GATE_STAGES
+        ],
+        "# HELP slm_qwen_optimizer_per_trial_masked_proxy_rejections_deferred Masked-proxy quality rejections deferred to materialized quality gates.",
+        "# TYPE slm_qwen_optimizer_per_trial_masked_proxy_rejections_deferred gauge",
+        "slm_qwen_optimizer_per_trial_masked_proxy_rejections_deferred "
+        f"{summary_metrics['summary.per_trial_masked_proxy_rejection_deferred_count']}",
+        "# HELP slm_qwen_optimizer_per_trial_materialized_quality_gate_applied Materialized heldout quality gates applied to per-trial candidates.",
+        "# TYPE slm_qwen_optimizer_per_trial_materialized_quality_gate_applied gauge",
+        "slm_qwen_optimizer_per_trial_materialized_quality_gate_applied "
+        f"{summary_metrics['summary.per_trial_materialized_quality_gate_applied_count']}",
+        "# HELP slm_qwen_optimizer_per_trial_materialized_quality_gate_rejections Materialized heldout quality-gate rejections.",
+        "# TYPE slm_qwen_optimizer_per_trial_materialized_quality_gate_rejections gauge",
+        "slm_qwen_optimizer_per_trial_materialized_quality_gate_rejections "
+        f"{summary_metrics['summary.per_trial_materialized_quality_gate_rejected_count']}",
+        "# HELP slm_qwen_optimizer_per_trial_retention_deleted Local non-retained per-trial materialization directories deleted.",
+        "# TYPE slm_qwen_optimizer_per_trial_retention_deleted gauge",
+        "slm_qwen_optimizer_per_trial_retention_deleted "
+        f"{summary_metrics['summary.per_trial_retention_deleted_count']}",
         "# HELP slm_qwen_optimizer_benchmark_isolation_applied Per-trial deployment benchmark isolation applications.",
         "# TYPE slm_qwen_optimizer_benchmark_isolation_applied gauge",
         f"slm_qwen_optimizer_benchmark_isolation_applied {summary_metrics['summary.benchmark_isolation_applied_count']}",
