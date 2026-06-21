@@ -3657,6 +3657,7 @@ def run_qwen_multi_objective_trial(
             metrics = _delete_per_trial_materialization_dir(config, trial_number, metrics)
             metrics["materialization.retained_artifact"] = 0.0
             metrics["materialization.retention.quality_gate_reject"] = 1.0
+            artifact_uri = None
         failure_score, metrics = _metrics_with_adaptive_reject_decision(
             metrics,
             0.0,

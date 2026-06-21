@@ -3401,6 +3401,8 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 )
 
             self.assertEqual(trial.state, "FAIL")
+            self.assertFalse(trial.materialized)
+            self.assertIsNone(trial.artifact_uri)
             self.assertFalse((Path(directory) / "trial-0000" / "materialization").exists())
             self.assertEqual(trial.metrics["materialization.retention.deleted"], 1.0)
             self.assertEqual(trial.metrics["materialization.retention.quality_gate_reject"], 1.0)
