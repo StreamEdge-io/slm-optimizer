@@ -55,6 +55,7 @@ from .qwen_quality_search import (
     QwenResidentQualityEvaluator,
     _heldout_next_token_loss,
     _heldout_prompt_hash,
+    _prepare_prompt_batch,
     _require_hf_runtime,
     _resolve_device as _resolve_quality_device,
     run_qwen_quality_search,
@@ -2968,7 +2969,7 @@ def _materialized_heldout_quality_metrics(
         return {"quality.materialized.skipped_missing_candidate_dir": 1.0}
     torch, tokenizer_cls, model_cls = _require_hf_runtime()
     device = _resolve_quality_device(torch, config.device)
-    model_kwargs: dict[str, object] = {"trust_remote_code": True}
+    model_kwargs: dict[str, object] = {}
     if device.startswith("cuda"):
         dtype = _benchmark_torch_dtype(torch, config.benchmark_torch_dtype, device)
         if dtype is not None:
@@ -2983,6 +2984,14 @@ def _materialized_heldout_quality_metrics(
     try:
         model.to(device)
         model.eval()
+        heldout_batch = _prepare_prompt_batch(
+            torch,
+            tokenizer,
+            config.heldout_prompts,
+            device,
+            batch_size=max(1, int(config.quality_proxy_batch_size)),
+            include_labels=True,
+        )
         heldout_loss = float(
             _heldout_next_token_loss(
                 torch,
@@ -2990,7 +2999,7 @@ def _materialized_heldout_quality_metrics(
                 tokenizer,
                 config.heldout_prompts,
                 device,
-                prompt_batch=max(1, int(config.quality_proxy_batch_size)),
+                prompt_batch=heldout_batch,
             )
         )
     finally:

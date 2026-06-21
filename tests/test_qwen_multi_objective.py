@@ -3231,13 +3231,17 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         fake_model.to = mock.Mock()
         fake_model.eval = mock.Mock()
         fake_model_cls = object()
+        fake_prompt_batch = object()
         with tempfile.TemporaryDirectory() as directory, mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective._require_hf_runtime",
             return_value=(fake_torch, fake_tokenizer_cls, fake_model_cls),
         ), mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective.load_materialized_qwen_candidate_model",
             return_value=fake_model,
-        ), mock.patch(
+        ) as load_mock, mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._prepare_prompt_batch",
+            return_value=fake_prompt_batch,
+        ) as prepare_batch_mock, mock.patch(
             "slm_optimizer.optimization.qwen_multi_objective._heldout_next_token_loss",
             return_value=1.02,
         ) as loss_mock:
@@ -3248,7 +3252,11 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             )
 
         fake_model.to.assert_called_once_with("cpu")
+        self.assertNotIn("trust_remote_code", load_mock.call_args.kwargs["model_kwargs"])
+        prepare_batch_mock.assert_called_once()
+        self.assertEqual(prepare_batch_mock.call_args.kwargs["batch_size"], 8)
         self.assertEqual(loss_mock.call_args.args[4], "cpu")
+        self.assertIs(loss_mock.call_args.kwargs["prompt_batch"], fake_prompt_batch)
         self.assertAlmostEqual(metrics["quality.materialized.score"], 0.98)
 
     def test_materialized_heldout_objective_uses_unit_baseline_scale(self):
