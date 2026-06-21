@@ -53,6 +53,8 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     QwenReplayConfig,
     QwenStructuredWidthGroupChoice,
     BENCHMARK_WORKER_THREAD_ENV,
+    BENCHMARK_DATA_SHARDING_SPLIT,
+    BENCHMARK_DATA_SHARDING_REPLICATE,
     BENCHMARK_ISOLATION_CACHE_CLEAR,
     BENCHMARK_ISOLATION_FULL_UNLOAD,
     BENCHMARK_ISOLATION_NONE,
@@ -65,6 +67,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _adaptive_search_weight_rows,
     _adaptive_search_weights_summary,
     _benchmark_worker_failure_result,
+    _benchmark_prompt_shards,
     _benchmark_deferred_per_trial_candidate,
     _benchmark_deferred_per_trial_candidate_serial,
     _benchmark_equivalence_summary,
@@ -87,7 +90,9 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     _classify_trial_failure,
     _compute_pareto_front,
     _objective_config_hash,
+    _deployment_benchmark_metrics,
     _effective_benchmark_parallelism,
+    _effective_benchmark_shard_parallelism,
     _effective_baseline_parallelism,
     _effective_search_parallelism,
     _ensure_quality_report_width_group_map,
@@ -172,6 +177,7 @@ from slm_optimizer.optimization.qwen_multi_objective import (
     run_qwen_multi_objective_optimization,
     sample_qwen_multi_objective_params,
 )
+from slm_optimizer.optimization.qwen_candidate_benchmark import QwenCandidateBenchmarkResult, merge_sharded_benchmark_results
 from slm_optimizer.optimization.qwen_tinybenchmarks import TinyBenchmarksReport, TinyBenchmarksTaskScore, run_tinybenchmarks
 from slm_optimizer.optimization.qwen_quality_search import _heldout_prompt_hash
 from slm_optimizer.optimization.qwen_width_pruning import (
@@ -497,6 +503,68 @@ class FakeResidentQualityEvaluator:
         if len(self._results) == 1:
             return self._results[0]
         return self._results.pop(0)
+
+
+def _benchmark_result_for_merge(
+    *,
+    candidate_id: str,
+    device: str,
+    prompt_indexes: tuple[int, ...],
+    full_prompt_hash: str,
+    latency_samples: tuple[float, ...],
+    generated_tokens: int,
+    measured_latency: float,
+    shard_index: int,
+    shard_count: int,
+    prompt_batch_count: int,
+    peak_memory: float,
+) -> QwenCandidateBenchmarkResult:
+    return QwenCandidateBenchmarkResult(
+        candidate_id=candidate_id,
+        candidate_dir=f"/tmp/{candidate_id}",
+        artifact_uri=f"file:///tmp/{candidate_id}",
+        passed_quality_gate=True,
+        benchmark_passed=True,
+        latency_p50_seconds=0.0,
+        latency_p95_seconds=0.0,
+        tokens_per_second=0.0,
+        generated_tokens=generated_tokens,
+        prompt_batch_size=1,
+        prompt_batch_count=prompt_batch_count,
+        max_prompt_tokens=8,
+        gpu_memory_allocated_mb=peak_memory / 2,
+        gpu_memory_peak_mb=peak_memory,
+        gpu_memory_model_loaded_mb=peak_memory / 3,
+        gpu_memory_model_load_delta_mb=peak_memory / 4,
+        gpu_memory_generation_peak_delta_mb=peak_memory / 5,
+        gpu_memory_reserved_mb=peak_memory + 100.0,
+        gpu_memory_peak_scope="generation_allocator_after_reset",
+        load_time_seconds=1.0 + shard_index,
+        requested_torch_dtype="float16",
+        resolved_torch_dtype="float16",
+        device=device,
+        quality={"loss_regression": 0.1},
+        benchmark_contract={
+            "full_prompt_hash": full_prompt_hash,
+            "prompt_hash": full_prompt_hash,
+            "prompt_indexes": list(prompt_indexes),
+            "prompt_count": len(prompt_indexes),
+            "prompt_batch_size": 1,
+            "prompt_batch_count": prompt_batch_count,
+            "max_prompt_tokens": 8,
+            "max_new_tokens": 16,
+            "warmup_iterations": 1,
+            "benchmark_iterations": 3,
+            "requested_torch_dtype": "float16",
+            "resolved_torch_dtype": "float16",
+            "latency_semantics": "per_prompt_generation_complete",
+            "benchmark_data_sharding_mode": BENCHMARK_DATA_SHARDING_SPLIT,
+            "shard_index": shard_index,
+            "shard_count": shard_count,
+        },
+        latency_samples_seconds=latency_samples,
+        measured_latency_seconds=measured_latency,
+    )
 
 
 class QwenMultiObjectiveTests(unittest.TestCase):
@@ -8139,6 +8207,161 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(_baseline_worker_task_batches(("a", "b", "c"), 2), (("a", "c"), ("b",)))
         self.assertEqual(_baseline_worker_task_batches(("tinyBenchmarks",), 2), (("tinyBenchmarks",), ("tinyBenchmarks",)))
 
+    def test_benchmark_prompt_shards_split_prompts_once_and_replicate_when_requested(self):
+        prompts = ("p0", "p1", "p2", "p3", "p4")
+        split = _benchmark_prompt_shards(prompts, worker_count=2, mode=BENCHMARK_DATA_SHARDING_SPLIT)
+        self.assertEqual(tuple(split[0]["prompt_indexes"]), (0, 2, 4))
+        self.assertEqual(tuple(split[1]["prompt_indexes"]), (1, 3))
+        self.assertEqual(tuple(split[0]["prompts"]), ("p0", "p2", "p4"))
+        self.assertEqual(tuple(split[1]["prompts"]), ("p1", "p3"))
+        self.assertEqual(sorted(index for shard in split for index in shard["prompt_indexes"]), [0, 1, 2, 3, 4])
+        self.assertEqual(split[0]["full_prompt_hash"], split[1]["full_prompt_hash"])
+
+        replicated = _benchmark_prompt_shards(prompts, worker_count=2, mode=BENCHMARK_DATA_SHARDING_REPLICATE)
+        self.assertEqual(tuple(replicated[0]["prompt_indexes"]), (0, 1, 2, 3, 4))
+        self.assertEqual(tuple(replicated[1]["prompt_indexes"]), (0, 1, 2, 3, 4))
+
+    def test_parallel_baseline_metrics_merge_sharded_benchmark_results_from_raw_samples(self):
+        full_hash = _heldout_prompt_hash(("p0", "p1", "p2"))
+        shard0 = _benchmark_result_for_merge(
+            candidate_id="baseline",
+            device="cuda:0",
+            prompt_indexes=(0, 2),
+            full_prompt_hash=full_hash,
+            latency_samples=(0.10, 0.20),
+            generated_tokens=30,
+            measured_latency=0.30,
+            shard_index=0,
+            shard_count=2,
+            prompt_batch_count=2,
+            peak_memory=1000.0,
+        )
+        shard1 = _benchmark_result_for_merge(
+            candidate_id="baseline",
+            device="cuda:1",
+            prompt_indexes=(1,),
+            full_prompt_hash=full_hash,
+            latency_samples=(0.30,),
+            generated_tokens=30,
+            measured_latency=0.30,
+            shard_index=1,
+            shard_count=2,
+            prompt_batch_count=1,
+            peak_memory=1200.0,
+        )
+        merged = _merge_parallel_baseline_metrics(
+            (
+                ("0", {"tinybenchmarks.composite_score": 0.9, "baseline_worker.task_coverage_count": 1.0}, shard0),
+                ("1", {"tinybenchmarks.composite_score": 0.9, "baseline_worker.task_coverage_count": 1.0}, shard1),
+            )
+        )
+
+        self.assertEqual(merged["baseline.benchmark_data_sharding_effective"], 1.0)
+        self.assertEqual(merged["baseline.benchmark_shard_count"], 2.0)
+        self.assertAlmostEqual(merged["baseline.latency_p50_seconds"], 0.2)
+        self.assertAlmostEqual(merged["baseline.latency_p95_seconds"], 0.29)
+        self.assertAlmostEqual(merged["baseline.tokens_per_second"], 100.0)
+        self.assertEqual(merged["baseline.benchmark_prompt_count"], 3.0)
+        self.assertEqual(merged["baseline.benchmark_prompt_batch_count"], 3.0)
+        self.assertEqual(merged["baseline.gpu_memory_peak_mb"], 1200.0)
+
+    def test_parallel_baseline_quality_metrics_remain_weighted_when_benchmark_data_is_sharded(self):
+        full_hash = _heldout_prompt_hash(("p0", "p1", "p2", "p3"))
+        shard0 = _benchmark_result_for_merge(
+            candidate_id="baseline",
+            device="cuda:0",
+            prompt_indexes=(0, 2),
+            full_prompt_hash=full_hash,
+            latency_samples=(0.10, 0.50),
+            generated_tokens=40,
+            measured_latency=0.60,
+            shard_index=0,
+            shard_count=2,
+            prompt_batch_count=2,
+            peak_memory=900.0,
+        )
+        shard1 = _benchmark_result_for_merge(
+            candidate_id="baseline",
+            device="cuda:1",
+            prompt_indexes=(1, 3),
+            full_prompt_hash=full_hash,
+            latency_samples=(0.20, 0.30),
+            generated_tokens=60,
+            measured_latency=0.50,
+            shard_index=1,
+            shard_count=2,
+            prompt_batch_count=2,
+            peak_memory=1300.0,
+        )
+        merged = _merge_parallel_baseline_metrics(
+            (
+                (
+                    "0",
+                    {
+                        "tinybenchmarks.composite_score": 0.75,
+                        "objective.benchmark_score": 0.75,
+                        "baseline_worker.task_coverage_count": 3.0,
+                    },
+                    shard0,
+                ),
+                (
+                    "1",
+                    {
+                        "tinybenchmarks.composite_score": 0.95,
+                        "objective.benchmark_score": 0.95,
+                        "baseline_worker.task_coverage_count": 1.0,
+                    },
+                    shard1,
+                ),
+            )
+        )
+
+        self.assertAlmostEqual(merged["baseline.tinybenchmarks.composite_score"], 0.80)
+        self.assertAlmostEqual(merged["baseline.objective.benchmark_score"], 0.80)
+        self.assertAlmostEqual(merged["baseline.tokens_per_second"], 100.0 / 1.10, delta=1e-6)
+        self.assertEqual(merged["baseline.benchmark_prompt_count"], 4.0)
+        self.assertEqual(merged["baseline.benchmark_data_sharding_effective"], 1.0)
+
+    def test_deployment_metrics_preserve_sharded_merge_for_finalist_and_deferred_paths(self):
+        full_hash = _heldout_prompt_hash(("p0", "p1", "p2"))
+        shard0 = _benchmark_result_for_merge(
+            candidate_id="trial-0001",
+            device="cuda:0",
+            prompt_indexes=(0, 2),
+            full_prompt_hash=full_hash,
+            latency_samples=(0.10, 0.30),
+            generated_tokens=50,
+            measured_latency=0.40,
+            shard_index=0,
+            shard_count=2,
+            prompt_batch_count=2,
+            peak_memory=1000.0,
+        )
+        shard1 = _benchmark_result_for_merge(
+            candidate_id="trial-0001",
+            device="cuda:1",
+            prompt_indexes=(1,),
+            full_prompt_hash=full_hash,
+            latency_samples=(0.20,),
+            generated_tokens=25,
+            measured_latency=0.20,
+            shard_index=1,
+            shard_count=2,
+            prompt_batch_count=1,
+            peak_memory=1500.0,
+        )
+        merged_benchmark = merge_sharded_benchmark_results((shard0, shard1))
+        metrics = _deployment_benchmark_metrics(merged_benchmark)
+
+        self.assertEqual(metrics["deployment.benchmark_data_sharding_effective"], 1.0)
+        self.assertEqual(metrics["deployment.benchmark_shard_count"], 2.0)
+        self.assertAlmostEqual(metrics["deployment.latency_p50_seconds"], 0.20)
+        self.assertAlmostEqual(metrics["deployment.latency_p95_seconds"], 0.29)
+        self.assertAlmostEqual(metrics["deployment.tokens_per_second"], 125.0)
+        self.assertEqual(metrics["benchmark.prompt_batch_count"], 3.0)
+        self.assertEqual(metrics["benchmark.max_prompt_tokens"], 8.0)
+        self.assertEqual(metrics["benchmark.gpu_memory_peak_mb"], 1500.0)
+
     def test_parallel_baseline_metrics_preserve_gpu_metrics_and_aggregate_latency(self):
         merged = _merge_parallel_baseline_metrics(
             (
@@ -8264,9 +8487,20 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             kd_device_strategy=KD_DEVICE_STRATEGY_SPLIT,
             kd_teacher_device="cuda:0",
             kd_student_device="cuda:1",
+            benchmark_data_sharding_mode=BENCHMARK_DATA_SHARDING_REPLICATE,
         )
 
         self.assertTrue(_use_parallel_benchmarking(config, run_tinybenchmarks, 2))
+
+    def test_split_benchmark_data_mode_uses_sharded_path_not_candidate_parallel_queue(self):
+        config = QwenMultiObjectiveConfig(
+            benchmark_gpu_devices=("0", "1"),
+            benchmark_max_parallelism=2,
+            benchmark_prompts=("p0", "p1"),
+        )
+
+        self.assertFalse(_use_parallel_benchmarking(config, run_tinybenchmarks, 2))
+        self.assertEqual(_effective_benchmark_shard_parallelism(config), 2)
 
     def test_parallel_benchmarking_allowed_for_single_device_kd(self):
         config = QwenMultiObjectiveConfig(
@@ -8276,6 +8510,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             kd_device_strategy=KD_DEVICE_STRATEGY_SINGLE,
             kd_teacher_device="cuda:0",
             kd_student_device="cuda:0",
+            benchmark_data_sharding_mode=BENCHMARK_DATA_SHARDING_REPLICATE,
         )
 
         self.assertTrue(_use_parallel_benchmarking(config, run_tinybenchmarks, 2))
@@ -8289,6 +8524,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             kd_device_strategy=KD_DEVICE_STRATEGY_AUTO,
             kd_teacher_device="cuda:0",
             kd_student_device="cuda:0",
+            benchmark_data_sharding_mode=BENCHMARK_DATA_SHARDING_REPLICATE,
         )
 
         self.assertTrue(_use_parallel_benchmarking(config, run_tinybenchmarks, 2))
@@ -8302,6 +8538,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             kd_device_strategy=KD_DEVICE_STRATEGY_AUTO,
             kd_teacher_device="cuda:0",
             kd_student_device="cuda:1",
+            benchmark_data_sharding_mode=BENCHMARK_DATA_SHARDING_REPLICATE,
         )
 
         self.assertTrue(_use_parallel_benchmarking(config, run_tinybenchmarks, 2))
@@ -8364,6 +8601,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     benchmark_max_parallelism=2,
                     kd_mode=KD_MODE_QWEN_TEACHER_STUDENT,
                     kd_device_strategy=KD_DEVICE_STRATEGY_SPLIT,
+                    benchmark_data_sharding_mode=BENCHMARK_DATA_SHARDING_REPLICATE,
                 ),
                 (result, result_2),
                 run_tinybenchmarks,
@@ -8865,6 +9103,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 "SLM_QWEN_BENCHMARK_MAX_PARALLELISM": "2",
                 "SLM_QWEN_BENCHMARK_TORCH_DTYPE": "bfloat16",
                 "SLM_QWEN_BENCHMARK_PROMPT_BATCH_SIZE": "2",
+                "SLM_QWEN_BENCHMARK_DATA_SHARDING_MODE": "replicate",
                 "SLM_QWEN_QUALITY_PROXY_BATCH_SIZE": "16",
                 "SLM_QWEN_SEARCH_BENCHMARK_ITERATIONS": "2",
                 "SLM_QWEN_SEARCH_BENCHMARK_WARMUP_ITERATIONS": "0",
@@ -8882,6 +9121,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(config.benchmark_max_parallelism, 2)
         self.assertEqual(config.benchmark_torch_dtype, "bfloat16")
         self.assertEqual(config.benchmark_prompt_batch_size, 2)
+        self.assertEqual(config.benchmark_data_sharding_mode, "replicate")
         self.assertEqual(config.quality_proxy_batch_size, 16)
         self.assertEqual(config.search_benchmark_iterations, 2)
         self.assertEqual(config.search_benchmark_warmup_iterations, 0)
