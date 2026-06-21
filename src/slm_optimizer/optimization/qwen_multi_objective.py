@@ -3114,7 +3114,9 @@ def _apply_per_trial_artifact_retention(
             metrics = _delete_per_trial_materialization_dir(config, trial.trial_number, metrics)
             metrics["materialization.retained_artifact"] = 0.0
             metrics["materialization.retention.non_complete"] = 1.0
-            retained.append(replace(trial, metrics=metrics))
+            updated = replace(trial, metrics=metrics)
+            _log_per_trial_retention_to_mlflow(config, updated)
+            retained.append(updated)
             continue
         should_retain = bool(trial.finalist_candidate or trial.pareto_finalist_retained)
         metrics.update(
@@ -3128,7 +3130,9 @@ def _apply_per_trial_artifact_retention(
         )
         if not should_retain:
             metrics = _delete_per_trial_materialization_dir(config, trial.trial_number, metrics)
-        retained.append(replace(trial, metrics=metrics))
+        updated = replace(trial, metrics=metrics)
+        _log_per_trial_retention_to_mlflow(config, updated)
+        retained.append(updated)
     return tuple(retained)
 
 
@@ -3566,6 +3570,9 @@ def run_qwen_multi_objective_trial(
         )
         metrics.update(_deployment_benchmark_metrics(benchmark))
         metrics.update(_candidate_materialization_metrics(candidate_manifest))
+        inline_quality_loss_regression = float(dict(benchmark.quality).get("loss_regression", 0.0))
+        if float(metrics.get("objective.quality_source.materialized_heldout", 0.0) or 0.0) == 1.0:
+            inline_quality_loss_regression = float(metrics.get("quality.loss_regression", inline_quality_loss_regression))
         metrics.update(
             {
                 "per_trial.deployment_benchmark.completed": 1.0,
@@ -3574,7 +3581,7 @@ def run_qwen_multi_objective_trial(
                 "objective.latency_p95_seconds": benchmark.latency_p95_seconds,
                 "objective.latency_source.search_masked": 0.0,
                 "objective.latency_source.deployment": 1.0,
-                "quality.loss_regression": float(dict(benchmark.quality).get("loss_regression", 0.0)),
+                "quality.loss_regression": inline_quality_loss_regression,
                 "materialization.skipped_per_trial": 0.0,
                 "materialization.retained_artifact": 1.0,
             }
@@ -12689,6 +12696,54 @@ def _log_objective_scores_to_mlflow(config: QwenMultiObjectiveConfig, result: Qw
             {
                 "slm.objective.priority_mode": result.objective_priority_mode,
                 "slm.objective.quality_saturated": str(result.objective_quality_saturated).lower(),
+            }
+        )
+
+
+def _log_per_trial_retention_to_mlflow(config: QwenMultiObjectiveConfig, result: QwenMultiObjectiveTrialResult) -> None:
+    if (
+        config.materialization_policy != MATERIALIZATION_POLICY_PER_TRIAL
+        or not config.mlflow_tracking_uri
+        or not result.mlflow_run_id
+    ):
+        return
+    metrics = {
+        str(key): float(value)
+        for key, value in dict(result.metrics).items()
+        if (
+            str(key) == "materialization.retained_artifact"
+            or str(key).startswith("materialization.retention.")
+        )
+        and _optional_float(value) is not None
+    }
+    if not metrics:
+        return
+    try:
+        import mlflow
+    except ImportError as exc:  # pragma: no cover - optional dependency surface
+        raise RuntimeError("install tracking optional dependencies to log Qwen retention state") from exc
+    mlflow.set_tracking_uri(config.mlflow_tracking_uri)
+    mlflow.set_experiment(config.mlflow_experiment_name)
+    retained = float(metrics.get("materialization.retained_artifact", 0.0) or 0.0) == 1.0
+    deleted = float(metrics.get("materialization.retention.deleted", 0.0) or 0.0) == 1.0
+    with mlflow.start_run(run_id=result.mlflow_run_id, run_name=result.candidate_id):
+        mlflow.log_metrics(metrics)
+        mlflow.set_tags(
+            {
+                "slm.materialization.retained_artifact": str(retained).lower(),
+                "slm.materialization.retention.deleted": str(deleted).lower(),
+                "slm.materialization.retention.finalist": str(
+                    float(metrics.get("materialization.retention.finalist", 0.0) or 0.0) == 1.0
+                ).lower(),
+                "slm.materialization.retention.pareto": str(
+                    float(metrics.get("materialization.retention.pareto", 0.0) or 0.0) == 1.0
+                ).lower(),
+                "slm.materialization.retention.non_retained": str(
+                    float(metrics.get("materialization.retention.non_retained", 0.0) or 0.0) == 1.0
+                ).lower(),
+                "slm.materialization.retention.non_complete": str(
+                    float(metrics.get("materialization.retention.non_complete", 0.0) or 0.0) == 1.0
+                ).lower(),
             }
         )
 

@@ -3866,6 +3866,69 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(quality_mock.call_args.args[0].benchmark_prompts, benchmark_prompts)
         self.assertEqual(benchmark_mock.call_args.args[0].prompts, benchmark_prompts)
 
+    def test_inline_benchmark_preserves_materialized_heldout_quality_metrics(self):
+        params = {
+            "depth_layer": 20,
+            "depth_layers": (20,),
+            "depth_removed_layer_count": 1,
+            "width_keep_ratio": 0.95,
+            "width_targets": ("self_attn",),
+            "recipe_id": "inline-materialized-quality",
+        }
+        materialization_result = types.SimpleNamespace(
+            materialized_count=1,
+            skipped_candidates=(),
+            candidates=(types.SimpleNamespace(candidate_dir=Path("/tmp/candidate"), artifact_uri="s3://candidate"),),
+        )
+        benchmark_result = types.SimpleNamespace(
+            failed_count=0,
+            candidates=(
+                types.SimpleNamespace(
+                    latency_p95_seconds=0.42,
+                    tokens_per_second=80.0,
+                    quality={"loss_regression": 0.91},
+                ),
+            ),
+        )
+
+        with mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.run_qwen_quality_search",
+            return_value=fake_rejected_quality_report(),
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.materialize_qwen_candidates",
+            return_value=materialization_result,
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective._materialized_heldout_quality_metrics",
+            return_value={
+                "quality.materialized.skipped_missing_baseline": 0.0,
+                "quality.materialized.heldout_loss": 1.08,
+                "quality.materialized.loss_regression": 0.08,
+                "quality.materialized.perplexity": 2.95,
+                "quality.materialized.score": 0.92,
+                "quality.materialized.accepted": 1.0,
+            },
+        ), mock.patch(
+            "slm_optimizer.optimization.qwen_multi_objective.benchmark_qwen_candidates",
+            return_value=benchmark_result,
+        ):
+            trial = run_qwen_multi_objective_trial(
+                0,
+                params,
+                QwenMultiObjectiveConfig(
+                    run_id="inline-materialized-quality",
+                    device="cpu",
+                    materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                    per_trial_deployment_benchmark_mode=PER_TRIAL_DEPLOYMENT_BENCHMARK_MODE_INLINE,
+                ),
+                baseline_metrics={"baseline.heldout_loss": 1.0},
+            )
+
+        self.assertEqual(trial.state, "COMPLETE")
+        self.assertEqual(trial.metrics["objective.quality_source.materialized_heldout"], 1.0)
+        self.assertAlmostEqual(trial.metrics["quality.loss_regression"], 0.08)
+        self.assertNotEqual(trial.metrics["quality.loss_regression"], 0.91)
+        self.assertAlmostEqual(trial.latency_p95_seconds, 0.42)
+
     def test_per_trial_stage_state_is_reported_to_summary_mlflow_metrics(self):
         trial = QwenMultiObjectiveTrialResult(
             trial_number=0,
@@ -3932,6 +3995,16 @@ class QwenMultiObjectiveTests(unittest.TestCase):
         self.assertEqual(metrics["summary.per_trial_quality_gate_stage_masked_proxy"], 1.0)
 
     def test_per_trial_retention_deletes_non_retained_materialization_dirs(self):
+        fake_run = mock.MagicMock()
+        fake_run.info.run_id = "retention-run"
+        fake_run.__enter__.return_value = fake_run
+        fake_mlflow = types.SimpleNamespace(
+            set_tracking_uri=mock.MagicMock(),
+            set_experiment=mock.MagicMock(),
+            start_run=mock.MagicMock(return_value=fake_run),
+            log_metrics=mock.MagicMock(),
+            set_tags=mock.MagicMock(),
+        )
         with tempfile.TemporaryDirectory() as directory:
             output_dir = Path(directory)
             retained_dir = output_dir / "trial-0001" / "materialization"
@@ -3964,6 +4037,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     pareto_candidate=False,
                     materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
                     materialized=True,
+                    mlflow_run_id="mlflow-deleted",
                     metrics={"materialization.retained_artifact": 1.0},
                 ),
                 QwenMultiObjectiveTrialResult(
@@ -3976,6 +4050,7 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                     pareto_candidate=False,
                     materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
                     materialized=True,
+                    mlflow_run_id="mlflow-already-deleted",
                     metrics={
                         "materialization.retention.deleted": 1.0,
                         "materialization.retention.quality_gate_reject": 1.0,
@@ -3983,10 +4058,15 @@ class QwenMultiObjectiveTests(unittest.TestCase):
                 ),
             )
 
-            retained = _apply_per_trial_artifact_retention(
-                QwenMultiObjectiveConfig(output_dir=output_dir, materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL),
-                trials,
-            )
+            with mock.patch.dict(sys.modules, {"mlflow": fake_mlflow}):
+                retained = _apply_per_trial_artifact_retention(
+                    QwenMultiObjectiveConfig(
+                        output_dir=output_dir,
+                        materialization_policy=MATERIALIZATION_POLICY_PER_TRIAL,
+                        mlflow_tracking_uri="http://mlflow.example:5000",
+                    ),
+                    trials,
+                )
 
             self.assertTrue(retained_dir.exists())
             self.assertFalse(deleted_dir.exists())
@@ -3998,6 +4078,24 @@ class QwenMultiObjectiveTests(unittest.TestCase):
             self.assertEqual(by_trial[3].metrics["materialization.retention.non_complete"], 1.0)
             self.assertEqual(by_trial[3].metrics["materialization.retention.deleted"], 1.0)
             self.assertEqual(by_trial[3].metrics["materialization.retention.quality_gate_reject"], 1.0)
+            logged_metrics = [call.args[0] for call in fake_mlflow.log_metrics.call_args_list]
+            self.assertIn(
+                {
+                    "materialization.retained_artifact": 0.0,
+                    "materialization.retention.finalist": 0.0,
+                    "materialization.retention.pareto": 0.0,
+                    "materialization.retention.deleted": 1.0,
+                    "materialization.retention.non_retained": 1.0,
+                },
+                logged_metrics,
+            )
+            self.assertTrue(
+                any(
+                    metrics.get("materialization.retention.quality_gate_reject") == 1.0
+                    and metrics.get("materialization.retention.deleted") == 1.0
+                    for metrics in logged_metrics
+                )
+            )
 
     def test_per_trial_quality_gate_metrics_are_reported_to_prometheus(self):
         trial = QwenMultiObjectiveTrialResult(
