@@ -1,6 +1,12 @@
 # slm-optimizer
 SLM Platform: Optimizer — Closed-loop, parallelized architecture search and optimization service for SLMs supporting the StreamEdge Application Pipeline. Implements pruning, knowledge distillation, RAG-driven adaptation, and multi-objective Pareto search for rapid-cadence, task-optimized SLM delivery.
 
+## License and attribution
+
+The project's original code is available under the [PolyForm Noncommercial License 1.0.0](LICENSE), and its required attribution is in [NOTICE](NOTICE). The license permits noncommercial use, subject to its terms. When passing along copies or modifications, include a copy of the license (or its URL) and retain the required notice. It does not require public credit for private use. Commercial use generally requires separate permission from the licensor, subject to the license's terms.
+
+The software is provided “as is,” without warranties or conditions, and liability is limited as far as applicable law allows; see the license's [No Liability](LICENSE#no-liability) section. Third-party code, data, model artifacts, and dependencies are not relicensed by this notice and may have separate terms.
+
 ## Documentation
 
 - [SLM Optimization Platform — Master Development & Production Plan (v5)](doc/plans/SLM%20Optimization%20Platform%20%E2%80%94%20Master%20Development%20%26%20Production%20Plan%20%28v5%29.md)
